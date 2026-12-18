@@ -34,3 +34,16 @@ JuliaLocalPreferences.toml
 # Coding agent related
 .agent-dev-logs
 AGENTS.md
+
+# Other
+.DS_Store
+Thumbs.db
+.tmp
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.env
+.env.*
+node_modules/
