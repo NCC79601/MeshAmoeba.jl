@@ -357,4 +357,96 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
             @test get_zone(read_mesh(CGNSReader(), adf_from_h5), "Z1").coords[1, 2] ≈ 1.25
         end
     end
+
+    @testset "Patch Aliasing on Read & Lossless Round-Trip" begin
+        mktempdir() do dir
+            src_cgns = joinpath(dir, "single.cgns")
+            create_synthetic_single_zone_cgns(src_cgns)
+            dst_cgns = joinpath(dir, "out", "aliased.cgns")
+
+            yml_ok = joinpath(dir, "alias_ok.yml")
+            write(
+                yml_ok,
+                """
+                metadata:
+                  name: "alias_smoke"
+                mesh:
+                  name: "flow"
+                  cgns_zone: "FlowDomain"
+                  reader:
+                    type: "cgns"
+                    path: "single.cgns"
+                  patches:
+                    main_blade:
+                      cgns_patch: "blade"
+                      role: "moving"
+                    lower_wall:
+                      cgns_patch: "hub"
+                      role: "fixed"
+                output:
+                  directory: "out"
+                  cgns_export:
+                    enabled: true
+                    mode: "cgns_overwrite"
+                    filename: "aliased.cgns"
+                """
+            )
+            cfg = load_config(yml_ok)
+            mesh = read_mesh(cfg)
+            z = get_zone(mesh, "flow")
+            @test haskey(z.patches, "main_blade")
+            @test haskey(z.patches, "lower_wall")
+            @test haskey(z.patches, "shroud")
+            @test !haskey(z.patches, "blade")
+            @test !haskey(z.patches, "hub")
+            @test z.patches["main_blade"].name == "main_blade"
+            @test n_faces(z.patches["main_blade"]) == 2
+
+            # Lossless CGNS export preserves original source patch names in file.
+            out_path = write_mesh(cfg, mesh)
+            @test isfile(out_path)
+            @test abspath(out_path) == abspath(dst_cgns)
+            raw_rt = read_mesh(CGNSReader(), out_path)
+            @test Set(keys(get_zone(raw_rt, "FlowDomain").patches)) ==
+                  Set(["hub", "shroud", "blade"])
+
+            # Missing source CGNS patch throws descriptive error.
+            yml_missing = joinpath(dir, "alias_missing.yml")
+            write(
+                yml_missing,
+                """
+                mesh:
+                  name: "flow"
+                  cgns_zone: "FlowDomain"
+                  reader:
+                    type: "cgns"
+                    path: "single.cgns"
+                  patches:
+                    main_blade:
+                      cgns_patch: "nonexistent_patch"
+                      role: "moving"
+                """
+            )
+            @test_throws ErrorException read_mesh(load_config(yml_missing))
+
+            # Alias colliding with an unmapped existing CGNS patch throws descriptive error.
+            yml_collide = joinpath(dir, "alias_collide.yml")
+            write(
+                yml_collide,
+                """
+                mesh:
+                  name: "flow"
+                  cgns_zone: "FlowDomain"
+                  reader:
+                    type: "cgns"
+                    path: "single.cgns"
+                  patches:
+                    shroud:
+                      cgns_patch: "blade"
+                      role: "moving"
+                """
+            )
+            @test_throws ErrorException read_mesh(load_config(yml_collide))
+        end
+    end
 end

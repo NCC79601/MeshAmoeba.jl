@@ -334,4 +334,74 @@ using StaticArrays: SVector
             @test_throws ConfigError MeshAmoeba._parse_vec3([1.0, 2.0], "v")
         end
     end
+
+    @testset "Patch Aliasing (`cgns_patch`)" begin
+        @test source_patch_name(PatchConfig("blade", :moving, "")) == "blade"
+        @test source_patch_name(PatchConfig("blade", "Passage.Blade", :moving, "")) ==
+              "Passage.Blade"
+
+        mktempdir() do dir
+            alias_yml = joinpath(dir, "alias.yml")
+            write(
+                alias_yml,
+                """
+                mesh:
+                  coordinate_system:
+                    type: "cylindrical"
+                  reader:
+                    type: "cgns"
+                    path: "stage.cgns"
+                  periodicity:
+                    type: "rotational"
+                    n_blades: 12
+                  patches:
+                    blade:
+                      cgns_patch: "Passage.Blade"
+                      role: "moving"
+                    per_low:
+                      cgns_patch: "Passage.PeriodicLow"
+                      role: "periodic"
+                      partner: "per_high"
+                    per_high:
+                      cgns_patch: "Passage.PeriodicHigh"
+                      role: "periodic"
+                      partner: "per_low"
+                    symmetry:
+                      cgns_patch: "Fluid.Enclosure.Symmetry"
+                      role: "symmetry"
+                  symmetry_planes:
+                    - name: "y_sym"
+                      normal: [0.0, 1.0, 0.0]
+                      patches: ["symmetry"]
+                """
+            )
+            cfg = load_config(alias_yml)
+            z = only(cfg.mesh.zones)
+            pmap = Dict(p.name => p for p in z.patches)
+            @test source_patch_name(pmap["blade"]) == "Passage.Blade"
+            @test pmap["per_low"].partner == "per_high"
+            @test source_patch_name(pmap["per_low"]) == "Passage.PeriodicLow"
+            @test only(z.symmetry_planes).patches == ["symmetry"]
+
+            # Reject duplicate source CGNS patch mapping within one zone.
+            dup_src_yml = joinpath(dir, "dup_src.yml")
+            write(
+                dup_src_yml,
+                """
+                mesh:
+                  reader:
+                    type: "cgns"
+                    path: "a.cgns"
+                  patches:
+                    blade_a:
+                      cgns_patch: "Passage.Blade"
+                      role: "moving"
+                    blade_b:
+                      cgns_patch: "Passage.Blade"
+                      role: "fixed"
+                """
+            )
+            @test_throws ConfigError load_config(dup_src_yml)
+        end
+    end
 end

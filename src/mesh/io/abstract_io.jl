@@ -13,6 +13,62 @@ Read all unstructured zones from `path` using `reader`, or load all zones config
 """
 function read_mesh end
 
+function _apply_patch_aliases(
+        zone::UnstructuredZone{T}, zcfg::MeshZoneConfig
+)::UnstructuredZone{T} where {T <: AbstractFloat}
+    isempty(zcfg.patches) && return zone
+
+    available_str() = join(sort!(collect(keys(zone.patches))), ", ")
+    rename_map = Dict{String, String}()
+    alias_targets = Set{String}()
+
+    for p in zcfg.patches
+        src_name = source_patch_name(p)
+        haskey(zone.patches, src_name) || error(
+            "Configured patch \"$(p.name)\" (source CGNS patch \"$src_name\") not found in " *
+            "zone \"$(zcfg.name)\" (available: $(available_str()))."
+        )
+        rename_map[src_name] = p.name
+        push!(alias_targets, p.name)
+    end
+
+    aliased = Dict{String, BoundaryPatch}()
+    sizehint!(aliased, length(zone.patches))
+
+    # First keep unconfigured patches under their original names, checking for alias collisions.
+    for (orig_name, patch) in zone.patches
+        haskey(rename_map, orig_name) && continue
+        if orig_name in alias_targets
+            error(
+                "Patch alias \"$orig_name\" in zone \"$(zcfg.name)\" collides with an " *
+                "existing unmapped CGNS patch of the same name."
+            )
+        end
+        aliased[orig_name] = patch
+    end
+
+    # Then insert configured patches under their alias names (sharing face storage arrays).
+    for (src_name, alias_name) in rename_map
+        patch = zone.patches[src_name]
+        aliased[alias_name] = if patch.name == alias_name
+            patch
+        else
+            BoundaryPatch(
+                alias_name, patch.face_types, patch.face_nodes, patch.face_offsets
+            )
+        end
+    end
+
+    return UnstructuredZone{T}(
+        zone.name,
+        zone.coords,
+        zone.cell_types,
+        zone.cell_nodes,
+        zone.cell_offsets,
+        aliased
+    )
+end
+
 function read_mesh(
         cfg::DeformationConfig; check_conformal::Bool = true
 )::DeformableMesh{Float64}
@@ -36,7 +92,7 @@ function read_mesh(
             )
         end
         # Rename zone to the configured alias when provided so multi-zone configs stay consistent.
-        zone = if raw_zone.name == zcfg.name
+        renamed_zone = if raw_zone.name == zcfg.name
             raw_zone
         else
             UnstructuredZone{Float64}(
@@ -48,7 +104,7 @@ function read_mesh(
                 raw_zone.patches
             )
         end
-        push!(zones, zone)
+        push!(zones, _apply_patch_aliases(renamed_zone, zcfg))
     end
     return DeformableMesh{Float64}(zones)
 end

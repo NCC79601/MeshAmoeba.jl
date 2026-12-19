@@ -54,5 +54,6 @@ using MeshAmoeba
         )
         rep_t = validate_zone_topology(zone; check_nonconformal = false)
         JET.@test_opt strip_internal_interface_patches(zone; report = rep_t)
+        JET.@test_opt source_patch_name(PatchConfig("blade", "Passage.Blade", :moving, ""))
     end
 end

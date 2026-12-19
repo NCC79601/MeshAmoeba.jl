@@ -123,16 +123,34 @@ end
 const _VALID_PATCH_ROLES = (:moving, :fixed, :free, :periodic, :symmetry)
 
 """
+    PatchConfig(name::String, cgns_patch::String, role::Symbol, partner::String)
     PatchConfig(name::String, role::Symbol, partner::String)
 
-Boundary patch deformation role (`:moving`, `:fixed`, `:free`, `:periodic`, or `:symmetry`)
-and optional periodic `partner` name.
+Boundary patch deformation role (`:moving`, `:fixed`, `:free`, `:periodic`, or `:symmetry`),
+optional source `cgns_patch` name for aliasing long or truncated CGNS patch names, and
+optional periodic `partner` name (referencing the configured alias `name`).
 """
 struct PatchConfig
     name::String
+    cgns_patch::String
     role::Symbol
     partner::String
 end
+
+function PatchConfig(name::String, role::Symbol, partner::String)
+    PatchConfig(
+        name, "", role, partner
+    )
+end
+
+"""
+    source_patch_name(p::PatchConfig) -> String
+
+Return the source CGNS patch name for `p`: `p.cgns_patch` when non-empty, otherwise
+`p.name`.
+"""
+@inline source_patch_name(p::PatchConfig)::String = isempty(p.cgns_patch) ? p.name :
+                                                    p.cgns_patch
 
 function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
     raw === nothing && return PatchConfig[]
@@ -144,6 +162,7 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
         entry = raw[key]
         entry isa AbstractDict ||
             throw(ConfigError("Expected a YAML mapping for patch `$pname` in `$(ctx)`."))
+        cgns_patch = _optional_string(entry, "cgns_patch", "")
         role_str = lowercase(
             strip(String(_require_key(entry, "role", "$(ctx).patches.$(pname)")))
         )
@@ -154,7 +173,7 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
         )
         )
         partner = _optional_string(entry, "partner", "")
-        push!(patches, PatchConfig(pname, role, partner))
+        push!(patches, PatchConfig(pname, cgns_patch, role, partner))
     end
     return patches
 end
@@ -277,10 +296,20 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
     validate_component(z.periodicity, "$(ctx).periodicity")
 
     patch_map = Dict{String, PatchConfig}()
+    seen_sources = Dict{String, String}()
     for p in z.patches
         haskey(patch_map, p.name) &&
             throw(ConfigError("$(ctx): duplicate patch `$(p.name)`."))
         patch_map[p.name] = p
+        src_name = source_patch_name(p)
+        if haskey(seen_sources, src_name)
+            throw(
+                ConfigError(
+                "$(ctx): duplicate source CGNS patch `$src_name` mapped by `$(seen_sources[src_name])` and `$(p.name)`."
+            )
+            )
+        end
+        seen_sources[src_name] = p.name
     end
 
     n_periodic = 0
