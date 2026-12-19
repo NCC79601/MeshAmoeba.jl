@@ -63,7 +63,12 @@ include("idwarp/symmetry.jl")
 include("idwarp/rotations.jl")
 include("idwarp/condensed_tree.jl")
 include("idwarp/evaluate.jl")
+include("idwarp/pushdown.jl")
+include("idwarp/adjoint.jl")
 include("idwarp/endwall_idw.jl")
+
+# 8. Solver-agnostic single- and multi-zone deformation pipeline
+include("pipeline.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -267,6 +272,8 @@ export AbstractRotationExtractor,
        eval_idwarp_direct!,
        eval_idwarp_tree!,
        deform_volume_idwarp!,
+       group_rotate_numerator_adj,
+       pushdown_condensed_tree!,
        EndwallIDWState,
        EndwallIDWWorkspace,
        eval_endwall_idw!,
@@ -275,5 +282,14 @@ export AbstractRotationExtractor,
        parse_idwarp_config,
        build_idwarp_options,
        build_rotation_extractor
+
+# Solver-agnostic deformation pipeline
+export ZoneDeformationStage,
+       DeformationPipeline,
+       deform!,
+       deform_jvp!,
+       deform_vjp!,
+       volume_vjp!,
+       surface_vjp!
 
 end # module MeshAmoeba

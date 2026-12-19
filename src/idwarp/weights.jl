@@ -49,12 +49,29 @@ function compute_l_def(
     return tf * sqrt(r_max_sq)
 end
 
+@inline function _int_pow(x::T, n::Int)::T where {T <: AbstractFloat}
+    res = one(T)
+    base = x
+    k = n
+    while k > 0
+        if (k & 1) == 1
+            res *= base
+        end
+        k >>>= 1
+        k > 0 && (base *= base)
+    end
+    return res
+end
+
 """
     idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp) -> T
 
 Evaluate the dual-exponent inverse-distance kernel
 `w(d) = (L_def / d)^a_exp + (alpha * L_def / d)^b_exp` with `d = sqrt(d_sq)` (Luke et al.,
-2012; Secco et al., 2021). Pure, zero-allocation, and Enzyme-differentiable for `d_sq > 0`.
+2012; Secco et al., 2021). Uses a multiplication fast path for the default `(3, 5)`
+exponents and binary exponentiation for positive integer exponents up to `64`. Pure,
+zero-allocation, and Enzyme-differentiable with respect to `(d_sq, L_def, alpha)` when
+`(a_exp, b_exp)` are held `Const` (integer fast paths omit exponent derivatives).
 """
 @inline function idw_distance_weight(
         d_sq::T,
@@ -66,7 +83,16 @@ Evaluate the dual-exponent inverse-distance kernel
     inv_d = one(T) / sqrt(d_sq)
     ra = L_def * inv_d
     rb = alpha * ra
-    return ra^a_exp + rb^b_exp
+    if a_exp == T(3) && b_exp == T(5)
+        ra2 = ra * ra
+        rb2 = rb * rb
+        return ra2 * ra + rb2 * rb2 * rb
+    end
+    wa = (a_exp > zero(T) && a_exp <= T(64) && isinteger(a_exp)) ?
+         _int_pow(ra, unsafe_trunc(Int, a_exp)) : ra^a_exp
+    wb = (b_exp > zero(T) && b_exp <= T(64) && isinteger(b_exp)) ?
+         _int_pow(rb, unsafe_trunc(Int, b_exp)) : rb^b_exp
+    return wa + wb
 end
 
 """
