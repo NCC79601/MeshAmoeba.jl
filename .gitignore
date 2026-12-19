@@ -34,3 +34,21 @@ JuliaLocalPreferences.toml
 # Coding agent related
 .agent-dev-logs
 AGENTS.md
+
+# Other
+.DS_Store
+Thumbs.db
+.tmp
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.env
+.env.*
+node_modules/
+
+# Large showcase binary meshes (keep SimpleEllipsoid in-repo for CI smoke tests)
+examples/*/meshes/*.cgns
+examples/*/meshes/*.stl
+!examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns

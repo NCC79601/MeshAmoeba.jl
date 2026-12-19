@@ -1,0 +1,136 @@
+using Test
+using MeshAmoeba
+
+function _single_cell_zone(etype::UInt8, coords::Matrix{Float64})
+    nv = cgns_num_nodes(etype)
+    return UnstructuredZone{Float64}(
+        "single",
+        coords,
+        UInt8[etype],
+        collect(1:nv),
+        Int[1, nv + 1],
+        Dict{String, BoundaryPatch}()
+    )
+end
+
+@testset "Mesh Quality Metrics (Volume, Scaled Jacobian, Min Angle)" begin
+    @testset "Ideal Reference Elements" begin
+        # Regular right-handed tetrahedron with edge length sqrt(2).
+        tet_coords = [0.0 1.0 1.0 0.0;
+                      0.0 0.0 1.0 1.0;
+                      0.0 1.0 0.0 1.0]
+        z_tet = _single_cell_zone(CGNS_TETRA_4, tet_coords)
+        @test cell_volume(z_tet, 1) ≈ 1.0 / 3.0 atol = 1.0e-14
+        @test cell_scaled_jacobian(z_tet, 1) ≈ 1.0 atol = 1.0e-14
+        @test cell_min_angle_deg(z_tet, 1) ≈ asind(sqrt(2.0 / 3.0)) atol = 1.0e-12
+
+        # Equilateral-edge square pyramid: base 1x1, height 1/sqrt(2) -> V = 1/(3*sqrt(2)).
+        h_pyra = 1.0 / sqrt(2.0)
+        pyra_coords = [0.0 1.0 1.0 0.0 0.5;
+                       0.0 0.0 1.0 1.0 0.5;
+                       0.0 0.0 0.0 0.0 h_pyra]
+        z_pyra = _single_cell_zone(CGNS_PYRA_5, pyra_coords)
+        @test cell_volume(z_pyra, 1) ≈ h_pyra / 3.0 atol = 1.0e-14
+        @test cell_scaled_jacobian(z_pyra, 1) ≈ 1.0 atol = 1.0e-14
+        @test cell_min_angle_deg(z_pyra, 1) ≈ 45.0 atol = 1.0e-12
+
+        # Ideal right equilateral prism: base side 1, height 1 -> V = sqrt(3)/4.
+        s3_2 = sqrt(3.0) / 2.0
+        penta_coords = [0.0 1.0 0.5 0.0 1.0 0.5;
+                        0.0 0.0 s3_2 0.0 0.0 s3_2;
+                        0.0 0.0 0.0 1.0 1.0 1.0]
+        z_penta = _single_cell_zone(CGNS_PENTA_6, penta_coords)
+        @test cell_volume(z_penta, 1) ≈ sqrt(3.0) / 4.0 atol = 1.0e-14
+        @test cell_scaled_jacobian(z_penta, 1) ≈ 1.0 atol = 1.0e-14
+        @test cell_min_angle_deg(z_penta, 1) ≈ 60.0 atol = 1.0e-12
+
+        # Unit cube hexahedron -> V = 1, SJ = 1, min angle = 90 deg.
+        hexa_coords = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+                       0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+                       0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+        z_hexa = _single_cell_zone(CGNS_HEXA_8, hexa_coords)
+        @test cell_volume(z_hexa, 1) ≈ 1.0 atol = 1.0e-14
+        @test cell_scaled_jacobian(z_hexa, 1) ≈ 1.0 atol = 1.0e-14
+        @test cell_min_angle_deg(z_hexa, 1) ≈ 90.0 atol = 1.0e-12
+    end
+
+    @testset "Inverted & Zero-Allocation Checks" begin
+        # Swap bottom and top faces of unit cube -> globally inverted hexahedron (V = -1).
+        inv_hexa = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+                    0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+                    1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0]
+        z_inv = _single_cell_zone(CGNS_HEXA_8, inv_hexa)
+        rep = compute_zone_quality(z_inv)
+        @test rep.min_volume < 0.0
+        @test rep.min_scaled_jacobian < 0.0
+        @test rep.min_angle_deg < 0.0
+        @test rep.n_inverted == 1
+        @test rep.n_negative_jacobian == 1
+        @test !is_valid_quality(rep)
+
+        # Warm-up and assert zero heap allocations for single-cell kernels.
+        cell_volume(z_inv, 1)
+        cell_scaled_jacobian(z_inv, 1)
+        cell_min_angle_deg(z_inv, 1)
+        @test (@allocated cell_volume(z_inv, 1)) == 0
+        @test (@allocated cell_scaled_jacobian(z_inv, 1)) == 0
+        @test (@allocated cell_min_angle_deg(z_inv, 1)) == 0
+    end
+
+    @testset "RANS BL Scale Invariance, Concave Corner Separation & Edge Cases" begin
+        # 1. Tiny RANS BL hexahedron (1e-5 x 1e-5 x 1e-6 m -> vol = 1e-16 < eps(Float64)).
+        bl_hexa = [0.0 1e-5 1e-5 0.0 0.0 1e-5 1e-5 0.0;
+                   0.0 0.0 1e-5 1e-5 0.0 0.0 1e-5 1e-5;
+                   0.0 0.0 0.0 0.0 1e-6 1e-6 1e-6 1e-6]
+        z_bl = _single_cell_zone(CGNS_HEXA_8, bl_hexa)
+        rep_bl = compute_zone_quality(z_bl)
+        @test rep_bl.min_volume ≈ 1.0e-16 rtol = 1.0e-12
+        @test rep_bl.min_scaled_jacobian ≈ 1.0 atol = 1.0e-14
+        @test rep_bl.min_angle_deg ≈ 90.0 atol = 1.0e-12
+        @test rep_bl.n_inverted == 0
+        @test rep_bl.n_negative_jacobian == 0
+        @test is_valid_quality(compute_mesh_quality(DeformableMesh(z_bl)))
+
+        # 2. Mildly concave hexahedron: strictly positive cell volume but one negative corner SJ.
+        concave_hexa = [0.0 1.0 1.0 0.0 0.0 1.0 0.4 0.0;
+                        0.0 0.0 1.0 1.0 0.0 0.0 0.4 1.0;
+                        0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+        z_concave = _single_cell_zone(CGNS_HEXA_8, concave_hexa)
+        rep_concave = compute_zone_quality(z_concave)
+        @test rep_concave.min_volume > 0.0
+        @test rep_concave.min_scaled_jacobian < 0.0
+        @test rep_concave.n_inverted == 0
+        @test rep_concave.n_negative_jacobian == 1
+        @test is_valid_quality(rep_concave)
+
+        # 2. Tall 100:1 needle pyramid must be penalized by apex triads.
+        needle_pyra = [0.0 1.0 1.0 0.0 0.5;
+                       0.0 0.0 1.0 1.0 0.5;
+                       0.0 0.0 0.0 0.0 100.0]
+        z_needle = _single_cell_zone(CGNS_PYRA_5, needle_pyra)
+        @test cell_scaled_jacobian(z_needle, 1) < 0.05
+        @test cell_min_angle_deg(z_needle, 1) < 2.0
+
+        # 3. Collapsed zero-length edge cell and empty zone.
+        deg_tet = zeros(Float64, 3, 4)
+        z_deg = _single_cell_zone(CGNS_TETRA_4, deg_tet)
+        @test cell_scaled_jacobian(z_deg, 1) == 0.0
+        @test cell_min_angle_deg(z_deg, 1) == 0.0
+
+        z_empty = UnstructuredZone{Float64}(
+            "empty", zeros(Float64, 3, 0), UInt8[], Int[], Int[1], Dict{
+                String, BoundaryPatch}()
+        )
+        rep_empty = compute_zone_quality(z_empty)
+        @test rep_empty.n_inverted == 0
+        @test rep_empty.min_volume == 0.0
+
+        # 4. Unsupported cell code throws ArgumentError.
+        z_bad = UnstructuredZone{Float64}(
+            "bad", zeros(Float64, 3, 3), UInt8[CGNS_TRI_3],
+            [1, 2, 3], [1, 4], Dict{String, BoundaryPatch}()
+        )
+        @test_throws ArgumentError cell_volume(z_bad, 1)
+        @test_throws ArgumentError cell_scaled_jacobian(z_bad, 1)
+    end
+end

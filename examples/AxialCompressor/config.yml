@@ -1,0 +1,146 @@
+metadata:
+  name: AxialCompressor
+  description: Axial compressor stage (R1 rotor + S1 stator) single-passage meshes with rotational periodicity.
+  schema_version: 1
+
+mesh:
+  coordinate_system:
+    type: cylindrical
+    origin: [0.0, 0.0, 0.0]
+    axis: [0.0, 0.0, 1.0]
+  zones:
+    - name: R1
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/R1_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 15
+      # Note: internal block-interface patches (`INFLOW Passage`, `OUTFLOW INBlock`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        blade:
+          cgns_patch: BLADE
+          role: moving
+        blade_geo_high:
+          cgns_patch: BLD GEO HIGH
+          role: moving
+        blade_geo_low:
+          cgns_patch: BLD GEO LOW
+          role: moving
+        blade_high:
+          cgns_patch: BLD HIGH
+          role: moving
+        blade_low:
+          cgns_patch: BLD LOW
+          role: moving
+        inlet_block_hub:
+          cgns_patch: INBlock HUB
+          role: fixed
+        inlet:
+          cgns_patch: INBlock INFLOW
+          role: fixed
+        inlet_block_per_1:
+          cgns_patch: INBlock PER1
+          role: periodic
+          partner: inlet_block_per_2
+        inlet_block_per_2:
+          cgns_patch: INBlock PER2
+          role: periodic
+          partner: inlet_block_per_1
+        inlet_block_shroud:
+          cgns_patch: INBlock SHROUD
+          role: fixed
+        hub:
+          cgns_patch: Passage HUB
+          role: free
+        outlet:
+          cgns_patch: Passage OUTFLOW
+          role: fixed
+        periodic_1:
+          cgns_patch: Passage PER1
+          role: periodic
+          partner: periodic_2
+        periodic_2:
+          cgns_patch: Passage PER2
+          role: periodic
+          partner: periodic_1
+        shroud:
+          cgns_patch: Passage SHROUD
+          role: free
+    - name: S1
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/S1_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 23
+      # Note: internal block-interface patches (`INFLOW OUTBlock`, `OUTFLOW Passage`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        blade:
+          cgns_patch: BLADE
+          role: moving
+        blade_geo_high:
+          cgns_patch: BLD GEO HIGH
+          role: moving
+        blade_geo_low:
+          cgns_patch: BLD GEO LOW
+          role: moving
+        blade_high:
+          cgns_patch: BLD HIGH
+          role: moving
+        blade_low:
+          cgns_patch: BLD LOW
+          role: moving
+        outlet_block_hub:
+          cgns_patch: OUTBlock HUB
+          role: fixed
+        outlet:
+          cgns_patch: OUTBlock OUTFLOW
+          role: fixed
+        outlet_block_per_1:
+          cgns_patch: OUTBlock PER1
+          role: periodic
+          partner: outlet_block_per_2
+        outlet_block_per_2:
+          cgns_patch: OUTBlock PER2
+          role: periodic
+          partner: outlet_block_per_1
+        outlet_block_shroud:
+          cgns_patch: OUTBlock SHROUD
+          role: fixed
+        hub:
+          cgns_patch: Passage HUB
+          role: free
+        inlet:
+          cgns_patch: Passage INFLOW
+          role: fixed
+        periodic_1:
+          cgns_patch: Passage PER1
+          role: periodic
+          partner: periodic_2
+        periodic_2:
+          cgns_patch: Passage PER2
+          role: periodic
+          partner: periodic_1
+        shroud:
+          cgns_patch: Passage SHROUD
+          role: free
+
+output:
+  directory: output
+  cgns_export:
+    enabled: false
+    mode: cgns_overwrite
+    filename: AxialCompressor_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

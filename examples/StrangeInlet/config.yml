@@ -1,0 +1,65 @@
+metadata:
+  name: StrangeInlet
+  description: Half-model fuselage/nacelle inlet configuration with y = 0 symmetry plane.
+  schema_version: 1
+
+mesh:
+  name: StrangeInlet_mesh
+  cgns_zone: StrangeInlet_mesh
+  coordinate_system:
+    type: cartesian
+  reader:
+    type: cgns
+    path: meshes/StrangeInlet_mesh.cgns
+    unit: m
+  patches:
+    centerbody:
+      cgns_patch: CENTERBODY_2D
+      role: moving
+    core_cowl:
+      cgns_patch: CORECOWL_2D
+      role: moving
+    engine_inlet:
+      cgns_patch: ENGINEINLET_2D
+      role: free
+    engine_outlet_core:
+      cgns_patch: ENGINEOUTLETCORE_2D
+      role: free
+    engine_outlet_fan:
+      cgns_patch: ENGINEOUTLETFAN_2D
+      role: free
+    fan_cowl:
+      cgns_patch: FANCOWL_2D
+      role: moving
+    fan_nozzle:
+      cgns_patch: FANNOZZLE_2D
+      role: moving
+    farfield:
+      cgns_patch: FARFIELD_2D
+      role: fixed
+    fuselage:
+      cgns_patch: FUSELAGE_2D
+      role: moving
+    nacelle:
+      cgns_patch: NACELLE_2D
+      role: moving
+    symmetry:
+      cgns_patch: SYMMETRY_2D
+      role: symmetry
+  symmetry_planes:
+    - name: y_symmetry
+      origin: [0.0, 0.0, 0.0]
+      normal: [0.0, 1.0, 0.0]
+      patches:
+        - symmetry
+
+output:
+  directory: output
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: StrangeInlet_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

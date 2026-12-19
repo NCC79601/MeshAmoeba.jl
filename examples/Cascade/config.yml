@@ -1,0 +1,53 @@
+metadata:
+  name: Cascade
+  description: Linear compressor cascade with x-direction translational periodicity (pitch = 0.2).
+  schema_version: 1
+
+mesh:
+  name: Cascade_mesh
+  cgns_zone: Cascade_mesh
+  coordinate_system:
+    type: cartesian
+  reader:
+    type: cgns
+    path: meshes/Cascade_mesh.cgns
+    unit: m
+  periodicity:
+    type: translational
+    pitch_vector: [0.2, 0.0, 0.0]
+    window_periods: 3
+  patches:
+    blade:
+      cgns_patch: BLADE_2D
+      role: moving
+    hub:
+      cgns_patch: HUB_2D
+      role: free
+    shroud:
+      cgns_patch: SHROUD_2D
+      role: free
+    inlet:
+      cgns_patch: INLET_2D
+      role: fixed
+    outlet:
+      cgns_patch: OUTLET_2D
+      role: fixed
+    periodic_low:
+      cgns_patch: PERIODICLOW_2D
+      role: periodic
+      partner: periodic_high
+    periodic_high:
+      cgns_patch: PERIODICHIGH_2D
+      role: periodic
+      partner: periodic_low
+
+output:
+  directory: output
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: Cascade_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

@@ -1,0 +1,87 @@
+metadata:
+  name: STARCompressor
+  description: Multi-zone axial compressor stage (R1.FlowpathR1 + S1.FlowpathS1) in a single HDF5 CGNS file.
+  schema_version: 1
+
+mesh:
+  coordinate_system:
+    type: cylindrical
+    origin: [0.0, 0.0, 0.0]
+    axis: [0.0, 0.0, 1.0]
+  reader:
+    type: cgns
+    path: meshes/STARCompressor_mesh.cgns
+    unit: m
+  zones:
+    - name: R1
+      cgns_zone: R1.FlowpathR1
+      periodicity:
+        type: rotational
+        n_blades: 15
+      patches:
+        blade:
+          cgns_patch: R1Blade
+          role: moving
+        hub:
+          cgns_patch: R1Hub
+          role: free
+        inlet:
+          cgns_patch: R1Inlet
+          role: fixed
+        outlet:
+          cgns_patch: R1Outlet
+          role: free
+        periodic_high:
+          cgns_patch: R1PeriodicHigh
+          role: periodic
+          partner: periodic_low
+        periodic_low:
+          cgns_patch: R1PeriodicLow
+          role: periodic
+          partner: periodic_high
+        shroud:
+          cgns_patch: R1Shroud
+          role: free
+        tip:
+          cgns_patch: R1Tip
+          role: moving
+    - name: S1
+      cgns_zone: S1.FlowpathS1
+      periodicity:
+        type: rotational
+        n_blades: 23
+      patches:
+        blade:
+          cgns_patch: S1Blade
+          role: moving
+        hub:
+          cgns_patch: S1Hub
+          role: free
+        inlet:
+          cgns_patch: S1Inlet
+          role: free
+        outlet:
+          cgns_patch: S1Outlet
+          role: fixed
+        periodic_high:
+          cgns_patch: S1PeriodicHigh
+          role: periodic
+          partner: periodic_low
+        periodic_low:
+          cgns_patch: S1PeriodicLow
+          role: periodic
+          partner: periodic_high
+        shroud:
+          cgns_patch: S1Shroud
+          role: free
+
+output:
+  directory: output
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: STARCompressor_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false
