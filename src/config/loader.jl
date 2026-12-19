@@ -1,12 +1,33 @@
 """
-    DeformationConfig(metadata::MetadataConfig, mesh::MeshConfig, output::OutputConfig)
+    DeformationConfig(metadata, mesh, output[, ref_geom, ffd, design_variables, surface_constraints])
 
-Top-level validated configuration loaded from a monolithic YAML file.
+Top-level validated configuration loaded from a monolithic YAML file. Optional Sprint 02
+sections default to `nothing` or empty vectors for full backward compatibility.
 """
 struct DeformationConfig
     metadata::MetadataConfig
     mesh::MeshConfig
     output::OutputConfig
+    ref_geom::Vector{RefGeomEntryConfig}
+    ffd::Union{Nothing, FFDConfig}
+    design_variables::Vector{DesignVarConfig}
+    surface_constraints::Vector{SurfaceConstraintConfig}
+end
+
+function DeformationConfig(
+        metadata::MetadataConfig,
+        mesh::MeshConfig,
+        output::OutputConfig
+)
+    return DeformationConfig(
+        metadata,
+        mesh,
+        output,
+        RefGeomEntryConfig[],
+        nothing,
+        DesignVarConfig[],
+        SurfaceConstraintConfig[]
+    )
 end
 
 """
@@ -36,7 +57,12 @@ function load_config(path::AbstractString)::DeformationConfig
     out_raw isa AbstractDict || throw(ConfigError("Expected mapping for `output`."))
     output = OutputConfig(out_raw; base_dir = base_dir, case_name = metadata.name)
 
-    cfg = DeformationConfig(metadata, mesh, output)
+    ref_geom = parse_ref_geom_config(get(raw, "ref_geom", nothing))
+    ffd = parse_ffd_config(get(raw, "ffd", nothing), get(raw, "turbomachinery", nothing))
+    dvs = parse_design_variables_config(get(raw, "design_variables", nothing))
+    scs = parse_surface_constraints_config(get(raw, "surface_constraints", nothing))
+
+    cfg = DeformationConfig(metadata, mesh, output, ref_geom, ffd, dvs, scs)
     validate_config(cfg)
     return cfg
 end
@@ -51,5 +77,35 @@ function validate_config(cfg::DeformationConfig)
         throw(ConfigError("`metadata.schema_version` must be >= 1."))
     validate_component(cfg.mesh, "mesh")
     validate_component(cfg.output, "output")
+
+    ref_kinds = Dict{String, Symbol}(r.name => r.kind for r in cfg.ref_geom)
+    for dv in cfg.design_variables
+        if !isempty(dv.ref_axis)
+            haskey(ref_kinds, dv.ref_axis) || throw(
+                ConfigError(
+                "Design variable `$(dv.name)` references unknown `ref_axis` `$(dv.ref_axis)`."
+            )
+            )
+            ref_kinds[dv.ref_axis] == :axis || throw(
+                ConfigError(
+                "Design variable `$(dv.name)` references `$(dv.ref_axis)` of type `:$(ref_kinds[dv.ref_axis])`, expected `:axis`."
+            )
+            )
+        end
+    end
+    for sc in cfg.surface_constraints
+        if !isempty(sc.ref_plane)
+            haskey(ref_kinds, sc.ref_plane) || throw(
+                ConfigError(
+                "Surface constraint `$(sc.name)` references unknown `ref_plane` `$(sc.ref_plane)`."
+            )
+            )
+            ref_kinds[sc.ref_plane] == :plane || throw(
+                ConfigError(
+                "Surface constraint `$(sc.name)` references `$(sc.ref_plane)` of type `:$(ref_kinds[sc.ref_plane])`, expected `:plane`."
+            )
+            )
+        end
+    end
     return nothing
 end

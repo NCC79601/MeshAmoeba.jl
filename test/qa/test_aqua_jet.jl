@@ -1,6 +1,7 @@
 using Test
 using Aqua
 using JET
+using StaticArrays: SVector
 using MeshAmoeba
 
 @testset "Package Hygiene & Static Analysis (Aqua & JET)" begin
@@ -55,5 +56,64 @@ using MeshAmoeba
         rep_t = validate_zone_topology(zone; check_nonconformal = false)
         JET.@test_opt strip_internal_interface_patches(zone; report = rep_t)
         JET.@test_opt source_patch_name(PatchConfig("blade", "Passage.Blade", :moving, ""))
+
+        # Geometry hot kernels
+        pts3 = [SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0), SVector(0.0, 1.0, 0.0)]
+        tree3 = build_point_tree(pts3)
+        JET.@test_opt nearest_point(tree3, pts3, SVector(0.1, 0.2, 0.0))
+
+        cs_cyl = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        JET.@test_opt coord_forward(cs_cyl, SVector(1.0, 0.5, 0.2))
+        JET.@test_opt coord_inverse(cs_cyl, SVector(0.2, 1.0, 0.5))
+
+        k1 = clamped_uniform_knots(2, 1)
+        cps_c = [0.0 1.0; 0.2 0.4]
+        JET.@test_opt eval_bspline_curve(cps_c, 0.5, 1, k1)
+        cps_v = zeros(Float64, 3, 2, 2, 2)
+        JET.@test_opt eval_bspline_volume(cps_v, 0.5, 0.5, 0.5, (1, 1, 1), (k1, k1, k1))
+        mc = MeridionalCurve([0.0 0.5 1.0; 0.2 0.3 0.25]; degree = 2)
+        JET.@test_opt project_meridional_curve(mc, SVector(0.5, 0.4))
+
+        # FFD hot kernels
+        ffd = create_box_ffd(
+            "jet_box", SVector(0.0, 0.0, 0.0), SVector(1.0, 1.0, 1.0), (3, 3, 3)
+        )
+        pts_ffd = [0.2 0.8; 0.3 0.7; 0.4 0.6]
+        emb_ffd = embed_points(ffd, pts_ffd)
+        dP_ffd = zeros(Float64, 3, n_cp_total(ffd))
+        dX_ffd = zeros(Float64, 3, 2)
+        JET.@test_opt eval_ffd_displacement!(dX_ffd, dP_ffd, emb_ffd)
+        ntree = build_nested_ffd_tree([ffd], [0], [:root])
+        nws = FFDWorkspace(ntree)
+        nembs = Union{Nothing, FFDBlockEmbedding{3, Float64}}[emb_ffd]
+        JET.@test_opt deform_nested_ffd!(dX_ffd, pts_ffd, ntree, nembs, [dP_ffd], nws)
+        dv_jet = LocalShiftDV("s", [1, 2], SVector(1.0, 0.0, 0.0))
+        JET.@test_opt apply_design_var!(dP_ffd, dv_jet, view([0.1], 1:1))
+        rp = RefPlane("p", SVector(0.0, 0.0, 0.0), SVector(0.0, 1.0, 0.0))
+        JET.@test_opt apply_cp_constraint!(
+            dP_ffd, MirroredCPConstraint("m", rp; clamped_indices = [1, 2])
+        )
+        JET.@test_opt apply_surface_constraint!(
+            dX_ffd, PlaneProjectionConstraint("proj", [1, 2], rp)
+        )
+
+        # Turbomachinery kernels
+        ffd2 = create_box_ffd("m2", SVector(0.0, 0.2), SVector(0.5, 0.5), (4, 3))
+        spec = TipClearanceSpec([0.2, 0.5, 0.8], 0.01)
+        tip_buf = zeros(Float64, 2, 3)
+        JET.@test_opt eval_tip_clearance_curve!(
+            tip_buf, ffd2.control_points, ffd2.degrees, ffd2.knots, spec
+        )
+        cs_tm = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0))
+        ew_c = EndwallProjectionConstraint("ew", cs_tm, [1, 2], ffd2; side = :hub)
+        cps_buf = zeros(Float64, 2, 4)
+        JET.@test_opt apply_endwall_projection!(dX_ffd, ew_c, ffd2.control_points, cps_buf)
+        mp_uv = [0.5 0.5 0.5; 0.0 0.5 1.0]
+        mp_c = MixingPlaneConstraint("mp", cs_tm, [1, 2], ffd2, mp_uv; degree = 2)
+        mp_s = zeros(Float64, 2, 3)
+        mp_cp = zeros(Float64, 2, 3)
+        JET.@test_opt apply_mixing_plane_projection!(
+            dX_ffd, mp_c, ffd2.control_points, mp_s, mp_cp
+        )
     end
 end

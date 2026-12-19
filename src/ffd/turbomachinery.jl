@@ -1,0 +1,483 @@
+function _compute_dv_du(
+        u_samples::Vector{T}, v_samples::Vector{T}
+)::Vector{T} where {T <: AbstractFloat}
+    n = length(u_samples)
+    dvdu = zeros(T, n)
+    n <= 1 && return dvdu
+    if n == 2
+        du = u_samples[2] - u_samples[1]
+        slope = iszero(du) ? zero(T) : (v_samples[2] - v_samples[1]) / du
+        dvdu[1] = slope
+        dvdu[2] = slope
+        return dvdu
+    end
+    @inbounds for i in 1:n
+        if i == 1
+            h0 = u_samples[2] - u_samples[1]
+            h1 = u_samples[3] - u_samples[2]
+            dvdu[1] = -(2 * h0 + h1) / (h0 * (h0 + h1)) * v_samples[1] +
+                      (h0 + h1) / (h0 * h1) * v_samples[2] -
+                      h0 / (h1 * (h0 + h1)) * v_samples[3]
+        elseif i == n
+            h0 = u_samples[n - 1] - u_samples[n - 2]
+            h1 = u_samples[n] - u_samples[n - 1]
+            dvdu[n] = h1 / (h0 * (h0 + h1)) * v_samples[n - 2] -
+                      (h0 + h1) / (h0 * h1) * v_samples[n - 1] +
+                      (h0 + 2 * h1) / (h1 * (h0 + h1)) * v_samples[n]
+        else
+            h0 = u_samples[i] - u_samples[i - 1]
+            h1 = u_samples[i + 1] - u_samples[i]
+            dvdu[i] = -h1 / (h0 * (h0 + h1)) * v_samples[i - 1] +
+                      (h1 - h0) / (h0 * h1) * v_samples[i] +
+                      h0 / (h1 * (h0 + h1)) * v_samples[i + 1]
+        end
+    end
+    return dvdu
+end
+
+"""
+    TipClearanceSpec{T <: AbstractFloat}
+
+Station-wise physical tip-clearance offset specification along a shroud curve
+`(u_samples[k], v_samples[k])` of a 2D meridional `BSplineFFD{2, T}` block. Defaults to
+the body-fitted shroud boundary `v = 1` when `v_samples` is omitted; supports arbitrary
+interior curves `v_shroud(u) ∈ [0, 1]` using the exact parametric tangent
+`∂S/∂u + (dv/du) ∂S/∂v`.
+"""
+struct TipClearanceSpec{T <: AbstractFloat}
+    u_samples::Vector{T}
+    v_samples::Vector{T}
+    dv_du::Vector{T}
+    offsets::Vector{T}
+    function TipClearanceSpec{T}(
+            u_samples::Vector{T}, v_samples::Vector{T},
+            dv_du::Vector{T}, offsets::Vector{T}
+    ) where {T <: AbstractFloat}
+        n = length(u_samples)
+        n >= 1 || throw(ArgumentError("TipClearanceSpec requires >= 1 sample."))
+        length(v_samples) == n && length(dv_du) == n && length(offsets) == n ||
+            throw(ArgumentError("TipClearanceSpec sample arrays must have equal length."))
+        all(u -> zero(T) <= u <= one(T), u_samples) ||
+            throw(ArgumentError("TipClearanceSpec u_samples must lie in [0, 1]."))
+        all(v -> zero(T) <= v <= one(T), v_samples) ||
+            throw(ArgumentError("TipClearanceSpec v_samples must lie in [0, 1]."))
+        all(>=(zero(T)), offsets) ||
+            throw(ArgumentError("TipClearanceSpec offsets must be non-negative."))
+        return new{T}(u_samples, v_samples, dv_du, offsets)
+    end
+end
+
+function TipClearanceSpec(
+        u_samples::Vector{T}, offsets::Vector{T};
+        v_samples::Union{Nothing, Vector{T}} = nothing
+) where {T <: AbstractFloat}
+    vs = v_samples === nothing ? fill(one(T), length(u_samples)) : v_samples
+    dvdu = v_samples === nothing ? zeros(T, length(u_samples)) :
+           _compute_dv_du(u_samples, vs)
+    return TipClearanceSpec{T}(u_samples, vs, dvdu, offsets)
+end
+
+function TipClearanceSpec(
+        u_samples::Vector{T}, offset::T;
+        v_samples::Union{Nothing, Vector{T}} = nothing
+) where {T <: AbstractFloat}
+    return TipClearanceSpec(
+        u_samples, fill(offset, length(u_samples)); v_samples = v_samples
+    )
+end
+
+@inline function _shroud_inward_point(
+        ffd_cp::AbstractArray{T, 3}, u::T, v::T, dvdu::T, degs::NTuple{2, Int},
+        knots::NTuple{2, Vector{T}}, gap::T
+)::SVector{2, T} where {T <: AbstractFloat}
+    p, dp_du, dp_dv = eval_bspline_surface_jacobian(
+        ffd_cp, u, v, degs[1], degs[2], knots[1], knots[2], Val(2)
+    )
+    tang = dp_du + dvdu * dp_dv
+    t_norm = norm(tang)
+    t_norm > zero(T) || throw(ArgumentError("Degenerate shroud tangent at u=$u, v=$v."))
+    t = tang / t_norm
+    n_in = SVector{2, T}(-t[2], t[1])
+    if dot(n_in, dp_dv) > zero(T)
+        n_in = -n_in
+    end
+    return p + gap * n_in
+end
+
+"""
+    eval_tip_clearance_curve!(tip_pts, ffd_cp, degs, knots, spec) -> nothing
+
+Evaluate the constant physical tip-clearance curve
+`c_tip(u) = c_shroud(u) + δ_tip(u) * n_in(u)` along `(u_samples, v_samples)` of a 2D
+meridional FFD control-point array `ffd_cp` (`2 × Nu × Nv`), storing `(z, r)` points into
+`tip_pts` (`2 × length(spec.u_samples)`). Zero-allocation and `Enzyme`-differentiable.
+"""
+function eval_tip_clearance_curve!(
+        tip_pts::Matrix{T}, ffd_cp::AbstractArray{T, 3},
+        degs::NTuple{2, Int}, knots::NTuple{2, Vector{T}},
+        spec::TipClearanceSpec{T}
+) where {T <: AbstractFloat}
+    @inbounds for k in eachindex(spec.u_samples)
+        pt = _shroud_inward_point(
+            ffd_cp, spec.u_samples[k], spec.v_samples[k], spec.dv_du[k],
+            degs, knots, spec.offsets[k]
+        )
+        tip_pts[1, k] = pt[1]
+        tip_pts[2, k] = pt[2]
+    end
+    return nothing
+end
+
+# Branch-cut-free, axis-safe cylindrical (z, r) projection preserving azimuth.
+@inline function _project_zr_preserve_azimuth(
+        e1::SVector{3, T}, e2::SVector{3, T}, e3::SVector{3, T},
+        origin::SVector{3, T}, x::SVector{3, T}, pt_zr::SVector{2, T},
+        axis_tol::T
+)::SVector{3, T} where {T <: AbstractFloat}
+    d = x - origin
+    c1 = dot(d, e1)
+    c2 = dot(d, e2)
+    r2 = c1 * c1 + c2 * c2
+    if r2 <= axis_tol * axis_tol
+        return origin + pt_zr[1] * e3
+    end
+    scale = pt_zr[2] / sqrt(r2)
+    return origin + pt_zr[1] * e3 + scale * (c1 * e1 + c2 * e2)
+end
+
+"""
+    couple_blade_shroud_layer!(blade_cp, cs, ffd2d_cp, degs2d, knots2d, spec; layer_idx, axis_tol) -> nothing
+
+Couple the shroud-side control-point layer `blade_cp[:, :, :, layer_idx]` of a 3D blade
+FFD to the deformed tip-clearance curve in cylindrical coordinates while preserving each
+control point's azimuth without branch cuts or axis singularities.
+"""
+function couple_blade_shroud_layer!(
+        blade_cp::Array{T, 4}, cs::CylindricalCoordSystem, ffd2d_cp::AbstractArray{T, 3},
+        degs2d::NTuple{2, Int}, knots2d::NTuple{2, Vector{T}}, spec::TipClearanceSpec{T};
+        layer_idx::Int = size(blade_cp, 4), axis_tol::T = T(1e-12)
+) where {T <: AbstractFloat}
+    nu_b, nv_b = size(blade_cp, 2), size(blade_cp, 3)
+    length(spec.u_samples) == nu_b ||
+        throw(ArgumentError("spec.u_samples length must match blade FFD Nu ($nu_b)."))
+    origin = SVector{3, T}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, T}(cs.axis))
+    @inbounds for i in 1:nu_b
+        tip_zr = _shroud_inward_point(
+            ffd2d_cp, spec.u_samples[i], spec.v_samples[i], spec.dv_du[i],
+            degs2d, knots2d, spec.offsets[i]
+        )
+        for j in 1:nv_b
+            x = SVector{3, T}(
+                blade_cp[1, i, j, layer_idx],
+                blade_cp[2, i, j, layer_idx],
+                blade_cp[3, i, j, layer_idx]
+            )
+            xn = _project_zr_preserve_azimuth(e1, e2, e3, origin, x, tip_zr, axis_tol)
+            blade_cp[1, i, j, layer_idx] = xn[1]
+            blade_cp[2, i, j, layer_idx] = xn[2]
+            blade_cp[3, i, j, layer_idx] = xn[3]
+        end
+    end
+    return nothing
+end
+
+# Shared offline tracker for arbitrary curves embedded in a 2D meridional FFD (u, v) space.
+function _build_embedded_curve_tracker(
+        ffd2d::BSplineFFD{2, T}, uv_samples::Matrix{T}, degree::Int
+) where {T <: AbstractFloat}
+    size(uv_samples, 1) == 2 && size(uv_samples, 2) >= 2 ||
+        throw(ArgumentError("uv_samples must have shape (2, n_pts) with n_pts >= 2."))
+    all(x -> zero(T) <= x <= one(T), uv_samples) ||
+        throw(ArgumentError("uv_samples must lie inside [0, 1]^2."))
+    n_pts = size(uv_samples, 2)
+    q_ref = Matrix{T}(undef, 2, n_pts)
+    @inbounds for k in 1:n_pts
+        p = eval_bspline_surface(
+            ffd2d.control_points, uv_samples[1, k], uv_samples[2, k],
+            ffd2d.degrees[1], ffd2d.degrees[2], ffd2d.knots[1], ffd2d.knots[2], Val(2)
+        )
+        q_ref[1, k], q_ref[2, k] = p[1], p[2]
+    end
+    p_deg = min(degree, n_pts - 1)
+    _, p_deg, curve_knots = fit_cubic_bspline_curve(q_ref; degree = p_deg)
+    params = zeros(T, n_pts)
+    total = zero(T)
+    @inbounds for k in 2:n_pts
+        total += hypot(q_ref[1, k] - q_ref[1, k - 1], q_ref[2, k] - q_ref[2, k - 1])
+        params[k] = total
+    end
+    @inbounds params[2:(n_pts - 1)] ./= total
+    @inbounds params[n_pts] = one(T)
+    mat = zeros(T, n_pts, n_pts)
+    N = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
+    @inbounds for k in 1:n_pts
+        sp = find_span(n_pts, p_deg, params[k], curve_knots)
+        basis_funs!(N, sp, params[k], p_deg, curve_knots)
+        for j in 0:p_deg
+            mat[k, sp - p_deg + j] = N[j + 1]
+        end
+    end
+    interp_t = Matrix{T}(transpose(inv(mat)))
+    return (p_deg, curve_knots, interp_t)
+end
+
+@inline function _eval_embedded_curve_cps!(
+        q_buf::Matrix{T}, cps_buf::Matrix{T}, ffd_cp::Array{T, 3},
+        uv_samples::Matrix{T}, degs2d::NTuple{2, Int},
+        knots2d::NTuple{2, Vector{T}}, interp_t::Matrix{T}
+) where {T <: AbstractFloat}
+    n_pts = size(uv_samples, 2)
+    @inbounds for k in 1:n_pts
+        p = eval_bspline_surface(
+            ffd_cp, uv_samples[1, k], uv_samples[2, k],
+            degs2d[1], degs2d[2], knots2d[1], knots2d[2], Val(2)
+        )
+        q_buf[1, k] = p[1]
+        q_buf[2, k] = p[2]
+    end
+    @inbounds for col in 1:n_pts
+        sz = zero(T)
+        sr = zero(T)
+        for row in 1:n_pts
+            w = interp_t[row, col]
+            sz += q_buf[1, row] * w
+            sr += q_buf[2, row] * w
+        end
+        cps_buf[1, col] = sz
+        cps_buf[2, col] = sr
+    end
+    return nothing
+end
+
+@inline function _extract_meridional_edge!(
+        cps_buf::Matrix{T}, ffd_cp::Array{T, 3}, side::Symbol
+) where {T <: AbstractFloat}
+    j_idx = side === :hub ? 1 : size(ffd_cp, 3)
+    @inbounds for i in axes(ffd_cp, 2)
+        cps_buf[1, i] = ffd_cp[1, i, j_idx]
+        cps_buf[2, i] = ffd_cp[2, i, j_idx]
+    end
+    return nothing
+end
+
+@inline function _project_nodes_onto_curve!(
+        X::Matrix{T}, cs::CylindricalCoordSystem, node_indices::Vector{Int},
+        cps::Matrix{T}, degree::Int, knots::Vector{T}; axis_tol::T = T(1e-12)
+) where {T <: AbstractFloat}
+    origin = SVector{3, T}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, T}(cs.axis))
+    tol2 = axis_tol * axis_tol
+    @inbounds for idx in node_indices
+        x = SVector{3, T}(X[1, idx], X[2, idx], X[3, idx])
+        d = x - origin
+        qz = dot(d, e3)
+        c1 = dot(d, e1)
+        c2 = dot(d, e2)
+        r2 = c1 * c1 + c2 * c2
+        on_axis = r2 <= tol2
+        qr = on_axis ? zero(T) : sqrt(r2)
+        s = project_meridional_param(cps, degree, knots, qz, qr)
+        pt = _eval_bspline_curve(Val(2), cps, s, degree, knots)
+        if on_axis
+            xn = origin + pt[1] * e3
+        else
+            scale = pt[2] / qr
+            xn = origin + pt[1] * e3 + scale * (c1 * e1 + c2 * e2)
+        end
+        X[1, idx] = xn[1]
+        X[2, idx] = xn[2]
+        X[3, idx] = xn[3]
+    end
+    return nothing
+end
+
+"""
+    EndwallProjectionConstraint{T <: AbstractFloat} <: AbstractBoundaryConstraint
+
+Axisymmetric endwall projection constraint projecting 3D surface nodes in cylindrical
+`(z, r)` coordinates onto a static `MeridionalCurve{T}`, a body-fitted `:hub`/`shroud`
+edge of a 2D meridional `BSplineFFD{2, T}`, or a non-body-fitted embedded curve given by
+`uv_samples` (`2 × n_pts` in `[0, 1]^2`), preserving azimuth without branch cuts or axis
+singularities.
+"""
+struct EndwallProjectionConstraint{T <: AbstractFloat} <: AbstractBoundaryConstraint
+    name::String
+    cs::CylindricalCoordSystem
+    node_indices::Vector{Int}
+    side::Symbol
+    degree::Int
+    knots::Vector{T}
+    static_cps::Matrix{T}
+    uv_samples::Matrix{T}
+    degs2d::NTuple{2, Int}
+    knots2d::NTuple{2, Vector{T}}
+    interp_t::Matrix{T}
+end
+
+function EndwallProjectionConstraint(
+        name::AbstractString, cs::CylindricalCoordSystem, node_indices::Vector{Int},
+        curve::MeridionalCurve{T}
+) where {T <: AbstractFloat}
+    all(>(0), node_indices) ||
+        throw(ArgumentError("EndwallProjectionConstraint node_indices must be positive."))
+    return EndwallProjectionConstraint{T}(
+        String(name), cs, node_indices, :static, curve.degree, copy(curve.knots),
+        copy(curve.cps), zeros(T, 2, 0), (0, 0), (T[], T[]), zeros(T, 0, 0)
+    )
+end
+
+function EndwallProjectionConstraint(
+        name::AbstractString, cs::CylindricalCoordSystem, node_indices::Vector{Int},
+        ffd2d::BSplineFFD{2, T}; side::Symbol = :hub
+) where {T <: AbstractFloat}
+    all(>(0), node_indices) ||
+        throw(ArgumentError("EndwallProjectionConstraint node_indices must be positive."))
+    (side === :hub || side === :shroud) ||
+        throw(ArgumentError("side must be :hub or :shroud, got :$side."))
+    return EndwallProjectionConstraint{T}(
+        String(name), cs, node_indices, side, ffd2d.degrees[1], copy(ffd2d.knots[1]),
+        zeros(T, 2, size(ffd2d.control_points, 2)), zeros(T, 2, 0),
+        ffd2d.degrees, (copy(ffd2d.knots[1]), copy(ffd2d.knots[2])), zeros(T, 0, 0)
+    )
+end
+
+function EndwallProjectionConstraint(
+        name::AbstractString, cs::CylindricalCoordSystem, node_indices::Vector{Int},
+        ffd2d::BSplineFFD{2, T}, uv_samples::Matrix{T}; degree::Int = 3
+) where {T <: AbstractFloat}
+    all(>(0), node_indices) ||
+        throw(ArgumentError("EndwallProjectionConstraint node_indices must be positive."))
+    p_deg, curve_knots, interp_t = _build_embedded_curve_tracker(ffd2d, uv_samples, degree)
+    return EndwallProjectionConstraint{T}(
+        String(name), cs, node_indices, :embedded, p_deg, curve_knots,
+        zeros(T, 2, 0), copy(uv_samples), ffd2d.degrees,
+        (copy(ffd2d.knots[1]), copy(ffd2d.knots[2])), interp_t
+    )
+end
+
+"""
+    apply_endwall_projection!(X, c) -> nothing
+    apply_endwall_projection!(X, c, ffd_cp, cps_buf) -> nothing
+    apply_endwall_projection!(X, c, ffd_cp, q_buf, cps_buf) -> nothing
+
+Project selected surface nodes of `X` (`3 × n_nodes`) onto the axisymmetric endwall
+curve in `(z, r)` while preserving azimuth (branch-cut-free and axis-safe at `r = 0`).
+Use the 4-argument overload for body-fitted `:hub`/`:shroud` edges and the 5-argument
+overload for non-body-fitted `:embedded` curves.
+"""
+function apply_endwall_projection!(
+        X::Matrix{T}, c::EndwallProjectionConstraint{T}
+) where {T <: AbstractFloat}
+    c.side === :static ||
+        throw(ArgumentError("Dynamic endwall constraint requires ffd_cp and buffers."))
+    _project_nodes_onto_curve!(X, c.cs, c.node_indices, c.static_cps, c.degree, c.knots)
+    return nothing
+end
+
+function apply_endwall_projection!(
+        X::Matrix{T}, c::EndwallProjectionConstraint{T},
+        ffd_cp::Array{T, 3}, cps_buf::Matrix{T}
+) where {T <: AbstractFloat}
+    c.side === :static && return apply_endwall_projection!(X, c)
+    c.side === :embedded &&
+        throw(ArgumentError("Embedded endwall constraint requires q_buf and cps_buf."))
+    _extract_meridional_edge!(cps_buf, ffd_cp, c.side)
+    _project_nodes_onto_curve!(X, c.cs, c.node_indices, cps_buf, c.degree, c.knots)
+    return nothing
+end
+
+function apply_endwall_projection!(
+        X::Matrix{T}, c::EndwallProjectionConstraint{T},
+        ffd_cp::Array{T, 3}, q_buf::Matrix{T}, cps_buf::Matrix{T}
+) where {T <: AbstractFloat}
+    c.side === :embedded || return apply_endwall_projection!(X, c, ffd_cp, cps_buf)
+    _eval_embedded_curve_cps!(
+        q_buf, cps_buf, ffd_cp, c.uv_samples, c.degs2d, c.knots2d, c.interp_t
+    )
+    _project_nodes_onto_curve!(X, c.cs, c.node_indices, cps_buf, c.degree, c.knots)
+    return nothing
+end
+
+"""
+    MixingPlaneConstraint{T <: AbstractFloat} <: AbstractBoundaryConstraint
+
+Axisymmetric mixing-plane generator curve embedded in the parametric `(u, v)` space of
+a 2D meridional `BSplineFFD{2, T}`. Stores a precomputed linear interpolation operator
+`interp_t` mapping deformed meridional samples onto B-spline control points so
+projection onto the tracked mixing-plane curve is zero-allocation and fully
+`Enzyme`-differentiable with respect to both node positions and `ffd_cp`.
+"""
+struct MixingPlaneConstraint{T <: AbstractFloat} <: AbstractBoundaryConstraint
+    name::String
+    cs::CylindricalCoordSystem
+    node_indices::Vector{Int}
+    uv_samples::Matrix{T}
+    degs2d::NTuple{2, Int}
+    knots2d::NTuple{2, Vector{T}}
+    degree::Int
+    knots::Vector{T}
+    interp_t::Matrix{T}
+end
+
+function MixingPlaneConstraint(
+        name::AbstractString, cs::CylindricalCoordSystem, node_indices::Vector{Int},
+        ffd2d::BSplineFFD{2, T}, uv_samples::Matrix{T}; degree::Int = 3
+) where {T <: AbstractFloat}
+    all(>(0), node_indices) ||
+        throw(ArgumentError("MixingPlaneConstraint node_indices must be positive."))
+    p_deg, curve_knots, interp_t = _build_embedded_curve_tracker(ffd2d, uv_samples, degree)
+    return MixingPlaneConstraint{T}(
+        String(name), cs, node_indices, copy(uv_samples),
+        ffd2d.degrees, (copy(ffd2d.knots[1]), copy(ffd2d.knots[2])),
+        p_deg, curve_knots, interp_t
+    )
+end
+
+"""
+    apply_mixing_plane_projection!(X, c, ffd_cp, q_buf, cps_buf) -> nothing
+
+Evaluate the deformed mixing-plane generator curve from 2D meridional control points
+`ffd_cp` (`2 × Nu × Nv`) and orthogonally project selected surface nodes in `X` onto it
+in `(z, r)` while preserving azimuth (branch-cut-free and axis-safe). Zero-allocation
+and `Enzyme`-differentiable with respect to both `X` and `ffd_cp`.
+"""
+function apply_mixing_plane_projection!(
+        X::Matrix{T}, c::MixingPlaneConstraint{T}, ffd_cp::Array{T, 3},
+        q_buf::Matrix{T}, cps_buf::Matrix{T}
+) where {T <: AbstractFloat}
+    _eval_embedded_curve_cps!(
+        q_buf, cps_buf, ffd_cp, c.uv_samples, c.degs2d, c.knots2d, c.interp_t
+    )
+    _project_nodes_onto_curve!(X, c.cs, c.node_indices, cps_buf, c.degree, c.knots)
+    return nothing
+end
+
+"""
+    apply_variable_stagger!(X_out, X_0, dv, α; endwall = nothing, ffd_cp = nothing, q_buf = nothing, cps_buf = nothing) -> nothing
+
+Apply a rigid-axis stagger rotation (`RigidAxisRotationDV`) to `X_0` into `X_out`:
+- Mode A (`endwall === nothing`): pure rigid rotation preserving all pairwise distances.
+- Mode B (`endwall !== nothing`): rigid rotation followed by axisymmetric endwall
+  projection on endwall-adjacent nodes.
+"""
+function apply_variable_stagger!(
+        X_out::Matrix{T}, X_0::Matrix{T}, dv::RigidAxisRotationDV{T}, α::AbstractVector{T};
+        endwall::Union{Nothing, EndwallProjectionConstraint{T}} = nothing,
+        ffd_cp::Union{Nothing, Array{T, 3}} = nothing,
+        q_buf::Union{Nothing, Matrix{T}} = nothing,
+        cps_buf::Union{Nothing, Matrix{T}} = nothing
+) where {T <: AbstractFloat}
+    copyto!(X_out, X_0)
+    apply_design_var!(X_out, dv, α)
+    if endwall !== nothing
+        if ffd_cp === nothing || cps_buf === nothing
+            apply_endwall_projection!(X_out, endwall)
+        elseif q_buf === nothing
+            apply_endwall_projection!(X_out, endwall, ffd_cp, cps_buf)
+        else
+            apply_endwall_projection!(X_out, endwall, ffd_cp, q_buf, cps_buf)
+        end
+    end
+    return nothing
+end

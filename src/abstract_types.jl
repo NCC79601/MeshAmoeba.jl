@@ -25,3 +25,19 @@ abstract type AbstractCoordinateSystem end
 Abstract supertype for per-zone periodicity specifications (`"none"`, `"rotational"`, `"translational"`).
 """
 abstract type AbstractPeriodicityConfig end
+
+"""
+    AbstractDesignVariable
+
+Abstract supertype for design-variable operators mapping reduced optimizer parameters
+`alpha` to control-point or surface-node displacements.
+"""
+abstract type AbstractDesignVariable end
+
+"""
+    AbstractBoundaryConstraint
+
+Abstract supertype for geometric boundary constraints applied to control-point
+displacements or deformed surface coordinates.
+"""
+abstract type AbstractBoundaryConstraint end
