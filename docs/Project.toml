@@ -4,4 +4,4 @@ DocumenterCitations = "daee34ce-89f3-4625-b898-19384cb65244"
 MeshAmoeba = "a7c4e812-5b3f-4d91-9e2a-8f1c6d3b4e09"
 
 [sources]
-MeshAmoeba = {path = "/Users/Max/CodeSpace/MeshAmoeba"}
+MeshAmoeba = {path = ".."}

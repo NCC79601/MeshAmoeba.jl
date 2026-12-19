@@ -18,7 +18,18 @@ const _FAST_SUITES = (
     ("Mesh: Conformal Topology Validator", "mesh/test_topology.jl"),
     ("Mesh: Cell Quality Metrics", "mesh/test_quality.jl"),
     ("Mesh: VTK Debug Export", "mesh/test_vtk_writer.jl"),
-    ("Examples: Configs & SimpleEllipsoid Smoke", "examples/test_examples.jl")
+    ("Examples: Configs & SimpleEllipsoid Smoke", "examples/test_examples.jl"),
+    ("Geometry: FlatAABBTree Spatial Tree", "geometry/test_spatial_tree.jl"),
+    ("Geometry: Coordinates & Branch-Cut Unwrap", "geometry/test_coordinates.jl"),
+    ("Geometry: Piegl & Tiller B-Spline Kernel", "geometry/test_bspline.jl"),
+    ("Geometry: MeridionalCurve & IFT EnzymeRules", "geometry/test_curves.jl"),
+    ("Geometry: Reference Geometry DAG", "geometry/test_ref_geom.jl"),
+    ("FFD: BSplineFFD Core & Nested Evaluation", "ffd/test_ffd_core.jl"),
+    ("FFD: Design Variables & Rodrigues Rotation", "ffd/test_design_vars.jl"),
+    ("FFD: Planar Symmetry & Projection Constraints", "ffd/test_planar_constraints.jl"),
+    ("FFD: Turbomachinery & Mixing-Plane Projection", "ffd/test_turbomachinery.jl"),
+    ("Config: Sprint 02 FFD & DV YAML Schema", "config/test_ffd_config.jl"),
+    ("FFD: Showcase Surface Deformation Smoke", "ffd/test_showcase_ffd.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin

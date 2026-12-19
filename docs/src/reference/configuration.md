@@ -16,6 +16,16 @@ type-registry pattern (`config_name`, `from_config`, `validate_component`).
 - `output`:
   - `directory`, `cgns_export` (`enabled`, `mode: "cgns_overwrite"`, `filename`), and
     `vtk_export` (`enabled`, `surface`, `volume`).
+- Optional parameterization sections (backward-compatible when omitted):
+  - `ref_geom`: named non-AD reference geometry primitives (`point`, `axis`, `plane`, `curve`).
+  - `ffd`: 2D/3D B-spline FFD blocks (`box`, `control_points`, `meridional_2d`) with
+    optional nested couplings (`root`, `param_space`, `physical_additive`) and `clamped_faces`.
+  - `turbomachinery`: `tip_clearance` / `tip_clearance_profile`, `endwall_patches`,
+    parametric `mixing_plane_uv` curves in `[0, 1]^2`, and `mixing_plane_patches`.
+  - `design_variables`: strictly ordered operator chain (`bare_cp`, `local_shift`,
+    `section_twist`, `section_scale`, `rigid_axis_rotation`).
+  - `surface_constraints`: ordered constraints (`mirrored_cp`, `plane_projection`,
+    `endwall_projection`, `mixing_plane`).
 
 ## Patch Aliasing (`cgns_patch`)
 
@@ -55,4 +65,57 @@ mesh:
       normal: [0.0, 1.0, 0.0]
       patches:
         - symmetry
+```
+
+## Optional FFD, Design Variables & Turbomachinery Schema
+
+```yaml
+ref_geom:
+  - name: hinge_axis
+    type: axis
+    origin: [0.0, 0.02, 0.0]
+    direction: [0.0, 1.0, 0.0]
+
+ffd:
+  blocks:
+    - name: meridional
+      type: meridional_2d
+      dim: 2
+      min: [-0.02, 0.06]
+      max: [0.06, 0.11]
+      n_cp: [5, 4]
+      clamped_faces: [[1, 1], [0, 0]]
+    - name: blade_box
+      type: box
+      dim: 3
+      min: [-0.01, 0.06, -0.02]
+      max: [0.02, 0.11, 0.02]
+      n_cp: [4, 4, 3]
+      parent: meridional
+      nesting_mode: physical_additive
+
+turbomachinery:
+  tip_clearance: 0.0005
+  endwall_patches: [hub, shroud]
+  mixing_plane_uv:
+    - [0.5, 0.0]
+    - [0.5, 0.5]
+    - [0.5, 1.0]
+  mixing_plane_patches: [outlet]
+
+design_variables:
+  - name: ngv_stagger
+    type: rigid_axis_rotation
+    target_indices: [1, 2, 3, 4]
+    ref_axis: hinge_axis
+    scale: 0.1
+    bounds: [-2.0, 2.0]
+
+surface_constraints:
+  - name: ew_proj
+    type: endwall_projection
+    patches: [hub, shroud]
+  - name: mix_proj
+    type: mixing_plane
+    patches: [outlet]
 ```

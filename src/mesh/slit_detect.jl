@@ -10,95 +10,6 @@ struct _ExtFaceGeom
     min_edge::Float64
 end
 
-struct _FaceBVH
-    perm::Vector{Int}
-    bmin::Vector{SVector{3, Float64}}
-    bmax::Vector{SVector{3, Float64}}
-    left::Vector{Int}
-    right::Vector{Int}
-    start_idx::Vector{Int}
-    end_idx::Vector{Int}
-end
-
-function _build_bvh_node!(
-        perm::Vector{Int},
-        bmin::Vector{SVector{3, Float64}},
-        bmax::Vector{SVector{3, Float64}},
-        left::Vector{Int},
-        right::Vector{Int},
-        start_idx::Vector{Int},
-        end_idx::Vector{Int},
-        faces::Vector{_ExtFaceGeom},
-        next_id::Int,
-        s::Int,
-        e::Int
-)::Tuple{Int, Int}
-    nid = next_id
-    next_id += 1
-
-    mn = SVector{3, Float64}(Inf, Inf, Inf)
-    mx = SVector{3, Float64}(-Inf, -Inf, -Inf)
-    @inbounds for idx in s:e
-        f = faces[perm[idx]]
-        mn = min.(mn, f.bmin)
-        mx = max.(mx, f.bmax)
-    end
-    bmin[nid] = mn
-    bmax[nid] = mx
-
-    if (e - s + 1) <= 8
-        start_idx[nid] = s
-        end_idx[nid] = e
-        return nid, next_id
-    end
-
-    span = mx - mn
-    axis = span[1] >= span[2] && span[1] >= span[3] ? 1 : (span[2] >= span[3] ? 2 : 3)
-    mid = (s + e) >>> 1
-    sort!(
-        @view(perm[s:e]);
-        by = (idx -> (@inbounds faces[idx].centroid[axis])),
-        alg = QuickSort
-    )
-    l_id, next_id = _build_bvh_node!(
-        perm, bmin, bmax, left, right, start_idx, end_idx, faces, next_id, s, mid
-    )
-    r_id, next_id = _build_bvh_node!(
-        perm, bmin, bmax, left, right, start_idx, end_idx, faces, next_id, mid + 1, e
-    )
-    left[nid] = l_id
-    right[nid] = r_id
-    return nid, next_id
-end
-
-function _build_face_bvh(faces::Vector{_ExtFaceGeom})::_FaceBVH
-    n = length(faces)
-    perm = collect(1:n)
-    max_nodes = max(1, 2 * n)
-    bmin = Vector{SVector{3, Float64}}(undef, max_nodes)
-    bmax = Vector{SVector{3, Float64}}(undef, max_nodes)
-    left = zeros(Int, max_nodes)
-    right = zeros(Int, max_nodes)
-    start_idx = zeros(Int, max_nodes)
-    end_idx = zeros(Int, max_nodes)
-
-    used = if n > 0
-        _, next_id = _build_bvh_node!(
-            perm, bmin, bmax, left, right, start_idx, end_idx, faces, 1, 1, n
-        )
-        next_id - 1
-    else
-        0
-    end
-    resize!(bmin, used)
-    resize!(bmax, used)
-    resize!(left, used)
-    resize!(right, used)
-    resize!(start_idx, used)
-    resize!(end_idx, used)
-    return _FaceBVH(perm, bmin, bmax, left, right, start_idx, end_idx)
-end
-
 @inline function _point_in_triangle(
         p::SVector{3, Float64},
         a::SVector{3, Float64},
@@ -220,11 +131,17 @@ function _detect_nonconformal_slits(
     l_bbox = norm(bbox_max - bbox_min)
     floor_tol = 1.0e-8 * max(l_bbox, 1.0)
 
-    bvh = _build_face_bvh(faces)
+    mins = SVector{3, Float64}[f.bmin for f in faces]
+    maxs = SVector{3, Float64}[f.bmax for f in faces]
+    centroids = SVector{3, Float64}[f.centroid for f in faces]
+    bvh = build_aabb_tree(mins, maxs, centroids; leaf_size = 8)
+
     flagged = falses(n_ext)
     pair_set = Set{Tuple{Int, Int}}()
     stack = Int[]
+    hits = Int[]
     sizehint!(stack, 64)
+    sizehint!(hits, 64)
 
     @inbounds for i in 1:n_ext
         fi = faces[i]
@@ -232,40 +149,21 @@ function _detect_nonconformal_slits(
         qmin = fi.centroid .- tol_box
         qmax = fi.centroid .+ tol_box
 
-        empty!(stack)
-        push!(stack, 1)
-        while !isempty(stack)
-            nid = pop!(stack)
-            bm = bvh.bmin[nid]
-            bx = bvh.bmax[nid]
-            if qmax[1] < bm[1] || qmin[1] > bx[1] ||
-               qmax[2] < bm[2] || qmin[2] > bx[2] ||
-               qmax[3] < bm[3] || qmin[3] > bx[3]
-                continue
-            end
-            s = bvh.start_idx[nid]
-            if s > 0
-                e = bvh.end_idx[nid]
-                for k in s:e
-                    j = bvh.perm[k]
-                    j == i && continue
-                    fj = faces[j]
-                    dot(fi.normal, fj.normal) < -0.98 || continue
-                    q1 = SVector{3, Float64}(node_coord(zone, fj.vids[1]))
-                    signed_dist = dot(fi.centroid - q1, fj.normal)
-                    tol_plane = max(0.01 * min(fi.min_edge, fj.min_edge), floor_tol)
-                    abs(signed_dist) <= tol_plane || continue
-                    p_proj = fi.centroid - signed_dist * fj.normal
-                    if _point_in_face(p_proj, zone, fj.vids)
-                        flagged[i] = true
-                        flagged[j] = true
-                        p1, p2 = fi.patch_idx, fj.patch_idx
-                        push!(pair_set, p1 <= p2 ? (p1, p2) : (p2, p1))
-                    end
-                end
-            else
-                push!(stack, bvh.left[nid])
-                push!(stack, bvh.right[nid])
+        query_box!(hits, bvh, qmin, qmax, stack)
+        for j in hits
+            j == i && continue
+            fj = faces[j]
+            dot(fi.normal, fj.normal) < -0.98 || continue
+            q1 = SVector{3, Float64}(node_coord(zone, fj.vids[1]))
+            signed_dist = dot(fi.centroid - q1, fj.normal)
+            tol_plane = max(0.01 * min(fi.min_edge, fj.min_edge), floor_tol)
+            abs(signed_dist) <= tol_plane || continue
+            p_proj = fi.centroid - signed_dist * fj.normal
+            if _point_in_face(p_proj, zone, fj.vids)
+                flagged[i] = true
+                flagged[j] = true
+                p1, p2 = fi.patch_idx, fj.patch_idx
+                push!(pair_set, p1 <= p2 ? (p1, p2) : (p2, p1))
             end
         end
     end

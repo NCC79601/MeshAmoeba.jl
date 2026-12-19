@@ -7,10 +7,12 @@ infrastructure for CFD, FVM, and FEM workflows.
 module MeshAmoeba
 
 using CGNS_jll: CGNS_jll
+using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: cross, dot, norm
-using StaticArrays: SVector
+using LinearAlgebra: I, cross, det, dot, norm, svdvals
+using SparseArrays: SparseMatrixCSC, sparse
+using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
 using YAML: YAML
 
@@ -21,9 +23,17 @@ include("abstract_types.jl")
 include("config/registry.jl")
 include("config/mesh.jl")
 include("config/output.jl")
+include("config/ffd.jl")
+include("config/design_vars.jl")
 include("config/loader.jl")
 
-# 3. Unstructured multi-zone mesh types, I/O, and quality metrics
+# 3. Spatial tree, B-spline kernel, and differentiable meridional curves
+include("geometry/spatial_tree.jl")
+include("geometry/bspline.jl")
+include("geometry/curves.jl")
+include("geometry/ref_geom.jl")
+
+# 4. Unstructured multi-zone mesh types, I/O, and quality metrics
 include("mesh/types.jl")
 include("mesh/topology.jl")
 include("mesh/slit_detect.jl")
@@ -33,6 +43,17 @@ include("mesh/io/cgns_reader.jl")
 include("mesh/io/cgns_writer.jl")
 include("mesh/io/vtk_writer.jl")
 include("mesh/quality.jl")
+
+# 5. Coordinate transforms and offline cylindrical branch-cut unwrapping
+include("geometry/coordinates.jl")
+
+# 6. B-spline FFD core, nested trees, design variables, planar constraints, and turbomachinery
+include("ffd/types.jl")
+include("ffd/embed.jl")
+include("ffd/evaluate.jl")
+include("ffd/design_vars.jl")
+include("ffd/planar_constraints.jl")
+include("ffd/turbomachinery.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -105,5 +126,101 @@ export CGNS_TRI_3,
        cell_min_angle_deg,
        compute_zone_quality,
        compute_mesh_quality
+
+# Spatial tree, B-spline kernel, meridional curves, coordinates, and reference geometry
+export FlatAABBTree,
+       n_tree_nodes,
+       build_aabb_tree,
+       build_point_tree,
+       nearest_point,
+       query_box!,
+       clamped_uniform_knots,
+       find_span,
+       basis_funs!,
+       ders_basis_funs!,
+       eval_bspline_curve,
+       eval_bspline_curve_ders,
+       eval_bspline_surface,
+       eval_bspline_surface_jacobian,
+       eval_bspline_volume,
+       eval_bspline_volume_jacobian,
+       fit_cubic_bspline_curve,
+       MeridionalCurve,
+       eval_meridional_curve,
+       eval_meridional_curve_ders,
+       project_meridional_param,
+       project_meridional_curve,
+       orthonormal_frame,
+       coord_forward,
+       coord_inverse,
+       unwrap_cylindrical_coords,
+       verify_periodic_theta_shift,
+       AbstractRefGeometry,
+       RefPoint,
+       RefAxis,
+       RefPlane,
+       RefCurve,
+       RefGeometryRegistry,
+       register_ref!,
+       get_ref,
+       resolve_ref_order
+
+# FFD core, nested trees, design variables, and planar constraints
+export AbstractDesignVariable,
+       AbstractBoundaryConstraint,
+       BSplineFFD,
+       n_cp_per_axis,
+       n_cp_total,
+       flat_control_points,
+       create_box_ffd,
+       FFDBlockEmbedding,
+       NestedFFDNode,
+       NestedFFDTree,
+       FFDWorkspace,
+       validate_ffd_jacobian,
+       invert_ffd_point,
+       embed_points,
+       build_nested_ffd_tree,
+       apply_face_clamping_flat!,
+       apply_face_clamping!,
+       eval_ffd_displacement!,
+       eval_ffd_points!,
+       deform_nested_ffd!,
+       rodrigues_matrix,
+       BareCPDV,
+       LocalShiftDV,
+       SectionTwistDV,
+       SectionScaleDV,
+       RigidAxisRotationDV,
+       n_params,
+       total_dv_params,
+       apply_design_var!,
+       apply_design_variables!,
+       check_dv_jacobian_rank,
+       MirroredCPConstraint,
+       PlaneProjectionConstraint,
+       apply_cp_constraint!,
+       apply_surface_constraint!,
+       TipClearanceSpec,
+       eval_tip_clearance_curve!,
+       couple_blade_shroud_layer!,
+       EndwallProjectionConstraint,
+       apply_endwall_projection!,
+       MixingPlaneConstraint,
+       apply_mixing_plane_projection!,
+       apply_variable_stagger!,
+       RefGeomEntryConfig,
+       FFDBlockConfig,
+       NestedCouplingConfig,
+       TurbomachineryConfig,
+       FFDConfig,
+       parse_ref_geom_config,
+       parse_ffd_config,
+       DesignVarConfig,
+       SurfaceConstraintConfig,
+       parse_design_variables_config,
+       parse_surface_constraints_config,
+       build_design_variable,
+       build_planar_constraint
 
 end # module MeshAmoeba
