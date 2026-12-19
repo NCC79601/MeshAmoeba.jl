@@ -10,7 +10,7 @@ using CGNS_jll: CGNS_jll
 using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: I, cross, det, dot, norm, svdvals
+using LinearAlgebra: I, cross, det, dot, norm, svd, svdvals
 using SparseArrays: SparseMatrixCSC, sparse
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
@@ -25,6 +25,7 @@ include("config/mesh.jl")
 include("config/output.jl")
 include("config/ffd.jl")
 include("config/design_vars.jl")
+include("config/idwarp.jl")
 include("config/loader.jl")
 
 # 3. Spatial tree, B-spline kernel, and differentiable meridional curves
@@ -54,6 +55,15 @@ include("ffd/evaluate.jl")
 include("ffd/design_vars.jl")
 include("ffd/planar_constraints.jl")
 include("ffd/turbomachinery.jl")
+
+# 7. Inverse-distance volume mesh deformation and 2D endwall surface following
+include("idwarp/types.jl")
+include("idwarp/weights.jl")
+include("idwarp/symmetry.jl")
+include("idwarp/rotations.jl")
+include("idwarp/condensed_tree.jl")
+include("idwarp/evaluate.jl")
+include("idwarp/endwall_idw.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -222,5 +232,48 @@ export AbstractDesignVariable,
        parse_surface_constraints_config,
        build_design_variable,
        build_planar_constraint
+
+# IDWarp types, weights, symmetry groups, and local rotation extractors
+export AbstractRotationExtractor,
+       AbstractSymmetryGroup,
+       IDWarpOptions,
+       IDWarpTopology,
+       IDWarpActiveState,
+       zero_active_state,
+       compute_l_def,
+       idw_distance_weight,
+       c2_compact_window,
+       compute_surface_areas_and_normals!,
+       compute_curve_arclength_weights,
+       NoSymmetry,
+       RotationalPeriodicity,
+       TranslationalPeriodicity,
+       PlanarReflectionSymmetry,
+       CompositeSymmetryGroup,
+       n_group_elements,
+       group_transform_query,
+       group_rotate_numerator,
+       group_window_weight,
+       ProcrustesRotationExtractor,
+       RodriguesRotationExtractor,
+       RotationConnectivity,
+       build_rotation_connectivity,
+       polar_so3,
+       rodrigues_between_normals,
+       rotation_2d_between_tangents,
+       extract_surface_transforms!,
+       build_idwarp_topology,
+       pushup_condensed_tree!,
+       eval_idwarp_direct!,
+       eval_idwarp_tree!,
+       deform_volume_idwarp!,
+       EndwallIDWState,
+       EndwallIDWWorkspace,
+       eval_endwall_idw!,
+       EndwallFollowConfig,
+       IDWarpConfig,
+       parse_idwarp_config,
+       build_idwarp_options,
+       build_rotation_extractor
 
 end # module MeshAmoeba

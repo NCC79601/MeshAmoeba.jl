@@ -41,3 +41,19 @@ Abstract supertype for geometric boundary constraints applied to control-point
 displacements or deformed surface coordinates.
 """
 abstract type AbstractBoundaryConstraint end
+
+"""
+    AbstractRotationExtractor
+
+Abstract supertype for local surface rotation extractors used in explicit inverse-distance
+volume mesh deformation.
+"""
+abstract type AbstractRotationExtractor end
+
+"""
+    AbstractSymmetryGroup{Dim}
+
+Abstract supertype for finite or windowed discrete symmetry groups acting in `Dim` spatial
+dimensions on inverse-distance deformation queries and surface numerators.
+"""
+abstract type AbstractSymmetryGroup{Dim} end

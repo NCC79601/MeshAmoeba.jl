@@ -26,6 +26,9 @@ type-registry pattern (`config_name`, `from_config`, `validate_component`).
     `section_twist`, `section_scale`, `rigid_axis_rotation`).
   - `surface_constraints`: ordered constraints (`mirrored_cp`, `plane_projection`,
     `endwall_projection`, `mixing_plane`).
+  - `idwarp`: inverse-distance weighted volume mesh deformation settings
+    (`rotation_extractor`, `a_exp`, `b_exp`, `alpha`, `l_def_factor`, `leaf_size`,
+    `error_tol`, `pushup_mode`, `n_chunks`, and optional `endwall_follow`).
 
 ## Patch Aliasing (`cgns_patch`)
 
@@ -118,4 +121,22 @@ surface_constraints:
   - name: mix_proj
     type: mixing_plane
     patches: [outlet]
+
+idwarp:
+  rotation_extractor: procrustes # or rodrigues
+  a_exp: 3.0
+  b_exp: 5.0
+  alpha: 0.25
+  l_def_factor: 1.0
+  leaf_size: 8
+  error_tol: 1.0e-3
+  pushup_mode: area_weighted     # or unweighted
+  n_chunks: auto                 # integer chunk count or auto (0)
+  endwall_follow:
+    mode: idw_2d                 # or none
+    metric: auto                 # auto, conformal, or arc_length
+    local_rotation_2d: true
+    alpha_2d: 0.20
+    freeze_u_on_patches: [inlet, outlet]
+    freeze_theta_on_patches: [inlet, outlet]
 ```
