@@ -1,7 +1,8 @@
 using Test
 using Aqua
 using JET
-using StaticArrays: SVector
+using LinearAlgebra: I
+using StaticArrays: SMatrix, SVector
 using MeshAmoeba
 
 @testset "Package Hygiene & Static Analysis (Aqua & JET)" begin
@@ -114,6 +115,57 @@ using MeshAmoeba
         mp_cp = zeros(Float64, 2, 3)
         JET.@test_opt apply_mixing_plane_projection!(
             dX_ffd, mp_c, ffd2.control_points, mp_s, mp_cp
+        )
+
+        # IDWarp Wave 1 hot kernels
+        JET.@test_opt idw_distance_weight(0.25, 1.5, 0.25, 3.0, 5.0)
+        JET.@test_opt c2_compact_window(0.4)
+        H_id = SMatrix{3, 3, Float64, 9}(1.0, 0.1, 0.0, 0.0, 1.2, 0.1, 0.0, 0.0, 0.9)
+        JET.@test_opt polar_so3(H_id)
+        JET.@test_opt rodrigues_between_normals(
+            SVector(0.0, 0.0, 1.0), SVector(0.0, 0.6, 0.8)
+        )
+        JET.@test_opt rotation_2d_between_tangents(
+            SVector(1.0, 0.0), SVector(0.6, 0.8)
+        )
+        x_s_jet = [0.0 1.0 0.0; 0.0 0.0 1.0; 0.0 0.0 0.0]
+        tris_jet = reshape([1, 2, 3], 3, 1)
+        quads_jet = Matrix{Int}(undef, 4, 0)
+        conn_jet = build_rotation_connectivity(x_s_jet, tris_jet, quads_jet)
+        M_jet = fill(SMatrix{3, 3, Float64, 9}(I), 3)
+        b_jet = fill(SVector(0.0, 0.0, 0.0), 3)
+        JET.@test_opt extract_surface_transforms!(
+            M_jet, b_jet, x_s_jet, x_s_jet, conn_jet, ProcrustesRotationExtractor()
+        )
+        JET.@test_opt extract_surface_transforms!(
+            M_jet, b_jet, x_s_jet, x_s_jet, conn_jet, RodriguesRotationExtractor()
+        )
+        # IDWarp Wave 2 hot kernels
+        topo_jet = build_idwarp_topology(
+            x_s_jet, ones(3), [1, 2, 3], 3;
+            options = IDWarpOptions(leaf_size = 2, error_tol = 1.0e-3)
+        )
+        st_jet = zero_active_state(topo_jet)
+        X_out_jet = copy(x_s_jet)
+        JET.@test_opt pushup_condensed_tree!(
+            st_jet.M_tree, st_jet.b_tree, st_jet.M_surf, st_jet.b_surf, topo_jet
+        )
+        JET.@test_opt eval_idwarp_direct!(
+            X_out_jet, x_s_jet, x_s_jet, st_jet.M_surf, st_jet.b_surf, topo_jet
+        )
+        JET.@test_opt target_modules = (MeshAmoeba,) eval_idwarp_tree!(
+            X_out_jet, x_s_jet, x_s_jet, st_jet.M_surf, st_jet.b_surf,
+            st_jet.M_tree, st_jet.b_tree, topo_jet; threaded = false
+        )
+        mc_ew = MeridionalCurve([0.0 0.5 1.0; 0.2 0.25 0.3]; degree = 2)
+        ew_st = EndwallIDWState(
+            mc_ew, [0.1, 0.5, 0.9, 0.5], [0.0, 0.0, 0.0, 0.1], [2], [1, 3]
+        )
+        ew_ws = EndwallIDWWorkspace(ew_st)
+        u_out_jet = zeros(4)
+        th_out_jet = zeros(4)
+        JET.@test_opt eval_endwall_idw!(
+            u_out_jet, th_out_jet, [0.01], [0.02], ew_st, ew_ws
         )
     end
 end

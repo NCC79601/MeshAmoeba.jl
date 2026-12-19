@@ -28,8 +28,15 @@ const _FAST_SUITES = (
     ("FFD: Design Variables & Rodrigues Rotation", "ffd/test_design_vars.jl"),
     ("FFD: Planar Symmetry & Projection Constraints", "ffd/test_planar_constraints.jl"),
     ("FFD: Turbomachinery & Mixing-Plane Projection", "ffd/test_turbomachinery.jl"),
-    ("Config: Sprint 02 FFD & DV YAML Schema", "config/test_ffd_config.jl"),
-    ("FFD: Showcase Surface Deformation Smoke", "ffd/test_showcase_ffd.jl")
+    ("Config: FFD & DV YAML Schema", "config/test_ffd_config.jl"),
+    ("FFD: Showcase Surface Deformation Smoke", "ffd/test_showcase_ffd.jl"),
+    ("IDWarp: Types, Weights & Symmetry Groups", "idwarp/test_weights_symmetry.jl"),
+    ("IDWarp: Local Rotations & Polar Sylvester AD", "idwarp/test_rotations.jl"),
+    ("IDWarp: Condensed Tree & Pushup", "idwarp/test_condensed_tree.jl"),
+    ("IDWarp: Forward Evaluators & Symmetry", "idwarp/test_evaluate.jl"),
+    ("IDWarp: Pure-Algebraic 2D Endwall IDW", "idwarp/test_endwall_idw.jl"),
+    ("Config: IDWarp & Endwall YAML Schema", "config/test_idwarp_config.jl"),
+    ("IDWarp: Showcase Volume Deformation Smoke", "idwarp/test_showcase_idwarp.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin

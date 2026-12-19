@@ -1,8 +1,9 @@
 """
-    DeformationConfig(metadata, mesh, output[, ref_geom, ffd, design_variables, surface_constraints])
+    DeformationConfig(metadata, mesh, output[, ref_geom, ffd, design_variables, surface_constraints, idwarp])
 
-Top-level validated configuration loaded from a monolithic YAML file. Optional Sprint 02
-sections default to `nothing` or empty vectors for full backward compatibility.
+Top-level validated configuration loaded from a monolithic YAML file. Optional
+parameterization and volume-deformation sections default to `nothing` or empty vectors for
+full backward compatibility.
 """
 struct DeformationConfig
     metadata::MetadataConfig
@@ -12,6 +13,7 @@ struct DeformationConfig
     ffd::Union{Nothing, FFDConfig}
     design_variables::Vector{DesignVarConfig}
     surface_constraints::Vector{SurfaceConstraintConfig}
+    idwarp::Union{Nothing, IDWarpConfig{Float64}}
 end
 
 function DeformationConfig(
@@ -26,7 +28,22 @@ function DeformationConfig(
         RefGeomEntryConfig[],
         nothing,
         DesignVarConfig[],
-        SurfaceConstraintConfig[]
+        SurfaceConstraintConfig[],
+        nothing
+    )
+end
+
+function DeformationConfig(
+        metadata::MetadataConfig,
+        mesh::MeshConfig,
+        output::OutputConfig,
+        ref_geom::Vector{RefGeomEntryConfig},
+        ffd::Union{Nothing, FFDConfig},
+        design_variables::Vector{DesignVarConfig},
+        surface_constraints::Vector{SurfaceConstraintConfig}
+)
+    return DeformationConfig(
+        metadata, mesh, output, ref_geom, ffd, design_variables, surface_constraints, nothing
     )
 end
 
@@ -61,8 +78,9 @@ function load_config(path::AbstractString)::DeformationConfig
     ffd = parse_ffd_config(get(raw, "ffd", nothing), get(raw, "turbomachinery", nothing))
     dvs = parse_design_variables_config(get(raw, "design_variables", nothing))
     scs = parse_surface_constraints_config(get(raw, "surface_constraints", nothing))
+    idwarp = parse_idwarp_config(raw)
 
-    cfg = DeformationConfig(metadata, mesh, output, ref_geom, ffd, dvs, scs)
+    cfg = DeformationConfig(metadata, mesh, output, ref_geom, ffd, dvs, scs, idwarp)
     validate_config(cfg)
     return cfg
 end
@@ -103,6 +121,30 @@ function validate_config(cfg::DeformationConfig)
             ref_kinds[sc.ref_plane] == :plane || throw(
                 ConfigError(
                 "Surface constraint `$(sc.name)` references `$(sc.ref_plane)` of type `:$(ref_kinds[sc.ref_plane])`, expected `:plane`."
+            )
+            )
+        end
+    end
+
+    if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
+        ef = cfg.idwarp.endwall_follow
+        known_patches = Set{String}()
+        for z in cfg.mesh.zones
+            for pname in keys(z.patches)
+                push!(known_patches, pname)
+            end
+        end
+        for pname in ef.freeze_u_on_patches
+            pname in known_patches || throw(
+                ConfigError(
+                "`idwarp.endwall_follow.freeze_u_on_patches` references unknown patch `$pname`."
+            )
+            )
+        end
+        for pname in ef.freeze_theta_on_patches
+            pname in known_patches || throw(
+                ConfigError(
+                "`idwarp.endwall_follow.freeze_theta_on_patches` references unknown patch `$pname`."
             )
             )
         end
