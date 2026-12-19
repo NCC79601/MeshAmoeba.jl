@@ -73,9 +73,9 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
             @test n_zones(mesh) == 2
             @test zone_names(mesh) == ["rotor_alias", "stator_alias"]
 
-            # Perturb node coordinates in meters and verify round-trip back to millimeters.
-            get_zone(mesh, "rotor_alias").coords[3, 5] += 0.25
-            get_zone(mesh, "stator_alias").coords[1, 9] -= 0.5
+            # Perturb node coordinates in meters (0.25 mm / 0.5 mm outward) and verify round-trip back to millimeters.
+            get_zone(mesh, "rotor_alias").coords[3, 5] += 0.25e-3
+            get_zone(mesh, "stator_alias").coords[1, 9] += 0.5e-3
 
             # Guard against accidental in-place clobber.
             @test_throws ArgumentError write_mesh(
@@ -104,7 +104,7 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
                   get_zone(mesh, "rotor_alias").coords[3, 5] atol = 1.0e-12
             @test get_zone(dst_mesh, "Stator").coords[1, 9] ≈
                   Float64(Float32(get_zone(mesh, "stator_alias").coords[1, 9] * 1.0e3)) *
-                  1.0e-3 atol = 1.0e-6
+                  1.0e-3 atol = 1.0e-9
             @test total_cells(mesh_rt) == 8
         end
     end
@@ -229,6 +229,132 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
             )
             cfg_no_exp = load_config(yml_no_exp)
             @test write_mesh(cfg_no_exp, mesh_fb) === nothing
+        end
+    end
+
+    @testset "ANSYS MIXED Corrupt ElementStartOffset Fallback, Polyhedral Rejection & ADF Round-Trip" begin
+        mktempdir() do dir
+            # 1. Corrupt constant ElementStartOffset ([10, ...] / [5, ...]) inside MIXED sections.
+            bad_off_path = joinpath(dir, "mixed_bad_offsets.cgns")
+            h5open(bad_off_path, "w") do f
+                base = HDF5.create_group(f, "BASE#1")
+                attrs(base)["label"] = "CGNSBase_t"
+                base[" data"] = Int32[3, 3]
+                z = HDF5.create_group(base, "Z_MIXED")
+                attrs(z)["label"] = "Zone_t"
+                z[" data"] = Int32[5, 2, 0]
+                _write_cgns_string_node(z, "ZoneType", "ZoneType_t", "Unstructured")
+                gc = HDF5.create_group(z, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                _write_cgns_coord_node(gc, "CoordinateX", [0.0, 1.0, 0.0, 0.0, 1.0])
+                _write_cgns_coord_node(gc, "CoordinateY", [0.0, 0.0, 1.0, 0.0, 1.0])
+                _write_cgns_coord_node(gc, "CoordinateZ", [0.0, 0.0, 0.0, 1.0, 1.0])
+
+                sec_v = _write_cgns_int_node(z, "SOLID", "Elements_t", Int32[20, 0])
+                _write_cgns_int_node(sec_v, "ElementRange", "IndexRange_t", Int32[1, 2])
+                _write_cgns_int_node(
+                    sec_v,
+                    "ElementConnectivity",
+                    "DataArray_t",
+                    Int32[10, 1, 2, 3, 4, 10, 2, 3, 5, 4]
+                )
+                # Repeating constant 10 mimics ANSYS ADF->HDF5 MIXED offset artifact.
+                _write_cgns_int_node(
+                    sec_v, "ElementStartOffset", "DataArray_t", Int32[10, 10, 10]
+                )
+
+                sec_s = _write_cgns_int_node(z, "WALL", "Elements_t", Int32[20, 0])
+                _write_cgns_int_node(sec_s, "ElementRange", "IndexRange_t", Int32[3, 4])
+                _write_cgns_int_node(
+                    sec_s,
+                    "ElementConnectivity",
+                    "DataArray_t",
+                    Int32[5, 1, 3, 2, 5, 1, 2, 4]
+                )
+                _write_cgns_int_node(
+                    sec_s, "ElementStartOffset", "DataArray_t", Int32[5, 5, 5]
+                )
+
+                zbc = HDF5.create_group(z, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                bc = _write_cgns_string_node(zbc, "WALL_2D", "BC_t", "BCWall")
+                _write_cgns_string_node(bc, "GridLocation", "GridLocation_t", "FaceCenter")
+                _write_cgns_int_node(bc, "PointList", "IndexArray_t", Int32[3, 4])
+            end
+
+            m_mixed = read_mesh(CGNSReader(), bad_off_path)
+            z_mixed = get_zone(m_mixed, "Z_MIXED")
+            @test n_cells(z_mixed) == 2
+            @test z_mixed.cell_types == UInt8[CGNS_TETRA_4, CGNS_TETRA_4]
+            @test n_faces(z_mixed.patches["WALL_2D"]) == 2
+
+            # 2. Clear error on NGON_n (22) / NFACE_n (23) polyhedral sections.
+            poly_path = joinpath(dir, "poly.cgns")
+            h5open(poly_path, "w") do f
+                base = HDF5.create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                base[" data"] = Int32[3, 3]
+                z = HDF5.create_group(base, "PolyZone")
+                attrs(z)["label"] = "Zone_t"
+                z[" data"] = Int32[4, 1, 0]
+                _write_cgns_string_node(z, "ZoneType", "ZoneType_t", "Unstructured")
+                gc = HDF5.create_group(z, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                _write_cgns_coord_node(gc, "CoordinateX", [0.0, 1.0, 0.0, 0.0])
+                _write_cgns_coord_node(gc, "CoordinateY", [0.0, 0.0, 1.0, 0.0])
+                _write_cgns_coord_node(gc, "CoordinateZ", [0.0, 0.0, 0.0, 1.0])
+                sec_p = _write_cgns_int_node(z, "Polyfaces", "Elements_t", Int32[22, 0])
+                _write_cgns_int_node(sec_p, "ElementRange", "IndexRange_t", Int32[1, 1])
+                _write_cgns_int_node(sec_p, "ElementConnectivity", "DataArray_t", Int32[1, 2, 3])
+            end
+            poly_err = try
+                read_mesh(CGNSReader(), poly_path)
+                nothing
+            catch e
+                e
+            end
+            @test poly_err isa ErrorException
+            @test occursin("NGON_n", sprint(showerror, poly_err))
+
+            # 3. Transparent ADF read + coordinate overwrite write preserving ADF & converting H5<->ADF.
+            adf_src = joinpath(dir, "src_adf.cgns")
+            create_synthetic_adf_cgns(adf_src)
+            @test MeshAmoeba._is_adf_cgns(adf_src)
+
+            m_adf = read_mesh(CGNSReader(), adf_src)
+            z_adf = get_zone(m_adf, "Z1")
+            @test n_cells(z_adf) == 1
+            @test n_faces(z_adf.patches["WALL"]) == 1
+            z_adf.coords[1, 2] += 0.25
+
+            adf_dst = joinpath(dir, "dst_adf.cgns")
+            write_mesh(CGNSOverwriteWriter(), adf_dst, m_adf; src_path = adf_src)
+            @test MeshAmoeba._is_adf_cgns(adf_dst)
+
+            m_adf_rt = read_mesh(CGNSReader(), adf_dst)
+            @test get_zone(m_adf_rt, "Z1").coords[1, 2] ≈ 1.25
+
+            h5_dst = joinpath(dir, "dst_h5.cgns")
+            write_mesh(
+                CGNSOverwriteWriter(),
+                h5_dst,
+                m_adf;
+                src_path = adf_src,
+                output_format = :hdf5
+            )
+            @test HDF5.ishdf5(h5_dst)
+            @test get_zone(read_mesh(CGNSReader(), h5_dst), "Z1").coords[1, 2] ≈ 1.25
+
+            adf_from_h5 = joinpath(dir, "from_h5_adf.cgns")
+            write_mesh(
+                CGNSOverwriteWriter(),
+                adf_from_h5,
+                m_adf;
+                src_path = h5_dst,
+                output_format = :adf
+            )
+            @test MeshAmoeba._is_adf_cgns(adf_from_h5)
+            @test get_zone(read_mesh(CGNSReader(), adf_from_h5), "Z1").coords[1, 2] ≈ 1.25
         end
     end
 end

@@ -45,5 +45,14 @@ using MeshAmoeba
         JET.@test_opt cell_min_angle_deg(zone, 1)
         JET.@test_opt compute_zone_quality(zone)
         JET.@test_opt compute_mesh_quality(mesh)
+        rep_q = compute_zone_quality(zone)
+        JET.@test_opt is_valid_quality(rep_q)
+        JET.@test_opt MeshAmoeba._canon_tri(3, 1, 2)
+        JET.@test_opt MeshAmoeba._canon_quad(4, 2, 3, 1)
+        JET.@test_opt MeshAmoeba._cell_outward_face(
+            zone.cell_nodes, 1, CGNS_TETRA_4, 1
+        )
+        rep_t = validate_zone_topology(zone; check_nonconformal = false)
+        JET.@test_opt strip_internal_interface_patches(zone; report = rep_t)
     end
 end

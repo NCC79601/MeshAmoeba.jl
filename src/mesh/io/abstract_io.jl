@@ -6,23 +6,35 @@ Read a single unstructured zone from `path` using `reader` and scale coordinates
 function read_zone end
 
 """
-    read_mesh(reader::AbstractMeshReader, path::AbstractString; unit_scale=1.0) -> DeformableMesh{Float64}
-    read_mesh(cfg::DeformationConfig) -> DeformableMesh{Float64}
+    read_mesh(reader::AbstractMeshReader, path::AbstractString; unit_scale=1.0, check_conformal=true) -> DeformableMesh{Float64}
+    read_mesh(cfg::DeformationConfig; check_conformal=true) -> DeformableMesh{Float64}
 
 Read all unstructured zones from `path` using `reader`, or load all zones configured in `cfg`.
 """
 function read_mesh end
 
-function read_mesh(cfg::DeformationConfig)::DeformableMesh{Float64}
+function read_mesh(
+        cfg::DeformationConfig; check_conformal::Bool = true
+)::DeformableMesh{Float64}
     zones = UnstructuredZone{Float64}[]
     sizehint!(zones, length(cfg.mesh.zones))
     for zcfg in cfg.mesh.zones
-        raw_zone = read_zone(
-            zcfg.reader,
-            zcfg.mesh_file;
-            zone_name = zcfg.cgns_zone,
-            unit_scale = zcfg.unit_scale
-        )
+        raw_zone = if zcfg.reader isa CGNSReader
+            read_zone(
+                zcfg.reader,
+                zcfg.mesh_file;
+                zone_name = zcfg.cgns_zone,
+                unit_scale = zcfg.unit_scale,
+                check_conformal = check_conformal
+            )
+        else
+            read_zone(
+                zcfg.reader,
+                zcfg.mesh_file;
+                zone_name = zcfg.cgns_zone,
+                unit_scale = zcfg.unit_scale
+            )
+        end
         # Rename zone to the configured alias when provided so multi-zone configs stay consistent.
         zone = if raw_zone.name == zcfg.name
             raw_zone

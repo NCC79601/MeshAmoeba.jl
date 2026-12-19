@@ -266,6 +266,9 @@ end
     ZoneQualityReport{T<:AbstractFloat}
 
 Per-zone unstructured mesh quality summary holding element-wise arrays and aggregate counts.
+`n_inverted` counts cells with non-positive signed volume (`vol <= 0`), while
+`n_negative_jacobian` counts cells with any non-positive corner scaled Jacobian
+(`sj <= 0`) as a diagnostic warning indicator.
 """
 struct ZoneQualityReport{T <: AbstractFloat}
     zone_name::String
@@ -276,7 +279,21 @@ struct ZoneQualityReport{T <: AbstractFloat}
     min_scaled_jacobian::T
     min_angle_deg::T
     n_inverted::Int
+    n_negative_jacobian::Int
 end
+
+"""
+    is_valid_quality(report::ZoneQualityReport) -> Bool
+    is_valid_quality(reports::AbstractVector{<:ZoneQualityReport}) -> Bool
+
+Return `true` when no volume cell is inverted (`n_inverted == 0`). Negative corner scaled
+Jacobians with strictly positive cell volume are treated as diagnostic warnings rather than
+hard validity failures.
+"""
+@inline is_valid_quality(report::ZoneQualityReport)::Bool = report.n_inverted == 0
+is_valid_quality(reports::AbstractVector{<:ZoneQualityReport})::Bool = all(
+    is_valid_quality, reports
+)
 
 """
     compute_zone_quality(zone::UnstructuredZone{T}) -> ZoneQualityReport{T}
@@ -294,6 +311,7 @@ function compute_zone_quality(zone::UnstructuredZone{T})::ZoneQualityReport{T} w
     min_sj = nc > 0 ? typemax(T) : zero(T)
     min_ang = nc > 0 ? typemax(T) : zero(T)
     n_inv = 0
+    n_neg_sj = 0
 
     @inbounds for c in 1:nc
         v = cell_volume(zone, c)
@@ -304,13 +322,16 @@ function compute_zone_quality(zone::UnstructuredZone{T})::ZoneQualityReport{T} w
         min_vol = min(min_vol, v)
         min_sj = min(min_sj, sj)
         min_ang = min(min_ang, ang)
-        if v <= zero(T) || sj <= zero(T)
+        if v <= zero(T)
             n_inv += 1
+        end
+        if sj <= zero(T)
+            n_neg_sj += 1
         end
     end
 
     return ZoneQualityReport{T}(
-        zone.name, vols, sjs, angs, min_vol, min_sj, min_ang, n_inv
+        zone.name, vols, sjs, angs, min_vol, min_sj, min_ang, n_inv, n_neg_sj
     )
 end
 

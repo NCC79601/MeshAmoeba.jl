@@ -15,6 +15,7 @@ const _FAST_SUITES = (
     ("QA: Aqua & JET", "qa/test_aqua_jet.jl"),
     ("Config: Registry & YAML Loader", "config/test_config.jl"),
     ("Mesh: CGNS Reader & Lossless Writer", "mesh/test_cgns_io.jl"),
+    ("Mesh: Conformal Topology Validator", "mesh/test_topology.jl"),
     ("Mesh: Cell Quality Metrics", "mesh/test_quality.jl"),
     ("Mesh: VTK Debug Export", "mesh/test_vtk_writer.jl")
 )

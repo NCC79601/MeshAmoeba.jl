@@ -6,6 +6,7 @@ infrastructure for CFD, FVM, and FEM workflows.
 """
 module MeshAmoeba
 
+using CGNS_jll: CGNS_jll
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
 using LinearAlgebra: cross, dot, norm
@@ -24,7 +25,10 @@ include("config/loader.jl")
 
 # 3. Unstructured multi-zone mesh types, I/O, and quality metrics
 include("mesh/types.jl")
+include("mesh/topology.jl")
+include("mesh/slit_detect.jl")
 include("mesh/io/abstract_io.jl")
+include("mesh/io/cgns_common.jl")
 include("mesh/io/cgns_reader.jl")
 include("mesh/io/cgns_writer.jl")
 include("mesh/io/vtk_writer.jl")
@@ -90,6 +94,11 @@ export CGNS_TRI_3,
        export_patches_vtk,
        export_mesh_vtk,
        ZoneQualityReport,
+       is_valid_quality,
+       ZoneTopologyReport,
+       validate_zone_topology,
+       validate_mesh_topology,
+       strip_internal_interface_patches,
        cell_volume,
        cell_scaled_jacobian,
        cell_min_angle_deg,

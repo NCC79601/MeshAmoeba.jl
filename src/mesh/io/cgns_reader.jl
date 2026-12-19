@@ -1,22 +1,61 @@
-@inline function _read_cgns_label(obj)::String
-    haskey(attrs(obj), "label") || return ""
-    val = read_attribute(obj, "label")
-    if val isa AbstractVector{UInt8} || val isa AbstractVector{Int8}
-        bytes = reinterpret(UInt8, val)
-        nul = findfirst(==(0x00), bytes)
-        return String(nul === nothing ? bytes : bytes[1:(nul - 1)])
+function _with_hdf5_cgns(f::Function, path::AbstractString)
+    if HDF5.ishdf5(path)
+        return h5open(f, path, "r")
+    elseif _is_adf_cgns(path)
+        return mktempdir() do tmpdir
+            tmp_h5 = joinpath(tmpdir, "converted.cgns")
+            _run_cgnsconvert("-h", path, tmp_h5)
+            return h5open(f, tmp_h5, "r")
+        end
+    else
+        error("File \"$path\" is neither a valid HDF5 nor ADF CGNS file.")
     end
-    return string(val)
 end
 
-@inline function _read_cgns_string_data(group)::String
-    raw = read(group[" data"])
-    if raw isa AbstractVector{UInt8} || raw isa AbstractVector{Int8}
-        bytes = reinterpret(UInt8, raw)
-        nul = findfirst(==(0x00), bytes)
-        return String(nul === nothing ? bytes : bytes[1:(nul - 1)])
+function _polyhedral_error(code::UInt8)
+    cname = code == CGNS_NGON_N ? "NGON_n" : "NFACE_n"
+    error(
+        "Unsupported polyhedral/polygonal CGNS Elements_t type code $(Int(code)) ($cname). " *
+        "Only standard conformal 3D elements (TETRA_4, PYRA_5, PENTA_6, HEXA_8) and surface " *
+        "faces (TRI_3, QUAD_4) are supported; re-export the mesh without general polyhedral cells."
+    )
+end
+
+function _is_valid_mixed_offsets(
+        offsets::AbstractVector{Int}, n_elems::Int, conn_len::Int
+)::Bool
+    n_elems > 0 || return false
+    m = length(offsets)
+    (m == n_elems + 1 || m == n_elems) || return false
+    @inbounds offsets[1] == 0 || return false
+    @inbounds for k in 2:m
+        offsets[k] > offsets[k - 1] || return false
     end
-    return string(raw)
+    @inbounds if m == n_elems + 1
+        offsets[m] == conn_len || return false
+    else
+        offsets[m] < conn_len || return false
+    end
+    return true
+end
+
+function _assert_conformal_zone(zone::UnstructuredZone)
+    rep = validate_zone_topology(zone; check_nonconformal = true)
+    if !rep.is_conformal
+        pair_str = isempty(rep.nonconformal_patch_pairs) ? "none" :
+                   join(["($(p[1]), $(p[2]))" for p in rep.nonconformal_patch_pairs], ", ")
+        mixed_str = isempty(rep.mixed_interface_patches) ? "none" :
+                    join(rep.mixed_interface_patches, ", ")
+        error(
+            "Non-conformal mesh topology detected in zone \"$(zone.name)\": " *
+            "non-manifold faces = $(rep.n_nonmanifold_faces), " *
+            "orphan patch faces = $(rep.n_orphan_patch_faces), " *
+            "non-conformal slit faces = $(rep.n_nonconformal_faces), " *
+            "mixed interface patches = [$mixed_str], " *
+            "patch pairs = [$pair_str]. Export a conformal mesh or pass `check_conformal = false` to inspect."
+        )
+    end
+    return nothing
 end
 
 @inline function _is_volume_element(etype::UInt8)::Bool
@@ -27,52 +66,21 @@ end
     return etype in (CGNS_TRI_3, CGNS_QUAD_4)
 end
 
-function _find_cgns_base_and_zones(file::HDF5.File)
-    base_group = nothing
-    for key in keys(file)
-        child = file[key]
-        if child isa HDF5.Group && _read_cgns_label(child) == "CGNSBase_t"
-            base_group = child
-            break
-        end
-    end
-    base_group === nothing && error("No `CGNSBase_t` group found in CGNS file.")
-
-    zones = Pair{String, HDF5.Group}[]
-    for key in sort!(collect(keys(base_group)))
-        child = base_group[key]
-        if child isa HDF5.Group && _read_cgns_label(child) == "Zone_t"
-            push!(zones, String(key) => child)
-        end
-    end
-    isempty(zones) && error("No `Zone_t` group found in CGNS base.")
-    return base_group, zones
-end
-
-function _find_grid_coordinates(zone::HDF5.Group)::HDF5.Group
-    haskey(zone, "GridCoordinates") && return zone["GridCoordinates"]
-    for key in keys(zone)
-        child = zone[key]
-        if child isa HDF5.Group && _read_cgns_label(child) == "GridCoordinates_t"
-            return child
-        end
-    end
-    error("No `GridCoordinates_t` group found in CGNS zone.")
-end
-
 @inline function _auxiliary_num_nodes(etype::UInt8)::Int
     etype == UInt8(2) && return 1  # NODE
     etype == UInt8(3) && return 2  # BAR_2
     return 0
 end
 
-function _find_zone_bc(zone::HDF5.Group)::Union{Nothing, HDF5.Group}
-    haskey(zone, "ZoneBC") && return zone["ZoneBC"]
-    for key in sort!(collect(keys(zone)))
-        child = zone[key]
-        if child isa HDF5.Group && _read_cgns_label(child) == "ZoneBC_t"
-            return child
-        end
+@inline function _check_mixed_offset_stride(
+        start_offsets::Vector{Int}, k::Int, stride::Int
+)
+    if k < length(start_offsets)
+        actual = start_offsets[k + 1] - start_offsets[k]
+        actual == stride || error(
+            "MIXED section ElementStartOffset stride mismatch at element $k: " *
+            "expected $stride, got $actual."
+        )
     end
     return nothing
 end
@@ -93,19 +101,40 @@ function _parse_element_section!(
     conn = Int.(vec(read(sec_group["ElementConnectivity"][" data"])))
 
     if etype == CGNS_MIXED
+        n_elems = e_end - e_start + 1
         has_offsets = haskey(sec_group, "ElementStartOffset")
         start_offsets = has_offsets ?
                         Int.(vec(read(sec_group["ElementStartOffset"][" data"]))) : Int[]
+        use_offsets = has_offsets &&
+                      _is_valid_mixed_offsets(start_offsets, n_elems, length(conn))
         idx = 1
         for (k, eid) in enumerate(e_start:e_end)
-            pos = has_offsets ? (start_offsets[k] + 1) : idx
-            elem_code = UInt8(conn[pos])
+            pos = use_offsets ? (start_offsets[k] + 1) : idx
+            1 <= pos <= length(conn) || error(
+                "MIXED section ElementConnectivity truncated at element $k (position $pos of $(length(conn)))."
+            )
+            raw_code = conn[pos]
+            (0 <= raw_code <= 255) || error(
+                "Invalid element type code $raw_code in MIXED section at element $k (position $pos)."
+            )
+            elem_code = UInt8(raw_code)
             aux_nv = _auxiliary_num_nodes(elem_code)
             if aux_nv > 0
+                pos + aux_nv <= length(conn) || error(
+                    "MIXED section ElementConnectivity truncated reading auxiliary element $k."
+                )
+                use_offsets && _check_mixed_offset_stride(start_offsets, k, 1 + aux_nv)
                 idx = pos + 1 + aux_nv
                 continue
             end
+            if elem_code == CGNS_NGON_N || elem_code == CGNS_NFACE_N
+                _polyhedral_error(elem_code)
+            end
             nv = cgns_num_nodes(elem_code)
+            pos + nv <= length(conn) || error(
+                "MIXED section ElementConnectivity truncated at element $k (need $nv vertices)."
+            )
+            use_offsets && _check_mixed_offset_stride(start_offsets, k, 1 + nv)
             if _is_volume_element(elem_code)
                 push!(cell_types, elem_code)
                 for j in 1:nv
@@ -121,6 +150,10 @@ function _parse_element_section!(
             end
             idx = pos + 1 + nv
         end
+        use_offsets || idx - 1 == length(conn) ||
+            error(
+                "MIXED section ElementConnectivity length mismatch: decoded $(idx - 1) entries, file has $(length(conn))."
+            )
     elseif _auxiliary_num_nodes(etype) > 0
         # Skip auxiliary 0D/1D sections (NODE, BAR_2) cleanly.
         return nothing
@@ -152,6 +185,8 @@ function _parse_element_section!(
             face_map[eid] = (etype, (conn[idx], conn[idx + 1], conn[idx + 2], v4))
             idx += nv
         end
+    elseif etype == CGNS_NGON_N || etype == CGNS_NFACE_N
+        _polyhedral_error(etype)
     else
         error("Unsupported CGNS Elements_t type code $(Int(etype)).")
     end
@@ -284,20 +319,23 @@ function _read_cgns_zone(
 end
 
 """
-    read_zone(::CGNSReader, path::AbstractString; zone_name="", unit_scale=1.0) -> UnstructuredZone{Float64}
+    read_zone(::CGNSReader, path::AbstractString; zone_name="", unit_scale=1.0, check_conformal=true) -> UnstructuredZone{Float64}
 
-Read a single unstructured zone from HDF5 `.cgns` file `path`. When `zone_name` is
-empty, the file must contain exactly one `Zone_t`.
+Read a single unstructured zone from HDF5 or ADF `.cgns` file `path`. When `zone_name` is
+empty, the file must contain exactly one `Zone_t`. When `check_conformal` is `true`,
+validates zone topology via [`validate_zone_topology`](@ref) and rejects non-manifold,
+orphan-patch, or zero-gap non-conformal interfaces.
 """
 function read_zone(
         ::CGNSReader,
         path::AbstractString;
         zone_name::AbstractString = "",
-        unit_scale::Float64 = 1.0
+        unit_scale::Float64 = 1.0,
+        check_conformal::Bool = true
 )::UnstructuredZone{Float64}
     isfile(path) || throw(SystemError("Mesh file not found: $path", 2))
     unit_scale > 0 || throw(ArgumentError("`unit_scale` must be > 0."))
-    return h5open(path, "r") do file
+    return _with_hdf5_cgns(path) do file
         _, zone_pairs = _find_cgns_base_and_zones(file)
         target_name, target_grp = if isempty(zone_name)
             length(zone_pairs) == 1 || error(
@@ -311,26 +349,36 @@ function read_zone(
             )
             zone_pairs[idx]
         end
-        return _read_cgns_zone(target_name, target_grp; unit_scale = unit_scale)
+        zone = _read_cgns_zone(target_name, target_grp; unit_scale = unit_scale)
+        check_conformal && _assert_conformal_zone(zone)
+        return zone
     end
 end
 
 """
-    read_mesh(::CGNSReader, path::AbstractString; unit_scale=1.0) -> DeformableMesh{Float64}
+    read_mesh(::CGNSReader, path::AbstractString; unit_scale=1.0, check_conformal=true) -> DeformableMesh{Float64}
 
-Read all unstructured `Zone_t`s from HDF5 `.cgns` file `path` into a `DeformableMesh{Float64}`.
+Read all unstructured `Zone_t`s from HDF5 or ADF `.cgns` file `path` into a
+`DeformableMesh{Float64}`. When `check_conformal` is `true`, validates each zone via
+[`validate_zone_topology`](@ref).
 """
 function read_mesh(
         ::CGNSReader,
         path::AbstractString;
-        unit_scale::Float64 = 1.0
+        unit_scale::Float64 = 1.0,
+        check_conformal::Bool = true
 )::DeformableMesh{Float64}
     isfile(path) || throw(SystemError("Mesh file not found: $path", 2))
     unit_scale > 0 || throw(ArgumentError("`unit_scale` must be > 0."))
-    return h5open(path, "r") do file
+    return _with_hdf5_cgns(path) do file
         _, zone_pairs = _find_cgns_base_and_zones(file)
-        zones = UnstructuredZone{Float64}[_read_cgns_zone(zname, zgrp; unit_scale = unit_scale)
-                                          for (zname, zgrp) in zone_pairs]
+        zones = UnstructuredZone{Float64}[]
+        sizehint!(zones, length(zone_pairs))
+        for (zname, zgrp) in zone_pairs
+            zone = _read_cgns_zone(zname, zgrp; unit_scale = unit_scale)
+            check_conformal && _assert_conformal_zone(zone)
+            push!(zones, zone)
+        end
         return DeformableMesh{Float64}(zones)
     end
 end

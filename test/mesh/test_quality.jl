@@ -65,6 +65,8 @@ end
         @test rep.min_scaled_jacobian < 0.0
         @test rep.min_angle_deg < 0.0
         @test rep.n_inverted == 1
+        @test rep.n_negative_jacobian == 1
+        @test !is_valid_quality(rep)
 
         # Warm-up and assert zero heap allocations for single-cell kernels.
         cell_volume(z_inv, 1)
@@ -75,7 +77,7 @@ end
         @test (@allocated cell_min_angle_deg(z_inv, 1)) == 0
     end
 
-    @testset "RANS BL Scale Invariance, Needle Pyramid & Edge Cases" begin
+    @testset "RANS BL Scale Invariance, Concave Corner Separation & Edge Cases" begin
         # 1. Tiny RANS BL hexahedron (1e-5 x 1e-5 x 1e-6 m -> vol = 1e-16 < eps(Float64)).
         bl_hexa = [0.0 1e-5 1e-5 0.0 0.0 1e-5 1e-5 0.0;
                    0.0 0.0 1e-5 1e-5 0.0 0.0 1e-5 1e-5;
@@ -86,6 +88,20 @@ end
         @test rep_bl.min_scaled_jacobian ≈ 1.0 atol = 1.0e-14
         @test rep_bl.min_angle_deg ≈ 90.0 atol = 1.0e-12
         @test rep_bl.n_inverted == 0
+        @test rep_bl.n_negative_jacobian == 0
+        @test is_valid_quality(compute_mesh_quality(DeformableMesh(z_bl)))
+
+        # 2. Mildly concave hexahedron: strictly positive cell volume but one negative corner SJ.
+        concave_hexa = [0.0 1.0 1.0 0.0 0.0 1.0 0.4 0.0;
+                        0.0 0.0 1.0 1.0 0.0 0.0 0.4 1.0;
+                        0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+        z_concave = _single_cell_zone(CGNS_HEXA_8, concave_hexa)
+        rep_concave = compute_zone_quality(z_concave)
+        @test rep_concave.min_volume > 0.0
+        @test rep_concave.min_scaled_jacobian < 0.0
+        @test rep_concave.n_inverted == 0
+        @test rep_concave.n_negative_jacobian == 1
+        @test is_valid_quality(rep_concave)
 
         # 2. Tall 100:1 needle pyramid must be penalized by apex triads.
         needle_pyra = [0.0 1.0 1.0 0.0 0.5;
