@@ -31,6 +31,7 @@ using MeshAmoeba
         mesh = read_mesh(cfg)
         @test total_nodes(mesh) == 6085
         @test total_cells(mesh) == 33744
+        @test Set(keys(get_zone(mesh, 1).patches)) == Set(["ellipsoid", "farfield"])
 
         topo = validate_mesh_topology(mesh)
         @test length(topo) == 1

@@ -1,26 +1,29 @@
 # CentrifugalCompressor — Mesh Info
 
-本算例包含 ANSYS TurboGrid 导出的 3 套离心压气机级间组件 CGNS **ADF** 单通道网格（Base 均为 `Base`，Zone 均为非结构单区 `Passage`, `Float64`，单位制未显式记录，`z` 为旋转轴、`r_xy = hypot(x, y)` 为径向）。
+This case includes 3 single-passage centrifugal compressor stage component CGNS **ADF**
+meshes exported from ANSYS TurboGrid (Base: `Base`, Zone: `Passage`, `Unstructured`,
+`Float64`, units not explicitly stored, rotation axis along `z`, radial coordinate
+`r_xy = hypot(x, y)`).
 
-## 1. 三套网格概览与质量指标 (`compute_mesh_quality`)
+## 1. Mesh Overview & Quality (`compute_mesh_quality`)
 
-| 文件名（部件） | 大小 | 节点数 | 体单元数与类型 | 包围盒 & 径向范围 (`m`量级) | 质量 (`min_vol` / `min_sj` / `min_ang` / 负单元) | `CGNSReader` |
+| Filename (Component) | Size | Nodes | Cells & Types | Bounding Box & Radial Range | Quality (`min_vol` / `min_sj` / `min_ang` / inverted) | `CGNSReader` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `IMP_mesh.cgns`（离心叶轮） | 18.34 MB | `284,007` | `265,664` (`HEXA_8` `261,940` + `PENTA_6` `3,724`) | `x ∈ [-0.05772, 0.06011]`, `y ∈ [-0.00674, 0.095]`, `z ∈ [-0.1, 6.251e-6]`, `r_xy ∈ [0.01999, 0.095]` | `1.0043e-14` / `0.14867` / `7.3979°` / `n_inv=0` | **通过** |
-| `RD_mesh.cgns`（径向扩压器） | 3.06 MB | `48,515` | `44,070` (`HEXA_8` `44,070`) | `x ∈ [-0.06874, 0.00465]`, `y ∈ [0.09014, 0.12218]`, `z ∈ [-0.02, 4.81e-21]`, `r_xy ∈ [0.095, 0.125]` | `1.80127e-14` / `0.80527` / `53.6364°` / `n_inv=0` | **通过** |
-| `AD_mesh.cgns`（轴向扩压/回流器） | 2.30 MB | `36,050` | `32,616` (`HEXA_8` `32,616`) | `x ∈ [-0.05163, 0.01022]`, `y ∈ [0.12235, 0.16]`, `z ∈ [-0.02, 0.12]`, `r_xy ∈ [0.125, 0.16]` | `3.72365e-14` / `0.84279` / `57.4358°` / `n_inv=0` | **通过** |
+| `IMP_mesh.cgns` (Impeller) | 18.34 MB | `284,007` | `265,664` (`HEXA_8` `261,940` + `PENTA_6` `3,724`) | `x in [-0.05772, 0.06011]`, `y in [-0.00674, 0.095]`, `z in [-0.1, 6.251e-6]`, `r_xy in [0.01999, 0.095]` | `1.0043e-14` / `0.14867` / `7.3979 deg` / `0` | **PASS** |
+| `RD_mesh.cgns` (Radial Diffuser) | 3.06 MB | `48,515` | `44,070` (`HEXA_8` `44,070`) | `x in [-0.06874, 0.00465]`, `y in [0.09014, 0.12218]`, `z in [-0.02, 4.81e-21]`, `r_xy in [0.095, 0.125]` | `1.80127e-14` / `0.80527` / `53.6364 deg` / `0` | **PASS** |
+| `AD_mesh.cgns` (Axial Diffuser / Deswirl) | 2.30 MB | `36,050` | `32,616` (`HEXA_8` `32,616`) | `x in [-0.05163, 0.01022]`, `y in [0.12235, 0.16]`, `z in [-0.02, 0.12]`, `r_xy in [0.125, 0.16]` | `3.72365e-14` / `0.84279` / `57.4358 deg` / `0` | **PASS** |
 
-## 2. 边界 Patches 与周期参数
+## 2. Boundary Patches & Periodicity
 
-- **`IMP_mesh.cgns`**：`22` 个 `ZoneBC` patches（`PointRange` / `FaceCenter`），包含主叶片 `Main Blade`（`7,392` 面）与分流叶片 `Splitter Blade 1`（`5,056` 面）；绕 `z` 轴旋转周期 `Δθ = 51.4286°`（`7` 组主+分流叶片）。
-- **`RD_mesh.cgns`**：`11` 个 `ZoneBC` patches；绕 `z` 轴旋转周期 `Δθ = 21.1765°`（`17` 叶片）。
-- **`AD_mesh.cgns`**：`17` 个 `ZoneBC` patches；绕 `z` 轴旋转周期 `Δθ = 15.6522°`（`23` 叶片）。
-- **TurboGrid 导出注意**：与 `AxialCompressor` 类似，TurboGrid 的 `Combine` 导出仍会在 `ZoneBC` 中保留块间共形内部界面 patch（如 `INFLOW Passage` / `OUTFLOW INBlock`、`HIGH` / `GEO HIGH` 等），需在边界识别与变形分组中过滤或忽略。
+- **`IMP_mesh.cgns`**: `22` `ZoneBC` patches (`PointRange` / `FaceCenter`), including `Main Blade` (`7,392` faces) and `Splitter Blade 1` (`5,056` faces); rotational pitch `51.4286 deg` about `z` (`7` main+splitter sectors).
+- **`RD_mesh.cgns`**: `11` `ZoneBC` patches; rotational pitch `21.1765 deg` about `z` (`17` blades).
+- **`AD_mesh.cgns`**: `17` `ZoneBC` patches; rotational pitch `15.6522 deg` about `z` (`23` blades).
+- **TurboGrid Export Note**: Like `AxialCompressor`, combined TurboGrid exports retain conformal block-to-block internal interface patches in `ZoneBC` (`INFLOW Passage` / `OUTFLOW INBlock`, etc.), which are detected and stripped via `strip_internal_interface_patches`.
 
-## 3. `MeshAmoeba.CGNSReader` 兼容性与拓扑验证
+## 3. `MeshAmoeba.CGNSReader` Compatibility & Topology Verification
 
-- **读取与验证状态**：三套网格（ADF）均**通过**当前 `CGNSReader`（`check_conformal = true`）与 `validate_zone_topology`，`n_uncovered_exterior_faces = 0`、`n_nonconformal_faces = 0`，且 `n_inverted = 0`、`n_negative_jacobian = 0` (`is_valid_quality = true`)。
-  - `internal_interface_patches` 自动识别结果：`IMP` 为 `["INFLOW Passage", "OUTFLOW INBlock"]`，`AD` 为 `["INFLOW OUTBlock", "OUTFLOW Passage"]`，`RD` 为 `[]`；可通过 `strip_internal_interface_patches` 清理内部块界面。
-- **变形核心场景**：
-  - `IMP` 为子午面强弯曲（轴向进口转径向出口）且含主/分流双叶片的典型离心叶轮，是检验**嵌套子午面直纹 FFD**（`z-r` 流道参数化 + 双叶片独立/协同 FFD）和端壁投影回归的关键算例。
-  - 结合 `RD`（径向流道）与 `AD`（转折轴向回流道），可验证坐标映射与周期边界在不同流道姿态下的通用性。
+- **Read & Validation Status**: All three ADF meshes **PASS** `CGNSReader` (`check_conformal = true`) and `validate_zone_topology` with `n_uncovered_exterior_faces = 0`, `n_nonconformal_faces = 0`, `mixed_interface_patches = []`, `n_inverted = 0`, `n_negative_jacobian = 0`, and `is_valid_quality = true`.
+  - Automatically detected `internal_interface_patches`: `IMP` = `["INFLOW Passage", "OUTFLOW INBlock"]`, `AD` = `["INFLOW OUTBlock", "OUTFLOW Passage"]`, `RD` = `[]`.
+- **Key Deformation Scenarios**:
+  - `IMP` features a strongly curved axial-to-radial meridional flowpath with main and splitter blades, serving as the primary benchmark for nested meridional-blade FFD and axisymmetric endwall projection.
+  - Combined with `RD` (radial channel) and `AD` (turning axial diffuser), the stage validates coordinate mapping and periodic constraints across diverse flowpath orientations.

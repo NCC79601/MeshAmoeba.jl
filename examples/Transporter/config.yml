@@ -13,30 +13,39 @@ mesh:
     path: meshes/Transporter_mesh.cgns
     unit: m
   patches:
-    Fluid.Enclosure.Farfield:
+    farfield:
+      cgns_patch: Fluid.Enclosure.Farfield
       role: fixed
-    Fluid.Enclosure.Symmetry:
+    symmetry:
+      cgns_patch: Fluid.Enclosure.Symmetry
       role: symmetry
-    Fluid.generictransport.EngineInl:
+    engine_inlet:
+      cgns_patch: Fluid.generictransport.EngineInl
       role: free
-    Fluid.generictransport.EngineOut:
+    engine_outlet:
+      cgns_patch: Fluid.generictransport.EngineOut
       role: free
-    Fluid.generictransport.Fuselage:
+    fuselage:
+      cgns_patch: Fluid.generictransport.Fuselage
       role: moving
-    Fluid.generictransport.Horizonta:
+    horizontal_tail:
+      cgns_patch: Fluid.generictransport.Horizonta
       role: moving
-    Fluid.generictransport.Nacelle1:
+    nacelle:
+      cgns_patch: Fluid.generictransport.Nacelle1
       role: moving
-    Fluid.generictransport.Vertical:
+    vertical_tail:
+      cgns_patch: Fluid.generictransport.Vertical
       role: moving
-    Fluid.generictransport.Wing1:
+    wing:
+      cgns_patch: Fluid.generictransport.Wing1
       role: moving
   symmetry_planes:
     - name: y_symmetry
       origin: [0.0, 0.0, 0.0]
       normal: [0.0, 1.0, 0.0]
       patches:
-        - Fluid.Enclosure.Symmetry
+        - symmetry
 
 output:
   directory: output

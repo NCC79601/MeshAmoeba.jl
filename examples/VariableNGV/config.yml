@@ -18,26 +18,35 @@ mesh:
     type: rotational
     n_blades: 12
   patches:
-    Passage.Blade:
+    blade:
+      cgns_patch: Passage.Blade
       role: moving
-    Passage.HubHinge:
+    hub_hinge:
+      cgns_patch: Passage.HubHinge
       role: moving
-    Passage.Hub:
+    hub:
+      cgns_patch: Passage.Hub
       role: free
-    Passage.ShroudHinge:
+    shroud_hinge:
+      cgns_patch: Passage.ShroudHinge
       role: moving
-    Passage.Shroud:
+    shroud:
+      cgns_patch: Passage.Shroud
       role: free
-    Passage.Inlet:
+    inlet:
+      cgns_patch: Passage.Inlet
       role: fixed
-    Passage.Outlet:
+    outlet:
+      cgns_patch: Passage.Outlet
       role: fixed
-    Passage.PeriodicHigh:
+    periodic_high:
+      cgns_patch: Passage.PeriodicHigh
       role: periodic
-      partner: Passage.PeriodicLow
-    Passage.PeriodicLow:
+      partner: periodic_low
+    periodic_low:
+      cgns_patch: Passage.PeriodicLow
       role: periodic
-      partner: Passage.PeriodicHigh
+      partner: periodic_high
 
 output:
   directory: output

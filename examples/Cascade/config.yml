@@ -17,22 +17,29 @@ mesh:
     pitch_vector: [0.2, 0.0, 0.0]
     window_periods: 3
   patches:
-    BLADE_2D:
+    blade:
+      cgns_patch: BLADE_2D
       role: moving
-    HUB_2D:
+    hub:
+      cgns_patch: HUB_2D
       role: free
-    SHROUD_2D:
+    shroud:
+      cgns_patch: SHROUD_2D
       role: free
-    INLET_2D:
+    inlet:
+      cgns_patch: INLET_2D
       role: fixed
-    OUTLET_2D:
+    outlet:
+      cgns_patch: OUTLET_2D
       role: fixed
-    PERIODICLOW_2D:
+    periodic_low:
+      cgns_patch: PERIODICLOW_2D
       role: periodic
-      partner: PERIODICHIGH_2D
-    PERIODICHIGH_2D:
+      partner: periodic_high
+    periodic_high:
+      cgns_patch: PERIODICHIGH_2D
       role: periodic
-      partner: PERIODICLOW_2D
+      partner: periodic_low
 
 output:
   directory: output

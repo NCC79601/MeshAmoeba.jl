@@ -13,19 +13,26 @@ mesh:
     path: meshes/BluntBodyChannel_mesh.cgns
     unit: m
   patches:
-    BLUNTBODY_2D:
+    blunt_body:
+      cgns_patch: BLUNTBODY_2D
       role: moving
-    BOTTOM_2D:
+    bottom:
+      cgns_patch: BOTTOM_2D
       role: free
-    INLET_2D:
+    inlet:
+      cgns_patch: INLET_2D
       role: fixed
-    OUTLET_2D:
+    outlet:
+      cgns_patch: OUTLET_2D
       role: fixed
-    SIDE1_2D:
+    side_1:
+      cgns_patch: SIDE1_2D
       role: fixed
-    SIDE2_2D:
+    side_2:
+      cgns_patch: SIDE2_2D
       role: fixed
-    TOP_2D:
+    top:
+      cgns_patch: TOP_2D
       role: fixed
 
 output:

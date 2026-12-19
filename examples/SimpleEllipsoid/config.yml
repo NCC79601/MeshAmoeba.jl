@@ -13,9 +13,11 @@ mesh:
     path: meshes/SimpleEllipsoid_mesh.cgns
     unit: m
   patches:
-    ELLIPSOID_2D:
+    ellipsoid:
+      cgns_patch: ELLIPSOID_2D
       role: moving
-    FARFIELD_2D:
+    farfield:
+      cgns_patch: FARFIELD_2D
       role: fixed
 
 output:

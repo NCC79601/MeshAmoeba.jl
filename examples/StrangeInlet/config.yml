@@ -13,34 +13,45 @@ mesh:
     path: meshes/StrangeInlet_mesh.cgns
     unit: m
   patches:
-    CENTERBODY_2D:
+    centerbody:
+      cgns_patch: CENTERBODY_2D
       role: moving
-    CORECOWL_2D:
+    core_cowl:
+      cgns_patch: CORECOWL_2D
       role: moving
-    ENGINEINLET_2D:
+    engine_inlet:
+      cgns_patch: ENGINEINLET_2D
       role: free
-    ENGINEOUTLETCORE_2D:
+    engine_outlet_core:
+      cgns_patch: ENGINEOUTLETCORE_2D
       role: free
-    ENGINEOUTLETFAN_2D:
+    engine_outlet_fan:
+      cgns_patch: ENGINEOUTLETFAN_2D
       role: free
-    FANCOWL_2D:
+    fan_cowl:
+      cgns_patch: FANCOWL_2D
       role: moving
-    FANNOZZLE_2D:
+    fan_nozzle:
+      cgns_patch: FANNOZZLE_2D
       role: moving
-    FARFIELD_2D:
+    farfield:
+      cgns_patch: FARFIELD_2D
       role: fixed
-    FUSELAGE_2D:
+    fuselage:
+      cgns_patch: FUSELAGE_2D
       role: moving
-    NACELLE_2D:
+    nacelle:
+      cgns_patch: NACELLE_2D
       role: moving
-    SYMMETRY_2D:
+    symmetry:
+      cgns_patch: SYMMETRY_2D
       role: symmetry
   symmetry_planes:
     - name: y_symmetry
       origin: [0.0, 0.0, 0.0]
       normal: [0.0, 1.0, 0.0]
       patches:
-        - SYMMETRY_2D
+        - symmetry
 
 output:
   directory: output

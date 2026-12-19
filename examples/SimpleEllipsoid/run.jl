@@ -13,7 +13,11 @@ function main()
     println("Loaded config: $(cfg.metadata.name) (zones=$(length(cfg.mesh.zones)))")
 
     mesh = read_mesh(cfg)
-    println("Read mesh: $(total_nodes(mesh)) nodes, $(total_cells(mesh)) cells")
+    pnames = sort!(collect(keys(get_zone(mesh, 1).patches)))
+    println(
+        "Read mesh: $(total_nodes(mesh)) nodes, $(total_cells(mesh)) cells, " *
+        "patches=$(pnames)"
+    )
 
     topo_reports = validate_mesh_topology(mesh)
     for rep in topo_reports

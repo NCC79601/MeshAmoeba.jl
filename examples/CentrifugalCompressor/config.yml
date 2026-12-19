@@ -22,49 +22,69 @@ mesh:
       # automatically detected by `validate_zone_topology` and removed via
       # `strip_internal_interface_patches`.
       patches:
-        INBlock HUB:
+        inlet_block_hub:
+          cgns_patch: INBlock HUB
           role: fixed
-        INBlock INFLOW:
+        inlet:
+          cgns_patch: INBlock INFLOW
           role: fixed
-        INBlock PER1:
+        inlet_block_per_1:
+          cgns_patch: INBlock PER1
           role: periodic
-          partner: INBlock PER2
-        INBlock PER2:
+          partner: inlet_block_per_2
+        inlet_block_per_2:
+          cgns_patch: INBlock PER2
           role: periodic
-          partner: INBlock PER1
-        INBlock SHROUD:
+          partner: inlet_block_per_1
+        inlet_block_shroud:
+          cgns_patch: INBlock SHROUD
           role: fixed
-        Main Blade:
+        main_blade:
+          cgns_patch: Main Blade
           role: moving
-        Main Blade GEO HIGH:
+        main_blade_geo_high:
+          cgns_patch: Main Blade GEO HIGH
           role: moving
-        Main Blade GEO LOW:
+        main_blade_geo_low:
+          cgns_patch: Main Blade GEO LOW
           role: moving
-        Main Blade HIGH:
+        main_blade_high:
+          cgns_patch: Main Blade HIGH
           role: moving
-        Main Blade LOW:
+        main_blade_low:
+          cgns_patch: Main Blade LOW
           role: moving
-        Passage HUB:
+        hub:
+          cgns_patch: Passage HUB
           role: free
-        Passage OUTFLOW:
+        outlet:
+          cgns_patch: Passage OUTFLOW
           role: fixed
-        Passage PER1:
+        periodic_1:
+          cgns_patch: Passage PER1
           role: periodic
-          partner: Passage PER2
-        Passage PER2:
+          partner: periodic_2
+        periodic_2:
+          cgns_patch: Passage PER2
           role: periodic
-          partner: Passage PER1
-        Passage SHROUD:
+          partner: periodic_1
+        shroud:
+          cgns_patch: Passage SHROUD
           role: free
-        Splitter Blade 1:
+        splitter_blade:
+          cgns_patch: Splitter Blade 1
           role: moving
-        Splitter Blade 1 GEO HIGH:
+        splitter_blade_geo_high:
+          cgns_patch: Splitter Blade 1 GEO HIGH
           role: moving
-        Splitter Blade 1 GEO LOW:
+        splitter_blade_geo_low:
+          cgns_patch: Splitter Blade 1 GEO LOW
           role: moving
-        Splitter Blade 1 HIGH:
+        splitter_blade_high:
+          cgns_patch: Splitter Blade 1 HIGH
           role: moving
-        Splitter Blade 1 LOW:
+        splitter_blade_low:
+          cgns_patch: Splitter Blade 1 LOW
           role: moving
     - name: RD
       cgns_zone: Passage
@@ -76,29 +96,40 @@ mesh:
         type: rotational
         n_blades: 17
       patches:
-        BLADE:
+        blade:
+          cgns_patch: BLADE
           role: moving
-        BLD GEO HIGH:
+        blade_geo_high:
+          cgns_patch: BLD GEO HIGH
           role: moving
-        BLD GEO LOW:
+        blade_geo_low:
+          cgns_patch: BLD GEO LOW
           role: moving
-        BLD HIGH:
+        blade_high:
+          cgns_patch: BLD HIGH
           role: moving
-        BLD LOW:
+        blade_low:
+          cgns_patch: BLD LOW
           role: moving
-        HUB:
+        hub:
+          cgns_patch: HUB
           role: free
-        INFLOW:
+        inlet:
+          cgns_patch: INFLOW
           role: fixed
-        OUTFLOW:
+        outlet:
+          cgns_patch: OUTFLOW
           role: fixed
-        PER1:
+        periodic_1:
+          cgns_patch: PER1
           role: periodic
-          partner: PER2
-        PER2:
+          partner: periodic_2
+        periodic_2:
+          cgns_patch: PER2
           role: periodic
-          partner: PER1
-        SHROUD:
+          partner: periodic_1
+        shroud:
+          cgns_patch: SHROUD
           role: free
     - name: AD
       cgns_zone: Passage
@@ -113,39 +144,54 @@ mesh:
       # automatically detected by `validate_zone_topology` and removed via
       # `strip_internal_interface_patches`.
       patches:
-        BLADE:
+        blade:
+          cgns_patch: BLADE
           role: moving
-        BLD GEO HIGH:
+        blade_geo_high:
+          cgns_patch: BLD GEO HIGH
           role: moving
-        BLD GEO LOW:
+        blade_geo_low:
+          cgns_patch: BLD GEO LOW
           role: moving
-        BLD HIGH:
+        blade_high:
+          cgns_patch: BLD HIGH
           role: moving
-        BLD LOW:
+        blade_low:
+          cgns_patch: BLD LOW
           role: moving
-        OUTBlock HUB:
+        outlet_block_hub:
+          cgns_patch: OUTBlock HUB
           role: fixed
-        OUTBlock OUTFLOW:
+        outlet:
+          cgns_patch: OUTBlock OUTFLOW
           role: fixed
-        OUTBlock PER1:
+        outlet_block_per_1:
+          cgns_patch: OUTBlock PER1
           role: periodic
-          partner: OUTBlock PER2
-        OUTBlock PER2:
+          partner: outlet_block_per_2
+        outlet_block_per_2:
+          cgns_patch: OUTBlock PER2
           role: periodic
-          partner: OUTBlock PER1
-        OUTBlock SHROUD:
+          partner: outlet_block_per_1
+        outlet_block_shroud:
+          cgns_patch: OUTBlock SHROUD
           role: fixed
-        Passage HUB:
+        hub:
+          cgns_patch: Passage HUB
           role: free
-        Passage INFLOW:
+        inlet:
+          cgns_patch: Passage INFLOW
           role: fixed
-        Passage PER1:
+        periodic_1:
+          cgns_patch: Passage PER1
           role: periodic
-          partner: Passage PER2
-        Passage PER2:
+          partner: periodic_2
+        periodic_2:
+          cgns_patch: Passage PER2
           role: periodic
-          partner: Passage PER1
-        Passage SHROUD:
+          partner: periodic_1
+        shroud:
+          cgns_patch: Passage SHROUD
           role: free
 
 output:
