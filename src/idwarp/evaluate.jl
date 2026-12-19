@@ -219,8 +219,41 @@ function _eval_tree_range!(
     return nothing
 end
 
+function _eval_idwarp_tree_kernel!(
+        X_vol_out::AbstractMatrix{T},
+        X_vol0::AbstractMatrix{T},
+        X_surf::AbstractMatrix{T},
+        M_surf::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_surf::AbstractVector{SVector{Dim, T}},
+        M_tree::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_tree::AbstractVector{SVector{Dim, T}},
+        topo::IDWarpTopology{Dim, T},
+        threaded::Bool,
+        n_chunks::Int
+) where {Dim, T <: AbstractFloat, D2}
+    n_vol = size(X_vol0, 2)
+    n_vol == 0 && return nothing
+    if threaded && Threads.nthreads() > 1 && n_vol >= 64
+        nc = n_chunks > 0 ? min(n_chunks, n_vol) : min(Threads.nthreads(), n_vol)
+        Threads.@threads :static for c in 1:nc
+            v_lo = div((c - 1) * n_vol, nc) + 1
+            v_hi = div(c * n_vol, nc)
+            _eval_tree_range!(
+                X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
+                topo, v_lo, v_hi
+            )
+        end
+    else
+        _eval_tree_range!(
+            X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
+            topo, 1, n_vol
+        )
+    end
+    return nothing
+end
+
 """
-    eval_idwarp_tree!(X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree, topo; threaded = true)
+    eval_idwarp_tree!(X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree, topo; threaded = true, n_chunks = topo.n_chunks)
 
 Hierarchical condensed-tree inverse-distance weighted volume mesh deformation evaluator
 using a fixed-size `MVector{64, Int}` traversal stack (Secco et al., 2021).
@@ -241,26 +274,11 @@ function eval_idwarp_tree!(
         threaded::Bool = true,
         n_chunks::Int = topo.n_chunks
 ) where {Dim, T <: AbstractFloat, D2}
-    n_vol = size(X_vol0, 2)
-    n_vol == 0 && return nothing
     n_chunks >= 0 || throw(ArgumentError("`n_chunks` must be >= 0, got $n_chunks."))
-    if threaded && Threads.nthreads() > 1 && n_vol >= 64
-        nc = n_chunks > 0 ? min(n_chunks, n_vol) : min(Threads.nthreads(), n_vol)
-        Threads.@threads :static for c in 1:nc
-            v_lo = div((c - 1) * n_vol, nc) + 1
-            v_hi = div(c * n_vol, nc)
-            _eval_tree_range!(
-                X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
-                topo, v_lo, v_hi
-            )
-        end
-    else
-        _eval_tree_range!(
-            X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
-            topo, 1, n_vol
-        )
-    end
-    return nothing
+    return _eval_idwarp_tree_kernel!(
+        X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
+        topo, threaded, n_chunks
+    )
 end
 
 """

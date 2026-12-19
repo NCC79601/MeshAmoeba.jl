@@ -35,6 +35,9 @@ JuliaLocalPreferences.toml
 .agent-dev-logs
 AGENTS.md
 
+# Local remote-cluster helper scripts
+scripts/remote/
+
 # Other
 .DS_Store
 Thumbs.db

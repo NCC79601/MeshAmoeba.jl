@@ -150,6 +150,9 @@ using MeshAmoeba
         JET.@test_opt pushup_condensed_tree!(
             st_jet.M_tree, st_jet.b_tree, st_jet.M_surf, st_jet.b_surf, topo_jet
         )
+        JET.@test_opt pushdown_condensed_tree!(
+            st_jet.M_surf, st_jet.b_surf, st_jet.M_tree, st_jet.b_tree, topo_jet
+        )
         JET.@test_opt eval_idwarp_direct!(
             X_out_jet, x_s_jet, x_s_jet, st_jet.M_surf, st_jet.b_surf, topo_jet
         )

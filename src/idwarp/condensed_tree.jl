@@ -1,22 +1,45 @@
-# Unit directions for error-sphere calibration (zero allocations, Dim in {2, 3}).
-const _SPHERE_DIRS_2D = (
-    SVector(1.0, 0.0), SVector(-1.0, 0.0), SVector(0.0, 1.0), SVector(0.0, -1.0),
-    SVector(sqrt(0.5), sqrt(0.5)), SVector(-sqrt(0.5), sqrt(0.5)),
-    SVector(sqrt(0.5), -sqrt(0.5)), SVector(-sqrt(0.5), -sqrt(0.5))
+# Unit directions for spherical-mean error-sphere calibration (zero allocations).
+# 2D: 12 uniformly spaced points on the unit circle.
+const _SPHERE_DIRS_2D = ntuple(
+    k -> SVector{2, Float64}(
+        cos(2.0 * pi * (k - 1) / 12.0),
+        sin(2.0 * pi * (k - 1) / 12.0)
+    ),
+    12
 )
 
+# 3D: 20 unit vertices of a regular dodecahedron (8 cube corners + 12 cyclic permutations
+# of (0, +-phi, +-1/phi) / sqrt(3), where phi = (1 + sqrt(5)) / 2; Secco et al., 2021).
+const _DODEC_PHI = 0.5 * (1.0 + sqrt(5.0))
+const _DODEC_A = 1.0 / sqrt(3.0)
+const _DODEC_B = _DODEC_PHI / sqrt(3.0)
+const _DODEC_C = (1.0 / _DODEC_PHI) / sqrt(3.0)
 const _SPHERE_DIRS_3D = (
-    SVector(1.0, 0.0, 0.0), SVector(-1.0, 0.0, 0.0),
-    SVector(0.0, 1.0, 0.0), SVector(0.0, -1.0, 0.0),
-    SVector(0.0, 0.0, 1.0), SVector(0.0, 0.0, -1.0),
-    SVector(1.0 / sqrt(3.0), 1.0 / sqrt(3.0), 1.0 / sqrt(3.0)),
-    SVector(-1.0 / sqrt(3.0), 1.0 / sqrt(3.0), 1.0 / sqrt(3.0)),
-    SVector(1.0 / sqrt(3.0), -1.0 / sqrt(3.0), 1.0 / sqrt(3.0)),
-    SVector(-1.0 / sqrt(3.0), -1.0 / sqrt(3.0), 1.0 / sqrt(3.0)),
-    SVector(1.0 / sqrt(3.0), 1.0 / sqrt(3.0), -1.0 / sqrt(3.0)),
-    SVector(-1.0 / sqrt(3.0), 1.0 / sqrt(3.0), -1.0 / sqrt(3.0)),
-    SVector(1.0 / sqrt(3.0), -1.0 / sqrt(3.0), -1.0 / sqrt(3.0)),
-    SVector(-1.0 / sqrt(3.0), -1.0 / sqrt(3.0), -1.0 / sqrt(3.0))
+    SVector(_DODEC_A, _DODEC_A, _DODEC_A),
+    SVector(-_DODEC_A, _DODEC_A, _DODEC_A),
+    SVector(_DODEC_A, -_DODEC_A, _DODEC_A),
+    SVector(-_DODEC_A, -_DODEC_A, _DODEC_A),
+    SVector(_DODEC_A, _DODEC_A, -_DODEC_A),
+    SVector(-_DODEC_A, _DODEC_A, -_DODEC_A),
+    SVector(_DODEC_A, -_DODEC_A, -_DODEC_A),
+    SVector(-_DODEC_A, -_DODEC_A, -_DODEC_A),
+    SVector(0.0, _DODEC_B, _DODEC_C),
+    SVector(0.0, -_DODEC_B, _DODEC_C),
+    SVector(0.0, _DODEC_B, -_DODEC_C),
+    SVector(0.0, -_DODEC_B, -_DODEC_C),
+    SVector(_DODEC_C, 0.0, _DODEC_B),
+    SVector(-_DODEC_C, 0.0, _DODEC_B),
+    SVector(_DODEC_C, 0.0, -_DODEC_B),
+    SVector(-_DODEC_C, 0.0, -_DODEC_B),
+    SVector(_DODEC_B, _DODEC_C, 0.0),
+    SVector(-_DODEC_B, _DODEC_C, 0.0),
+    SVector(_DODEC_B, -_DODEC_C, 0.0),
+    SVector(-_DODEC_B, -_DODEC_C, 0.0)
+)
+
+const _BRACKET_SCALES = (
+    1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0,
+    48.0, 64.0, 96.0, 128.0, 256.0, 512.0, 1024.0
 )
 
 @inline _sphere_dirs(::Val{2}) = _SPHERE_DIRS_2D
@@ -59,15 +82,16 @@ function _calibrate_rcut_sq(
     r_node <= floatmin(T) && return T(Inf)
 
     # Evaluate exact vs lumped inverse-distance sum on test spheres centered at `c`
-    # with radius `k * r_node` and bisect on the smallest safe cutoff radius.
+    # using the spherical mean relative error over regular dodecahedron/circle samples.
     n_leaf = e - s + 1
     weighted = pushup_mode == :area_weighted
     w_mass = weighted ? a_sum : T(n_leaf)
     w_mass <= zero(T) && return T(Inf)
     dirs = _sphere_dirs(Val(Dim))
 
-    function max_rel_err(radius::T)::T
-        emax = zero(T)
+    function mean_rel_err(radius::T)::T
+        err_sum = zero(T)
+        n_valid = 0
         for dir in dirs
             q = c + radius * SVector{Dim, T}(dir)
             diff_c = q - c
@@ -84,28 +108,35 @@ function _calibrate_rcut_sq(
                 w_exact += wt * idw_distance_weight(dp2, L_def, alpha, a_exp, b_exp)
             end
             w_exact <= zero(T) && continue
-            err = abs(w_exact - w_lump) / w_exact
-            err > emax && (emax = err)
+            err_sum += abs(w_exact - w_lump) / w_exact
+            n_valid += 1
         end
-        return emax
+        return n_valid > 0 ? (err_sum / T(n_valid)) : T(Inf)
     end
 
-    # Upper bound factor using geometric scaling; expand if needed.
-    # For error_tol >= 1e-2, test-sphere calibration finds a tight cutoff in O(1) radii.
+    # Fast geometric shell bracketing followed by 6-step bisection refinement.
     r_lo = r_node * T(1.01)
-    r_hi = max(r_node * T(2.0), r_node * (T(1.0) + one(T) / max(error_tol, T(1.0e-6))))
-    max_cap = r_node * T(1.0e4)
-    while max_rel_err(r_hi) > error_tol && r_hi < max_cap
-        r_hi *= T(2.0)
+    r_hi = zero(T)
+    found = false
+    hit_first = false
+    for (k, scale) in enumerate(_BRACKET_SCALES)
+        r_try = r_node * T(scale)
+        if mean_rel_err(r_try) <= error_tol
+            r_hi = r_try
+            found = true
+            hit_first = (k == 1)
+            break
+        end
+        r_lo = r_try
     end
-    max_rel_err(r_hi) > error_tol && return T(Inf)
-    if max_rel_err(r_lo) <= error_tol
+    found || return T(Inf)
+    if hit_first && mean_rel_err(r_lo) <= error_tol
         return r_lo * r_lo
     end
 
-    for _ in 1:24
+    for _ in 1:6
         r_mid = T(0.5) * (r_lo + r_hi)
-        if max_rel_err(r_mid) <= error_tol
+        if mean_rel_err(r_mid) <= error_tol
             r_hi = r_mid
         else
             r_lo = r_mid
