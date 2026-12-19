@@ -1,0 +1,116 @@
+metadata:
+  name: AxialCompressor
+  description: Axial compressor stage (R1 rotor + S1 stator) single-passage meshes with rotational periodicity.
+  schema_version: 1
+
+mesh:
+  coordinate_system:
+    type: cylindrical
+    origin: [0.0, 0.0, 0.0]
+    axis: [0.0, 0.0, 1.0]
+  zones:
+    - name: R1
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/R1_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 15
+      # Note: internal block-interface patches (`INFLOW Passage`, `OUTFLOW INBlock`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        BLADE:
+          role: moving
+        BLD GEO HIGH:
+          role: moving
+        BLD GEO LOW:
+          role: moving
+        BLD HIGH:
+          role: moving
+        BLD LOW:
+          role: moving
+        INBlock HUB:
+          role: fixed
+        INBlock INFLOW:
+          role: fixed
+        INBlock PER1:
+          role: periodic
+          partner: INBlock PER2
+        INBlock PER2:
+          role: periodic
+          partner: INBlock PER1
+        INBlock SHROUD:
+          role: fixed
+        Passage HUB:
+          role: free
+        Passage OUTFLOW:
+          role: fixed
+        Passage PER1:
+          role: periodic
+          partner: Passage PER2
+        Passage PER2:
+          role: periodic
+          partner: Passage PER1
+        Passage SHROUD:
+          role: free
+    - name: S1
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/S1_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 23
+      # Note: internal block-interface patches (`INFLOW OUTBlock`, `OUTFLOW Passage`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        BLADE:
+          role: moving
+        BLD GEO HIGH:
+          role: moving
+        BLD GEO LOW:
+          role: moving
+        BLD HIGH:
+          role: moving
+        BLD LOW:
+          role: moving
+        OUTBlock HUB:
+          role: fixed
+        OUTBlock OUTFLOW:
+          role: fixed
+        OUTBlock PER1:
+          role: periodic
+          partner: OUTBlock PER2
+        OUTBlock PER2:
+          role: periodic
+          partner: OUTBlock PER1
+        OUTBlock SHROUD:
+          role: fixed
+        Passage HUB:
+          role: free
+        Passage INFLOW:
+          role: fixed
+        Passage PER1:
+          role: periodic
+          partner: Passage PER2
+        Passage PER2:
+          role: periodic
+          partner: Passage PER1
+        Passage SHROUD:
+          role: free
+
+output:
+  directory: output
+  cgns_export:
+    enabled: false
+    mode: cgns_overwrite
+    filename: AxialCompressor_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

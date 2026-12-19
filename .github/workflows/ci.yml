@@ -7,6 +7,7 @@ on:
     paths:
       - 'src/**'
       - 'test/**'
+      - 'examples/**'
       - 'scripts/**/*.jl'
       - 'Project.toml'
       - '.JuliaFormatter.toml'
@@ -17,6 +18,7 @@ on:
     paths:
       - 'src/**'
       - 'test/**'
+      - 'examples/**'
       - 'scripts/**/*.jl'
       - 'Project.toml'
       - '.JuliaFormatter.toml'
@@ -52,7 +54,7 @@ jobs:
             using Pkg
             Pkg.instantiate()
             using JuliaFormatter
-            ok = format(["src", "test", "scripts"]; overwrite = false)
+            ok = format(["src", "test", "scripts", "examples"]; overwrite = false)
             ok || error("Formatting check failed. Run JuliaFormatter with SciMLStyle.")
           '
 

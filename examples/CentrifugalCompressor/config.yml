@@ -1,0 +1,160 @@
+metadata:
+  name: CentrifugalCompressor
+  description: Centrifugal compressor components (impeller IMP, radial diffuser RD, axial diffuser AD).
+  schema_version: 1
+
+mesh:
+  coordinate_system:
+    type: cylindrical
+    origin: [0.0, 0.0, 0.0]
+    axis: [0.0, 0.0, 1.0]
+  zones:
+    - name: IMP
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/IMP_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 7
+      # Note: internal block-interface patches (`INFLOW Passage`, `OUTFLOW INBlock`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        INBlock HUB:
+          role: fixed
+        INBlock INFLOW:
+          role: fixed
+        INBlock PER1:
+          role: periodic
+          partner: INBlock PER2
+        INBlock PER2:
+          role: periodic
+          partner: INBlock PER1
+        INBlock SHROUD:
+          role: fixed
+        Main Blade:
+          role: moving
+        Main Blade GEO HIGH:
+          role: moving
+        Main Blade GEO LOW:
+          role: moving
+        Main Blade HIGH:
+          role: moving
+        Main Blade LOW:
+          role: moving
+        Passage HUB:
+          role: free
+        Passage OUTFLOW:
+          role: fixed
+        Passage PER1:
+          role: periodic
+          partner: Passage PER2
+        Passage PER2:
+          role: periodic
+          partner: Passage PER1
+        Passage SHROUD:
+          role: free
+        Splitter Blade 1:
+          role: moving
+        Splitter Blade 1 GEO HIGH:
+          role: moving
+        Splitter Blade 1 GEO LOW:
+          role: moving
+        Splitter Blade 1 HIGH:
+          role: moving
+        Splitter Blade 1 LOW:
+          role: moving
+    - name: RD
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/RD_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 17
+      patches:
+        BLADE:
+          role: moving
+        BLD GEO HIGH:
+          role: moving
+        BLD GEO LOW:
+          role: moving
+        BLD HIGH:
+          role: moving
+        BLD LOW:
+          role: moving
+        HUB:
+          role: free
+        INFLOW:
+          role: fixed
+        OUTFLOW:
+          role: fixed
+        PER1:
+          role: periodic
+          partner: PER2
+        PER2:
+          role: periodic
+          partner: PER1
+        SHROUD:
+          role: free
+    - name: AD
+      cgns_zone: Passage
+      reader:
+        type: cgns
+        path: meshes/AD_mesh.cgns
+        unit: m
+      periodicity:
+        type: rotational
+        n_blades: 23
+      # Note: internal block-interface patches (`INFLOW OUTBlock`, `OUTFLOW Passage`) are
+      # automatically detected by `validate_zone_topology` and removed via
+      # `strip_internal_interface_patches`.
+      patches:
+        BLADE:
+          role: moving
+        BLD GEO HIGH:
+          role: moving
+        BLD GEO LOW:
+          role: moving
+        BLD HIGH:
+          role: moving
+        BLD LOW:
+          role: moving
+        OUTBlock HUB:
+          role: fixed
+        OUTBlock OUTFLOW:
+          role: fixed
+        OUTBlock PER1:
+          role: periodic
+          partner: OUTBlock PER2
+        OUTBlock PER2:
+          role: periodic
+          partner: OUTBlock PER1
+        OUTBlock SHROUD:
+          role: fixed
+        Passage HUB:
+          role: free
+        Passage INFLOW:
+          role: fixed
+        Passage PER1:
+          role: periodic
+          partner: Passage PER2
+        Passage PER2:
+          role: periodic
+          partner: Passage PER1
+        Passage SHROUD:
+          role: free
+
+output:
+  directory: output
+  cgns_export:
+    enabled: false
+    mode: cgns_overwrite
+    filename: CentrifugalCompressor_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

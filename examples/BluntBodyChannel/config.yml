@@ -1,0 +1,40 @@
+metadata:
+  name: BluntBodyChannel
+  description: Blunt body mounted on a planar channel floor (z = 0) with mixed TETRA_4/PENTA_6 cells.
+  schema_version: 1
+
+mesh:
+  name: BluntBodyChannel_mesh
+  cgns_zone: BluntBodyChannel_mesh
+  coordinate_system:
+    type: cartesian
+  reader:
+    type: cgns
+    path: meshes/BluntBodyChannel_mesh.cgns
+    unit: m
+  patches:
+    BLUNTBODY_2D:
+      role: moving
+    BOTTOM_2D:
+      role: free
+    INLET_2D:
+      role: fixed
+    OUTLET_2D:
+      role: fixed
+    SIDE1_2D:
+      role: fixed
+    SIDE2_2D:
+      role: fixed
+    TOP_2D:
+      role: fixed
+
+output:
+  directory: output
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: BluntBodyChannel_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false

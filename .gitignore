@@ -47,3 +47,8 @@ Thumbs.db
 .env
 .env.*
 node_modules/
+
+# Large showcase binary meshes (keep SimpleEllipsoid in-repo for CI smoke tests)
+examples/*/meshes/*.cgns
+examples/*/meshes/*.stl
+!examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns

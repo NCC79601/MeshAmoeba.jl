@@ -17,7 +17,8 @@ const _FAST_SUITES = (
     ("Mesh: CGNS Reader & Lossless Writer", "mesh/test_cgns_io.jl"),
     ("Mesh: Conformal Topology Validator", "mesh/test_topology.jl"),
     ("Mesh: Cell Quality Metrics", "mesh/test_quality.jl"),
-    ("Mesh: VTK Debug Export", "mesh/test_vtk_writer.jl")
+    ("Mesh: VTK Debug Export", "mesh/test_vtk_writer.jl"),
+    ("Examples: Configs & SimpleEllipsoid Smoke", "examples/test_examples.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin

@@ -1,0 +1,30 @@
+metadata:
+  name: SimpleEllipsoid
+  description: Benchmark external-flow ellipsoid/sphere tetrahedral mesh (in-repo CI smoke case).
+  schema_version: 1
+
+mesh:
+  name: SimpleEllipsoid_mesh
+  cgns_zone: SimpleEllipsoid_mesh
+  coordinate_system:
+    type: cartesian
+  reader:
+    type: cgns
+    path: meshes/SimpleEllipsoid_mesh.cgns
+    unit: m
+  patches:
+    ELLIPSOID_2D:
+      role: moving
+    FARFIELD_2D:
+      role: fixed
+
+output:
+  directory: output
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: SimpleEllipsoid_deformed.cgns
+  vtk_export:
+    enabled: false
+    surface: true
+    volume: false
