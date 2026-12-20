@@ -25,7 +25,8 @@ Pages = [
     "mesh/io/cgns_common.jl",
     "mesh/io/cgns_reader.jl",
     "mesh/io/cgns_writer.jl",
-    "mesh/io/vtk_writer.jl"
+    "mesh/io/vtk_writer.jl",
+    "mesh/io/stl_reader.jl"
 ]
 Order = [:module, :type, :constant, :function, :macro]
 ```

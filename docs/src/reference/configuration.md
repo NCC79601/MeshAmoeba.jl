@@ -31,8 +31,11 @@ type-registry pattern (`config_name`, `from_config`, `validate_component`).
     `error_tol`, `pushup_mode`, `n_chunks`, and optional `endwall_follow`).
   - `constraints`: optional geometric constraints evaluated on deformed surface patches
     (`thickness_0d`, `thickness_1d`, `thickness_2d`, `gauss_volume`,
-    `hexa_partial_volume`, `surface_area`, `menger_curvature_sq`) with `:raw` or smooth
-    Kreisselmeier--Steinhauser (`:ks`) aggregation.
+    `hexa_partial_volume`, `surface_area`, `menger_curvature_sq`,
+    `obstacle_containment`) with `:raw` or smooth Kreisselmeier--Steinhauser (`:ks`)
+    aggregation. Obstacle containment entries require `mode` (`"keep_out"` or
+    `"contain_inside"`), `obstacle_file` (binary or ASCII STL path), and optional
+    non-negative `min_clearance`.
 
 ## Patch Aliasing (`cgns_patch`)
 
@@ -175,4 +178,11 @@ constraints:
     max_value: 500.0
     curve_ref: le_curve
     grid_samples: [20]
+  - name: spar_clearance
+    type: obstacle_containment
+    mode: keep_out                 # or contain_inside
+    surface_patches: [wing]
+    obstacle_file: obstacles/spar.stl
+    ks_rho: 80.0
+    min_clearance: 0.005
 ```

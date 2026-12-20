@@ -21,6 +21,34 @@ struct GeometricConstraintConfig{T <: AbstractFloat}
     points::Vector{Vector{T}}
     curve_ref::String
     plane_ref::String
+    mode::Symbol
+    obstacle_file::String
+    min_clearance::T
+end
+
+function GeometricConstraintConfig{T}(
+        name::String,
+        type::Symbol,
+        surface_patches::Vector{String},
+        aggregation::Symbol,
+        ks_rho::T,
+        relative::Bool,
+        sense::Symbol,
+        has_min::Bool,
+        min_value::T,
+        has_max::Bool,
+        max_value::T,
+        projection_dir::Vector{T},
+        grid_samples::Vector{Int},
+        points::Vector{Vector{T}},
+        curve_ref::String,
+        plane_ref::String
+) where {T <: AbstractFloat}
+    return GeometricConstraintConfig{T}(
+        name, type, surface_patches, aggregation, ks_rho, relative, sense,
+        has_min, min_value, has_max, max_value, projection_dir, grid_samples,
+        points, curve_ref, plane_ref, :none, "", zero(T)
+    )
 end
 
 const _CONSTRAINT_KEYS = Set{String}([
@@ -37,7 +65,10 @@ const _CONSTRAINT_KEYS = Set{String}([
     "grid_samples",
     "points",
     "curve_ref",
-    "plane_ref"
+    "plane_ref",
+    "mode",
+    "obstacle_file",
+    "min_clearance"
 ])
 
 const _VALID_CONSTRAINT_TYPES = Set{String}([
@@ -47,7 +78,8 @@ const _VALID_CONSTRAINT_TYPES = Set{String}([
     "gauss_volume",
     "hexa_partial_volume",
     "surface_area",
-    "menger_curvature_sq"
+    "menger_curvature_sq",
+    "obstacle_containment"
 ])
 
 function _parse_constraint_dir(val, field::AbstractString)::Vector{Float64}
@@ -168,6 +200,47 @@ function _parse_single_constraint_config(
     curve_ref = _optional_string(item, "curve_ref", "")
     plane_ref = _optional_string(item, "plane_ref", "")
 
+    min_clearance = _optional_float(
+        item, "min_clearance", 0.0, "constraints[$idx].min_clearance"
+    )
+    min_clearance >= 0.0 || throw(
+        ConfigError(
+        "`constraints[$idx].min_clearance` must be >= 0, got $min_clearance."
+    )
+    )
+
+    mode = :none
+    obstacle_file = ""
+    if type_s == "obstacle_containment"
+        mode_raw = _require_key(item, "mode", ctx)
+        mode_s = lowercase(strip(String(mode_raw)))
+        mode_s in ("keep_out", "contain_inside") || throw(
+            ConfigError(
+            "Invalid `constraints[$idx].mode`: \"$mode_s\" (expected keep_out or contain_inside)."
+        )
+        )
+        mode = Symbol(mode_s)
+
+        obs_raw = _require_key(item, "obstacle_file", ctx)
+        obstacle_file = String(strip(String(obs_raw)))
+        isempty(obstacle_file) && throw(
+            ConfigError("`constraints[$idx].obstacle_file` must be non-empty.")
+        )
+    else
+        haskey(item, "mode") && item["mode"] !== nothing &&
+            throw(
+                ConfigError(
+                "`constraints[$idx].mode` is only valid for `type: obstacle_containment`."
+            )
+            )
+        haskey(item, "obstacle_file") && item["obstacle_file"] !== nothing &&
+            throw(
+                ConfigError(
+                "`constraints[$idx].obstacle_file` is only valid for `type: obstacle_containment`."
+            )
+            )
+    end
+
     return GeometricConstraintConfig{Float64}(
         name,
         Symbol(type_s),
@@ -184,19 +257,25 @@ function _parse_single_constraint_config(
         grid_samples,
         points,
         curve_ref,
-        plane_ref
+        plane_ref,
+        mode,
+        obstacle_file,
+        min_clearance
     )
 end
 
 """
-    parse_constraints_config(raw_dict::AbstractDict) -> Vector{GeometricConstraintConfig{Float64}}
+    parse_constraints_config(raw_dict::AbstractDict; base_dir::AbstractString = "") -> Vector{GeometricConstraintConfig{Float64}}
 
 Parse and validate the optional `constraints:` YAML section. Returns an empty vector when
-absent for backward compatibility with earlier configurations. Throws `ConfigError` on
-unknown keys, duplicate names, unsupported constraint types, or invalid parameters.
+absent for backward compatibility with earlier configurations. When `base_dir` is
+non-empty, relative `obstacle_file` paths are resolved against `base_dir`. Throws
+`ConfigError` on unknown keys, duplicate names, unsupported constraint types, or invalid
+parameters.
 """
 function parse_constraints_config(
-        raw_dict::AbstractDict
+        raw_dict::AbstractDict;
+        base_dir::AbstractString = ""
 )::Vector{GeometricConstraintConfig{Float64}}
     sec = get(raw_dict, "constraints", nothing)
     sec === nothing && return GeometricConstraintConfig{Float64}[]
@@ -207,6 +286,16 @@ function parse_constraints_config(
     seen_names = Set{String}()
     for (i, item) in enumerate(sec)
         cfg = _parse_single_constraint_config(item, i)
+        if !isempty(base_dir) && !isempty(cfg.obstacle_file) &&
+           !isabspath(cfg.obstacle_file)
+            resolved = normpath(joinpath(base_dir, cfg.obstacle_file))
+            cfg = GeometricConstraintConfig{Float64}(
+                cfg.name, cfg.type, cfg.surface_patches, cfg.aggregation, cfg.ks_rho,
+                cfg.relative, cfg.sense, cfg.has_min, cfg.min_value, cfg.has_max,
+                cfg.max_value, cfg.projection_dir, cfg.grid_samples, cfg.points,
+                cfg.curve_ref, cfg.plane_ref, cfg.mode, resolved, cfg.min_clearance
+            )
+        end
         if cfg.name in seen_names
             throw(ConfigError("Duplicate constraint name \"$(cfg.name)\" in `constraints`."))
         end
