@@ -112,7 +112,7 @@ function load_config(path::AbstractString)::DeformationConfig
     dvs = parse_design_variables_config(get(raw, "design_variables", nothing))
     scs = parse_surface_constraints_config(get(raw, "surface_constraints", nothing))
     idwarp = parse_idwarp_config(raw)
-    constraints = parse_constraints_config(raw)
+    constraints = parse_constraints_config(raw; base_dir = base_dir)
 
     cfg = DeformationConfig(
         metadata, mesh, output, ref_geom, ffd, dvs, scs, idwarp, constraints

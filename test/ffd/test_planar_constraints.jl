@@ -98,7 +98,8 @@ using MeshAmoeba
             return dot(buf, w)
         end
 
-        h = 1e-6
+        # Affine objectives have zero FD truncation error; h = 1e-4 avoids cancellation.
+        h = 1e-4
         for (obj, con) in ((sym_obj, c_sym), (prj_obj, c_prj))
             buf = similar(ΔP0)
             dbuf = zeros(size(ΔP0))

@@ -193,5 +193,111 @@ using MeshAmoeba
         @test_throws ConfigError parse_constraints_config(wrap([merge(base, Dict("points" =>
             [[0.0, 1.0]]))]))
         @test_throws ConfigError parse_constraints_config(wrap([merge(base, Dict("points" => "bad"))]))
+        # Negative min_clearance
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("min_clearance" => -1.0e-3))]))
+        # mode / obstacle_file rejected on non-obstacle constraint types
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("mode" => "keep_out"))]))
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("obstacle_file" => "box.stl"))]))
+    end
+
+    @testset "Obstacle containment config & 16-arg compatibility constructor" begin
+        yaml_str = """
+        constraints:
+          - name: spar_keep_out
+            type: obstacle_containment
+            mode: keep_out
+            surface_patches: [wing]
+            obstacle_file: obstacles/spar.stl
+            ks_rho: 80.0
+            min_clearance: 0.005
+          - name: battery_inside
+            type: obstacle_containment
+            mode: contain_inside
+            surface_patches: [fuselage]
+            obstacle_file: obstacles/battery.stl
+            ks_rho: 60.0
+        """
+        cfgs = parse_constraints_config(YAML.load(yaml_str))
+        @test length(cfgs) == 2
+        @test cfgs[1].type === :obstacle_containment
+        @test cfgs[1].mode === :keep_out
+        @test cfgs[1].obstacle_file == "obstacles/spar.stl"
+        @test cfgs[1].ks_rho == 80.0
+        @test cfgs[1].min_clearance == 0.005
+
+        @test cfgs[2].type === :obstacle_containment
+        @test cfgs[2].mode === :contain_inside
+        @test cfgs[2].obstacle_file == "obstacles/battery.stl"
+        @test cfgs[2].min_clearance == 0.0
+
+        obs_base = Dict{String, Any}(
+            "name" => "o1",
+            "type" => "obstacle_containment",
+            "surface_patches" => ["wall"],
+            "mode" => "keep_out",
+            "obstacle_file" => "obs.stl"
+        )
+        wrap(x) = Dict{String, Any}("constraints" => [x])
+        @test_throws ConfigError parse_constraints_config(wrap(delete!(copy(obs_base), "mode")))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("mode" => "outside"))))
+        @test_throws ConfigError parse_constraints_config(wrap(delete!(
+            copy(obs_base), "obstacle_file")))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_file" => "   "))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("min_clearance" => -0.1))))
+
+        # 16-arg outer constructor backward compatibility
+        compat = GeometricConstraintConfig{Float64}(
+            "old", :surface_area, ["wall"], :raw, 50.0, false, :min,
+            false, 0.0, false, 0.0, Float64[], Int[], Vector{Float64}[], "", ""
+        )
+        @test compat.mode === :none
+        @test compat.obstacle_file == ""
+        @test compat.min_clearance == 0.0
+
+        # load_config resolves relative obstacle_file against dirname(abspath(cfg_path))
+        mktempdir() do dir
+            abs_obs = normpath(joinpath(dir, "abs_obs.stl"))
+            cfg_path = joinpath(dir, "case.yml")
+            write(
+                cfg_path,
+                """
+                metadata:
+                  name: obs_path_test
+                  schema_version: 1
+                mesh:
+                  name: m1
+                  cgns_zone: Z1
+                  reader:
+                    type: cgns
+                    path: dummy.cgns
+                    unit: m
+                  patches:
+                    wing:
+                      role: moving
+                constraints:
+                  - name: rel_obs
+                    type: obstacle_containment
+                    mode: keep_out
+                    surface_patches: [wing]
+                    obstacle_file: obstacles/spar.stl
+                  - name: abs_obs
+                    type: obstacle_containment
+                    mode: contain_inside
+                    surface_patches: [wing]
+                    obstacle_file: $(abs_obs)
+                """
+            )
+            cfg = load_config(cfg_path)
+            @test length(cfg.constraints) == 2
+            @test cfg.constraints[1].obstacle_file ==
+                  normpath(joinpath(dir, "obstacles", "spar.stl"))
+            @test cfg.constraints[2].obstacle_file == abs_obs
+        end
     end
 end

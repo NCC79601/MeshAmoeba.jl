@@ -210,5 +210,26 @@ using MeshAmoeba
         cset_jet = ConstraintSet(c_gv, c_sa, c_tr, c_tk)
         g_all_jet = zeros(n_total_outputs(cset_jet))
         JET.@test_opt eval_constraints!(g_all_jet, cset_jet, Xc)
+
+        # Obstacle containment & tri-tri primitive hot kernels
+        pa = SVector(0.2, 0.3, 0.5)
+        qa = SVector(0.8, 0.3, 0.5)
+        ta1 = SVector(0.0, 0.0, 0.0)
+        ta2 = SVector(1.0, 0.0, 0.0)
+        ta3 = SVector(0.0, 1.0, 0.0)
+        tb1 = SVector(0.1, 0.1, -0.5)
+        tb2 = SVector(0.9, 0.1, 0.5)
+        tb3 = SVector(0.1, 0.9, 0.5)
+        JET.@test_opt point_triangle_closest(pa, ta1, ta2, ta3)
+        JET.@test_opt segment_segment_closest(pa, qa, tb1, tb2)
+        JET.@test_opt tri_tri_15_dists_sq(ta1, ta2, ta3, tb1, tb2, tb3)
+        JET.@test_opt aabb_dist_sq(ta1, SVector(1.0, 1.0, 1.0), tb1, SVector(0.9, 0.9, 0.9))
+        JET.@test_opt tri_tri_intersection_length(ta1, ta2, ta3, tb1, tb2, tb3)
+        obs_x_jet = Xc .+ [2.0, 0.0, 0.0]
+        obs_tm_jet = SurfaceTriMesh(obs_x_jet, zeros(Int, 3, 0); quads = qc)
+        c_oc = build_obstacle_containment_constraint(
+            "oc", Xc, tm_c.tris, obs_tm_jet; mode = :keep_out, min_clearance = 0.05
+        )
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_oc, Xc)
     end
 end

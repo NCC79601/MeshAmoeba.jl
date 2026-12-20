@@ -45,7 +45,11 @@ const _FAST_SUITES = (
     ("Constraints: 0D/1D/2D Thickness & AD", "constraints/test_ray_thickness.jl"),
     ("Config: Constraints YAML Schema", "config/test_constraints_config.jl"),
     ("Constraints: Showcase End-to-End & Pipeline AD",
-        "constraints/test_showcase_constraints.jl")
+        "constraints/test_showcase_constraints.jl"),
+    ("Mesh: STL Binary & ASCII I/O", "mesh/test_stl_io.jl"),
+    ("Constraints: Tri-Tri Distance & Clearance Primitives",
+        "constraints/test_tri_primitives.jl"),
+    ("Constraints: Obstacle Containment & Parity", "constraints/test_containment.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin

@@ -72,9 +72,14 @@ include("idwarp/endwall_idw.jl")
 include("constraints/types.jl")
 include("constraints/aggregation.jl")
 include("constraints/ray_embed.jl")
+include("mesh/io/stl_reader.jl") # depends on SurfaceTriMesh
 include("constraints/volume_area.jl")
 include("constraints/curvature.jl")
 include("constraints/thickness.jl")
+include("constraints/tri_primitives.jl")
+include("constraints/tri_distance.jl")
+include("constraints/tri_intersect.jl")
+include("constraints/containment.jl")
 
 # 9. Solver-agnostic single- and multi-zone deformation pipeline
 include("pipeline.jl")
@@ -336,6 +341,21 @@ export AbstractGeometricConstraint,
        build_thickness_1d,
        build_thickness_2d,
        GeometricConstraintConfig,
-       parse_constraints_config
+       parse_constraints_config,
+       read_stl,
+       write_stl,
+       point_triangle_closest,
+       point_triangle_dist_sq,
+       segment_segment_closest,
+       segment_segment_dist_sq,
+       tri_tri_15_dists_sq,
+       aabb_dist_sq,
+       eval_clearance_ks,
+       collect_overlapping_tri_pairs,
+       tri_tri_intersection_length,
+       total_intersection_length,
+       ObstacleContainmentConstraint,
+       build_obstacle_containment_constraint,
+       is_topologically_valid
 
 end # module MeshAmoeba

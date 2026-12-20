@@ -100,11 +100,14 @@ function _build_aabb_node!(
 
     mid = (s + e) >>> 1
     # Median partition via partialsort! keeps total tree construction O(N log N).
-    partialsort!(
-        @view(perm[s:e]),
-        mid - s + 1;
-        by = (idx -> (@inbounds centroids[idx][axis]))
-    )
+    # Bind `ax` in a `let` block to avoid boxing the loop-mutated `axis`.
+    let ax = axis
+        partialsort!(
+            @view(perm[s:e]),
+            mid - s + 1;
+            by = (idx -> (@inbounds centroids[idx][ax]))
+        )
+    end
     l_id, next_id = _build_aabb_node!(
         perm, bmin, bmax, left, right, start_idx, end_idx,
         prim_mins, prim_maxs, centroids, next_id, s, mid, leaf_size
