@@ -1,7 +1,10 @@
 # Configuration Reference
 
 `MeshAmoeba.jl` uses a single monolithic `.yml` configuration file parsed through the
-type-registry pattern (`config_name`, `from_config`, `validate_component`).
+type-registry pattern (`config_name`, `from_config`, `validate_component`). Validated
+`DeformationConfig` objects can be serialized back to nested dictionaries or YAML files
+via `config_to_dict(cfg)` and `save_config(path, cfg)` for reproducible round-trip
+workflows.
 
 ## Top-Level Sections
 
@@ -35,7 +38,10 @@ type-registry pattern (`config_name`, `from_config`, `validate_component`).
     `obstacle_containment`) with `:raw` or smooth Kreisselmeier--Steinhauser (`:ks`)
     aggregation. Obstacle containment entries require `mode` (`"keep_out"` or
     `"contain_inside"`), `obstacle_file` (binary or ASCII STL path), and optional
-    non-negative `min_clearance`.
+    non-negative `min_clearance`, `obstacle_unit` (`"m"`, `"cm"`, `"mm"`, `"in"`;
+    mutually exclusive with `obstacle_scale`), `obstacle_scale` (positive finite
+    `Float64`, default `1.0`), and `normalize_ks` (`Bool`, default `false`, subtracting
+    `log(15 * m * n) / ks_rho` for dense meshes).
 
 ## Patch Aliasing (`cgns_patch`)
 
@@ -183,6 +189,8 @@ constraints:
     mode: keep_out                 # or contain_inside
     surface_patches: [wing]
     obstacle_file: obstacles/spar.stl
+    obstacle_unit: mm              # "m", "cm", "mm", "in" (or use obstacle_scale)
     ks_rho: 80.0
     min_clearance: 0.005
+    normalize_ks: true             # subtract log(15 * m * n) / ks_rho for dense meshes
 ```

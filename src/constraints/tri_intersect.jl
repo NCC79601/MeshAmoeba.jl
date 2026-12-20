@@ -219,18 +219,14 @@ function _build_intersect_bvh(
     return build_aabb_tree(mins, maxs, cents; leaf_size = leaf_size)
 end
 
-function _total_intersection_length_kernel(
-        X_surf::AbstractMatrix{T}, tris_cfd::AbstractMatrix{Int}, obs_coords::Matrix{T},
-        obs_tris::Matrix{Int}, obs_bvh::FlatAABBTree{3, T}
+function _intersect_primal_chunk(
+        pairs::Vector{Tuple{Int, Int}}, lo::Int, hi::Int,
+        X_surf::AbstractMatrix{T}, tris_cfd::AbstractMatrix{Int},
+        obs_coords::Matrix{T}, obs_tris::Matrix{Int}, tol::T
 )::T where {T <: AbstractFloat}
-    (size(tris_cfd, 2) == 0 || n_tree_nodes(obs_bvh) == 0) && return zero(T)
-    tol = T(1.0e-12)
-    pad = _intersect_pad(obs_bvh, tol)
-    pairs = collect_overlapping_tri_pairs(
-        _build_intersect_bvh(X_surf, tris_cfd), obs_bvh; pad = pad
-    )
     acc = zero(T)
-    @inbounds for (fa, fb) in pairs
+    @inbounds for idx in lo:hi
+        fa, fb = pairs[idx]
         data = _tri_tri_intersect_data(
             _load_tri_pts(X_surf, tris_cfd, fa), _load_tri_pts(obs_coords, obs_tris, fb), tol
         )
@@ -239,12 +235,98 @@ function _total_intersection_length_kernel(
     return acc
 end
 
+function _intersect_fwd_chunk(
+        pairs::Vector{Tuple{Int, Int}}, lo::Int, hi::Int,
+        X_surf::AbstractMatrix{T}, dX_surf::AbstractMatrix{T},
+        tris_cfd::AbstractMatrix{Int}, obs_coords::Matrix{T}, obs_tris::Matrix{Int},
+        tol::T, ::Val{Active}
+)::Tuple{T, T} where {T <: AbstractFloat, Active}
+    p, dp = zero(T), zero(T)
+    @inbounds for idx in lo:hi
+        fa, fb = pairs[idx]
+        as = _load_tri_pts(X_surf, tris_cfd, fa)
+        bs = _load_tri_pts(obs_coords, obs_tris, fb)
+        d = _tri_tri_intersect_data(as, bs, tol)
+        d[1] || continue
+        p += d[2]
+        if Active
+            das = _load_tri_pts(dX_surf, tris_cfd, fa)
+            dnA = cross(das[2] - das[1], as[3] - as[1]) +
+                  cross(as[2] - as[1], das[3] - das[1])
+            dp += dot(d[3],
+                _ep_fwd(d[5], as, das, bs, d[6], dnA, d[7], d[8], d[9]) -
+                _ep_fwd(d[4], as, das, bs, d[6], dnA, d[7], d[8], d[9]))
+        end
+    end
+    return (p, dp)
+end
+
+function _intersect_rev_chunk!(
+        dX::AbstractMatrix{T},
+        pairs::Vector{Tuple{Int, Int}}, lo::Int, hi::Int,
+        x_saved::Matrix{T}, tris_cfd::AbstractMatrix{Int},
+        obs_coords::Matrix{T}, obs_tris::Matrix{Int}, tol::T, dL::T
+)::Nothing where {T <: AbstractFloat}
+    @inbounds for idx in lo:hi
+        fa, fb = pairs[idx]
+        as = _load_tri_pts(x_saved, tris_cfd, fa)
+        bs = _load_tri_pts(obs_coords, obs_tris, fb)
+        d = _tri_tri_intersect_data(as, bs, tol)
+        d[1] || continue
+        u = dL * d[3]
+        gs = _ep_rev(-u, d[4], as, bs, d[6], d[7], d[8], d[9])
+        ge = _ep_rev(u, d[5], as, bs, d[6], d[7], d[8], d[9])
+        for k in 1:3
+            vidx, gk = tris_cfd[k, fa], gs[k] + ge[k]
+            dX[1, vidx] += gk[1]
+            dX[2, vidx] += gk[2]
+            dX[3, vidx] += gk[3]
+        end
+    end
+    return nothing
+end
+
+function _total_intersection_length_kernel(
+        X_surf::AbstractMatrix{T}, tris_cfd::AbstractMatrix{Int}, obs_coords::Matrix{T},
+        obs_tris::Matrix{Int}, obs_bvh::FlatAABBTree{3, T}, threaded::Bool
+)::T where {T <: AbstractFloat}
+    (size(tris_cfd, 2) == 0 || n_tree_nodes(obs_bvh) == 0) && return zero(T)
+    tol = T(1.0e-12)
+    pad = _intersect_pad(obs_bvh, tol)
+    pairs = collect_overlapping_tri_pairs(
+        _build_intersect_bvh(X_surf, tris_cfd), obs_bvh; pad = pad
+    )
+    np = length(pairs)
+    if threaded && np >= 1024 && Threads.nthreads() > 1
+        n_chunks = min(Threads.nthreads(), cld(np, 512))
+        chunk_sz = cld(np, n_chunks)
+        partials = zeros(T, n_chunks)
+        Threads.@threads :static for tid in 1:n_chunks
+            lo = (tid - 1) * chunk_sz + 1
+            hi = min(tid * chunk_sz, np)
+            if lo <= hi
+                partials[tid] = _intersect_primal_chunk(
+                    pairs, lo, hi, X_surf, tris_cfd, obs_coords, obs_tris, tol
+                )
+            end
+        end
+        acc = zero(T)
+        @inbounds for tid in 1:n_chunks
+            acc += partials[tid]
+        end
+        return acc
+    end
+    return _intersect_primal_chunk(
+        pairs, 1, np, X_surf, tris_cfd, obs_coords, obs_tris, tol
+    )
+end
+
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfigWidth{1},
         ::Const{typeof(_total_intersection_length_kernel)}, ::Type{RT},
         X_surf::Annotation{<:AbstractMatrix{T}}, tris_cfd::Const{<:AbstractMatrix{Int}},
         obs_coords::Const{Matrix{T}}, obs_tris::Const{Matrix{Int}},
-        obs_bvh::Const{FlatAABBTree{3, T}}
+        obs_bvh::Const{FlatAABBTree{3, T}}, threaded::Const{Bool}
 ) where {RT, T <: AbstractFloat}
     p, dp = zero(T), zero(T)
     if size(tris_cfd.val, 2) > 0 && n_tree_nodes(obs_bvh.val) > 0
@@ -253,21 +335,41 @@ function EnzymeRules.forward(
         pairs = collect_overlapping_tri_pairs(
             _build_intersect_bvh(X_surf.val, tris_cfd.val), obs_bvh.val; pad = pad
         )
+        np = length(pairs)
         active = !(X_surf isa Const)
-        @inbounds for (fa, fb) in pairs
-            as = _load_tri_pts(X_surf.val, tris_cfd.val, fa)
-            bs = _load_tri_pts(obs_coords.val, obs_tris.val, fb)
-            d = _tri_tri_intersect_data(as, bs, tol)
-            d[1] || continue
-            p += d[2]
-            if active
-                das = _load_tri_pts(X_surf.dval, tris_cfd.val, fa)
-                dnA = cross(das[2] - das[1], as[3] - as[1]) +
-                      cross(as[2] - as[1], das[3] - das[1])
-                dp += dot(d[3],
-                    _ep_fwd(d[5], as, das, bs, d[6], dnA, d[7], d[8], d[9]) -
-                    _ep_fwd(d[4], as, das, bs, d[6], dnA, d[7], d[8], d[9]))
+        dX_v = active ? X_surf.dval : X_surf.val
+        if threaded.val && np >= 1024 && Threads.nthreads() > 1
+            n_chunks = min(Threads.nthreads(), cld(np, 512))
+            chunk_sz = cld(np, n_chunks)
+            partials_p = zeros(T, n_chunks)
+            partials_dp = zeros(T, n_chunks)
+            X_v, tc = X_surf.val, tris_cfd.val
+            oc, ot = obs_coords.val, obs_tris.val
+            Threads.@threads :static for tid in 1:n_chunks
+                lo = (tid - 1) * chunk_sz + 1
+                hi = min(tid * chunk_sz, np)
+                if lo <= hi
+                    pc, dpc = active ?
+                              _intersect_fwd_chunk(
+                        pairs, lo, hi, X_v, dX_v, tc, oc, ot, tol, Val(true)) :
+                              _intersect_fwd_chunk(
+                        pairs, lo, hi, X_v, dX_v, tc, oc, ot, tol, Val(false))
+                    partials_p[tid] = pc
+                    partials_dp[tid] = dpc
+                end
             end
+            @inbounds for tid in 1:n_chunks
+                p += partials_p[tid]
+                dp += partials_dp[tid]
+            end
+        else
+            p, dp = active ?
+                    _intersect_fwd_chunk(
+                pairs, 1, np, X_surf.val, dX_v, tris_cfd.val,
+                obs_coords.val, obs_tris.val, tol, Val(true)) :
+                    _intersect_fwd_chunk(
+                pairs, 1, np, X_surf.val, dX_v, tris_cfd.val,
+                obs_coords.val, obs_tris.val, tol, Val(false))
         end
     end
     if RT <: Enzyme.Duplicated
@@ -284,7 +386,7 @@ function EnzymeRules.augmented_primal(
         ::Const{typeof(_total_intersection_length_kernel)}, ::Type{RT},
         X_surf::Annotation{<:AbstractMatrix{T}}, tris_cfd::Const{<:AbstractMatrix{Int}},
         obs_coords::Const{Matrix{T}}, obs_tris::Const{Matrix{Int}},
-        obs_bvh::Const{FlatAABBTree{3, T}}
+        obs_bvh::Const{FlatAABBTree{3, T}}, threaded::Const{Bool}
 ) where {RT, T <: AbstractFloat}
     p = zero(T)
     if size(tris_cfd.val, 2) == 0 || n_tree_nodes(obs_bvh.val) == 0
@@ -299,12 +401,31 @@ function EnzymeRules.augmented_primal(
     pairs = collect_overlapping_tri_pairs(
         _build_intersect_bvh(X_surf.val, tris_cfd.val), obs_bvh.val; pad = pad
     )
-    @inbounds for (fa, fb) in pairs
-        d = _tri_tri_intersect_data(
-            _load_tri_pts(X_surf.val, tris_cfd.val, fa),
-            _load_tri_pts(obs_coords.val, obs_tris.val, fb), tol
-        )
-        d[1] && (p += d[2])
+    if EnzymeRules.needs_primal(config)
+        np = length(pairs)
+        if threaded.val && np >= 1024 && Threads.nthreads() > 1
+            n_chunks = min(Threads.nthreads(), cld(np, 512))
+            chunk_sz = cld(np, n_chunks)
+            partials = zeros(T, n_chunks)
+            X_v, tc = X_surf.val, tris_cfd.val
+            oc, ot = obs_coords.val, obs_tris.val
+            Threads.@threads :static for tid in 1:n_chunks
+                lo = (tid - 1) * chunk_sz + 1
+                hi = min(tid * chunk_sz, np)
+                if lo <= hi
+                    partials[tid] = _intersect_primal_chunk(
+                        pairs, lo, hi, X_v, tc, oc, ot, tol
+                    )
+                end
+            end
+            @inbounds for tid in 1:n_chunks
+                p += partials[tid]
+            end
+        else
+            p = _intersect_primal_chunk(
+                pairs, 1, np, X_surf.val, tris_cfd.val, obs_coords.val, obs_tris.val, tol
+            )
+        end
     end
     x_copy = isempty(pairs) ? Matrix{T}(undef, 0, 0) : Matrix{T}(X_surf.val)
     return EnzymeRules.AugmentedReturn(
@@ -318,44 +439,61 @@ function EnzymeRules.reverse(
         tape::Tuple{Vector{Tuple{Int, Int}}, Matrix{T}},
         X_surf::Annotation{<:AbstractMatrix{T}}, tris_cfd::Const{<:AbstractMatrix{Int}},
         obs_coords::Const{Matrix{T}}, obs_tris::Const{Matrix{Int}},
-        obs_bvh::Const{FlatAABBTree{3, T}}
+        obs_bvh::Const{FlatAABBTree{3, T}}, threaded::Const{Bool}
 ) where {T <: AbstractFloat}
     if !(X_surf isa Const)
         pairs, x_saved = tape
         tol, dL, dX, tc = T(1.0e-12), dret.val, X_surf.dval, tris_cfd.val
-        @inbounds for (fa, fb) in pairs
-            as = _load_tri_pts(x_saved, tc, fa)
-            bs = _load_tri_pts(obs_coords.val, obs_tris.val, fb)
-            d = _tri_tri_intersect_data(as, bs, tol)
-            d[1] || continue
-            u = dL * d[3]
-            gs = _ep_rev(-u, d[4], as, bs, d[6], d[7], d[8], d[9])
-            ge = _ep_rev(u, d[5], as, bs, d[6], d[7], d[8], d[9])
-            for k in 1:3
-                idx, gk = tc[k, fa], gs[k] + ge[k]
-                dX[1, idx] += gk[1]
-                dX[2, idx] += gk[2]
-                dX[3, idx] += gk[3]
+        np = length(pairs)
+        if threaded.val && np >= 1024 && Threads.nthreads() > 1
+            n_chunks = min(Threads.nthreads(), cld(np, 512))
+            chunk_sz = cld(np, n_chunks)
+            sz = size(dX)
+            dX_locals = [zeros(T, sz) for _ in 1:n_chunks]
+            oc, ot = obs_coords.val, obs_tris.val
+            Threads.@threads :static for tid in 1:n_chunks
+                lo = (tid - 1) * chunk_sz + 1
+                hi = min(tid * chunk_sz, np)
+                if lo <= hi
+                    _intersect_rev_chunk!(
+                        dX_locals[tid], pairs, lo, hi, x_saved, tc, oc, ot, tol, dL
+                    )
+                end
             end
+            @inbounds for tid in 1:n_chunks
+                dl = dX_locals[tid]
+                for j in axes(dX, 2), i in axes(dX, 1)
+
+                    dX[i, j] += dl[i, j]
+                end
+            end
+        else
+            _intersect_rev_chunk!(
+                dX, pairs, 1, np, x_saved, tc, obs_coords.val, obs_tris.val, tol, dL
+            )
         end
     end
-    return (nothing, nothing, nothing, nothing, nothing)
+    return (nothing, nothing, nothing, nothing, nothing, nothing)
 end
 
 """
-    total_intersection_length(X_surf, tris_cfd, obs_trimesh::SurfaceTriMesh{T}) -> T
+    total_intersection_length(X_surf, tris_cfd, obs_trimesh::SurfaceTriMesh{T}; threaded = true) -> T
 
 Sum exact non-coplanar triangle-triangle intersection segment lengths between deformed
 surface `(X_surf, tris_cfd)` and static obstacle mesh `obs_trimesh` via dual-BVH pruning.
-Equipped with exact analytical Forward and Reverse `EnzymeRules` supporting any
-`AbstractMatrix{T}` (including `SubArray` views). At non-generic edge-edge coincidences
-(`tA == tB`), derivatives follow a deterministic branch yielding a valid subgradient.
+When `threaded = true`, uses race-free chunked multi-threading for large overlap candidate
+sets (`>= 1024`). Equipped with exact analytical Forward and Reverse `EnzymeRules`
+supporting any `AbstractMatrix{T}` (including `SubArray` views). At non-generic edge-edge
+coincidences (`tA == tB`), derivatives follow a deterministic branch yielding a valid
+subgradient.
 """
 @inline function total_intersection_length(
         X_surf::AbstractMatrix{T}, tris_cfd::AbstractMatrix{Int},
-        obs_trimesh::SurfaceTriMesh{T}
+        obs_trimesh::SurfaceTriMesh{T};
+        threaded::Bool = true
 )::T where {T <: AbstractFloat}
     return _total_intersection_length_kernel(
-        X_surf, tris_cfd, obs_trimesh.coords0, obs_trimesh.tris, obs_trimesh.bvh
+        X_surf, tris_cfd, obs_trimesh.coords0, obs_trimesh.tris, obs_trimesh.bvh,
+        threaded
     )
 end

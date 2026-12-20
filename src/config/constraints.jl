@@ -24,6 +24,9 @@ struct GeometricConstraintConfig{T <: AbstractFloat}
     mode::Symbol
     obstacle_file::String
     min_clearance::T
+    obstacle_scale::T
+    obstacle_unit::String
+    normalize_ks::Bool
 end
 
 function GeometricConstraintConfig{T}(
@@ -47,7 +50,36 @@ function GeometricConstraintConfig{T}(
     return GeometricConstraintConfig{T}(
         name, type, surface_patches, aggregation, ks_rho, relative, sense,
         has_min, min_value, has_max, max_value, projection_dir, grid_samples,
-        points, curve_ref, plane_ref, :none, "", zero(T)
+        points, curve_ref, plane_ref, :none, "", zero(T), one(T), "", false
+    )
+end
+
+function GeometricConstraintConfig{T}(
+        name::String,
+        type::Symbol,
+        surface_patches::Vector{String},
+        aggregation::Symbol,
+        ks_rho::T,
+        relative::Bool,
+        sense::Symbol,
+        has_min::Bool,
+        min_value::T,
+        has_max::Bool,
+        max_value::T,
+        projection_dir::Vector{T},
+        grid_samples::Vector{Int},
+        points::Vector{Vector{T}},
+        curve_ref::String,
+        plane_ref::String,
+        mode::Symbol,
+        obstacle_file::String,
+        min_clearance::T
+) where {T <: AbstractFloat}
+    return GeometricConstraintConfig{T}(
+        name, type, surface_patches, aggregation, ks_rho, relative, sense,
+        has_min, min_value, has_max, max_value, projection_dir, grid_samples,
+        points, curve_ref, plane_ref, mode, obstacle_file, min_clearance,
+        one(T), "", false
     )
 end
 
@@ -68,7 +100,10 @@ const _CONSTRAINT_KEYS = Set{String}([
     "plane_ref",
     "mode",
     "obstacle_file",
-    "min_clearance"
+    "min_clearance",
+    "obstacle_scale",
+    "obstacle_unit",
+    "normalize_ks"
 ])
 
 const _VALID_CONSTRAINT_TYPES = Set{String}([
@@ -211,6 +246,9 @@ function _parse_single_constraint_config(
 
     mode = :none
     obstacle_file = ""
+    obstacle_scale = 1.0
+    obstacle_unit = ""
+    normalize_ks = false
     if type_s == "obstacle_containment"
         mode_raw = _require_key(item, "mode", ctx)
         mode_s = lowercase(strip(String(mode_raw)))
@@ -226,19 +264,41 @@ function _parse_single_constraint_config(
         isempty(obstacle_file) && throw(
             ConfigError("`constraints[$idx].obstacle_file` must be non-empty.")
         )
+
+        has_unit = haskey(item, "obstacle_unit") && item["obstacle_unit"] !== nothing
+        has_scale = haskey(item, "obstacle_scale") && item["obstacle_scale"] !== nothing
+        if has_unit && has_scale
+            throw(
+                ConfigError(
+                "`constraints[$idx]` cannot specify both `obstacle_unit` and `obstacle_scale`."
+            )
+            )
+        elseif has_unit
+            obstacle_unit = lowercase(strip(String(item["obstacle_unit"])))
+            obstacle_scale = _unit_to_meters(obstacle_unit)
+        elseif has_scale
+            obstacle_scale = _parse_float(
+                item["obstacle_scale"], "constraints[$idx].obstacle_scale"
+            )
+            (isfinite(obstacle_scale) && obstacle_scale > 0.0) || throw(
+                ConfigError(
+                "`constraints[$idx].obstacle_scale` must be finite and > 0, got $obstacle_scale."
+            )
+            )
+        end
+        normalize_ks = _optional_bool(
+            item, "normalize_ks", false, "constraints[$idx].normalize_ks"
+        )
     else
-        haskey(item, "mode") && item["mode"] !== nothing &&
-            throw(
-                ConfigError(
-                "`constraints[$idx].mode` is only valid for `type: obstacle_containment`."
-            )
-            )
-        haskey(item, "obstacle_file") && item["obstacle_file"] !== nothing &&
-            throw(
-                ConfigError(
-                "`constraints[$idx].obstacle_file` is only valid for `type: obstacle_containment`."
-            )
-            )
+        for key in ("mode", "obstacle_file", "obstacle_scale", "obstacle_unit",
+            "normalize_ks")
+            haskey(item, key) && item[key] !== nothing &&
+                throw(
+                    ConfigError(
+                    "`constraints[$idx].$key` is only valid for `type: obstacle_containment`."
+                )
+                )
+        end
     end
 
     return GeometricConstraintConfig{Float64}(
@@ -260,7 +320,10 @@ function _parse_single_constraint_config(
         plane_ref,
         mode,
         obstacle_file,
-        min_clearance
+        min_clearance,
+        obstacle_scale,
+        obstacle_unit,
+        normalize_ks
     )
 end
 
@@ -293,7 +356,8 @@ function parse_constraints_config(
                 cfg.name, cfg.type, cfg.surface_patches, cfg.aggregation, cfg.ks_rho,
                 cfg.relative, cfg.sense, cfg.has_min, cfg.min_value, cfg.has_max,
                 cfg.max_value, cfg.projection_dir, cfg.grid_samples, cfg.points,
-                cfg.curve_ref, cfg.plane_ref, cfg.mode, resolved, cfg.min_clearance
+                cfg.curve_ref, cfg.plane_ref, cfg.mode, resolved, cfg.min_clearance,
+                cfg.obstacle_scale, cfg.obstacle_unit, cfg.normalize_ks
             )
         end
         if cfg.name in seen_names

@@ -49,7 +49,9 @@ const _FAST_SUITES = (
     ("Mesh: STL Binary & ASCII I/O", "mesh/test_stl_io.jl"),
     ("Constraints: Tri-Tri Distance & Clearance Primitives",
         "constraints/test_tri_primitives.jl"),
-    ("Constraints: Obstacle Containment & Parity", "constraints/test_containment.jl")
+    ("Constraints: Obstacle Containment & Parity", "constraints/test_containment.jl"),
+    ("Config: YAML Serializer Round-Trip", "config/test_serializer.jl"),
+    ("Session: End-to-End API & Multi-Zone AD", "test_session.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin

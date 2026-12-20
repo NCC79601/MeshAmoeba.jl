@@ -228,5 +228,89 @@ end
         @test fwd_e == 0.0
         @test gd_cl_e == 0.0
         @test all(iszero, gX_e)
+        @test eval_clearance_ks(
+            X_a, empty_tris, obs_tm, d_clear, rho; normalize_ks = true
+        ) == 0.0
+    end
+
+    @testset "normalize_ks & Multi-Threaded Dual-BVH KS_clear" begin
+        # Two 8x8 wavy patches -> 98 tris each -> 9604 >= 4096 candidate pairs at rho = 1.0
+        function _make_grid_patch(nx, ny, z_fn)
+            X = Matrix{Float64}(undef, 3, nx * ny)
+            for j in 1:ny, i in 1:nx
+
+                k = (j - 1) * nx + i
+                x = (i - 1) / (nx - 1)
+                y = (j - 1) / (ny - 1)
+                X[1, k], X[2, k], X[3, k] = x, y, z_fn(x, y)
+            end
+            tris = Matrix{Int}(undef, 3, 2 * (nx - 1) * (ny - 1))
+            f = 0
+            for j in 1:(ny - 1), i in 1:(nx - 1)
+
+                v1 = (j - 1) * nx + i
+                v2, v3, v4 = v1 + 1, v1 + nx + 1, v1 + nx
+                f += 1
+                tris[1, f], tris[2, f], tris[3, f] = v1, v2, v3
+                f += 1
+                tris[1, f], tris[2, f], tris[3, f] = v1, v3, v4
+            end
+            return X, tris
+        end
+        X_g1, t_g1 = _make_grid_patch(8, 8, (x, y) -> 0.04 * sin(2.3 * x) * cos(1.9 * y))
+        X_g2, t_g2 = _make_grid_patch(8, 8, (x, y) -> 0.28 + 0.03 * cos(2.1 * x + y))
+        obs_g = SurfaceTriMesh(X_g2, t_g2)
+        d_cl, rho_g = 0.20, 1.0
+        @test size(t_g1, 2) * size(t_g2, 2) == 9604
+
+        v_seq = eval_clearance_ks(X_g1, t_g1, obs_g, d_cl, rho_g; threaded = false)
+        v_thr = eval_clearance_ks(X_g1, t_g1, obs_g, d_cl, rho_g; threaded = true)
+        v_norm_seq = eval_clearance_ks(
+            X_g1, t_g1, obs_g, d_cl, rho_g; threaded = false, normalize_ks = true
+        )
+        v_norm = eval_clearance_ks(
+            X_g1, t_g1, obs_g, d_cl, rho_g; threaded = true, normalize_ks = true
+        )
+        shift = log(15.0 * size(t_g1, 2) * size(t_g2, 2)) / rho_g
+        @test abs(v_thr - v_seq) < 1e-13
+        @test abs(v_norm - v_norm_seq) < 1e-13
+        @test abs(v_norm_seq - (v_seq - shift)) < 1e-14
+        v_bf = _brute_force_ks_clear(X_g1, t_g1, X_g2, t_g2, d_cl, rho_g)
+        @test abs(v_norm - (v_bf - shift)) < 1e-13
+
+        dX_g = 0.02 .* reshape([sin(0.7 * i) for i in eachindex(X_g1)], size(X_g1))
+        f_seq = (x, d) -> eval_clearance_ks(x, t_g1, obs_g, d, rho_g; threaded = false)
+        f_thr = (x, d) -> eval_clearance_ks(x, t_g1, obs_g, d, rho_g; threaded = true)
+        f_nrm = (x,
+            d) -> eval_clearance_ks(
+            x, t_g1, obs_g, d, rho_g; threaded = false, normalize_ks = true
+        )
+        fwd_seq = Enzyme.autodiff(
+            Forward, Const(f_seq), Duplicated(X_g1, dX_g), Duplicated(d_cl, 0.4)
+        )[1]
+        fwd_thr = Enzyme.autodiff(
+            Forward, Const(f_thr), Duplicated(X_g1, dX_g), Duplicated(d_cl, 0.4)
+        )[1]
+        fwd_nrm = Enzyme.autodiff(
+            Forward, Const(f_nrm), Duplicated(X_g1, dX_g), Duplicated(d_cl, 0.4)
+        )[1]
+        @test abs(fwd_thr - fwd_seq) < 1e-13
+        @test abs(fwd_nrm - fwd_seq) < 1e-14
+
+        g_seq, g_thr, g_nrm = zeros(size(X_g1)), zeros(size(X_g1)), zeros(size(X_g1))
+        gd_seq = Enzyme.autodiff(
+            Reverse, Const(f_seq), Active, Duplicated(X_g1, g_seq), Active(d_cl)
+        )[1][2]
+        gd_thr = Enzyme.autodiff(
+            Reverse, Const(f_thr), Active, Duplicated(X_g1, g_thr), Active(d_cl)
+        )[1][2]
+        gd_nrm = Enzyme.autodiff(
+            Reverse, Const(f_nrm), Active, Duplicated(X_g1, g_nrm), Active(d_cl)
+        )[1][2]
+        @test norm(g_thr - g_seq) < 1e-13
+        @test norm(g_nrm - g_seq) < 1e-14
+        @test abs(gd_seq - 1.0) < 1e-14
+        @test abs(gd_thr - 1.0) < 1e-14
+        @test abs(gd_nrm - 1.0) < 1e-14
     end
 end
