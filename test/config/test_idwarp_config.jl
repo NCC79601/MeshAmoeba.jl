@@ -95,4 +95,45 @@ using MeshAmoeba
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" => Dict("endwall_follow" => Dict("mode" => "invalid"))))
     end
+
+    @testset "Endwall freeze_u_on_patches load_config Regression" begin
+        mktempdir() do dir
+            valid_yml = joinpath(dir, "valid.yml")
+            write(
+                valid_yml,
+                """
+                metadata:
+                  name: ew_reg
+                  schema_version: 1
+                mesh:
+                  name: m1
+                  cgns_zone: Z1
+                  reader:
+                    type: cgns
+                    path: dummy.cgns
+                    unit: m
+                  patches:
+                    inlet:
+                      role: fixed
+                    blade:
+                      role: moving
+                idwarp:
+                  endwall_follow:
+                    mode: idw_2d
+                    freeze_u_on_patches: [inlet]
+                """
+            )
+            cfg = load_config(valid_yml)
+            @test cfg.idwarp !== nothing
+            @test cfg.idwarp.endwall_follow.freeze_u_on_patches == ["inlet"]
+
+            bad_yml = joinpath(dir, "bad.yml")
+            write(
+                bad_yml,
+                replace(read(valid_yml, String),
+                    "freeze_u_on_patches: [inlet]" => "freeze_u_on_patches: [missing_patch]")
+            )
+            @test_throws ConfigError load_config(bad_yml)
+        end
+    end
 end

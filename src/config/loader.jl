@@ -1,9 +1,9 @@
 """
-    DeformationConfig(metadata, mesh, output[, ref_geom, ffd, design_variables, surface_constraints, idwarp])
+    DeformationConfig(metadata, mesh, output[, ref_geom, ffd, design_variables, surface_constraints, idwarp, constraints])
 
 Top-level validated configuration loaded from a monolithic YAML file. Optional
-parameterization and volume-deformation sections default to `nothing` or empty vectors for
-full backward compatibility.
+parameterization, volume-deformation, and geometric-constraint sections default to
+`nothing` or empty vectors for full backward compatibility.
 """
 struct DeformationConfig
     metadata::MetadataConfig
@@ -14,6 +14,7 @@ struct DeformationConfig
     design_variables::Vector{DesignVarConfig}
     surface_constraints::Vector{SurfaceConstraintConfig}
     idwarp::Union{Nothing, IDWarpConfig{Float64}}
+    constraints::Vector{GeometricConstraintConfig{Float64}}
 end
 
 function DeformationConfig(
@@ -29,7 +30,8 @@ function DeformationConfig(
         nothing,
         DesignVarConfig[],
         SurfaceConstraintConfig[],
-        nothing
+        nothing,
+        GeometricConstraintConfig{Float64}[]
     )
 end
 
@@ -43,7 +45,38 @@ function DeformationConfig(
         surface_constraints::Vector{SurfaceConstraintConfig}
 )
     return DeformationConfig(
-        metadata, mesh, output, ref_geom, ffd, design_variables, surface_constraints, nothing
+        metadata,
+        mesh,
+        output,
+        ref_geom,
+        ffd,
+        design_variables,
+        surface_constraints,
+        nothing,
+        GeometricConstraintConfig{Float64}[]
+    )
+end
+
+function DeformationConfig(
+        metadata::MetadataConfig,
+        mesh::MeshConfig,
+        output::OutputConfig,
+        ref_geom::Vector{RefGeomEntryConfig},
+        ffd::Union{Nothing, FFDConfig},
+        design_variables::Vector{DesignVarConfig},
+        surface_constraints::Vector{SurfaceConstraintConfig},
+        idwarp::Union{Nothing, IDWarpConfig{Float64}}
+)
+    return DeformationConfig(
+        metadata,
+        mesh,
+        output,
+        ref_geom,
+        ffd,
+        design_variables,
+        surface_constraints,
+        idwarp,
+        GeometricConstraintConfig{Float64}[]
     )
 end
 
@@ -79,8 +112,11 @@ function load_config(path::AbstractString)::DeformationConfig
     dvs = parse_design_variables_config(get(raw, "design_variables", nothing))
     scs = parse_surface_constraints_config(get(raw, "surface_constraints", nothing))
     idwarp = parse_idwarp_config(raw)
+    constraints = parse_constraints_config(raw)
 
-    cfg = DeformationConfig(metadata, mesh, output, ref_geom, ffd, dvs, scs, idwarp)
+    cfg = DeformationConfig(
+        metadata, mesh, output, ref_geom, ffd, dvs, scs, idwarp, constraints
+    )
     validate_config(cfg)
     return cfg
 end
@@ -126,14 +162,15 @@ function validate_config(cfg::DeformationConfig)
         end
     end
 
+    known_patches = Set{String}()
+    for z in cfg.mesh.zones
+        for p in z.patches
+            push!(known_patches, p.name)
+        end
+    end
+
     if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
         ef = cfg.idwarp.endwall_follow
-        known_patches = Set{String}()
-        for z in cfg.mesh.zones
-            for pname in keys(z.patches)
-                push!(known_patches, pname)
-            end
-        end
         for pname in ef.freeze_u_on_patches
             pname in known_patches || throw(
                 ConfigError(
@@ -145,6 +182,40 @@ function validate_config(cfg::DeformationConfig)
             pname in known_patches || throw(
                 ConfigError(
                 "`idwarp.endwall_follow.freeze_theta_on_patches` references unknown patch `$pname`."
+            )
+            )
+        end
+    end
+
+    for c in cfg.constraints
+        for pname in c.surface_patches
+            pname in known_patches || throw(
+                ConfigError(
+                "Constraint `$(c.name)` references unknown surface patch `$pname`."
+            )
+            )
+        end
+        if !isempty(c.curve_ref)
+            haskey(ref_kinds, c.curve_ref) || throw(
+                ConfigError(
+                "Constraint `$(c.name)` references unknown `curve_ref` `$(c.curve_ref)`."
+            )
+            )
+            ref_kinds[c.curve_ref] == :curve || throw(
+                ConfigError(
+                "Constraint `$(c.name)` references `$(c.curve_ref)` of type `:$(ref_kinds[c.curve_ref])`, expected `:curve`."
+            )
+            )
+        end
+        if !isempty(c.plane_ref)
+            haskey(ref_kinds, c.plane_ref) || throw(
+                ConfigError(
+                "Constraint `$(c.name)` references unknown `plane_ref` `$(c.plane_ref)`."
+            )
+            )
+            ref_kinds[c.plane_ref] == :plane || throw(
+                ConfigError(
+                "Constraint `$(c.name)` references `$(c.plane_ref)` of type `:$(ref_kinds[c.plane_ref])`, expected `:plane`."
             )
             )
         end

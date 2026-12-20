@@ -38,7 +38,14 @@ const _FAST_SUITES = (
     ("Config: IDWarp & Endwall YAML Schema", "config/test_idwarp_config.jl"),
     ("IDWarp: Showcase Volume Deformation Smoke", "idwarp/test_showcase_idwarp.jl"),
     ("IDWarp: Tapeless Condensed-Tree Adjoint", "idwarp/test_adjoint.jl"),
-    ("Pipeline: End-to-End JVP, VJP & Split Hooks", "test_pipeline.jl")
+    ("Pipeline: End-to-End JVP, VJP & Split Hooks", "test_pipeline.jl"),
+    ("Constraints: KS Aggregation & Menger Curvature",
+        "constraints/test_aggregation_curvature.jl"),
+    ("Constraints: Ray-BVH, Volume & Area", "constraints/test_volume_area.jl"),
+    ("Constraints: 0D/1D/2D Thickness & AD", "constraints/test_ray_thickness.jl"),
+    ("Config: Constraints YAML Schema", "config/test_constraints_config.jl"),
+    ("Constraints: Showcase End-to-End & Pipeline AD",
+        "constraints/test_showcase_constraints.jl")
 )
 
 @testset "MeshAmoeba.jl ($(TEST_SUITE_MODE))" begin
