@@ -28,6 +28,7 @@ include("config/design_vars.jl")
 include("config/idwarp.jl")
 include("config/constraints.jl")
 include("config/loader.jl")
+include("config/serializer.jl")
 
 # 3. Spatial tree, B-spline kernel, and differentiable meridional curves
 include("geometry/spatial_tree.jl")
@@ -81,8 +82,10 @@ include("constraints/tri_distance.jl")
 include("constraints/tri_intersect.jl")
 include("constraints/containment.jl")
 
-# 9. Solver-agnostic single- and multi-zone deformation pipeline
+# 9. Solver-agnostic single- and multi-zone deformation pipeline and session API
 include("pipeline.jl")
+include("session_builders.jl")
+include("session.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -113,7 +116,9 @@ export ConfigError,
        available_types,
        available_names,
        load_config,
-       validate_config
+       validate_config,
+       config_to_dict,
+       save_config
 
 # Mesh types, I/O, and quality diagnostics
 export CGNS_TRI_3,
@@ -357,5 +362,14 @@ export AbstractGeometricConstraint,
        ObstacleContainmentConstraint,
        build_obstacle_containment_constraint,
        is_topologically_valid
+
+# High-level DeformationSession orchestration API
+export DeformationSession,
+       build_session,
+       eval_session_constraints!,
+       session_jvp!,
+       session_vjp!,
+       session_constraints_vjp!,
+       export_session
 
 end # module MeshAmoeba

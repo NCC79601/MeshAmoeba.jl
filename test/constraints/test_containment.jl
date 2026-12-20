@@ -314,5 +314,97 @@ end
                 @test abs(fwd - fd) < 1e-9
             end
         end
+
+        @testset "Multi-Threaded total_intersection_length & Containment Options" begin
+            # Two overlapping wavy sheets with >= 1024 candidate leaf-AABB pairs
+            function _make_wavy_sheet(nx, ny, z_fn)
+                X = Matrix{Float64}(undef, 3, nx * ny)
+                for j in 1:ny, i in 1:nx
+
+                    k = (j - 1) * nx + i
+                    x = (i - 1) / (nx - 1)
+                    y = (j - 1) / (ny - 1)
+                    X[1, k], X[2, k], X[3, k] = x, y, z_fn(x, y)
+                end
+                tris = Matrix{Int}(undef, 3, 2 * (nx - 1) * (ny - 1))
+                f = 0
+                for j in 1:(ny - 1), i in 1:(nx - 1)
+
+                    v1 = (j - 1) * nx + i
+                    v2, v3, v4 = v1 + 1, v1 + nx + 1, v1 + nx
+                    f += 1
+                    tris[1, f], tris[2, f], tris[3, f] = v1, v2, v3
+                    f += 1
+                    tris[1, f], tris[2, f], tris[3, f] = v1, v3, v4
+                end
+                return X, tris
+            end
+            # Coarse wide triangles stacked across [0,1]^2 ensure dense AABB overlaps
+            X_w1, t_w1 = _make_wavy_sheet(20, 20, (x, y) -> 0.08 * (x - 0.5) +
+                                                            0.02 * sin(3y))
+            # Build 18 stacked thin boxes spanning [0,1]^2 x [-0.045, 0.045]
+            X_obs_parts = Matrix{Float64}[]
+            t_obs_parts = Matrix{Int}[]
+            voff = 0
+            for k in 1:18
+                zl = -0.045 + 0.005 * (k - 1)
+                bc, bt = _make_box_mesh(
+                    SVector(-0.05, -0.05, zl), SVector(1.05, 1.05, zl + 0.004)
+                )
+                push!(X_obs_parts, bc)
+                push!(t_obs_parts, bt .+ voff)
+                voff += size(bc, 2)
+            end
+            X_obs_dense = reduce(hcat, X_obs_parts)
+            t_obs_dense = reduce(hcat, t_obs_parts)
+            obs_dense = SurfaceTriMesh(X_obs_dense, t_obs_dense)
+            bvh_w1 = SurfaceTriMesh(X_w1, t_w1).bvh
+            @test length(collect_overlapping_tri_pairs(bvh_w1, obs_dense.bvh; pad = 1e-10)) >=
+                  1024
+
+            L_seq = total_intersection_length(X_w1, t_w1, obs_dense; threaded = false)
+            L_thr = total_intersection_length(X_w1, t_w1, obs_dense; threaded = true)
+            @test L_seq > 0.0
+            @test abs(L_thr - L_seq) < 1e-13
+
+            dX_w = 0.01 .* reshape([cos(0.9 * i) for i in eachindex(X_w1)], size(X_w1))
+            fL_seq = x -> total_intersection_length(x, t_w1, obs_dense; threaded = false)
+            fL_thr = x -> total_intersection_length(x, t_w1, obs_dense; threaded = true)
+            fwd_seq = Enzyme.autodiff(Forward, Const(fL_seq), Duplicated(X_w1, dX_w))[1]
+            fwd_thr = Enzyme.autodiff(Forward, Const(fL_thr), Duplicated(X_w1, dX_w))[1]
+            @test abs(fwd_thr - fwd_seq) < 1e-13
+
+            gL_seq, gL_thr = zeros(size(X_w1)), zeros(size(X_w1))
+            Enzyme.autodiff(Reverse, Const(fL_seq), Active, Duplicated(X_w1, gL_seq))
+            Enzyme.autodiff(Reverse, Const(fL_thr), Active, Duplicated(X_w1, gL_thr))
+            @test norm(gL_thr - gL_seq) < 1e-13
+
+            # ObstacleContainmentConstraint normalize_ks & threaded wiring
+            rho_c = 25.0
+            c_raw = build_obstacle_containment_constraint(
+                "raw", X_w1, t_w1, obs_bin;
+                mode = :keep_out, min_clearance = 0.1, ks_rho = rho_c,
+                normalize_ks = false, threaded = false
+            )
+            c_nrm = build_obstacle_containment_constraint(
+                "nrm", X_w1, t_w1, obs_bin;
+                mode = :keep_out, min_clearance = 0.1, ks_rho = rho_c,
+                normalize_ks = true, threaded = true
+            )
+            c_nrm_seq = build_obstacle_containment_constraint(
+                "nrm_seq", X_w1, t_w1, obs_bin;
+                mode = :keep_out, min_clearance = 0.1, ks_rho = rho_c,
+                normalize_ks = true, threaded = false
+            )
+            g_raw, g_nrm, g_nrm_seq = zeros(2), zeros(2), zeros(2)
+            eval_constraint!(g_raw, 1, c_raw, X_w1)
+            eval_constraint!(g_nrm, 1, c_nrm, X_w1)
+            eval_constraint!(g_nrm_seq, 1, c_nrm_seq, X_w1)
+            shift = log(15.0 * size(t_w1, 2) * size(obs_bin.tris, 2)) / rho_c
+            @test abs(g_nrm[1] - g_nrm_seq[1]) < 1e-13
+            @test abs(g_nrm_seq[1] - (g_raw[1] - shift)) < 1e-14
+            @test abs(g_nrm[2] - g_raw[2]) < 1e-13
+            @test g_nrm_seq[2] == g_raw[2]
+        end
     end
 end

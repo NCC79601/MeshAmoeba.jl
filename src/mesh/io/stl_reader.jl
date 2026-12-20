@@ -67,14 +67,11 @@ end
 
 function _find_or_insert_welded!(
         verts::Vector{NTuple{3, Float64}}, grid::Dict{NTuple{3, Int64}, Vector{Int}},
-        p::NTuple{3, Float64}, h::Float64, tol_sq::Float64
+        p::NTuple{3, Float64}, h::Float64, tol_sq::Float64, can_hash::Bool
 )::Int
-    qx, qy, qz = p[1] / h, p[2] / h, p[3] / h
     best_id, best_d2 = 0, Inf
-    can_hash = isfinite(qx) && isfinite(qy) && isfinite(qz) &&
-               abs(qx) < 4.0e18 && abs(qy) < 4.0e18 && abs(qz) < 4.0e18
     if can_hash
-        cx, cy, cz = floor(Int64, qx), floor(Int64, qy), floor(Int64, qz)
+        cx, cy, cz = floor(Int64, p[1] / h), floor(Int64, p[2] / h), floor(Int64, p[3] / h)
         @inbounds for dz in Int64(-1):Int64(1), dy in Int64(-1):Int64(1),
             dx in Int64(-1):Int64(1)
             bucket = get(grid, (cx + dx, cy + dy, cz + dz), nothing)
@@ -129,12 +126,22 @@ function _weld_stl_vertices(
         end
     else
         tol_sq = weld_tol * weld_tol
+        can_hash = true
+        @inbounds for i in eachindex(raw)
+            p = raw[i]
+            qx, qy, qz = p[1] / weld_tol, p[2] / weld_tol, p[3] / weld_tol
+            if !(isfinite(qx) && isfinite(qy) && isfinite(qz) &&
+                 abs(qx) < 4.0e18 && abs(qy) < 4.0e18 && abs(qz) < 4.0e18)
+                can_hash = false
+                break
+            end
+        end
         grid = Dict{NTuple{3, Int64}, Vector{Int}}()
-        sizehint!(grid, div(n_raw, 2))
+        can_hash && sizehint!(grid, div(n_raw, 2))
         @inbounds for f in 1:n_tris, k in 1:3
 
             tris[k, f] = _find_or_insert_welded!(
-                verts, grid, raw[3 * (f - 1) + k], weld_tol, tol_sq
+                verts, grid, raw[3 * (f - 1) + k], weld_tol, tol_sq, can_hash
             )
         end
     end
@@ -153,29 +160,48 @@ function _weld_stl_vertices(
 end
 
 """
-    read_stl(path::AbstractString; weld_tol::Float64 = 1e-12, leaf_size::Int = 8) -> SurfaceTriMesh{Float64}
+    read_stl(path::AbstractString; weld_tol::Float64 = 1e-12, leaf_size::Int = 8, scale::Float64 = 1.0) -> SurfaceTriMesh{Float64}
 
 Read a binary or ASCII STL file into a welded [`SurfaceTriMesh{Float64}`](@ref).
 
 Detects binary format via exact byte length `84 + 50 * n_tris` first so headers starting
-with `"solid "` are never misparsed as ASCII. When `weld_tol > 0`, scans all `3 × 3 × 3`
-neighboring spatial-hash cells to avoid boundary straddling. Throws `ArgumentError` on
-missing, empty, malformed, or welded-degenerate meshes.
+with `"solid "` are never misparsed as ASCII. Coordinates are multiplied by `scale` before
+vertex welding so `weld_tol` is always expressed in target physical units. When
+`weld_tol > 0`, scans all `3 × 3 × 3` neighboring spatial-hash cells to avoid boundary
+straddling. Throws `ArgumentError` on missing, empty, malformed, invalid-scale, or
+welded-degenerate meshes.
 """
 function read_stl(
-        path::AbstractString; weld_tol::Float64 = 1.0e-12, leaf_size::Int = 8
+        path::AbstractString;
+        weld_tol::Float64 = 1.0e-12,
+        leaf_size::Int = 8,
+        scale::Float64 = 1.0
 )::SurfaceTriMesh{Float64}
     isfile(path) || throw(ArgumentError("STL file not found: $path"))
     data = read(path)
     !isempty(data) || throw(ArgumentError("STL file is empty: $path"))
     (isfinite(weld_tol) && weld_tol >= 0.0) ||
         throw(ArgumentError("`weld_tol` must be finite and >= 0, got $weld_tol."))
+    (isfinite(scale) && scale > 0.0) ||
+        throw(ArgumentError("`scale` must be finite and > 0, got $scale."))
     raw = if length(data) >= 84
         n_tris = Int(ltoh(reinterpret(UInt32, @view(data[81:84]))[1]))
         Int64(84) + Int64(n_tris) * Int64(_STL_RECORD_BYTES) == Int64(length(data)) ?
         _parse_binary_stl(data, n_tris, path) : _parse_ascii_stl(data, path)
     else
         _parse_ascii_stl(data, path)
+    end
+    if scale != 1.0
+        @inbounds for i in eachindex(raw)
+            p = raw[i]
+            sx, sy, sz = p[1] * scale, p[2] * scale, p[3] * scale
+            (isfinite(sx) && isfinite(sy) && isfinite(sz)) || throw(
+                ArgumentError(
+                "Scaled STL coordinate at vertex $i is non-finite (scale = $scale)."
+            )
+            )
+            raw[i] = (_norm_zero(sx), _norm_zero(sy), _norm_zero(sz))
+        end
     end
     coords, tris = _weld_stl_vertices(raw, weld_tol)
     return SurfaceTriMesh(coords, tris; leaf_size = leaf_size)

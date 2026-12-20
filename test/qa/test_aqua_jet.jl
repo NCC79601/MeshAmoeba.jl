@@ -230,6 +230,19 @@ using MeshAmoeba
         c_oc = build_obstacle_containment_constraint(
             "oc", Xc, tm_c.tris, obs_tm_jet; mode = :keep_out, min_clearance = 0.05
         )
-        JET.@test_opt eval_constraint!(g_buf_c, 1, c_oc, Xc)
+        JET.@test_opt target_modules = (MeshAmoeba,) eval_constraint!(g_buf_c, 1, c_oc, Xc)
+        JET.@test_opt target_modules = (MeshAmoeba,) eval_clearance_ks(
+            Xc, tm_c.tris, obs_tm_jet, 0.05, 50.0; threaded = true, normalize_ks = true
+        )
+        JET.@test_opt target_modules = (MeshAmoeba,) total_intersection_length(
+            Xc, tm_c.tris, obs_tm_jet; threaded = true
+        )
+
+        # YAML serializer config_to_dict type stability
+        cfg_jet_path = normpath(
+            joinpath(@__DIR__, "..", "..", "examples", "SimpleEllipsoid", "config.yml")
+        )
+        cfg_jet = load_config(cfg_jet_path)
+        JET.@test_opt target_modules = (MeshAmoeba,) config_to_dict(cfg_jet)
     end
 end

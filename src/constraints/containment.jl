@@ -26,6 +26,8 @@ struct ObstacleContainmentConstraint{T <: AbstractFloat} <: AbstractGeometricCon
     obs_trimesh::SurfaceTriMesh{T}
     min_clearance::T
     ks_rho::T
+    normalize_ks::Bool
+    threaded::Bool
 end
 
 function _connected_component_reps(tris::Matrix{Int})::Vector{Int}
@@ -71,11 +73,13 @@ end
 end
 
 """
-    build_obstacle_containment_constraint(name, X_surf0, tris_cfd, obs_trimesh; mode = :keep_out, min_clearance = 0.0, ks_rho = 50.0) -> ObstacleContainmentConstraint{T}
+    build_obstacle_containment_constraint(name, X_surf0, tris_cfd, obs_trimesh; mode = :keep_out, min_clearance = 0.0, ks_rho = 50.0, normalize_ks = false, threaded = true) -> ObstacleContainmentConstraint{T}
 
 Validate inputs and construct an [`ObstacleContainmentConstraint`](@ref). Always
 requires `obs_trimesh` to be a closed watertight 2-manifold; requires `tris_cfd` to be
-watertight when `mode == :contain_inside`.
+watertight when `mode == :contain_inside`. When `normalize_ks = true`, shifts `KS_clear`
+by `-log(15 * n_tris_cfd * n_tris_obs) / ks_rho`. When `threaded = true`, enables
+race-free chunked multi-threading in dual-BVH clearance and intersection evaluation.
 """
 function build_obstacle_containment_constraint(
         name::AbstractString,
@@ -84,7 +88,9 @@ function build_obstacle_containment_constraint(
         obs_trimesh::SurfaceTriMesh{T};
         mode::Symbol = :keep_out,
         min_clearance::T = zero(T),
-        ks_rho::T = T(50)
+        ks_rho::T = T(50),
+        normalize_ks::Bool = false,
+        threaded::Bool = true
 )::ObstacleContainmentConstraint{T} where {T <: AbstractFloat}
     isempty(strip(name)) &&
         throw(ArgumentError("ObstacleContainmentConstraint name must not be empty."))
@@ -103,7 +109,8 @@ function build_obstacle_containment_constraint(
         reps = _connected_component_reps(tris_m)
     end
     return ObstacleContainmentConstraint{T}(
-        String(name), mode, tris_m, reps, obs_trimesh, min_clearance, ks_rho
+        String(name), mode, tris_m, reps, obs_trimesh, min_clearance, ks_rho,
+        normalize_ks, threaded
     )
 end
 
@@ -121,7 +128,9 @@ function is_topologically_valid(
         tol::T = T(1e-10)
 )::Bool where {T <: AbstractFloat}
     _validate_surface_tris_bounds(X_surf, c.tris_cfd, "is_topologically_valid")
-    total_intersection_length(X_surf, c.tris_cfd, c.obs_trimesh) <= tol || return false
+    total_intersection_length(
+        X_surf, c.tris_cfd, c.obs_trimesh; threaded = c.threaded
+    ) <= tol || return false
     rays = _parity_rays(T)
     if c.mode === :keep_out
         for v in c.comp_rep_verts
@@ -166,9 +175,12 @@ Write `[KS_clear, L_intersect]` into `g_out[offset:(offset + 1)]` and return
 )::Int where {T <: AbstractFloat}
     @inbounds begin
         g_out[offset] = eval_clearance_ks(
-            X_surf, c.tris_cfd, c.obs_trimesh, c.min_clearance, c.ks_rho
+            X_surf, c.tris_cfd, c.obs_trimesh, c.min_clearance, c.ks_rho;
+            threaded = c.threaded, normalize_ks = c.normalize_ks
         )
-        g_out[offset + 1] = total_intersection_length(X_surf, c.tris_cfd, c.obs_trimesh)
+        g_out[offset + 1] = total_intersection_length(
+            X_surf, c.tris_cfd, c.obs_trimesh; threaded = c.threaded
+        )
     end
     return offset + 2
 end

@@ -201,9 +201,15 @@ using MeshAmoeba
             base, Dict("mode" => "keep_out"))]))
         @test_throws ConfigError parse_constraints_config(wrap([merge(
             base, Dict("obstacle_file" => "box.stl"))]))
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("obstacle_scale" => 2.0))]))
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("obstacle_unit" => "mm"))]))
+        @test_throws ConfigError parse_constraints_config(wrap([merge(
+            base, Dict("normalize_ks" => true))]))
     end
 
-    @testset "Obstacle containment config & 16-arg compatibility constructor" begin
+    @testset "Obstacle containment config & 16-arg/19-arg compatibility constructors" begin
         yaml_str = """
         constraints:
           - name: spar_keep_out
@@ -211,6 +217,8 @@ using MeshAmoeba
             mode: keep_out
             surface_patches: [wing]
             obstacle_file: obstacles/spar.stl
+            obstacle_unit: mm
+            normalize_ks: true
             ks_rho: 80.0
             min_clearance: 0.005
           - name: battery_inside
@@ -218,6 +226,7 @@ using MeshAmoeba
             mode: contain_inside
             surface_patches: [fuselage]
             obstacle_file: obstacles/battery.stl
+            obstacle_scale: 0.5
             ks_rho: 60.0
         """
         cfgs = parse_constraints_config(YAML.load(yaml_str))
@@ -225,12 +234,18 @@ using MeshAmoeba
         @test cfgs[1].type === :obstacle_containment
         @test cfgs[1].mode === :keep_out
         @test cfgs[1].obstacle_file == "obstacles/spar.stl"
+        @test cfgs[1].obstacle_unit == "mm"
+        @test cfgs[1].obstacle_scale == 1.0e-3
+        @test cfgs[1].normalize_ks == true
         @test cfgs[1].ks_rho == 80.0
         @test cfgs[1].min_clearance == 0.005
 
         @test cfgs[2].type === :obstacle_containment
         @test cfgs[2].mode === :contain_inside
         @test cfgs[2].obstacle_file == "obstacles/battery.stl"
+        @test cfgs[2].obstacle_unit == ""
+        @test cfgs[2].obstacle_scale == 0.5
+        @test cfgs[2].normalize_ks == false
         @test cfgs[2].min_clearance == 0.0
 
         obs_base = Dict{String, Any}(
@@ -250,15 +265,37 @@ using MeshAmoeba
             obs_base, Dict("obstacle_file" => "   "))))
         @test_throws ConfigError parse_constraints_config(wrap(merge(
             obs_base, Dict("min_clearance" => -0.1))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_unit" => "mm", "obstacle_scale" => 1.0e-3))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_unit" => "parsec"))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_scale" => 0.0))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_scale" => -2.0))))
+        @test_throws ConfigError parse_constraints_config(wrap(merge(
+            obs_base, Dict("obstacle_scale" => "NaN"))))
 
-        # 16-arg outer constructor backward compatibility
-        compat = GeometricConstraintConfig{Float64}(
-            "old", :surface_area, ["wall"], :raw, 50.0, false, :min,
+        # 16-arg and 19-arg outer constructor backward compatibility
+        compat16 = GeometricConstraintConfig{Float64}(
+            "old16", :surface_area, ["wall"], :raw, 50.0, false, :min,
             false, 0.0, false, 0.0, Float64[], Int[], Vector{Float64}[], "", ""
         )
-        @test compat.mode === :none
-        @test compat.obstacle_file == ""
-        @test compat.min_clearance == 0.0
+        @test compat16.mode === :none
+        @test compat16.obstacle_file == ""
+        @test compat16.min_clearance == 0.0
+        @test compat16.obstacle_scale == 1.0
+        @test compat16.obstacle_unit == ""
+        @test compat16.normalize_ks == false
+
+        compat19 = GeometricConstraintConfig{Float64}(
+            "old19", :obstacle_containment, ["wall"], :raw, 50.0, false, :min,
+            false, 0.0, false, 0.0, Float64[], Int[], Vector{Float64}[], "", "",
+            :keep_out, "obs.stl", 0.01
+        )
+        @test compat19.obstacle_scale == 1.0
+        @test compat19.obstacle_unit == ""
+        @test compat19.normalize_ks == false
 
         # load_config resolves relative obstacle_file against dirname(abspath(cfg_path))
         mktempdir() do dir

@@ -17,6 +17,7 @@ Pages = [
     "config/idwarp.jl",
     "config/constraints.jl",
     "config/loader.jl",
+    "config/serializer.jl",
     "mesh/types.jl",
     "mesh/topology.jl",
     "mesh/slit_detect.jl",

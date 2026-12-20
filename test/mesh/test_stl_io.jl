@@ -151,9 +151,31 @@ end
 
             p_out = joinpath(dir, "invalid_out.stl")
             @test_throws ArgumentError read_stl(p_degen; weld_tol = -1.0e-6)
+            @test_throws ArgumentError read_stl(p_degen; scale = 0.0)
+            @test_throws ArgumentError read_stl(p_degen; scale = -1.0e-3)
+            @test_throws ArgumentError read_stl(p_degen; scale = NaN)
+            @test_throws ArgumentError read_stl(p_degen; scale = Inf)
             @test_throws ArgumentError write_stl(p_out, zeros(2, 3), [1; 2; 3;;])
             @test_throws ArgumentError write_stl(p_out, zeros(3, 2), [1; 2; 3;;])
             @test_throws ArgumentError write_stl(p_out, zeros(3, 3), zeros(Int, 3, 0))
+        end
+
+        @testset "Unit Scaling Before Vertex Welding" begin
+            p_mm = joinpath(dir, "cube_mm.stl")
+            write_stl(p_mm, 1000.0 .* cube_x, cube_t; binary = false, solid_name = "mm")
+            m_scaled = read_stl(p_mm; scale = 1.0e-3, weld_tol = 1.0e-9)
+            @test size(m_scaled.coords0) == size(cube_x)
+            @test check_watertight_manifold(m_scaled.tris) == 1
+            for f in axes(cube_t, 2), k in 1:3
+
+                ref = cube_x[:, cube_t[k, f]]
+                @test maximum(abs, m_scaled.coords0[:, m_scaled.tris[k, f]] .- ref) <
+                      1.0e-12
+            end
+
+            p_ovf = joinpath(dir, "cube_ovf.stl")
+            write_stl(p_ovf, 1.0e20 .* cube_x, cube_t; binary = true, solid_name = "ovf")
+            @test_throws ArgumentError read_stl(p_ovf; scale = 1.0e290)
         end
     end
 end

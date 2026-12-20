@@ -29,7 +29,10 @@ makedocs(
     pages = [
         "Home" => "index.md",
         "User Guide" => [
-            "Getting Started" => "guide/getting_started.md"
+            "Getting Started" => "guide/getting_started.md",
+            "FFD Parameterization" => "guide/ffd_parameterization.md",
+            "IDWarp & Reverse AD" => "guide/idwarp_adjoint.md",
+            "Geometric Constraints" => "guide/geometric_constraints.md"
         ],
         "Configuration Reference" => "reference/configuration.md",
         "Public API" => [
