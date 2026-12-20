@@ -26,6 +26,7 @@ include("config/output.jl")
 include("config/ffd.jl")
 include("config/design_vars.jl")
 include("config/idwarp.jl")
+include("config/constraints.jl")
 include("config/loader.jl")
 
 # 3. Spatial tree, B-spline kernel, and differentiable meridional curves
@@ -67,7 +68,15 @@ include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
 include("idwarp/endwall_idw.jl")
 
-# 8. Solver-agnostic single- and multi-zone deformation pipeline
+# 8. Differentiable geometric constraints
+include("constraints/types.jl")
+include("constraints/aggregation.jl")
+include("constraints/ray_embed.jl")
+include("constraints/volume_area.jl")
+include("constraints/curvature.jl")
+include("constraints/thickness.jl")
+
+# 9. Solver-agnostic single- and multi-zone deformation pipeline
 include("pipeline.jl")
 
 # Abstract extension interfaces
@@ -291,5 +300,42 @@ export ZoneDeformationStage,
        deform_vjp!,
        volume_vjp!,
        surface_vjp!
+
+# Differentiable geometric constraints
+export AbstractGeometricConstraint,
+       BarycentricPoint,
+       eval_barycentric_point,
+       n_constraint_outputs,
+       eval_constraint!,
+       ConstraintSet,
+       n_total_outputs,
+       eval_constraints!,
+       constraints_jvp!,
+       constraints_vjp!,
+       scale_constraint_value,
+       ks_max,
+       ks_min,
+       SurfaceTriMesh,
+       extract_surface_trimesh,
+       ray_triangle_intersect,
+       cast_ray_all_hits,
+       embed_opposing_pair,
+       check_watertight_manifold,
+       GaussVolumeConstraint,
+       build_gauss_volume_constraint,
+       HexaPartialVolumeConstraint,
+       build_hexa_partial_volume_constraint,
+       SurfaceAreaConstraint,
+       build_surface_area_constraint,
+       menger_curvature_sq,
+       MengerCurvatureSqConstraint,
+       build_menger_curvature_constraint,
+       ThicknessConstraint,
+       build_thickness_constraint,
+       build_thickness_0d,
+       build_thickness_1d,
+       build_thickness_2d,
+       GeometricConstraintConfig,
+       parse_constraints_config
 
 end # module MeshAmoeba

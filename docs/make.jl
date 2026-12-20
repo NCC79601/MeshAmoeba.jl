@@ -32,7 +32,12 @@ makedocs(
             "Getting Started" => "guide/getting_started.md"
         ],
         "Configuration Reference" => "reference/configuration.md",
-        "Public API" => "api/public_api.md",
+        "Public API" => [
+            "Mesh & Configuration" => "api/mesh_config.md",
+            "Geometry & FFD" => "api/geometry_ffd.md",
+            "IDWarp & Pipeline" => "api/idwarp_pipeline.md",
+            "Geometric Constraints" => "api/constraints.md"
+        ],
         "References" => "references.md"
     ],
     plugins = [bib]

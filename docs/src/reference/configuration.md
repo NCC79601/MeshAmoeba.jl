@@ -29,6 +29,10 @@ type-registry pattern (`config_name`, `from_config`, `validate_component`).
   - `idwarp`: inverse-distance weighted volume mesh deformation settings
     (`rotation_extractor`, `a_exp`, `b_exp`, `alpha`, `l_def_factor`, `leaf_size`,
     `error_tol`, `pushup_mode`, `n_chunks`, and optional `endwall_follow`).
+  - `constraints`: optional geometric constraints evaluated on deformed surface patches
+    (`thickness_0d`, `thickness_1d`, `thickness_2d`, `gauss_volume`,
+    `hexa_partial_volume`, `surface_area`, `menger_curvature_sq`) with `:raw` or smooth
+    Kreisselmeier--Steinhauser (`:ks`) aggregation.
 
 ## Patch Aliasing (`cgns_patch`)
 
@@ -139,4 +143,36 @@ idwarp:
     alpha_2d: 0.20
     freeze_u_on_patches: [inlet, outlet]
     freeze_theta_on_patches: [inlet, outlet]
+
+constraints:
+  - name: wing_thickness_grid
+    type: thickness_2d
+    surface_patches: [wing]
+    aggregation: ks
+    ks_rho: 50.0
+    relative: false
+    sense: min
+    min_value: 0.01
+    projection_dir: [0.0, 0.0, 1.0]
+    grid_samples: [5, 4]
+    points:
+      - [0.1, 0.0, 0.0]
+      - [0.9, 0.0, 0.0]
+      - [0.1, 1.0, 0.0]
+      - [0.9, 1.0, 0.0]
+  - name: enclosed_volume
+    type: gauss_volume
+    surface_patches: [body]
+    relative: true
+    sense: min
+    min_value: 1.0
+  - name: le_curvature
+    type: menger_curvature_sq
+    surface_patches: [blade]
+    aggregation: ks
+    ks_rho: 40.0
+    sense: max
+    max_value: 500.0
+    curve_ref: le_curve
+    grid_samples: [20]
 ```

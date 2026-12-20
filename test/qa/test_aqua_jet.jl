@@ -170,5 +170,45 @@ using MeshAmoeba
         JET.@test_opt eval_endwall_idw!(
             u_out_jet, th_out_jet, [0.01], [0.02], ew_st, ew_ws
         )
+
+        # Geometric constraint hot kernels
+        ks_vals = [1.0, 2.0, 1.5]
+        JET.@test_opt ks_max(ks_vals, 1, 3, 20.0)
+        JET.@test_opt ks_min(ks_vals, 1, 3, 20.0)
+        JET.@test_opt menger_curvature_sq(
+            SVector(0.0, 0.0, 0.0), SVector(0.5, 0.2, 0.0), SVector(1.0, 0.0, 0.0)
+        )
+        Xc = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+              0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+              0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+        qc = [1 5 1 2 3 4; 4 6 2 3 4 1; 3 7 6 7 8 5; 2 8 5 6 7 8]
+        tm_c = SurfaceTriMesh(Xc, zeros(Int, 3, 0); quads = qc)
+        g_buf_c = zeros(4)
+        c_gv = build_gauss_volume_constraint("gv", Xc, tm_c.tris)
+        c_sa = build_surface_area_constraint("sa", Xc, tm_c.tris)
+        c_hpv = build_hexa_partial_volume_constraint(
+            "hpv", tm_c,
+            SVector(0.2, 0.2, 0.5), SVector(0.8, 0.2, 0.5),
+            SVector(0.2, 0.8, 0.5), SVector(0.8, 0.8, 0.5),
+            2, 2, SVector(0.0, 0.0, 1.0)
+        )
+        c_mc = build_menger_curvature_constraint("mc", Xc, [1, 2, 3, 4])
+        c_tr = build_thickness_1d(
+            "t_raw", tm_c, SVector(0.2, 0.5, 0.5), SVector(0.8, 0.5, 0.5), 2,
+            SVector(0.0, 0.0, 1.0); aggregation = :raw
+        )
+        c_tk = build_thickness_1d(
+            "t_ks", tm_c, SVector(0.2, 0.5, 0.5), SVector(0.8, 0.5, 0.5), 2,
+            SVector(0.0, 0.0, 1.0); aggregation = :ks, ks_rho = 40.0, sense = :min
+        )
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_gv, Xc)
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_sa, Xc)
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_hpv, Xc)
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_mc, Xc)
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_tr, Xc)
+        JET.@test_opt eval_constraint!(g_buf_c, 1, c_tk, Xc)
+        cset_jet = ConstraintSet(c_gv, c_sa, c_tr, c_tk)
+        g_all_jet = zeros(n_total_outputs(cset_jet))
+        JET.@test_opt eval_constraints!(g_all_jet, cset_jet, Xc)
     end
 end

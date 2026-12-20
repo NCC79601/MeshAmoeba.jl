@@ -57,3 +57,11 @@ Abstract supertype for finite or windowed discrete symmetry groups acting in `Di
 dimensions on inverse-distance deformation queries and surface numerators.
 """
 abstract type AbstractSymmetryGroup{Dim} end
+
+"""
+    AbstractGeometricConstraint
+
+Abstract supertype for differentiable geometric constraints evaluated on deformed
+surface coordinates `X_surf` (`3 x n_surf`).
+"""
+abstract type AbstractGeometricConstraint end
