@@ -191,7 +191,7 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
                 className={`cad-segmented-btn ${unitMode === "dimensionless" ? "active" : ""}`}
                 onClick={() => props.onUnitMode("dimensionless")}
               >
-                Norm (α)
+                Normalized (α)
               </button>
               <button
                 type="button"

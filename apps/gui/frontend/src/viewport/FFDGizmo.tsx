@@ -15,17 +15,75 @@ export interface FFDGizmoProps {
   cpCoords: Vec3[];
   liveBlockCpCoords?: number[][][];
   visible: boolean;
+  soloActiveFfd?: boolean;
   gizmoActive: boolean;
   ffdEditMode: FfdEditMode;
   selectedCpIndex: number | null;
-  onSelectCp: (idx1Based: number) => void;
-  onCpDelta: (idx1Based: number, delta: Vec3) => void;
+  onSelectCp?: (idx1Based: number) => void;
+  onCpDelta?: (idx1Based: number, delta: Vec3) => void;
   onCpDragEnd?: (idx1Based: number, delta: Vec3) => void;
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
 }
 
 const CP_RADIUS_PX = 7.0;
 const CP_SELECTED_RADIUS_PX = 9.0;
+
+/**
+ * Remove Three.js TransformControls reverse (-X, -Y, -Z) floating translate arrow
+ * cones and picker cylinders while preserving all positive axis shafts/cones,
+ * XYZ center handle, and XY/YZ/XZ plane handles.
+ *
+ * In three@0.170.0, `tc.getHelper()` returns `TransformControlsRoot` whose child
+ * carries `isTransformControlsGizmo === true`; `setupGizmo()` bakes transforms into
+ * each child's cloned geometry (resetting `position` to `(0, 0, 0)`), and
+ * `updateMatrixWorld()` resets `visible = true` every frame, so negative handles
+ * must be identified via their geometry bounding-box center and removed from
+ * their parent groups.
+ */
+export function pruneReverseTranslateHandles(helper: THREE.Object3D): number {
+  const roots: THREE.Object3D[] = [];
+  const collectTranslateGroups = (obj: THREE.Object3D) => {
+    const rec = obj as unknown as {
+      gizmo?: { translate?: THREE.Object3D };
+      picker?: { translate?: THREE.Object3D };
+    };
+    if (rec.gizmo?.translate) roots.push(rec.gizmo.translate);
+    if (rec.picker?.translate) roots.push(rec.picker.translate);
+  };
+
+  helper.traverse((obj) => {
+    if ((obj as unknown as { isTransformControlsGizmo?: boolean }).isTransformControlsGizmo === true) {
+      collectTranslateGroups(obj);
+    }
+  });
+  if (roots.length === 0) {
+    // Support direct mock `{ gizmo: { translate }, picker: { translate } }` helpers in unit tests.
+    collectTranslateGroups(helper);
+  }
+
+  const center = new THREE.Vector3();
+  let removed = 0;
+  for (const group of roots) {
+    for (const child of [...group.children]) {
+      if (child.name !== "X" && child.name !== "Y" && child.name !== "Z") continue;
+      if (!(child as THREE.Mesh).isMesh) continue;
+      const mesh = child as THREE.Mesh;
+      if (!mesh.geometry) continue;
+      if (!mesh.geometry.boundingBox) {
+        mesh.geometry.computeBoundingBox();
+      }
+      const box = mesh.geometry.boundingBox;
+      if (!box) continue;
+      box.getCenter(center);
+      if (center.x < -0.1 || center.y < -0.1 || center.z < -0.1) {
+        group.remove(mesh);
+        mesh.geometry.dispose();
+        removed += 1;
+      }
+    }
+  }
+  return removed;
+}
 
 function toVec3(arr: number[] | undefined): Vec3 {
   return [arr?.[0] ?? 0, arr?.[1] ?? 0, arr?.[2] ?? 0];
@@ -57,6 +115,7 @@ export function FFDGizmo({
   cpCoords,
   liveBlockCpCoords,
   visible,
+  soloActiveFfd = false,
   gizmoActive,
   ffdEditMode,
   selectedCpIndex,
@@ -145,9 +204,9 @@ export function FFDGizmo({
   const ffdRef = useRef<FFDInfo | null>(activeBlock);
   ffdRef.current = activeBlock;
 
-  // Render non-active sibling/parent/child 3D blocks as muted translucent reference wireframes.
+  // Render non-active sibling/parent/child 3D blocks unless soloActiveFfd is enabled.
   useEffect(() => {
-    if (!scene || !visible || secondaryBlocks.length === 0) return;
+    if (!scene || !visible || soloActiveFfd || secondaryBlocks.length === 0) return;
 
     const refGroup = new THREE.Group();
     refGroup.name = "ffd_ref_blocks_group";
@@ -195,9 +254,9 @@ export function FFDGizmo({
       for (const g of createdGeos) g.dispose();
       for (const m of createdMats) m.dispose();
     };
-  }, [scene, visible, secondaryBlocks, ffdEditMode, liveBlockCpCoords]);
+  }, [scene, visible, soloActiveFfd, secondaryBlocks, ffdEditMode, liveBlockCpCoords]);
 
-  // Build active interactive lattice group, unit-sphere CPs, and TransformControls.
+  // Build active interactive lattice group, unit-sphere CPs, and forward-only TransformControls.
   useEffect(() => {
     if (!scene || !camera || !domElement || !activeBlock) return;
 
@@ -245,6 +304,7 @@ export function FFDGizmo({
     tc.setMode("translate");
     tc.enabled = false;
     const helper = tc.getHelper();
+    pruneReverseTranslateHandles(helper);
     helper.visible = false;
     scene.add(helper);
     transformRef.current = tc;
@@ -318,7 +378,7 @@ export function FFDGizmo({
       }
       const base = curFfd.cp_coords0[idx - 1];
       if (!base) return;
-      onDeltaRef.current(idx, [p.x - base[0], p.y - base[1], p.z - base[2]]);
+      onDeltaRef.current?.(idx, [p.x - base[0], p.y - base[1], p.z - base[2]]);
     };
     tc.addEventListener("dragging-changed", onDraggingChanged);
     tc.addEventListener("objectChange", onObjectChange);
@@ -336,7 +396,7 @@ export function FFDGizmo({
       const hits = raycaster.intersectObjects(spheres, false);
       if (hits.length > 0) {
         const idx = hits[0].object.userData.cpIndex1Based as number;
-        onSelectRef.current(idx);
+        onSelectRef.current?.(idx);
       }
     };
     domElement.addEventListener("pointerdown", onPointerDown);

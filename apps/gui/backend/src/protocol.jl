@@ -27,6 +27,14 @@ function _write_u32_le_tris!(io::IOBuffer, tris::Matrix{Int})
     return nothing
 end
 
+function _write_u32_le_edges!(io::IOBuffer, edges::Matrix{Int})
+    @inbounds for e in axes(edges, 2)
+        write(io, htol(UInt32(edges[1, e] - 1)))
+        write(io, htol(UInt32(edges[2, e] - 1)))
+    end
+    return nothing
+end
+
 function _build_aligned_header(magic::UInt32, build_json::Function)
     json_bytes = Vector{UInt8}()
     payload_offset = 0
@@ -108,9 +116,9 @@ end
 """
     pack_mag2_surface(zones) -> Vector{UInt8}
 
-Encode baseline triangulated zone surfaces and patch ranges into a Little-Endian `MAG2`
-binary payload (`UInt32(0x4D414732)` header + aligned `Float32` vertices + 0-based
-`UInt32` triangle indices).
+Encode baseline triangulated zone surfaces, unsplit boundary edges, and patch ranges into
+a Little-Endian `MAG2` binary payload (`UInt32(0x4D414732)` header + aligned `Float32`
+vertices + 0-based `UInt32` triangle indices + 0-based `UInt32` edge vertex pairs).
 """
 function pack_mag2_surface(zones)::Vector{UInt8}
     io, _ = _build_aligned_header(MAGIC_MAG2,
@@ -120,17 +128,23 @@ function pack_mag2_surface(zones)::Vector{UInt8}
             for (iz, zc) in enumerate(zones)
                 nv = size(zc.verts, 2)
                 nt = size(zc.tris, 2)
+                edges = hasproperty(zc, :edges) ? zc.edges : zeros(Int, 2, 0)
+                ne = size(edges, 2)
                 v_off = off
                 off += nv * 3 * 4
                 t_off = off
                 off += nt * 3 * 4
+                e_off = off
+                off += ne * 2 * 4
                 zlist[iz] = Dict{String, Any}(
                     "zone_index" => iz,
                     "name" => zc.name,
                     "n_verts" => nv,
                     "n_tris" => nt,
+                    "n_edges" => ne,
                     "verts_byte_offset" => v_off,
                     "tris_byte_offset" => t_off,
+                    "edges_byte_offset" => e_off,
                     "patches" => zc.patches
                 )
             end
@@ -139,6 +153,9 @@ function pack_mag2_surface(zones)::Vector{UInt8}
     for zc in zones
         _write_f32_le_vec!(io, zc.verts)
         _write_u32_le_tris!(io, zc.tris)
+        if hasproperty(zc, :edges)
+            _write_u32_le_edges!(io, zc.edges)
+        end
     end
     return take!(io)
 end

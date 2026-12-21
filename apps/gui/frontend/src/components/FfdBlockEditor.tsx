@@ -532,10 +532,10 @@ export function FfdBlockEditor(props: FfdBlockEditorProps) {
               const isAct = activeBlock?.index === b.index;
               const nestTag =
                 b.nesting_mode === "param_space"
-                  ? "PARAM"
+                  ? "Parametric Space"
                   : b.nesting_mode === "physical_additive"
-                    ? "ADD"
-                    : "ROOT";
+                    ? "Physical Additive"
+                    : "Root";
               return (
                 <div
                   key={b.index}

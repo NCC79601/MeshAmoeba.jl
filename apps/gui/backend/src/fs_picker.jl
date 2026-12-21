@@ -26,24 +26,29 @@ function _build_picker_cmd(
         tok = replace(lowercase(strip(e)), r"^\." => "")
         !isempty(tok) && occursin(r"^[a-z0-9_+-]+$", tok) && push!(clean_exts, tok)
     end
-    safe_title = replace(String(title), r"[\x00-\x1f\x7f]" => "")
+    safe_title = replace(String(title), r"[\x00-\x1f\x7f\u2028\u2029]" => "")
+    if length(safe_title) > 120
+        safe_title = first(safe_title, 120)
+    end
     if os_kind === :macos
-        t_esc = _escape_applescript(safe_title)
+        prompt_title = safe_title
+        if mode == "open_file" && !isempty(clean_exts)
+            hint = join(clean_exts, ", ")
+            if !any(e -> occursin(e, lowercase(prompt_title)), clean_exts)
+                prompt_title = "$prompt_title ($hint)"
+            end
+        end
+        t_esc = _escape_applescript(prompt_title)
         script = if mode == "open_dir"
             "POSIX path of (choose folder with prompt \"$t_esc\")"
         elseif mode == "save_file"
             "POSIX path of (choose file name with prompt \"$t_esc\")"
+        elseif multiple
+            # Omit `of type {...}` on macOS so Finder never greys out CFD/CAD/YAML extensions.
+            "set fs to choose file with prompt \"$t_esc\" with multiple selections allowed\n" *
+            "set out to \"\"\nrepeat with f in fs\nset out to out & POSIX path of f & linefeed\nend repeat\nout"
         else
-            type_clause = isempty(clean_exts) ? "" :
-                          " of type {" *
-                          join(["\"$(_escape_applescript(e))\"" for e in clean_exts], ", ") *
-                          "}"
-            if multiple
-                "set fs to choose file with prompt \"$t_esc\"$(type_clause) with multiple selections allowed\n" *
-                "set out to \"\"\nrepeat with f in fs\nset out to out & POSIX path of f & linefeed\nend repeat\nout"
-            else
-                "POSIX path of (choose file with prompt \"$t_esc\"$(type_clause))"
-            end
+            "POSIX path of (choose file with prompt \"$t_esc\")"
         end
         return (:osascript, Cmd(["osascript", "-e", script]))
     elseif os_kind === :linux

@@ -111,19 +111,66 @@ end
         @test ltoh(got_v[4]) ≈ Float32(1.0)
         @test ltoh(got_v[9]) ≈ Float32(0.5)
 
-        zc = (name = "z1", verts = verts, tris = tris,
+        edges = reshape([1, 2, 2, 3, 3, 1], 2, 3)
+        zc = (name = "z1", verts = verts, tris = tris, edges = edges,
             patches = [Dict{String, Any}("name" => "wall", "role" => "moving",
-                "tri_start" => 0, "tri_count" => 1)])
+                "tri_start" => 0, "tri_count" => 1,
+                "edge_start" => 0, "edge_count" => 3)])
         frame2 = pack_mag2_surface([zc])
         magic2, hdr2, off2 = unpack_mag_frame(frame2)
         @test magic2 == 0x4D414732
         @test off2 % 4 == 0
         v_off2 = hdr2["zones"][1]["verts_byte_offset"]
         t_off2 = hdr2["zones"][1]["tris_byte_offset"]
+        e_off2 = hdr2["zones"][1]["edges_byte_offset"]
         @test v_off2 == off2
         @test t_off2 == off2 + 3 * 3 * 4
-        got_t2 = reinterpret(UInt32, frame2[(t_off2 + 1):end])
+        @test e_off2 == t_off2 + 1 * 3 * 4
+        @test hdr2["zones"][1]["n_edges"] == 3
+        got_t2 = reinterpret(UInt32, frame2[(t_off2 + 1):e_off2])
         @test [Int(ltoh(got_t2[k])) for k in 1:3] == [0, 1, 2]
+        got_e2 = reinterpret(UInt32, frame2[(e_off2 + 1):end])
+        @test [Int(ltoh(got_e2[k])) for k in 1:6] == [0, 1, 1, 2, 2, 0]
+
+        # True unsplit QUAD_4 / TRI_3 boundary edges (no triangulation diagonal on QUAD_4).
+        q_coords = [0.0 1.0 1.0 0.0 2.0;
+                    0.0 0.0 1.0 1.0 0.5;
+                    0.0 0.0 0.0 0.0 0.0]
+        p_quad = BoundaryPatch("quad_p", [UInt8(7)], [1, 2, 3, 4], [1, 5])
+        p_tri = BoundaryPatch("tri_p", [UInt8(5)], [2, 5, 3], [1, 4])
+        q_zone = UnstructuredZone(
+            "qt", q_coords, UInt8[], Int[], [1],
+            Dict("quad_p" => p_quad, "tri_p" => p_tri)
+        )
+        q_zc = MeshZoneConfig(
+            "qt", "qt", CGNSReader(), "qt.cgns", 1.0,
+            [PatchConfig("quad_p", :moving, ""), PatchConfig("tri_p", :fixed, "")],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        sc_qt = MeshAmoebaGUI._extract_all_zone_surface(q_zone, q_zc, Int[])
+        pm_quad = only(filter(p -> p["name"] == "quad_p", sc_qt.patches))
+        pm_tri = only(filter(p -> p["name"] == "tri_p", sc_qt.patches))
+        @test pm_quad["tri_count"] == 2
+        @test pm_quad["edge_count"] == 4
+        @test pm_tri["tri_count"] == 1
+        @test pm_tri["edge_count"] == 3
+        @test size(sc_qt.edges) == (2, 7)
+        q_frame = pack_mag2_surface([sc_qt])
+        _, q_hdr, _ = unpack_mag_frame(q_frame)
+        @test q_hdr["zones"][1]["n_edges"] == 7
+        qe_off = q_hdr["zones"][1]["edges_byte_offset"]
+        qe_raw = reinterpret(UInt32, q_frame[(qe_off + 1):end])
+        # Verify quad patch edges contain NO diagonal connecting opposite corners (1,3) or (2,4).
+        q_start0 = pm_quad["edge_start"]
+        quad_edges = Set{Tuple{Int, Int}}()
+        for e in (q_start0 + 1):(q_start0 + pm_quad["edge_count"])
+            a = Int(ltoh(qe_raw[2 * e - 1])) + 1
+            b = Int(ltoh(qe_raw[2 * e])) + 1
+            push!(quad_edges, (min(a, b), max(a, b)))
+        end
+        @test !((1, 3) in quad_edges)
+        @test !((2, 4) in quad_edges)
+        @test length(quad_edges) == 4
 
         frame3 = pack_mag3_obstacle("obs", "keep_out", verts, tris)
         magic3, hdr3, off3 = unpack_mag_frame(frame3)
@@ -353,6 +400,8 @@ end
                 @test mac_cmd.exec[1] == "osascript"
                 @test occursin("\\\"Mesh\\\"", mac_cmd.exec[3])
                 @test occursin("multiple selections allowed", mac_cmd.exec[3])
+                @test !occursin("of type", mac_cmd.exec[3])
+                @test occursin("(cgns)", mac_cmd.exec[3])
                 _, lin_cmd = MeshAmoebaGUI._build_picker_cmd(
                     "save_file", "Save YAML", ["yml"], false;
                     os_kind = :linux, has_zenity = true, has_kdialog = false
@@ -511,8 +560,8 @@ end
                 @test !occursin('\n', mac_ctrl.exec[3])
                 @test !occursin('\r', mac_ctrl.exec[3])
                 @test !occursin('\0', mac_ctrl.exec[3])
-                @test occursin("\"cgns\"", mac_ctrl.exec[3])
-                @test occursin("\"stl\"", mac_ctrl.exec[3])
+                @test !occursin("of type", mac_ctrl.exec[3])
+                @test occursin("(cgns, stl)", mac_ctrl.exec[3])
                 @test !occursin("bad;ext", mac_ctrl.exec[3])
 
                 # Wave 3C regression: zero-norm normal/axis & OOB zone_index return 400
@@ -905,6 +954,253 @@ end
                     JSON3.write(Dict("action" => "delete", "name" => "ax_renamed"));
                     status_exception = false)
                 @test r_rg_del.status == 400
+
+                # Phase 3A: workflow synthesis, persistence, YAML round-trip, & DAG compile
+                r_wf_syn = HTTP.post("$base/api/workflow/from-yaml", [], "{}")
+                @test r_wf_syn.status == 200
+                j_wf_syn = JSON3.read(String(r_wf_syn.body))
+                @test j_wf_syn["ok"] == true
+                wf_nodes = j_wf_syn["workflow"]["nodes"]
+                wf_edges = j_wf_syn["workflow"]["edges"]
+                @test any(n -> n["type"] == "import_mesh", wf_nodes)
+                @test any(n -> n["type"] == "deform_mesh", wf_nodes)
+                @test !isempty(wf_edges)
+                # Verify directional canonical handle IDs match frontend nodeCatalog.ts
+                @test all(e -> endswith(e["sourceHandle"], "-out"), wf_edges)
+                @test all(e -> endswith(e["targetHandle"], "-in"), wf_edges)
+                # Verify from-yaml persisted st.workflow so GET /api/state is non-null
+                j_st_after_syn = JSON3.read(String(HTTP.get("$base/api/state").body))
+                @test j_st_after_syn["workflow"] !== nothing
+                @test length(j_st_after_syn["workflow"]["edges"]) == length(wf_edges)
+
+                # Save custom node position and ensure from-yaml preserves it
+                wf_custom = Dict{String, Any}(
+                    "version" => 1,
+                    "edge_style" => "smoothstep",
+                    "nodes" => [Dict{String, Any}(
+                         "id" => n["id"],
+                         "type" => n["type"],
+                         "position" =>
+                             n["id"] == "import_mesh_1" ?
+                             Dict("x" => 123.5, "y" => 456.0) :
+                             Dict("x" => n["position"]["x"],
+                                 "y" => n["position"]["y"]),
+                         "data" => Dict{String, Any}(
+                             "label" => n["data"]["label"],
+                             "nodeType" => n["data"]["nodeType"],
+                             "phase" => n["data"]["phase"]
+                         )
+                     ) for n in wf_nodes],
+                    "edges" => [Dict{String, Any}(
+                         "id" => e["id"],
+                         "source" => e["source"],
+                         "sourceHandle" => e["sourceHandle"],
+                         "target" => e["target"],
+                         "targetHandle" => e["targetHandle"],
+                         "data" =>
+                             Dict{String, Any}("portKind" => e["data"]["portKind"])
+                     ) for e in wf_edges]
+                )
+                r_wf_st = HTTP.post("$base/api/workflow/state",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("workflow" => wf_custom)))
+                @test JSON3.read(String(r_wf_st.body))["workflow"]["edge_style"] ==
+                      "smoothstep"
+                r_wf_syn2 = HTTP.post("$base/api/workflow/from-yaml", [], "{}")
+                j_wf_syn2 = JSON3.read(String(r_wf_syn2.body))
+                @test j_wf_syn2["workflow"]["edge_style"] == "smoothstep"
+                imp_node = only(filter(
+                    n -> n["id"] == "import_mesh_1", j_wf_syn2["workflow"]["nodes"]
+                ))
+                @test imp_node["position"]["x"] ≈ 123.5
+                @test imp_node["position"]["y"] ≈ 456.0
+
+                # Config save with embedded workflow: round-trips headless load_config & load_case!
+                wf_yml = joinpath(tmp, "phase3a_workflow.yml")
+                r_wf_sv = HTTP.post("$base/api/config/save",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "path" => wf_yml, "relativize" => true, "workflow" => wf_custom
+                    )))
+                @test r_wf_sv.status == 200
+                @test load_config(wf_yml).mesh.zones[1].name != ""
+                st_rt = GUIState()
+                load_case!(st_rt, wf_yml)
+                @test st_rt.workflow !== nothing
+                @test st_rt.workflow["edge_style"] == "smoothstep"
+                rt_imp = only(filter(
+                    n -> n["id"] == "import_mesh_1", st_rt.workflow["nodes"]
+                ))
+                @test rt_imp["position"]["x"] ≈ 123.5
+                @test state_dict(st_rt)["workflow"]["edge_style"] == "smoothstep"
+
+                # Multi-section fixture (case.yml) chains surface_projection & define_reference cleanly
+                st_multi = GUIState()
+                load_case!(st_multi, cfg_path)
+                wf_multi = synthesize_workflow_from_state(st_multi)
+                m_edges = wf_multi["edges"]
+                @test any(
+                    e -> e["target"] == "define_reference_1" &&
+                         e["targetHandle"] == "mesh-in", m_edges)
+                @test !any(
+                    e -> e["target"] in ("define_2d_ffd_1", "define_3d_ffd_1") &&
+                         e["targetHandle"] == "ref-in",
+                    m_edges)
+                @test any(
+                    e -> e["source"] == "surface_projection_1" &&
+                         e["sourceHandle"] == "ffd-out", m_edges)
+                @test all(
+                    e -> endswith(e["sourceHandle"], "-out") &&
+                         endswith(e["targetHandle"], "-in"),
+                    m_edges)
+                @test compile_workflow_graph(
+                    st_multi, Dict("workflow" => wf_multi, "persist" => false)
+                )["valid"] == true
+
+                # Simple minimal mesh-only YAML synthesizes 3 nodes and 2 directional edges
+                min_yml = normpath(
+                    joinpath(@__DIR__, "..", "..", "..", "..",
+                    "examples", "SimpleEllipsoid", "config.yml")
+                )
+                if isfile(min_yml)
+                    st_min = GUIState()
+                    load_case!(st_min, min_yml)
+                    wf_min = synthesize_workflow_from_state(st_min)
+                    @test length(wf_min["nodes"]) == 3
+                    @test length(wf_min["edges"]) == 2
+                    @test all(
+                        e -> e["sourceHandle"] == "mesh-out" &&
+                             e["targetHandle"] == "mesh-in",
+                        wf_min["edges"])
+                end
+
+                # Compile valid DAG
+                r_cmp_ok = HTTP.post("$base/api/workflow/compile",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("workflow" => wf_custom, "persist" => false)))
+                j_cmp_ok = JSON3.read(String(r_cmp_ok.body))
+                @test j_cmp_ok["valid"] == true
+                @test isempty(j_cmp_ok["errors"])
+
+                # Reject cycle (legacy bare handles normalize to canonical *-out/*-in)
+                wf_cycle = Dict{String, Any}(
+                    "version" => 1, "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "n1", "type" => "import_mesh",
+                            "position" => Dict("x" => 0, "y" => 0),
+                            "data" =>
+                                Dict("label" => "In", "nodeType" => "import_mesh",
+                                    "phase" => "3A")),
+                        Dict("id" => "n2", "type" => "patch_rename",
+                            "position" => Dict("x" => 200, "y" => 0),
+                            "data" =>
+                                Dict("label" => "PR", "nodeType" => "patch_rename",
+                                    "phase" => "3A"))
+                    ],
+                    "edges" => [
+                        Dict("id" => "e1", "source" => "n1", "sourceHandle" => "mesh",
+                            "target" => "n2", "targetHandle" => "mesh",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "e2", "source" => "n2", "sourceHandle" => "mesh",
+                            "target" => "n1", "targetHandle" => "mesh",
+                            "data" => Dict("portKind" => "mesh"))
+                    ]
+                )
+                j_cmp_cyc = JSON3.read(String(HTTP.post("$base/api/workflow/compile",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("workflow" => wf_cycle, "persist" => false))).body))
+                @test j_cmp_cyc["valid"] == false
+                @test any(e -> occursin("cycle", lowercase(e)), j_cmp_cyc["errors"])
+
+                # Reject incompatible canonical directional port kinds (ref-out -> dv-in, dv-out -> con-in)
+                for (sh, th, pk) in (
+                    ("mesh-out", "ffd-in", "mesh"),
+                    ("ref-out", "dv-in", "ref_geom"),
+                    ("dv-out", "con-in", "design_vars")
+                )
+                    wf_bad_port = Dict{String, Any}(
+                        "version" => 1, "edge_style" => "bezier",
+                        "nodes" => wf_cycle["nodes"],
+                        "edges" => [
+                            Dict("id" => "ep", "source" => "n1", "sourceHandle" => sh,
+                            "target" => "n2", "targetHandle" => th,
+                            "data" => Dict("portKind" => pk))
+                        ]
+                    )
+                    j_cmp_p = JSON3.read(String(HTTP.post("$base/api/workflow/compile",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("workflow" => wf_bad_port, "persist" => false))).body))
+                    @test j_cmp_p["valid"] == false
+                    @test any(e -> occursin("port", lowercase(e)), j_cmp_p["errors"])
+                end
+
+                # Reject duplicate identical edges
+                wf_dup = Dict{String, Any}(
+                    "version" => 1, "edge_style" => "bezier",
+                    "nodes" => wf_cycle["nodes"],
+                    "edges" => [
+                        Dict("id" => "ed1", "source" => "n1",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n2", "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "ed2", "source" => "n1",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n2", "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh"))
+                    ]
+                )
+                j_cmp_dup = JSON3.read(String(HTTP.post("$base/api/workflow/compile",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("workflow" => wf_dup, "persist" => false))).body))
+                @test j_cmp_dup["valid"] == false
+                @test any(e -> occursin("duplicate", lowercase(e)), j_cmp_dup["errors"])
+
+                # Reject coordinate_transform downstream of / between nested FFD nodes
+                wf_bad_xf = Dict{String, Any}(
+                    "version" => 1, "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "im", "type" => "import_mesh",
+                            "position" => Dict("x" => 0, "y" => 0),
+                            "data" =>
+                                Dict("label" => "In", "nodeType" => "import_mesh",
+                                    "phase" => "3A")),
+                        Dict("id" => "f2", "type" => "define_2d_ffd",
+                            "position" => Dict("x" => 200, "y" => 0),
+                            "data" =>
+                                Dict("label" => "2D", "nodeType" => "define_2d_ffd",
+                                    "phase" => "3B")),
+                        Dict("id" => "xf", "type" => "coordinate_transform",
+                            "position" => Dict("x" => 400, "y" => 0),
+                            "data" => Dict("label" => "XF",
+                                "nodeType" => "coordinate_transform", "phase" => "3A")),
+                        Dict("id" => "f3", "type" => "define_3d_ffd",
+                            "position" => Dict("x" => 600, "y" => 0),
+                            "data" =>
+                                Dict("label" => "3D", "nodeType" => "define_3d_ffd",
+                                    "phase" => "3B"))
+                    ],
+                    "edges" => [
+                        Dict("id" => "ex1", "source" => "im",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "f2", "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "ex2", "source" => "f2",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "xf", "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "ex3", "source" => "xf",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "f3", "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh"))
+                    ]
+                )
+                j_cmp_xf = JSON3.read(String(HTTP.post("$base/api/workflow/compile",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("workflow" => wf_bad_xf, "persist" => false))).body))
+                @test j_cmp_xf["valid"] == false
+                @test any(
+                    e -> occursin("coordinate_transform", e), j_cmp_xf["errors"]
+                )
             finally
                 close(server)
             end

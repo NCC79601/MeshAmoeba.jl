@@ -9,6 +9,8 @@ import type {
   SliceResponse,
   StressSample,
   Vec3,
+  WorkflowCompileResult,
+  WorkflowGraph,
   WsClientMessage,
   WsStatus,
   ZoneQualityItem
@@ -114,10 +116,30 @@ export const api = {
       body: JSON.stringify({ path })
     }),
 
-  saveConfig: (path: string, relativize = true) =>
+  saveConfig: (path: string, relativize = true, workflow?: WorkflowGraph | null) =>
     jsonRequest<{ path: string }>("/api/config/save", {
       method: "POST",
-      body: JSON.stringify({ path, relativize })
+      body: JSON.stringify(
+        workflow !== undefined ? { path, relativize, workflow } : { path, relativize }
+      )
+    }),
+
+  saveWorkflowState: (workflow: WorkflowGraph | null) =>
+    jsonRequest<{ workflow: WorkflowGraph | null }>("/api/workflow/state", {
+      method: "POST",
+      body: JSON.stringify({ workflow })
+    }),
+
+  workflowFromYaml: () =>
+    jsonRequest<{ workflow: WorkflowGraph }>("/api/workflow/from-yaml", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  compileWorkflow: (workflow: WorkflowGraph, persist = true) =>
+    jsonRequest<WorkflowCompileResult>("/api/workflow/compile", {
+      method: "POST",
+      body: JSON.stringify({ workflow, persist })
     }),
 
   exportOutputs: (output_dir: string) =>

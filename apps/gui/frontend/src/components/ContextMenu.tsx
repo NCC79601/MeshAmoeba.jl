@@ -34,43 +34,45 @@ export interface ContextMenuState {
 export interface ContextMenuProps {
   menu: ContextMenuState | null;
   hasLastPick: boolean;
+  readOnly?: boolean;
   onClose: () => void;
+  onFitView?: () => void;
   onClearPick: () => void;
   onSetPatchVisibility: (patches: SelectedPatchRef[], mode: VisibilityMode) => void;
   onSetZoneVisibility: (zoneIndex: number, mode: VisibilityMode) => void;
   onIsolatePatch: (zoneIndex: number, name: string) => void;
   onSetPatchRole: (zoneIndex: number, patchNames: string[], role: string) => void;
-  onStartRenamePatch: (zoneIndex: number, name: string) => void;
-  onOpenBatchAlias: (zoneIndex: number, patchNames: string[]) => void;
+  onStartRenamePatch?: (zoneIndex: number, name: string) => void;
+  onOpenBatchAlias?: (zoneIndex: number, patchNames: string[]) => void;
   onCreateRefAtPoint: (kind: "point" | "plane", point: Vec3, normal: Vec3) => void;
   onResetCp: (cpIndex: number) => void;
   onCreateDvOnCp: (cpIndex: number) => void;
   onFocusCp: (cpIndex: number) => void;
   onToggleVisibilityKey: (key: string) => void;
   onFocusRefGeom: (name: string) => void;
-  onStartRenameRefGeom: (name: string) => void;
+  onStartRenameRefGeom?: (name: string) => void;
   onDeleteRefGeom: (name: string) => void;
   onFocusObstacle: (index: number) => void;
   onCreateDefaultFfd: () => void;
   onResetCps: () => void;
   onDeleteFfd: () => void;
-  onStartRenameDv: (name: string) => void;
+  onStartRenameDv?: (name: string) => void;
   onDeleteDv: (name: string) => void;
   onEvaluateConstraints: () => void;
   onDeleteConstraint: (name: string) => void;
-  onOpenZoneTransform: (zoneIndex: number) => void;
-  onSelectPeriodicity: (zoneIndex: number) => void;
-  onSelectSymmetry: (zoneIndex: number) => void;
+  onOpenZoneTransform?: (zoneIndex: number) => void;
+  onSelectPeriodicity?: (zoneIndex: number) => void;
+  onSelectSymmetry?: (zoneIndex: number) => void;
   onShowAllSurfaces: (mode: VisibilityMode) => void;
   onSetToolMode: (mode: ToolMode) => void;
 }
 
 const ROLES: Array<{ id: string; label: string }> = [
-  { id: "moving", label: "Moving (M)" },
-  { id: "fixed", label: "Fixed (F)" },
-  { id: "free", label: "Free (FR)" },
-  { id: "periodic", label: "Periodic (P)" },
-  { id: "symmetry", label: "Symmetry (S)" }
+  { id: "moving", label: "Deforming" },
+  { id: "fixed", label: "Fixed" },
+  { id: "free", label: "Volume-Follow" },
+  { id: "periodic", label: "Periodic" },
+  { id: "symmetry", label: "Symmetry" }
 ];
 
 export function ContextMenu(props: ContextMenuProps) {
@@ -124,8 +126,12 @@ export function ContextMenu(props: ContextMenuProps) {
 
   const renderItems = () => {
     const d = menu.data;
+    const isReadOnly = Boolean(props.readOnly);
 
     if (d.source === "tree_zone") {
+      const hasZoneActions =
+        !isReadOnly &&
+        Boolean(props.onOpenZoneTransform || props.onSelectPeriodicity || props.onSelectSymmetry);
       return (
         <>
           <MenuItem onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "solid"))}>
@@ -137,16 +143,22 @@ export function ContextMenu(props: ContextMenuProps) {
           <MenuItem onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "hidden"))}>
             Hide Zone
           </MenuItem>
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onOpenZoneTransform(d.zoneIndex))}>
-            Transform Zone...
-          </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSelectPeriodicity(d.zoneIndex))}>
-            Edit Periodicity...
-          </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSelectSymmetry(d.zoneIndex))}>
-            Edit Symmetry Planes...
-          </MenuItem>
+          {hasZoneActions && <MenuDivider />}
+          {!isReadOnly && props.onOpenZoneTransform && (
+            <MenuItem onClick={() => act(() => props.onOpenZoneTransform?.(d.zoneIndex))}>
+              Transform Zone...
+            </MenuItem>
+          )}
+          {!isReadOnly && props.onSelectPeriodicity && (
+            <MenuItem onClick={() => act(() => props.onSelectPeriodicity?.(d.zoneIndex))}>
+              Edit Periodicity...
+            </MenuItem>
+          )}
+          {!isReadOnly && props.onSelectSymmetry && (
+            <MenuItem onClick={() => act(() => props.onSelectSymmetry?.(d.zoneIndex))}>
+              Edit Symmetry Planes...
+            </MenuItem>
+          )}
         </>
       );
     }
@@ -169,19 +181,27 @@ export function ContextMenu(props: ContextMenuProps) {
           <MenuItem onClick={() => act(() => props.onIsolatePatch(d.primary.zoneIndex, d.primary.name))}>
             Isolate {d.primary.name}
           </MenuItem>
-          <MenuDivider />
-          {sameZone && renderRoleSubmenu(d.primary.zoneIndex, names)}
-          {d.patches.length === 1 && (
-            <MenuItem
-              onClick={() => act(() => props.onStartRenamePatch(d.primary.zoneIndex, d.primary.name))}
-            >
-              Rename Alias
-            </MenuItem>
-          )}
-          {sameZone && (
-            <MenuItem onClick={() => act(() => props.onOpenBatchAlias(d.primary.zoneIndex, names))}>
-              Batch Alias Prefix...
-            </MenuItem>
+          {!isReadOnly && (
+            <>
+              <MenuDivider />
+              {sameZone && renderRoleSubmenu(d.primary.zoneIndex, names)}
+              {d.patches.length === 1 && props.onStartRenamePatch && (
+                <MenuItem
+                  onClick={() =>
+                    act(() => props.onStartRenamePatch?.(d.primary.zoneIndex, d.primary.name))
+                  }
+                >
+                  Rename Alias
+                </MenuItem>
+              )}
+              {sameZone && props.onOpenBatchAlias && (
+                <MenuItem
+                  onClick={() => act(() => props.onOpenBatchAlias?.(d.primary.zoneIndex, names))}
+                >
+                  Batch Alias Prefix...
+                </MenuItem>
+              )}
+            </>
           )}
         </>
       );
@@ -193,18 +213,25 @@ export function ContextMenu(props: ContextMenuProps) {
           <MenuItem onClick={() => act(() => props.onToggleVisibilityKey(`ref:${d.name}`))}>
             Toggle Visibility
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onStartRenameRefGeom(d.name))}>
-            Rename
-          </MenuItem>
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onDeleteRefGeom(d.name))}>
-            Delete
-          </MenuItem>
+          {!isReadOnly && props.onStartRenameRefGeom && (
+            <MenuItem onClick={() => act(() => props.onStartRenameRefGeom?.(d.name))}>
+              Rename
+            </MenuItem>
+          )}
+          {!isReadOnly && (
+            <>
+              <MenuDivider />
+              <MenuItem onClick={() => act(() => props.onDeleteRefGeom(d.name))}>
+                Delete
+              </MenuItem>
+            </>
+          )}
         </>
       );
     }
 
     if (d.source === "tree_ffd") {
+      if (isReadOnly) return null;
       return d.hasFfd ? (
         <>
           <MenuItem onClick={() => act(props.onResetCps)}>Reset Control Points</MenuItem>
@@ -217,10 +244,17 @@ export function ContextMenu(props: ContextMenuProps) {
     }
 
     if (d.source === "tree_dv") {
+      if (isReadOnly) return null;
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onStartRenameDv(d.name))}>Rename</MenuItem>
-          <MenuDivider />
+          {props.onStartRenameDv && (
+            <>
+              <MenuItem onClick={() => act(() => props.onStartRenameDv?.(d.name))}>
+                Rename
+              </MenuItem>
+              <MenuDivider />
+            </>
+          )}
           <MenuItem onClick={() => act(() => props.onDeleteDv(d.name))}>Delete</MenuItem>
         </>
       );
@@ -230,8 +264,12 @@ export function ContextMenu(props: ContextMenuProps) {
       return (
         <>
           <MenuItem onClick={() => act(props.onEvaluateConstraints)}>Evaluate Constraints</MenuItem>
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onDeleteConstraint(d.name))}>Delete</MenuItem>
+          {!isReadOnly && (
+            <>
+              <MenuDivider />
+              <MenuItem onClick={() => act(() => props.onDeleteConstraint(d.name))}>Delete</MenuItem>
+            </>
+          )}
         </>
       );
     }
@@ -260,18 +298,29 @@ export function ContextMenu(props: ContextMenuProps) {
             Isolate Patch
           </MenuItem>
           <MenuDivider />
-          {renderRoleSubmenu(t.zoneIndex, [t.patchName])}
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("point", t.point, t.normal))}>
-            Create RefPoint Here
+          <MenuItem onClick={() => act(() => props.onShowAllSurfaces("solid"))}>
+            Show All Surfaces (Solid)
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("plane", t.point, t.normal))}>
-            Create RefPlane (Normal)
-          </MenuItem>
-          {props.hasLastPick && (
+          {props.onFitView && (
+            <MenuItem onClick={() => act(() => props.onFitView?.())}>Fit View</MenuItem>
+          )}
+          {!isReadOnly && (
             <>
               <MenuDivider />
-              <MenuItem onClick={() => act(props.onClearPick)}>Clear Picked Point</MenuItem>
+              {renderRoleSubmenu(t.zoneIndex, [t.patchName])}
+              <MenuDivider />
+              <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("point", t.point, t.normal))}>
+                Create Reference Point Here
+              </MenuItem>
+              <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("plane", t.point, t.normal))}>
+                Create Reference Plane (Normal)
+              </MenuItem>
+              {props.hasLastPick && (
+                <>
+                  <MenuDivider />
+                  <MenuItem onClick={() => act(props.onClearPick)}>Clear Picked Point</MenuItem>
+                </>
+              )}
             </>
           )}
         </>
@@ -284,13 +333,17 @@ export function ContextMenu(props: ContextMenuProps) {
           <MenuItem onClick={() => act(() => props.onFocusCp(t.index))}>
             Inspect Control Point #{t.index}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onResetCp(t.index))}>
-            Reset CP #{t.index}
-          </MenuItem>
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onCreateDvOnCp(t.index))}>
-            Create DV on CP #{t.index}
-          </MenuItem>
+          {!isReadOnly && (
+            <>
+              <MenuItem onClick={() => act(() => props.onResetCp(t.index))}>
+                Reset Control Point #{t.index}
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem onClick={() => act(() => props.onCreateDvOnCp(t.index))}>
+                Create Design Variable on Control Point #{t.index}
+              </MenuItem>
+            </>
+          )}
         </>
       );
     }
@@ -304,10 +357,14 @@ export function ContextMenu(props: ContextMenuProps) {
           <MenuItem onClick={() => act(() => props.onToggleVisibilityKey(`ref:${t.name}`))}>
             Hide / Show {t.name}
           </MenuItem>
-          <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onDeleteRefGeom(t.name))}>
-            Delete {t.name}
-          </MenuItem>
+          {!isReadOnly && (
+            <>
+              <MenuDivider />
+              <MenuItem onClick={() => act(() => props.onDeleteRefGeom(t.name))}>
+                Delete {t.name}
+              </MenuItem>
+            </>
+          )}
         </>
       );
     }
@@ -334,17 +391,24 @@ export function ContextMenu(props: ContextMenuProps) {
         <MenuItem onClick={() => act(() => props.onShowAllSurfaces("ghost"))}>
           Ghost All Surfaces
         </MenuItem>
+        {props.onFitView && (
+          <MenuItem onClick={() => act(() => props.onFitView?.())}>Fit View</MenuItem>
+        )}
         <MenuDivider />
-        <MenuItem onClick={() => act(() => props.onSetToolMode("pick_point"))}>
-          Pick Point Mode
-        </MenuItem>
-        <MenuItem onClick={() => act(() => props.onSetToolMode("pick_face"))}>
-          Pick Face Mode
-        </MenuItem>
+        {!isReadOnly && (
+          <>
+            <MenuItem onClick={() => act(() => props.onSetToolMode("pick_point"))}>
+              Pick Point Mode
+            </MenuItem>
+            <MenuItem onClick={() => act(() => props.onSetToolMode("pick_face"))}>
+              Pick Face Mode
+            </MenuItem>
+          </>
+        )}
         <MenuItem onClick={() => act(() => props.onSetToolMode("orbit"))}>
           Orbit Mode
         </MenuItem>
-        {props.hasLastPick && (
+        {!isReadOnly && props.hasLastPick && (
           <>
             <MenuDivider />
             <MenuItem onClick={() => act(props.onClearPick)}>Clear Picked Point</MenuItem>

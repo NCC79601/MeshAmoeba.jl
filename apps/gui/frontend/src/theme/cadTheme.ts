@@ -119,13 +119,47 @@ export const cadDarkTheme: Theme = {
 export interface RoleVisualMeta {
   code: string;
   label: string;
+  description: string;
   color: string;
 }
 
 export const PATCH_ROLE_META: Record<string, RoleVisualMeta> = {
-  moving: { code: "M", label: "Moving", color: "#1a5fb4" },
-  fixed: { code: "F", label: "Fixed", color: "#64748b" },
-  free: { code: "FR", label: "Free", color: "#8792a2" },
-  periodic: { code: "P", label: "Periodic", color: "#0f766e" },
-  symmetry: { code: "S", label: "Symmetry", color: "#b86b00" }
+  moving: {
+    code: "Deforming",
+    label: "Deforming",
+    description: "Driven by FFD parameterization",
+    color: "#2563eb"
+  },
+  fixed: {
+    code: "Fixed",
+    label: "Fixed",
+    description: "Held stationary during deformation",
+    color: "#64748b"
+  },
+  free: {
+    code: "Volume-Follow",
+    label: "Volume-Follow",
+    description: "Deforms freely via IDWarp volume solver",
+    color: "#0d9488"
+  },
+  periodic: {
+    code: "Periodic",
+    label: "Periodic",
+    description: "Matched rotational or translational periodic pair",
+    color: "#7c3aed"
+  },
+  symmetry: {
+    code: "Symmetry",
+    label: "Symmetry",
+    description: "Slides tangentially on a symmetry plane",
+    color: "#d97706"
+  }
+};
+
+export const PORT_KIND_META: Record<string, { label: string; color: string }> = {
+  mesh: { label: "Mesh", color: "#2563eb" },
+  ffd: { label: "FFD", color: "#0d9488" },
+  ref_geom: { label: "Ref Geometry", color: "#107c10" },
+  design_vars: { label: "Design Vars", color: "#d97706" },
+  constraints: { label: "Constraints", color: "#7c3aed" }
 };

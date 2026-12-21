@@ -1,7 +1,19 @@
+import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { DeformSocketClient } from "../api/client";
 import type { AppStatePayload, Mag1Frame } from "../api/types";
-import { getPatchVisibility, guiReducer, initialStoreState } from "../state/store";
+import {
+  addMeasurePoint,
+  clearMeasure,
+  closeTab,
+  computeMeasureStats,
+  getPatchVisibility,
+  guiReducer,
+  initialStoreState,
+  openOrFocusTab,
+  setTabCamera
+} from "../state/store";
+import { pruneReverseTranslateHandles } from "../viewport/FFDGizmo";
 
 const sampleApp: AppStatePayload = {
   ok: true,
@@ -193,7 +205,8 @@ describe("guiReducer store transitions", () => {
             patches: []
           },
           positions: new Float32Array(9),
-          indices: new Uint32Array([0, 1, 2])
+          indices: new Uint32Array([0, 1, 2]),
+          edgeIndices: new Uint32Array(0)
         }
       ]
     };
@@ -367,5 +380,168 @@ describe("DeformSocketClient rAF throttle cancellation", () => {
     } finally {
       Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
     }
+  });
+});
+
+describe("Phase 3A tabs, camera state, measure stats, and gizmo pruning", () => {
+  it("opens, focuses, closes tabs while keeping pinned workflow tab", () => {
+    let st = openOrFocusTab(initialStoreState, {
+      id: "node:import_1",
+      kind: "import_mesh",
+      title: "Import Mesh",
+      nodeId: "import_1"
+    });
+    expect(st.openTabs).toHaveLength(2);
+    expect(st.activeTabId).toBe("node:import_1");
+
+    st = setTabCamera(st, "node:import_1", { position: [1, 2, 3], target: [0, 0, 0] });
+    expect(st.tabViewStates["node:import_1"]?.camera).toEqual({
+      position: [1, 2, 3],
+      target: [0, 0, 0]
+    });
+
+    // Attempting to close pinned workflow tab is a no-op.
+    st = closeTab(st, "workflow");
+    expect(st.openTabs).toHaveLength(2);
+
+    // Focusing an existing tab updates title without duplicating.
+    st = openOrFocusTab(st, {
+      id: "node:import_1",
+      kind: "import_mesh",
+      title: "Import CGNS",
+      nodeId: "import_1"
+    });
+    expect(st.openTabs).toHaveLength(2);
+    expect(st.openTabs[1].title).toBe("Import CGNS");
+
+    st = closeTab(st, "node:import_1");
+    expect(st.openTabs).toHaveLength(1);
+    expect(st.activeTabId).toBe("workflow");
+  });
+
+  it("accumulates 2-point measure and computes exact distance/deltas", () => {
+    let st = addMeasurePoint(initialStoreState, [1, 2, 3]);
+    expect(computeMeasureStats(st.measurePoints)).toBeNull();
+    st = addMeasurePoint(st, [4, 6, 3]);
+    expect(computeMeasureStats(st.measurePoints)).toEqual({
+      distance: 5,
+      dx: 3,
+      dy: 4,
+      dz: 0
+    });
+    // Third click starts a new measurement pair.
+    st = addMeasurePoint(st, [0, 0, 0]);
+    expect(st.measurePoints).toEqual([[0, 0, 0]]);
+    st = clearMeasure(st);
+    expect(st.measurePoints).toEqual([]);
+  });
+
+  it("prunes only negative-axis translate cones/pickers from TransformControls helper", () => {
+    const mkBakedMesh = (name: string, x: number, y: number, z: number) => {
+      const geo = new THREE.CylinderGeometry(0, 0.04, 0.1, 8);
+      geo.translate(x, y, z);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial());
+      mesh.name = name;
+      // Match three@0.170.0 setupGizmo(): transforms are baked into geometry and position is (0, 0, 0).
+      mesh.position.set(0, 0, 0);
+      return mesh;
+    };
+    const gizmoTranslate = new THREE.Object3D();
+    const posX = mkBakedMesh("X", 0.55, 0, 0);
+    const shaftX = mkBakedMesh("X", 0.25, 0, 0);
+    const negX = mkBakedMesh("X", -0.55, 0, 0);
+    const negY = mkBakedMesh("Y", 0, -0.55, 0);
+    const negZ = mkBakedMesh("Z", 0, 0, -0.55);
+    const xyz = mkBakedMesh("XYZ", 0, 0, 0);
+    const planeXY = mkBakedMesh("XY", 0.15, 0.15, 0);
+    gizmoTranslate.add(posX, shaftX, negX, negY, negZ, xyz, planeXY);
+
+    const pickerTranslate = new THREE.Object3D();
+    const pPosZ = mkBakedMesh("Z", 0, 0, 0.3);
+    const pNegX = mkBakedMesh("X", -0.3, 0, 0);
+    const pNegY = mkBakedMesh("Y", 0, -0.3, 0);
+    const pNegZ = mkBakedMesh("Z", 0, 0, -0.3);
+    pickerTranslate.add(pPosZ, pNegX, pNegY, pNegZ);
+
+    const gizmoRoot = Object.assign(new THREE.Object3D(), {
+      isTransformControlsGizmo: true,
+      gizmo: { translate: gizmoTranslate },
+      picker: { translate: pickerTranslate }
+    });
+    const rootHelper = new THREE.Object3D();
+    rootHelper.add(gizmoRoot);
+
+    const pruned = pruneReverseTranslateHandles(rootHelper);
+    expect(pruned).toBe(6);
+    expect(gizmoTranslate.children).toEqual([posX, shaftX, xyz, planeXY]);
+    expect(pickerTranslate.children).toEqual([pPosZ]);
+    expect(gizmoTranslate.children).not.toContain(negX);
+    expect(gizmoTranslate.children).not.toContain(negY);
+    expect(gizmoTranslate.children).not.toContain(negZ);
+    expect(pickerTranslate.children).not.toContain(pNegX);
+    expect(pickerTranslate.children).not.toContain(pNegY);
+    expect(pickerTranslate.children).not.toContain(pNegZ);
+  });
+
+  it("preserves live workflow when SET_APP_STATE returns null workflow", () => {
+    const wf = {
+      version: 1,
+      edge_style: "bezier" as const,
+      nodes: [
+        {
+          id: "n1",
+          type: "import_mesh" as const,
+          position: { x: 0, y: 0 },
+          data: { label: "Import", nodeType: "import_mesh" as const, phase: "3A" as const }
+        }
+      ],
+      edges: []
+    };
+    let st = guiReducer(initialStoreState, { type: "SET_WORKFLOW", workflow: wf });
+    expect(st.workflow).toEqual(wf);
+    st = guiReducer(st, { type: "SET_APP_STATE", payload: { ...sampleApp, workflow: null } });
+    expect(st.workflow).toEqual(wf);
+  });
+
+  it("increments cameraFitKey on FIT_CAMERA without touching liveCoords or slice", () => {
+    const coords = new Float32Array([1, 2, 3]);
+    let st: typeof initialStoreState = {
+      ...initialStoreState,
+      liveCoords: { 1: coords },
+      slice: {
+        ...initialStoreState.slice,
+        enabled: true,
+        data: { n_tris: 1, positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], sj_values: [1], min_sj: 1, max_sj: 1, n_inverted: 0 }
+      }
+    };
+    st = guiReducer(st, { type: "FIT_CAMERA" });
+    expect(st.cameraFitKey).toBe(1);
+    expect(st.liveCoords[1]).toBe(coords);
+    expect(st.slice.data?.n_tris).toBe(1);
+  });
+
+  it("resets tabs, camera states, patch selection, measure points, and soloActiveFfd on RESET_SESSION_UI", () => {
+    let st = openOrFocusTab(initialStoreState, {
+      id: "node:deform_1",
+      kind: "deform_mesh",
+      title: "Deform Mesh",
+      nodeId: "deform_1"
+    });
+    st = setTabCamera(st, "node:deform_1", { position: [1, 2, 3], target: [0, 0, 0] });
+    st = guiReducer(st, {
+      type: "SET_ACTIVE_PATCH_SELECTION",
+      selection: { zoneIndex: 1, patchName: "wall" }
+    });
+    st = guiReducer(st, { type: "ADD_MEASURE_POINT", point: [1, 0, 0] });
+    st = guiReducer(st, { type: "SET_SOLO_ACTIVE_FFD", solo: true });
+
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.openTabs).toHaveLength(1);
+    expect(st.openTabs[0].id).toBe("workflow");
+    expect(st.activeTabId).toBe("workflow");
+    expect(st.tabViewStates).toEqual({});
+    expect(st.activePatchSelection).toBeNull();
+    expect(st.measurePoints).toEqual([]);
+    expect(st.soloActiveFfd).toBe(false);
   });
 });

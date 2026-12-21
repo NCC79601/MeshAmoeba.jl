@@ -9,23 +9,19 @@ import {
   Tooltip
 } from "@fluentui/react-components";
 import {
+  Add16Regular,
   ArrowExport16Regular,
-  ArrowResetRegular,
-  Cube16Regular,
+  BranchFork16Regular,
+  CheckmarkCircle16Regular,
+  Document16Regular,
   DocumentAdd16Regular,
-  Eye16Regular,
   FolderOpen16Regular,
-  Grid16Regular,
-  LayerRegular,
-  Play16Filled,
-  PulseRegular,
+  OrganizationHorizontal16Regular,
   Save16Regular,
-  Settings16Regular,
-  Target16Regular,
   WeatherMoon16Regular,
   WeatherSunny16Regular
 } from "@fluentui/react-icons";
-import type { SurfaceRenderMode, ThemeMode, VisibilityMode, WsStatus } from "../api/types";
+import type { ThemeMode, WorkflowEdgeStyle, WsStatus } from "../api/types";
 
 export interface MenuBarProps {
   wsStatus: WsStatus;
@@ -33,44 +29,38 @@ export interface MenuBarProps {
   anyViolated: boolean;
   constraintsStale: boolean;
   hasConfig: boolean;
-  hasFfd: boolean;
   theme: ThemeMode;
-  globalSurfaceMode: VisibilityMode;
-  renderMode: SurfaceRenderMode;
-  showFfd: boolean;
-  showObstacles: boolean;
-  sliceEnabled: boolean;
+  edgeStyle: WorkflowEdgeStyle;
+  onNewBlankWorkflow: () => void;
   onImportMesh: () => void;
   onOpenConfig: () => void;
   onSaveConfig: () => void;
+  onSaveConfigAs: () => void;
   onExport: () => void;
-  onOpenTransform: () => void;
-  onPickPoint: () => void;
-  onPickFace: () => void;
-  onCreateDefaultFfd: () => void;
-  onResetCps: () => void;
-  onSelectSection: (section: "ffd" | "idwarp" | "output" | "metadata" | "coord_system") => void;
-  onGlobalSurfaceMode: (mode: VisibilityMode) => void;
-  onSetRenderMode: (mode: SurfaceRenderMode) => void;
-  onToggleFfd: () => void;
-  onToggleObstacles: () => void;
-  onToggleSlice: () => void;
+  onAddComponent: () => void;
+  onAutoLayout: () => void;
+  onSetEdgeStyle: (style: WorkflowEdgeStyle) => void;
+  onValidateGraph: () => void;
+  onSyncFromYaml: () => void;
   onToggleTheme: () => void;
-  onRunVolume: () => void;
-  onEvaluateConstraints: () => void;
-  onOpenStress: () => void;
-  onResetAlpha: () => void;
 }
 
 export function MenuBar(props: MenuBarProps) {
   const wsDotClass =
     props.wsStatus === "connected" ? "ok" : props.wsStatus === "connecting" ? "warn" : "err";
 
+  const wsLabel =
+    props.wsStatus === "connected"
+      ? "Connected"
+      : props.wsStatus === "connecting"
+        ? "Connecting"
+        : "Disconnected";
+
   const constraintBadge = props.constraintsStale
-    ? { cls: "warn", label: "STALE" }
+    ? { cls: "warn", label: "Stale" }
     : props.anyViolated
-      ? { cls: "err", label: "VIOLATED" }
-      : { cls: "ok", label: "FEASIBLE" };
+      ? { cls: "err", label: "Violated" }
+      : { cls: "ok", label: "Feasible" };
 
   return (
     <header className="menubar">
@@ -89,18 +79,29 @@ export function MenuBar(props: MenuBarProps) {
           </MenuTrigger>
           <MenuPopover>
             <MenuList>
+              <MenuItem icon={<Document16Regular />} onClick={props.onNewBlankWorkflow}>
+                New Blank Workflow
+              </MenuItem>
               <MenuItem icon={<DocumentAdd16Regular />} onClick={props.onImportMesh}>
-                Import Mesh (.cgns)...
+                Import CGNS Mesh...
               </MenuItem>
               <MenuItem icon={<FolderOpen16Regular />} onClick={props.onOpenConfig}>
-                Open Config (.yml)...
+                Open YAML...
               </MenuItem>
+              <MenuDivider />
               <MenuItem
                 icon={<Save16Regular />}
                 disabled={!props.hasConfig}
                 onClick={props.onSaveConfig}
               >
-                Save Config (.yml)...
+                Save YAML
+              </MenuItem>
+              <MenuItem
+                icon={<Save16Regular />}
+                disabled={!props.hasConfig}
+                onClick={props.onSaveConfigAs}
+              >
+                Save YAML As...
               </MenuItem>
               <MenuDivider />
               <MenuItem
@@ -108,250 +109,96 @@ export function MenuBar(props: MenuBarProps) {
                 disabled={!props.hasConfig}
                 onClick={props.onExport}
               >
-                Export Outputs...
+                Export Deformed Mesh...
               </MenuItem>
             </MenuList>
           </MenuPopover>
         </Menu>
 
-        {/* Geometry Menu */}
+        {/* Workflow Menu */}
         <Menu>
           <MenuTrigger disableButtonEnhancement>
             <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              Geometry
+              Workflow
             </Button>
           </MenuTrigger>
           <MenuPopover>
             <MenuList>
-              <MenuItem icon={<DocumentAdd16Regular />} onClick={props.onImportMesh}>
-                Import / Append Mesh (.cgns)...
+              <MenuItem icon={<Add16Regular />} onClick={props.onAddComponent}>
+                Add Component...
               </MenuItem>
-              <MenuItem
-                icon={<Cube16Regular />}
-                disabled={!props.hasConfig}
-                onClick={props.onOpenTransform}
-              >
-                Transform Baseline Mesh...
+              <MenuItem icon={<OrganizationHorizontal16Regular />} onClick={props.onAutoLayout}>
+                Auto-Layout
               </MenuItem>
               <MenuDivider />
               <MenuItem
-                icon={<Target16Regular />}
-                disabled={!props.hasConfig}
-                onClick={props.onPickPoint}
+                icon={<BranchFork16Regular />}
+                onClick={() => props.onSetEdgeStyle("bezier")}
               >
-                Pick Point on Surface
+                Edge Style: Bezier {props.edgeStyle === "bezier" ? "✓" : ""}
               </MenuItem>
               <MenuItem
-                icon={<LayerRegular fontSize={16} />}
-                disabled={!props.hasConfig}
-                onClick={props.onPickFace}
+                icon={<BranchFork16Regular />}
+                onClick={() => props.onSetEdgeStyle("smoothstep")}
               >
-                Pick Face on Surface
+                Edge Style: SmoothStep {props.edgeStyle === "smoothstep" ? "✓" : ""}
               </MenuItem>
               <MenuDivider />
-              <MenuItem
-                disabled={!props.hasConfig}
-                onClick={() => props.onSelectSection("coord_system")}
-              >
-                Coordinate System...
+              <MenuItem icon={<CheckmarkCircle16Regular />} onClick={props.onValidateGraph}>
+                Validate Graph
               </MenuItem>
-              <MenuItem
-                disabled={!props.hasConfig}
-                onClick={() => props.onSelectSection("metadata")}
-              >
-                Case Metadata...
+              <MenuItem disabled={!props.hasConfig} onClick={props.onSyncFromYaml}>
+                Regenerate Graph from YAML
               </MenuItem>
             </MenuList>
           </MenuPopover>
         </Menu>
 
-        {/* Parameterization Menu */}
+        {/* Theme Menu */}
         <Menu>
           <MenuTrigger disableButtonEnhancement>
             <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              <span className="menu-label-full">Parameterization</span>
-              <span className="menu-label-compact">Param</span>
+              Theme
             </Button>
           </MenuTrigger>
           <MenuPopover>
             <MenuList>
               <MenuItem
-                icon={<Grid16Regular />}
-                disabled={!props.hasConfig}
-                onClick={props.onCreateDefaultFfd}
+                icon={<WeatherSunny16Regular />}
+                onClick={() => {
+                  if (props.theme !== "light") props.onToggleTheme();
+                }}
               >
-                Create Default Box FFD
+                Light {props.theme === "light" ? "✓" : ""}
               </MenuItem>
               <MenuItem
-                icon={<ArrowResetRegular fontSize={16} />}
-                disabled={!props.hasFfd}
-                onClick={props.onResetCps}
+                icon={<WeatherMoon16Regular />}
+                onClick={() => {
+                  if (props.theme !== "dark") props.onToggleTheme();
+                }}
               >
-                Reset Control Points
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem
-                disabled={!props.hasConfig}
-                onClick={() => props.onSelectSection("ffd")}
-              >
-                FFD Block Properties
+                Dark {props.theme === "dark" ? "✓" : ""}
               </MenuItem>
             </MenuList>
           </MenuPopover>
         </Menu>
-
-        {/* View Menu */}
-        <Menu>
-          <MenuTrigger disableButtonEnhancement>
-            <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              View
-            </Button>
-          </MenuTrigger>
-          <MenuPopover>
-            <MenuList>
-              <MenuItem icon={<Eye16Regular />} onClick={() => props.onGlobalSurfaceMode("solid")}>
-                Surfaces: Solid {props.globalSurfaceMode === "solid" ? "✓" : ""}
-              </MenuItem>
-              <MenuItem icon={<Eye16Regular />} onClick={() => props.onGlobalSurfaceMode("ghost")}>
-                Surfaces: Ghost (X-Ray) {props.globalSurfaceMode === "ghost" ? "✓" : ""}
-              </MenuItem>
-              <MenuItem icon={<Eye16Regular />} onClick={() => props.onGlobalSurfaceMode("hidden")}>
-                Surfaces: Hidden {props.globalSurfaceMode === "hidden" ? "✓" : ""}
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem onClick={() => props.onSetRenderMode("surface")}>
-                Surface {props.renderMode === "surface" ? "✓" : ""}
-              </MenuItem>
-              <MenuItem onClick={() => props.onSetRenderMode("surface_edges")}>
-                Surface with Edges {props.renderMode === "surface_edges" ? "✓" : ""}
-              </MenuItem>
-              <MenuItem onClick={() => props.onSetRenderMode("wireframe")}>
-                Wireframe {props.renderMode === "wireframe" ? "✓" : ""}
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem onClick={props.onToggleFfd}>
-                FFD Lattice {props.showFfd ? "✓" : ""}
-              </MenuItem>
-              <MenuItem onClick={props.onToggleObstacles}>
-                Obstacles {props.showObstacles ? "✓" : ""}
-              </MenuItem>
-              <MenuItem onClick={props.onToggleSlice}>
-                Volume Slice {props.sliceEnabled ? "✓" : ""}
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem onClick={props.onToggleTheme}>
-                Switch to {props.theme === "light" ? "Dark" : "Light"} Theme
-              </MenuItem>
-            </MenuList>
-          </MenuPopover>
-        </Menu>
-
-        {/* Solve Menu */}
-        <Menu>
-          <MenuTrigger disableButtonEnhancement>
-            <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              Solve
-            </Button>
-          </MenuTrigger>
-          <MenuPopover>
-            <MenuList>
-              <MenuItem
-                icon={<Play16Filled />}
-                disabled={!props.hasConfig}
-                onClick={props.onRunVolume}
-              >
-                Run Volume Deformation
-              </MenuItem>
-              <MenuItem
-                icon={<PulseRegular fontSize={16} />}
-                disabled={!props.hasConfig}
-                onClick={props.onEvaluateConstraints}
-              >
-                Evaluate Constraints
-              </MenuItem>
-              <MenuItem
-                disabled={!props.hasConfig}
-                onClick={props.onOpenStress}
-              >
-                Perturbation Stress Test...
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem
-                icon={<Settings16Regular />}
-                disabled={!props.hasConfig}
-                onClick={() => props.onSelectSection("idwarp")}
-              >
-                IDWarp Settings...
-              </MenuItem>
-              <MenuItem
-                disabled={!props.hasConfig}
-                onClick={() => props.onSelectSection("output")}
-              >
-                Output Settings...
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem
-                icon={<ArrowResetRegular fontSize={16} />}
-                disabled={!props.hasConfig}
-                onClick={props.onResetAlpha}
-              >
-                Reset Design Variables
-              </MenuItem>
-            </MenuList>
-          </MenuPopover>
-        </Menu>
-
-        <span className="menubar-divider" />
-
-        {/* Global 3-State Surface Mode */}
-        <div className="cad-segmented" role="group" aria-label="Global Surface Visibility">
-          {(["solid", "ghost", "hidden"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              className={`cad-segmented-btn ${props.globalSurfaceMode === mode ? "active" : ""}`}
-              title={`Global surfaces: ${mode}`}
-              onClick={() => props.onGlobalSurfaceMode(mode)}
-            >
-              {mode === "solid" ? "Solid" : mode === "ghost" ? "Ghost" : "Hidden"}
-            </button>
-          ))}
-        </div>
       </div>
 
       <div className="menu-right">
-        <Button
-          size="small"
-          appearance="primary"
-          className="menubar-cta-btn"
-          icon={<Play16Filled />}
-          title="Run Volume Deformation (IDWarp & Quality Check)"
-          aria-label="Run Volume Deformation"
-          disabled={!props.hasConfig}
-          onClick={props.onRunVolume}
-        >
-          Run Volume
-        </Button>
-
-        <Button
-          size="small"
-          appearance="secondary"
-          className="menubar-reset-btn"
-          icon={<ArrowResetRegular fontSize={16} />}
-          disabled={!props.hasConfig}
-          onClick={props.onResetAlpha}
-        >
-          Reset
-        </Button>
-
-        <div className="status-strip" title={`WebSocket: ${props.wsStatus}`}>
+        <div className="status-strip" title={`Backend WebSocket: ${wsLabel}`}>
           <span className="status-item">
             <span className={`status-dot ${wsDotClass}`} />
-            <span>{props.evalMs.toFixed(1)} ms</span>
+            <span>{wsLabel}</span>
           </span>
-          <span className={`status-badge ${constraintBadge.cls}`}>
-            {constraintBadge.label}
-          </span>
+          {props.hasConfig && (
+            <>
+              <span className="menubar-divider" style={{ height: 12 }} />
+              <span>{props.evalMs.toFixed(1)} ms</span>
+              <span className={`status-badge ${constraintBadge.cls}`}>
+                {constraintBadge.label}
+              </span>
+            </>
+          )}
         </div>
 
         <Tooltip

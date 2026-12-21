@@ -121,14 +121,25 @@ function _route_api(
     elseif method == "POST" && path == "/api/config/save"
         dst = String(body["path"])
         rel = Bool(get(body, "relativize", true))
+        has_wf = haskey(body, "workflow")
         transformed_files = String[]
         lock(st.lock) do
             st.config === nothing && throw(ArgumentError("No active config loaded."))
+            if has_wf
+                st.workflow = normalize_workflow(body["workflow"])
+            end
+            abs_dst = abspath(dst)
             save_cfg, written = _write_transformed_cgns_and_repoint(
-                st, dirname(abspath(dst))
+                st, dirname(abs_dst)
             )
             append!(transformed_files, written)
-            save_config(dst, save_cfg; relativize = rel)
+            mkpath(dirname(abs_dst))
+            bdir = rel ? dirname(abs_dst) : ""
+            out_dict = MeshAmoeba.config_to_dict(save_cfg; base_dir = bdir)
+            if st.workflow !== nothing
+                out_dict["workflow"] = deepcopy(st.workflow)
+            end
+            MeshAmoeba.YAML.write_file(abs_dst, out_dict)
         end
         return _json_resp(
             200,
@@ -136,6 +147,26 @@ function _route_api(
                 transformed_files),
             origin
         )
+    elseif method == "POST" && path == "/api/workflow/state"
+        wf = lock(st.lock) do
+            st.workflow = normalize_workflow(get(body, "workflow", nothing))
+            st.workflow === nothing ? nothing : deepcopy(st.workflow)
+        end
+        return _json_resp(200, Dict("ok" => true, "workflow" => wf), origin)
+    elseif method == "POST" && path == "/api/workflow/from-yaml"
+        wf = lock(st.lock) do
+            synthesized = synthesize_workflow_from_state(st)
+            if Bool(get(body, "persist", true))
+                st.workflow = deepcopy(synthesized)
+            end
+            synthesized
+        end
+        return _json_resp(200, Dict("ok" => true, "workflow" => wf), origin)
+    elseif method == "POST" && path == "/api/workflow/compile"
+        res = lock(st.lock) do
+            compile_workflow_graph(st, body)
+        end
+        return _json_resp(200, res, origin)
     elseif method == "POST" && path == "/api/export"
         written = lock(st.lock) do
             st.session === nothing && throw(ArgumentError("No active session loaded."))

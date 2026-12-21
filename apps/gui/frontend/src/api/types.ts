@@ -222,6 +222,7 @@ export interface AppStatePayload {
   any_violated: boolean;
   constraints_stale?: boolean;
   has_moving_patches?: boolean;
+  workflow?: WorkflowGraph | null;
   alpha: number[];
 }
 
@@ -274,11 +275,82 @@ export interface Mag1Frame {
   zoneCoords: Map<number, Float32Array>;
 }
 
+export type WorkflowNodeKind =
+  | "import_mesh"
+  | "patch_rename"
+  | "mesh_assembly"
+  | "coordinate_transform"
+  | "periodic_interfaces"
+  | "define_2d_ffd"
+  | "define_3d_ffd"
+  | "surface_projection"
+  | "define_reference"
+  | "define_design_variables"
+  | "define_constraints"
+  | "deform_mesh";
+
+export type WorkflowPortKind = "mesh" | "ffd" | "ref_geom" | "design_vars" | "constraints";
+export type WorkflowEdgeStyle = "bezier" | "smoothstep";
+
+export interface WorkflowNodeData {
+  label: string;
+  nodeType: WorkflowNodeKind;
+  phase: "3A" | "3B" | "3C";
+  status?: "ready" | "warning" | "error";
+  statusMessage?: string;
+  configRef?: string;
+}
+
+export interface WorkflowNode {
+  id: string;
+  type: WorkflowNodeKind;
+  position: { x: number; y: number };
+  data: WorkflowNodeData;
+}
+
+export interface WorkflowEdge {
+  id: string;
+  source: string;
+  sourceHandle: string;
+  target: string;
+  targetHandle: string;
+  data?: { portKind: WorkflowPortKind };
+}
+
+export interface WorkflowGraph {
+  version: number;
+  edge_style: WorkflowEdgeStyle;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+}
+
+export interface WorkflowCompileResult {
+  ok: true;
+  valid: boolean;
+  errors: string[];
+  node_status: Record<string, { status: "ready" | "warning" | "error"; message: string }>;
+}
+
+export interface TabCameraState {
+  position: Vec3;
+  target: Vec3;
+}
+
+export interface EditorTab {
+  id: string;
+  kind: "workflow" | WorkflowNodeKind;
+  title: string;
+  pinned?: boolean;
+  nodeId?: string;
+}
+
 export interface Mag2PatchRange {
   name: string;
   role: string;
   tri_start: number;
   tri_count: number;
+  edge_start?: number;
+  edge_count?: number;
 }
 
 export interface Mag2ZoneMeta {
@@ -286,8 +358,10 @@ export interface Mag2ZoneMeta {
   name: string;
   n_verts: number;
   n_tris: number;
+  n_edges?: number;
   verts_byte_offset: number;
   tris_byte_offset: number;
+  edges_byte_offset?: number;
   patches: Mag2PatchRange[];
 }
 
@@ -295,6 +369,7 @@ export interface Mag2ZoneMesh {
   meta: Mag2ZoneMeta;
   positions: Float32Array;
   indices: Uint32Array;
+  edgeIndices: Uint32Array;
 }
 
 export interface Mag2SurfaceBundle {
@@ -316,7 +391,7 @@ export interface Mag3ObstacleMesh {
   indices: Uint32Array;
 }
 
-export type ToolMode = "orbit" | "pick_point" | "pick_face" | "gizmo";
+export type ToolMode = "orbit" | "select" | "pick_point" | "pick_face" | "measure" | "gizmo";
 
 export interface SelectedPatchRef {
   zoneIndex: number;
@@ -411,16 +486,27 @@ export interface SceneViewProps {
   ffdEditMode: FfdEditMode;
   onToolMode: (m: ToolMode) => void;
   onGlobalSurfaceMode?: (mode: VisibilityMode) => void;
-  onCycleRenderMode: () => void;
-  onToggleSlice: () => void;
-  onPickHit: (hit: PickedSurfaceHit) => void;
-  onClearPick: () => void;
-  onSelectCp: (idx1Based: number) => void;
-  onCpDelta: (idx1Based: number, delta: Vec3) => void;
+  onCycleRenderMode?: () => void;
+  onToggleSlice?: () => void;
+  onPickHit?: (hit: PickedSurfaceHit) => void;
+  onClearPick?: () => void;
+  onSelectCp?: (idx1Based: number) => void;
+  onCpDelta?: (idx1Based: number, delta: Vec3) => void;
   onCpDragEnd?: (idx1Based: number, delta: Vec3) => void;
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
   onViewportContextMenu?: (target: ViewportContextTarget, clientX: number, clientY: number) => void;
   lastPick: PickedSurfaceHit | null;
   evalMs: number;
   toastInfo: string | null;
+  tabKey?: string;
+  initialCamera?: TabCameraState;
+  onCameraChange?: (cam: TabCameraState) => void;
+  activePatchSelection?: { zoneIndex: number; patchName: string } | null;
+  onSelectPatch?: (sel: { zoneIndex: number; patchName: string } | null) => void;
+  measurePoints?: Vec3[];
+  onAddMeasurePoint?: (pt: Vec3) => void;
+  soloActiveFfd?: boolean;
+  readOnly?: boolean;
+  showFfdControls?: boolean;
+  onFitCamera?: () => void;
 }

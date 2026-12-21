@@ -1,6 +1,7 @@
 import type {
   AppStatePayload,
   ConstraintTelemetry,
+  EditorTab,
   FfdEditMode,
   Mag1Frame,
   Mag2SurfaceBundle,
@@ -12,10 +13,12 @@ import type {
   SliceSettings,
   StressSample,
   SurfaceRenderMode,
+  TabCameraState,
   ThemeMode,
   ToolMode,
   Vec3,
   VisibilityMode,
+  WorkflowGraph,
   WsStatus,
   ZoneQualityItem
 } from "../api/types";
@@ -56,7 +59,21 @@ export interface GuiStoreState {
   stressSamples: StressSample[];
   errorBanner: string | null;
   toastInfo: string | null;
+  workflow: WorkflowGraph | null;
+  openTabs: EditorTab[];
+  activeTabId: string;
+  tabViewStates: Record<string, { camera?: TabCameraState; hiddenKeys?: string[] }>;
+  activePatchSelection: { zoneIndex: number; patchName: string } | null;
+  measurePoints: Vec3[];
+  soloActiveFfd: boolean;
 }
+
+const DEFAULT_WORKFLOW_TAB: EditorTab = {
+  id: "workflow",
+  kind: "workflow",
+  title: "Workflow",
+  pinned: true
+};
 
 export const initialStoreState: GuiStoreState = {
   theme: "light",
@@ -100,7 +117,14 @@ export const initialStoreState: GuiStoreState = {
   stressOpen: false,
   stressSamples: [],
   errorBanner: null,
-  toastInfo: null
+  toastInfo: null,
+  workflow: null,
+  openTabs: [DEFAULT_WORKFLOW_TAB],
+  activeTabId: "workflow",
+  tabViewStates: {},
+  activePatchSelection: null,
+  measurePoints: [],
+  soloActiveFfd: false
 };
 
 export type GuiAction =
@@ -118,6 +142,7 @@ export type GuiAction =
   | { type: "SET_TOOL_MODE"; mode: ToolMode }
   | { type: "CYCLE_RENDER_MODE" }
   | { type: "SET_RENDER_MODE"; mode: SurfaceRenderMode }
+  | { type: "FIT_CAMERA" }
   | { type: "SET_FFD_EDIT_MODE"; mode: FfdEditMode }
   | { type: "SET_ACTIVE_FFD_BLOCK"; index: number }
   | { type: "TOGGLE_FFD" }
@@ -139,7 +164,16 @@ export type GuiAction =
   | { type: "SET_STRESS_OPEN"; open: boolean }
   | { type: "SET_STRESS_SAMPLES"; samples: StressSample[] }
   | { type: "SET_ERROR"; error: string | null }
-  | { type: "SET_TOAST"; message: string | null };
+  | { type: "SET_TOAST"; message: string | null }
+  | { type: "SET_WORKFLOW"; workflow: WorkflowGraph | null }
+  | { type: "OPEN_OR_FOCUS_TAB"; tab: EditorTab }
+  | { type: "CLOSE_TAB"; tabId: string }
+  | { type: "SET_TAB_CAMERA"; tabId: string; camera: TabCameraState }
+  | { type: "SET_TAB_HIDDEN_KEYS"; tabId: string; hiddenKeys: string[] }
+  | { type: "SET_ACTIVE_PATCH_SELECTION"; selection: { zoneIndex: number; patchName: string } | null }
+  | { type: "ADD_MEASURE_POINT"; point: Vec3 }
+  | { type: "CLEAR_MEASURE" }
+  | { type: "SET_SOLO_ACTIVE_FFD"; solo: boolean };
 
 export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreState {
   switch (action.type) {
@@ -177,6 +211,7 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         })),
         anyViolated: p.any_violated,
         constraintsStale: p.constraints_stale ?? false,
+        workflow: p.workflow !== null && p.workflow !== undefined ? p.workflow : state.workflow,
         errorBanner: null
       };
     }
@@ -211,7 +246,13 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         activeFfdBlockIndex: 1,
         liveBlockCpCoords: [],
         constraintsStale: false,
-        slice: { ...state.slice, data: null }
+        slice: { ...state.slice, data: null },
+        openTabs: [DEFAULT_WORKFLOW_TAB],
+        activeTabId: "workflow",
+        tabViewStates: {},
+        activePatchSelection: null,
+        measurePoints: [],
+        soloActiveFfd: false
       };
     case "SET_OBSTACLE":
       return {
@@ -276,6 +317,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
     }
     case "SET_RENDER_MODE":
       return { ...state, renderMode: action.mode };
+    case "FIT_CAMERA":
+      return { ...state, cameraFitKey: state.cameraFitKey + 1 };
     case "SET_FFD_EDIT_MODE":
       return { ...state, ffdEditMode: action.mode };
     case "SET_ACTIVE_FFD_BLOCK":
@@ -361,9 +404,116 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, errorBanner: action.error };
     case "SET_TOAST":
       return { ...state, toastInfo: action.message };
+    case "SET_WORKFLOW":
+      return { ...state, workflow: action.workflow };
+    case "OPEN_OR_FOCUS_TAB":
+      return openOrFocusTab(state, action.tab);
+    case "CLOSE_TAB":
+      return closeTab(state, action.tabId);
+    case "SET_TAB_CAMERA":
+      return setTabCamera(state, action.tabId, action.camera);
+    case "SET_TAB_HIDDEN_KEYS":
+      return setTabHiddenKeys(state, action.tabId, action.hiddenKeys);
+    case "SET_ACTIVE_PATCH_SELECTION":
+      return setActivePatchSelection(state, action.selection);
+    case "ADD_MEASURE_POINT":
+      return addMeasurePoint(state, action.point);
+    case "CLEAR_MEASURE":
+      return clearMeasure(state);
+    case "SET_SOLO_ACTIVE_FFD":
+      return setSoloActiveFfd(state, action.solo);
     default:
       return state;
   }
+}
+
+export function openOrFocusTab(state: GuiStoreState, tab: EditorTab): GuiStoreState {
+  const existing = state.openTabs.find((t) => t.id === tab.id);
+  if (existing) {
+    const nextTabs = state.openTabs.map((t) =>
+      t.id === tab.id ? { ...t, title: tab.title } : t
+    );
+    return { ...state, openTabs: nextTabs, activeTabId: tab.id };
+  }
+  return {
+    ...state,
+    openTabs: [...state.openTabs, tab],
+    activeTabId: tab.id
+  };
+}
+
+export function closeTab(state: GuiStoreState, tabId: string): GuiStoreState {
+  const target = state.openTabs.find((t) => t.id === tabId);
+  if (!target || target.pinned) return state;
+  const idx = state.openTabs.findIndex((t) => t.id === tabId);
+  const nextTabs = state.openTabs.filter((t) => t.id !== tabId);
+  const finalTabs = nextTabs.length > 0 ? nextTabs : [DEFAULT_WORKFLOW_TAB];
+  const nextActive =
+    state.activeTabId === tabId
+      ? finalTabs[Math.max(0, Math.min(idx - 1, finalTabs.length - 1))].id
+      : state.activeTabId;
+  return { ...state, openTabs: finalTabs, activeTabId: nextActive };
+}
+
+export function setTabCamera(
+  state: GuiStoreState,
+  tabId: string,
+  camera: TabCameraState
+): GuiStoreState {
+  const prev = state.tabViewStates[tabId] ?? {};
+  return {
+    ...state,
+    tabViewStates: {
+      ...state.tabViewStates,
+      [tabId]: { ...prev, camera }
+    }
+  };
+}
+
+export function setTabHiddenKeys(
+  state: GuiStoreState,
+  tabId: string,
+  hiddenKeys: string[]
+): GuiStoreState {
+  const prev = state.tabViewStates[tabId] ?? {};
+  return {
+    ...state,
+    tabViewStates: {
+      ...state.tabViewStates,
+      [tabId]: { ...prev, hiddenKeys: [...hiddenKeys] }
+    }
+  };
+}
+
+export function setActivePatchSelection(
+  state: GuiStoreState,
+  selection: { zoneIndex: number; patchName: string } | null
+): GuiStoreState {
+  return { ...state, activePatchSelection: selection };
+}
+
+export function addMeasurePoint(state: GuiStoreState, point: Vec3): GuiStoreState {
+  const pts = state.measurePoints.length >= 2 ? [point] : [...state.measurePoints, point];
+  return { ...state, measurePoints: pts };
+}
+
+export function clearMeasure(state: GuiStoreState): GuiStoreState {
+  return { ...state, measurePoints: [] };
+}
+
+export function computeMeasureStats(
+  points: Vec3[]
+): { distance: number; dx: number; dy: number; dz: number } | null {
+  if (points.length < 2) return null;
+  const [a, b] = points;
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const dz = b[2] - a[2];
+  return { distance: Math.hypot(dx, dy, dz), dx, dy, dz };
+}
+
+export function setSoloActiveFfd(state: GuiStoreState, solo: boolean): GuiStoreState {
+  return { ...state, soloActiveFfd: solo };
 }
 
 export function isItemHidden(hiddenKeys: Record<string, boolean>, key: string): boolean {

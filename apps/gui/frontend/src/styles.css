@@ -640,7 +640,7 @@ body,
 
 .violation-toast {
   position: absolute;
-  top: 40px;
+  top: 10px;
   left: 12px;
   right: auto;
   transform: none;
@@ -674,7 +674,7 @@ body,
 
 .viewport-hud {
   position: absolute;
-  top: 10px;
+  bottom: 10px;
   left: 12px;
   max-width: calc(100% - 24px);
   display: inline-flex;
@@ -962,4 +962,506 @@ body,
   border: 1px solid var(--cad-border);
   border-radius: 4px;
   background: var(--cad-bg-surface-alt);
+}
+
+/* ==========================================================================
+   Phase 3A — Fluent Design 2 Elevation, Restrained Mica, Tab Bar & React Flow
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --cad-shadow-4: 0 2px 4px rgba(15, 23, 42, 0.08), 0 0 2px rgba(15, 23, 42, 0.06);
+  --cad-shadow-8: 0 4px 12px rgba(15, 23, 42, 0.12), 0 0 2px rgba(15, 23, 42, 0.08);
+  --cad-shadow-16: 0 8px 24px rgba(15, 23, 42, 0.16), 0 0 4px rgba(15, 23, 42, 0.08);
+  --cad-mica-bg: rgba(255, 255, 255, 0.78);
+  --cad-motion: 180ms cubic-bezier(0.33, 0, 0.67, 1);
+}
+
+[data-theme="dark"] {
+  --cad-shadow-4: 0 2px 6px rgba(0, 0, 0, 0.32), 0 0 2px rgba(0, 0, 0, 0.24);
+  --cad-shadow-8: 0 4px 16px rgba(0, 0, 0, 0.42), 0 0 2px rgba(0, 0, 0, 0.28);
+  --cad-shadow-16: 0 8px 28px rgba(0, 0, 0, 0.56), 0 0 4px rgba(0, 0, 0, 0.34);
+  --cad-mica-bg: rgba(32, 36, 43, 0.78);
+  --cad-motion: 180ms cubic-bezier(0.33, 0, 0.67, 1);
+}
+
+.mica-surface {
+  background: var(--cad-mica-bg);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid var(--cad-border-strong);
+  box-shadow: var(--cad-shadow-8);
+}
+
+.mica-dialog-surface {
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  box-shadow: var(--cad-shadow-16) !important;
+}
+
+/* Persistent Workbench Tab Bar */
+.workbench-tabbar {
+  height: 34px;
+  min-height: 34px;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 0 8px;
+  background: var(--cad-bg-chrome);
+  border-bottom: 1px solid var(--cad-border);
+  overflow-x: auto;
+  user-select: none;
+}
+
+.workbench-tab {
+  height: 29px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 5px 5px 0 0;
+  background: transparent;
+  color: var(--cad-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--cad-motion), color var(--cad-motion);
+}
+
+.workbench-tab:hover {
+  background: var(--cad-bg-hover);
+  color: var(--cad-text);
+}
+
+.workbench-tab.active {
+  background: var(--cad-bg-panel);
+  border-color: var(--cad-border);
+  color: var(--cad-text);
+  font-weight: 600;
+  position: relative;
+  box-shadow: inset 0 2px 0 var(--cad-accent);
+}
+
+.workbench-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--cad-text-muted);
+  cursor: pointer;
+  padding: 0;
+  transition: background-color var(--cad-motion), color var(--cad-motion);
+}
+
+.workbench-tab-close:hover {
+  background: var(--cad-bg-hover);
+  color: var(--cad-text);
+}
+
+/* Workflow React Flow Canvas */
+.wf-canvas-shell {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: var(--cad-bg-viewport);
+}
+
+.wf-floating-bar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
+.wf-zoom-pill {
+  font-size: 11px;
+  color: var(--cad-text-muted);
+  padding: 0 6px;
+  border-left: 1px solid var(--cad-border);
+}
+
+.wf-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.wf-empty-card {
+  pointer-events: auto;
+  text-align: center;
+  padding: 22px 28px;
+  border-radius: 8px;
+  background: var(--cad-bg-panel);
+  border: 1px solid var(--cad-border);
+  box-shadow: var(--cad-shadow-8);
+  max-width: 440px;
+}
+
+.wf-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--cad-text);
+  margin-bottom: 6px;
+}
+
+.wf-empty-sub {
+  font-size: 12px;
+  color: var(--cad-text-muted);
+  margin-bottom: 14px;
+}
+
+.wf-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Fluent Design 2 Workflow Node Card */
+.wf-node-card {
+  width: 228px;
+  background: var(--cad-bg-panel);
+  border: 1px solid var(--cad-border-strong);
+  border-radius: 6px;
+  box-shadow: var(--cad-shadow-4);
+  color: var(--cad-text);
+  transition: border-color var(--cad-motion), box-shadow var(--cad-motion);
+}
+
+.wf-node-card:hover {
+  border-color: var(--cad-accent);
+  box-shadow: var(--cad-shadow-8);
+}
+
+.wf-node-card.selected {
+  border-color: var(--cad-accent);
+  box-shadow: 0 0 0 2px var(--cad-accent-soft), var(--cad-shadow-8);
+}
+
+.wf-node-card.status-error {
+  border-color: var(--cad-err);
+}
+
+.wf-node-card.status-warning {
+  border-color: var(--cad-warn);
+}
+
+.wf-node-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--cad-border);
+  background: var(--cad-bg-surface-alt);
+  border-radius: 5px 5px 0 0;
+}
+
+.wf-node-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--cad-accent);
+  flex-shrink: 0;
+}
+
+.wf-node-title {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-node-ports {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.wf-port-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wf-port-col.left {
+  align-items: flex-start;
+}
+
+.wf-port-col.right {
+  align-items: flex-end;
+  margin-left: auto;
+}
+
+.wf-port-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 10px;
+}
+
+.wf-port-label {
+  font-size: 10.5px;
+  color: var(--cad-text-secondary);
+  white-space: nowrap;
+}
+
+.wf-handle {
+  width: 9px !important;
+  height: 9px !important;
+  border: 2px solid var(--cad-bg-panel) !important;
+}
+
+.wf-node-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 6px;
+  border-top: 1px solid var(--cad-border);
+  font-size: 10px;
+  color: var(--cad-text-muted);
+}
+
+.wf-node-hint {
+  font-style: italic;
+}
+
+/* Component Picker Modal */
+.picker-scroll {
+  max-height: 58vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.picker-section {
+  margin-bottom: 12px;
+}
+
+.picker-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cad-text-muted);
+  margin-bottom: 6px;
+}
+
+.picker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.picker-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  text-align: left;
+  border-radius: 6px;
+  border: 1px solid var(--cad-border);
+  background: var(--cad-bg-panel);
+  color: var(--cad-text);
+  cursor: pointer;
+  transition: border-color var(--cad-motion), background-color var(--cad-motion), box-shadow var(--cad-motion);
+}
+
+.picker-item-card:hover {
+  border-color: var(--cad-accent);
+  background: var(--cad-bg-selected);
+  box-shadow: var(--cad-shadow-4);
+}
+
+.picker-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.picker-item-icon {
+  display: inline-flex;
+  color: var(--cad-accent);
+}
+
+.picker-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  flex: 1;
+}
+
+.picker-item-desc {
+  font-size: 11px;
+  color: var(--cad-text-secondary);
+  line-height: 1.35;
+}
+
+/* 3D Editor Tab Workspace */
+.editor-workspace {
+  display: flex;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+
+.editor-viewport-col {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.editor-cmdbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  z-index: 20;
+  flex-wrap: wrap;
+}
+
+.editor-cmdbar-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+
+.editor-viewport-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+/* 2-Point Measure HUD */
+.measure-hud {
+  position: absolute;
+  bottom: 12px;
+  right: 14px;
+  z-index: 24;
+  min-width: 220px;
+  max-width: 300px;
+  padding: 8px 10px;
+  border-radius: 6px;
+}
+
+/* Per-Zone Mesh Quality Metric Cards */
+.quality-zone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.quality-zone-card {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--cad-border);
+  background: var(--cad-bg-surface-alt);
+}
+
+.quality-zone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--cad-border);
+}
+
+.quality-zone-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cad-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.measure-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+
+/* Patch Rename Role Option Cards */
+.role-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.role-option-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--cad-border);
+  background: var(--cad-bg-panel);
+  color: var(--cad-text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--cad-motion), background-color var(--cad-motion);
+}
+
+.role-option-card:hover {
+  background: var(--cad-bg-hover);
+}
+
+.role-option-card.selected {
+  border-color: var(--cad-accent);
+  background: var(--cad-bg-selected);
+}
+
+.role-option-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.role-option-title {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.role-option-desc {
+  font-size: 10.5px;
+  color: var(--cad-text-muted);
 }

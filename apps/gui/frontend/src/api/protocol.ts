@@ -44,8 +44,11 @@ function decodeEnvelope<T>(buffer: ArrayBuffer, expectedMagic: number, label: st
 }
 
 function readFloat32Slice(buffer: ArrayBuffer, byteOffset: number, count: number, label: string): Float32Array {
+  if (!Number.isInteger(byteOffset) || !Number.isInteger(count) || byteOffset < 0 || count < 0) {
+    throw new Error(`${label} float32 slice invalid range: offset=${byteOffset}, count=${count}`);
+  }
   const byteLen = count * 4;
-  if (byteOffset < 0 || byteOffset + byteLen > buffer.byteLength) {
+  if (byteOffset + byteLen > buffer.byteLength) {
     throw new Error(`${label} float32 slice out of bounds: [${byteOffset}, ${byteOffset + byteLen}) in ${buffer.byteLength}`);
   }
   if (byteOffset % 4 === 0) {
@@ -56,8 +59,11 @@ function readFloat32Slice(buffer: ArrayBuffer, byteOffset: number, count: number
 }
 
 function readUint32Slice(buffer: ArrayBuffer, byteOffset: number, count: number, label: string): Uint32Array {
+  if (!Number.isInteger(byteOffset) || !Number.isInteger(count) || byteOffset < 0 || count < 0) {
+    throw new Error(`${label} uint32 slice invalid range: offset=${byteOffset}, count=${count}`);
+  }
   const byteLen = count * 4;
-  if (byteOffset < 0 || byteOffset + byteLen > buffer.byteLength) {
+  if (byteOffset + byteLen > buffer.byteLength) {
     throw new Error(`${label} uint32 slice out of bounds: [${byteOffset}, ${byteOffset + byteLen}) in ${buffer.byteLength}`);
   }
   if (byteOffset % 4 === 0) {
@@ -81,11 +87,35 @@ export function parseMag1Frame(buffer: ArrayBuffer): Mag1Frame {
 
 export function parseMag2Surface(buffer: ArrayBuffer): Mag2SurfaceBundle {
   const { header } = decodeEnvelope<{ zones: Mag2ZoneMeta[] }>(buffer, MAGIC_MAG2, "MAG2");
-  const zones = header.zones.map((meta) => ({
-    meta,
-    positions: readFloat32Slice(buffer, meta.verts_byte_offset, meta.n_verts * 3, `MAG2 zone ${meta.zone_index} verts`),
-    indices: readUint32Slice(buffer, meta.tris_byte_offset, meta.n_tris * 3, `MAG2 zone ${meta.zone_index} tris`)
-  }));
+  const zones = header.zones.map((meta) => {
+    const hasEdges =
+      typeof meta.n_edges === "number" &&
+      meta.n_edges > 0 &&
+      typeof meta.edges_byte_offset === "number";
+    return {
+      meta,
+      positions: readFloat32Slice(
+        buffer,
+        meta.verts_byte_offset,
+        meta.n_verts * 3,
+        `MAG2 zone ${meta.zone_index} verts`
+      ),
+      indices: readUint32Slice(
+        buffer,
+        meta.tris_byte_offset,
+        meta.n_tris * 3,
+        `MAG2 zone ${meta.zone_index} tris`
+      ),
+      edgeIndices: hasEdges
+        ? readUint32Slice(
+            buffer,
+            meta.edges_byte_offset!,
+            meta.n_edges! * 2,
+            `MAG2 zone ${meta.zone_index} edges`
+          )
+        : new Uint32Array(0)
+    };
+  });
   return { zones };
 }
 

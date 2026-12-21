@@ -135,4 +135,64 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
     new DataView(badMagic).setUint32(0, 0xdeadbeef, true);
     expect(() => parseMag1Frame(badMagic)).toThrow(/magic mismatch/i);
   });
+
+  it("parses MAG2 edgeIndices when present and falls back to empty when omitted", () => {
+    const verts = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
+    const tris = new Uint32Array([0, 1, 2, 0, 2, 3]);
+    const edges = new Uint32Array([0, 1, 1, 2, 2, 3, 3, 0]); // 4 quad outer edges, no diagonal
+    const payload = new Uint8Array(verts.byteLength + tris.byteLength + edges.byteLength);
+    payload.set(new Uint8Array(verts.buffer), 0);
+    payload.set(new Uint8Array(tris.buffer), verts.byteLength);
+    payload.set(new Uint8Array(edges.buffer), verts.byteLength + tris.byteLength);
+
+    const makeHeader = (vOff: number, tOff: number, eOff: number) => ({
+      zones: [
+        {
+          zone_index: 1,
+          name: "quad_zone",
+          n_verts: 4,
+          n_tris: 2,
+          n_edges: 4,
+          verts_byte_offset: vOff,
+          tris_byte_offset: tOff,
+          edges_byte_offset: eOff,
+          patches: [
+            { name: "wall", role: "moving", tri_start: 0, tri_count: 2, edge_start: 0, edge_count: 4 }
+          ]
+        }
+      ]
+    });
+    let off = alignedPayloadOffset(encoder.encode(JSON.stringify(makeHeader(100, 100, 100))).byteLength);
+    let hdr = makeHeader(off, off + verts.byteLength, off + verts.byteLength + tris.byteLength);
+    off = alignedPayloadOffset(encoder.encode(JSON.stringify(hdr)).byteLength);
+    hdr = makeHeader(off, off + verts.byteLength, off + verts.byteLength + tris.byteLength);
+
+    const buf = buildFrame(MAGIC_MAG2, hdr, payload);
+    const parsed = parseMag2Surface(buf);
+    expect(parsed.zones[0].edgeIndices).toEqual(edges);
+    expect(parsed.zones[0].meta.n_edges).toBe(4);
+    expect(parsed.zones[0].meta.patches[0].edge_count).toBe(4);
+
+    // Legacy fallback when n_edges / edges_byte_offset omitted.
+    const legacyPayload = payload.slice(0, verts.byteLength + tris.byteLength);
+    const makeLegacy = (vOff: number, tOff: number) => ({
+      zones: [
+        {
+          zone_index: 1,
+          name: "legacy",
+          n_verts: 4,
+          n_tris: 2,
+          verts_byte_offset: vOff,
+          tris_byte_offset: tOff,
+          patches: [{ name: "wall", role: "moving", tri_start: 0, tri_count: 2 }]
+        }
+      ]
+    });
+    let lOff = alignedPayloadOffset(encoder.encode(JSON.stringify(makeLegacy(100, 100))).byteLength);
+    let lHdr = makeLegacy(lOff, lOff + verts.byteLength);
+    lOff = alignedPayloadOffset(encoder.encode(JSON.stringify(lHdr)).byteLength);
+    lHdr = makeLegacy(lOff, lOff + verts.byteLength);
+    const lParsed = parseMag2Surface(buildFrame(MAGIC_MAG2, lHdr, legacyPayload));
+    expect(lParsed.zones[0].edgeIndices).toHaveLength(0);
+  });
 });

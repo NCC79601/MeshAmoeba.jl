@@ -31,6 +31,8 @@ export GUIState,
        run_stress_test!,
        pick_system_path,
        handle_surface_constraints!,
+       synthesize_workflow_from_state,
+       compile_workflow_graph,
        handle_http_request,
        launch_gui
 
@@ -41,6 +43,7 @@ include("ffd_ops.jl")
 include("diagnostics.jl")
 include("fs_picker.jl")
 include("mesh_ops.jl")
+include("workflow.jl")
 include("server.jl")
 
 """

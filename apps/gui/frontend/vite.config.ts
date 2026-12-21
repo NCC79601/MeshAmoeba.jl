@@ -26,6 +26,9 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("/three/") || id.includes("/three-mesh-bvh/")) return "three";
+          if (id.includes("/@xyflow/") || id.includes("/@dagrejs/") || id.includes("/dagre/")) {
+            return "xyflow";
+          }
           if (id.includes("/@fluentui/")) return "fluentui";
           if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
             return "react";

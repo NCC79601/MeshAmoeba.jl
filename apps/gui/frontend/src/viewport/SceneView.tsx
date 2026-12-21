@@ -12,23 +12,24 @@ THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
 const ROLE_COLORS_LIGHT: Record<string, number> = {
-  moving: 0x3b73b9,
-  fixed: 0x7b8794,
-  periodic: 0x0f9488,
-  symmetry: 0xc27803,
-  free: 0x9aa5b1
+  moving: 0x2563eb,
+  fixed: 0x94a3b8,
+  free: 0x0d9488,
+  periodic: 0x7c3aed,
+  symmetry: 0xd97706
 };
 
 const ROLE_COLORS_DARK: Record<string, number> = {
-  moving: 0x4b88c9,
+  moving: 0x3b82f6,
   fixed: 0x64748b,
-  periodic: 0x14b8a6,
-  symmetry: 0xd97706,
-  free: 0x94a3b8
+  free: 0x14b8a6,
+  periodic: 0x8b5cf6,
+  symmetry: 0xf59e0b
 };
 
 const REF_POINT_RADIUS_PX = 6.0;
 const PICK_MARKER_RADIUS_PX = 6.5;
+const MEASURE_POINT_RADIUS_PX = 6.5;
 
 function computeWorldPerPx(camera: THREE.PerspectiveCamera, point: THREE.Vector3, heightPx: number): number {
   const h = Math.max(1, heightPx);
@@ -54,9 +55,25 @@ interface PatchEntry {
   key: string;
   pickable: boolean;
   mesh: THREE.Mesh;
-  edgeMesh: THREE.Mesh;
+  edgeObject: THREE.LineSegments | THREE.Mesh;
+  edgeGeometry: THREE.BufferGeometry | null; // null when shared directly with mesh geometry
   geometry: THREE.BufferGeometry;
 }
+
+const TOOL_MODE_LABELS: Record<ToolMode, string> = {
+  orbit: "Orbit",
+  select: "Select",
+  pick_point: "Pick Point",
+  pick_face: "Pick Face",
+  measure: "Measure",
+  gizmo: "Control Points"
+};
+
+const SURFACE_RENDER_LABELS: Record<SceneViewProps["renderMode"], string> = {
+  surface: "Solid",
+  surface_edges: "Surface with Edges",
+  wireframe: "Wireframe"
+};
 
 export function SceneView(props: SceneViewProps) {
   const {
@@ -74,11 +91,16 @@ export function SceneView(props: SceneViewProps) {
     sliceEnabled,
     renderMode,
     showFfd,
+    showFfdControls,
     showObstacles,
+    soloActiveFfd = false,
+    readOnly = false,
     globalSurfaceMode,
     surfaceModes,
     hiddenKeys,
     selectedPatches,
+    activePatchSelection,
+    measurePoints,
     toolMode,
     selection,
     constraints,
@@ -86,9 +108,12 @@ export function SceneView(props: SceneViewProps) {
     constraintsStale,
     cameraFitKey,
     ffdEditMode,
+    tabKey,
+    initialCamera,
+    onCameraChange,
+    onSelectPatch,
+    onAddMeasurePoint,
     onToolMode,
-    onCycleRenderMode,
-    onToggleSlice,
     onPickHit,
     onClearPick,
     onSelectCp,
@@ -96,10 +121,14 @@ export function SceneView(props: SceneViewProps) {
     onCpDragEnd,
     onBaselineCpChange,
     onViewportContextMenu,
+    onFitCamera,
     lastPick,
     evalMs,
     toastInfo
   } = props;
+
+  const effectiveShowFfd = showFfdControls !== undefined ? showFfdControls : showFfd;
+  const effectiveGizmoActive = !readOnly && toolMode === "gizmo";
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [threeCtx, setThreeCtx] = useState<{
@@ -113,6 +142,8 @@ export function SceneView(props: SceneViewProps) {
   const obstacleGroupRef = useRef<THREE.Group | null>(null);
   const refGeomGroupRef = useRef<THREE.Group | null>(null);
   const refPointMeshesRef = useRef<THREE.Mesh[]>([]);
+  const measureGroupRef = useRef<THREE.Group | null>(null);
+  const measureMeshesRef = useRef<THREE.Mesh[]>([]);
   const sliceGroupRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const pickMarkerRef = useRef<THREE.Mesh | null>(null);
@@ -120,18 +151,28 @@ export function SceneView(props: SceneViewProps) {
   const baseBoxRef = useRef<THREE.Box3>(new THREE.Box3());
   const hasMovingRef = useRef<boolean>(false);
   const lastFitKeyRef = useRef<number>(-1);
+  const restoredTabKeyRef = useRef<string | undefined>(undefined);
+  const initialCameraRef = useRef(initialCamera);
+  initialCameraRef.current = initialCamera;
+
   const toolModeRef = useRef<ToolMode>(toolMode);
   toolModeRef.current = toolMode;
-  const showFfdRef = useRef<boolean>(showFfd);
-  showFfdRef.current = showFfd;
+  const showFfdRef = useRef<boolean>(effectiveShowFfd);
+  showFfdRef.current = effectiveShowFfd;
   const onPickRef = useRef(onPickHit);
   onPickRef.current = onPickHit;
   const onClearPickRef = useRef(onClearPick);
   onClearPickRef.current = onClearPick;
+  const onSelectPatchRef = useRef(onSelectPatch);
+  onSelectPatchRef.current = onSelectPatch;
+  const onAddMeasureRef = useRef(onAddMeasurePoint);
+  onAddMeasureRef.current = onAddMeasurePoint;
   const onToolModeRef = useRef(onToolMode);
   onToolModeRef.current = onToolMode;
   const onContextRef = useRef(onViewportContextMenu);
   onContextRef.current = onViewportContextMenu;
+  const onCameraChangeRef = useRef(onCameraChange);
+  onCameraChangeRef.current = onCameraChange;
 
   // Initialize Three.js WebGL2 renderer, camera, lights, grid, and OrbitControls.
   useEffect(() => {
@@ -158,6 +199,20 @@ export function SceneView(props: SceneViewProps) {
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
+    // Match CAD conventions: left-orbit, middle/right-pan (context menu opens on short right-click).
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: THREE.MOUSE.PAN
+    };
+
+    const onControlsEnd = () => {
+      onCameraChangeRef.current?.({
+        position: [camera.position.x, camera.position.y, camera.position.z],
+        target: [controls.target.x, controls.target.y, controls.target.z]
+      });
+    };
+    controls.addEventListener("end", onControlsEnd);
 
     scene.add(new THREE.HemisphereLight(0xf8fafc, 0x475569, 1.05));
     const dirLight1 = new THREE.DirectionalLight(0xffffff, 0.78);
@@ -182,11 +237,13 @@ export function SceneView(props: SceneViewProps) {
     const surfaceGroup = new THREE.Group();
     const obstacleGroup = new THREE.Group();
     const refGeomGroup = new THREE.Group();
+    const measureGroup = new THREE.Group();
     const sliceGroup = new THREE.Group();
-    scene.add(surfaceGroup, obstacleGroup, refGeomGroup, sliceGroup);
+    scene.add(surfaceGroup, obstacleGroup, refGeomGroup, measureGroup, sliceGroup);
     surfaceGroupRef.current = surfaceGroup;
     obstacleGroupRef.current = obstacleGroup;
     refGeomGroupRef.current = refGeomGroup;
+    measureGroupRef.current = measureGroup;
     sliceGroupRef.current = sliceGroup;
 
     // Unit sphere scaled each frame for constant screen-pixel marker size.
@@ -224,6 +281,13 @@ export function SceneView(props: SceneViewProps) {
           Math.max(1e-6, REF_POINT_RADIUS_PX * computeWorldPerPx(camera, pt.position, hPx))
         );
       }
+      const measPts = measureMeshesRef.current;
+      for (let i = 0; i < measPts.length; i += 1) {
+        const mp = measPts[i];
+        mp.scale.setScalar(
+          Math.max(1e-6, MEASURE_POINT_RADIUS_PX * computeWorldPerPx(camera, mp.position, hPx))
+        );
+      }
       renderer.render(scene, camera);
       raf = window.requestAnimationFrame(renderLoop);
     };
@@ -235,6 +299,9 @@ export function SceneView(props: SceneViewProps) {
     let rightDownX = 0;
     let rightDownY = 0;
     let rightDownValid = false;
+    let leftDownX = 0;
+    let leftDownY = 0;
+    let leftDownValid = false;
 
     const toPointerNdc = (ev: PointerEvent | MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -251,52 +318,8 @@ export function SceneView(props: SceneViewProps) {
       return entries;
     };
 
-    const onPointerDown = (ev: PointerEvent) => {
-      if (ev.button === 2) {
-        rightDownX = ev.clientX;
-        rightDownY = ev.clientY;
-        rightDownValid = true;
-        return;
-      }
-      const mode = toolModeRef.current;
-      if (ev.button !== 0 || (mode !== "pick_point" && mode !== "pick_face")) return;
-      const entries = refitPickableSurfaces();
-      if (entries.length === 0) {
-        onClearPickRef.current();
-        return;
-      }
-      toPointerNdc(ev);
-      const hits = raycaster.intersectObjects(
-        entries.map((e) => e.mesh),
-        false
-      );
-      if (hits.length === 0) {
-        onClearPickRef.current();
-        return;
-      }
-      const h = hits[0];
-      const entry = entries.find((e) => e.mesh === h.object);
-      if (!entry) return;
-      const n = h.face ? h.face.normal.clone().normalize() : new THREE.Vector3(0, 0, 1);
-      onPickRef.current({
-        mode: mode === "pick_face" ? "face" : "point",
-        zoneIndex: entry.zoneIndex,
-        patchName: entry.patchName,
-        point: [h.point.x, h.point.y, h.point.z],
-        normal: [n.x, n.y, n.z],
-        faceIndex: h.faceIndex ?? 0
-      });
-    };
-
-    const onContextMenu = (ev: MouseEvent) => {
+    const openContextMenuAt = (ev: PointerEvent) => {
       if (!onContextRef.current) return;
-      // Always suppress the native browser menu on the 3D viewport canvas, even after orbit pans.
-      ev.preventDefault();
-      if (rightDownValid && Math.hypot(ev.clientX - rightDownX, ev.clientY - rightDownY) >= 4) {
-        rightDownValid = false;
-        return;
-      }
-      rightDownValid = false;
       toPointerNdc(ev);
       let target: ViewportContextTarget = { kind: "empty" };
 
@@ -361,9 +384,108 @@ export function SceneView(props: SceneViewProps) {
       onContextRef.current(target, ev.clientX, ev.clientY);
     };
 
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.button === 2) {
+        rightDownX = ev.clientX;
+        rightDownY = ev.clientY;
+        rightDownValid = true;
+        return;
+      }
+      if (ev.button === 0) {
+        leftDownX = ev.clientX;
+        leftDownY = ev.clientY;
+        leftDownValid = true;
+      }
+      const mode = toolModeRef.current;
+      if (ev.button !== 0 || (mode !== "pick_point" && mode !== "pick_face")) return;
+      const entries = refitPickableSurfaces();
+      if (entries.length === 0) {
+        onClearPickRef.current?.();
+        return;
+      }
+      toPointerNdc(ev);
+      const hits = raycaster.intersectObjects(
+        entries.map((e) => e.mesh),
+        false
+      );
+      if (hits.length === 0) {
+        onClearPickRef.current?.();
+        return;
+      }
+      const h = hits[0];
+      const entry = entries.find((e) => e.mesh === h.object);
+      if (!entry) return;
+      const n = h.face ? h.face.normal.clone().normalize() : new THREE.Vector3(0, 0, 1);
+      onPickRef.current?.({
+        mode: mode === "pick_face" ? "face" : "point",
+        zoneIndex: entry.zoneIndex,
+        patchName: entry.patchName,
+        point: [h.point.x, h.point.y, h.point.z],
+        normal: [n.x, n.y, n.z],
+        faceIndex: h.faceIndex ?? 0
+      });
+    };
+
+    const onWindowPointerUp = (ev: PointerEvent) => {
+      // macOS right-drag pan fires contextmenu on mouseup; trigger custom menu ONLY on short right-click.
+      if (ev.button === 2 && rightDownValid) {
+        rightDownValid = false;
+        if (Math.hypot(ev.clientX - rightDownX, ev.clientY - rightDownY) < 4) {
+          openContextMenuAt(ev);
+        }
+        return;
+      }
+      if (ev.button === 0 && leftDownValid) {
+        leftDownValid = false;
+        if (Math.hypot(ev.clientX - leftDownX, ev.clientY - leftDownY) >= 4) return;
+        const mode = toolModeRef.current;
+        if (mode === "measure" && onAddMeasureRef.current) {
+          const entries = refitPickableSurfaces();
+          if (entries.length === 0) return;
+          toPointerNdc(ev);
+          const hits = raycaster.intersectObjects(
+            entries.map((e) => e.mesh),
+            false
+          );
+          if (hits.length > 0) {
+            const p = hits[0].point;
+            onAddMeasureRef.current([p.x, p.y, p.z]);
+          }
+          return;
+        }
+        if ((mode === "orbit" || mode === "select") && onSelectPatchRef.current) {
+          const entries = refitPickableSurfaces();
+          if (entries.length === 0) {
+            if (mode === "select") onSelectPatchRef.current(null);
+            return;
+          }
+          toPointerNdc(ev);
+          const hits = raycaster.intersectObjects(
+            entries.map((e) => e.mesh),
+            false
+          );
+          if (hits.length === 0) {
+            if (mode === "select") onSelectPatchRef.current(null);
+            return;
+          }
+          const entry = entries.find((e) => e.mesh === hits[0].object);
+          if (entry) {
+            onSelectPatchRef.current({ zoneIndex: entry.zoneIndex, patchName: entry.patchName });
+          } else if (mode === "select") {
+            onSelectPatchRef.current(null);
+          }
+        }
+      }
+    };
+
+    const onContextMenu = (ev: MouseEvent) => {
+      // Unconditionally suppress native browser menu so right-drag pan stays seamless on macOS.
+      ev.preventDefault();
+    };
+
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
-        onClearPickRef.current();
+        onClearPickRef.current?.();
         if (toolModeRef.current === "pick_point" || toolModeRef.current === "pick_face") {
           onToolModeRef.current("orbit");
         }
@@ -372,6 +494,7 @@ export function SceneView(props: SceneViewProps) {
 
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("pointerup", onWindowPointerUp);
     window.addEventListener("keydown", onKeyDown);
 
     return () => {
@@ -379,7 +502,9 @@ export function SceneView(props: SceneViewProps) {
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("pointerup", onWindowPointerUp);
       window.removeEventListener("keydown", onKeyDown);
+      controls.removeEventListener("end", onControlsEnd);
       controls.dispose();
       const activeGrid = gridRef.current;
       if (activeGrid) {
@@ -393,6 +518,7 @@ export function SceneView(props: SceneViewProps) {
       (Array.isArray(axes.material) ? axes.material : [axes.material]).forEach((m) => m.dispose());
       markerGeo.dispose();
       markerMat.dispose();
+      renderer.forceContextLoss();
       renderer.dispose();
       if (renderer.domElement.parentNode === el) {
         el.removeChild(renderer.domElement);
@@ -437,10 +563,10 @@ export function SceneView(props: SceneViewProps) {
     threeCtx.camera.far = Math.max(10, radius * 60);
     threeCtx.camera.updateProjectionMatrix();
     threeCtx.controls.update();
+    onFitCamera?.();
   };
 
-  // Build role-colored surface patch meshes, shared edge overlays & BVH trees on MAG2 reload.
-  // Camera is intentionally NOT auto-reset here; dedicated cameraFitKey effect controls fitting.
+  // Build role-colored surface patch meshes, true unsplit quad/tri edge overlays & BVH trees on MAG2 reload.
   useEffect(() => {
     const group = surfaceGroupRef.current;
     if (!group || !threeCtx) return;
@@ -455,10 +581,12 @@ export function SceneView(props: SceneViewProps) {
       const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
       const nextEntries: PatchEntry[] = [];
       for (const zone of surface.zones) {
+        const hasTrueEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
         for (const patch of zone.meta.patches) {
+          const posAttr = new THREE.BufferAttribute(zone.positions.slice(), 3);
           const subIdx = zone.indices.slice(patch.tri_start * 3, (patch.tri_start + patch.tri_count) * 3);
           const geo = new THREE.BufferGeometry();
-          geo.setAttribute("position", new THREE.BufferAttribute(zone.positions.slice(), 3));
+          geo.setAttribute("position", posAttr);
           geo.setIndex(new THREE.BufferAttribute(subIdx, 1));
           geo.computeVertexNormals();
           geo.computeBoundingBox();
@@ -476,20 +604,47 @@ export function SceneView(props: SceneViewProps) {
           });
           const mesh = new THREE.Mesh(geo, mat);
 
-          // Overlay shares the exact BufferGeometry so MAG1 updates deform edges cleanly.
-          const edgeMat = new THREE.MeshBasicMaterial({
-            color: edgeColor,
-            wireframe: true,
-            transparent: true,
-            opacity: 0.32,
-            depthWrite: false
-          });
-          const edgeMesh = new THREE.Mesh(geo, edgeMat);
-          edgeMesh.visible = false;
-          edgeMesh.raycast = () => undefined;
+          let edgeObject: THREE.LineSegments | THREE.Mesh;
+          let edgeGeometry: THREE.BufferGeometry | null = null;
+          if (
+            hasTrueEdges &&
+            typeof patch.edge_start === "number" &&
+            typeof patch.edge_count === "number" &&
+            patch.edge_start >= 0 &&
+            patch.edge_count > 0 &&
+            (patch.edge_start + patch.edge_count) * 2 <= zone.edgeIndices.length
+          ) {
+            // Share the exact position BufferAttribute so MAG1 updates deform edges automatically.
+            edgeGeometry = new THREE.BufferGeometry();
+            edgeGeometry.setAttribute("position", posAttr);
+            const subEdges = zone.edgeIndices.slice(
+              patch.edge_start * 2,
+              (patch.edge_start + patch.edge_count) * 2
+            );
+            edgeGeometry.setIndex(new THREE.BufferAttribute(subEdges, 1));
+            const edgeMat = new THREE.LineBasicMaterial({
+              color: edgeColor,
+              transparent: true,
+              opacity: 0.36,
+              depthWrite: false
+            });
+            edgeObject = new THREE.LineSegments(edgeGeometry, edgeMat);
+          } else {
+            // Legacy fallback when MAG2 zone omits unsplit edge buffer.
+            const edgeMat = new THREE.MeshBasicMaterial({
+              color: edgeColor,
+              wireframe: true,
+              transparent: true,
+              opacity: 0.28,
+              depthWrite: false
+            });
+            edgeObject = new THREE.Mesh(geo, edgeMat);
+          }
+          edgeObject.visible = false;
+          edgeObject.raycast = () => undefined;
 
           group.add(mesh);
-          group.add(edgeMesh);
+          group.add(edgeObject);
           nextEntries.push({
             zoneIndex: zone.meta.zone_index,
             patchName: patch.name,
@@ -497,7 +652,8 @@ export function SceneView(props: SceneViewProps) {
             key: `patch:${zone.meta.zone_index}:${patch.name}`,
             pickable: true,
             mesh,
-            edgeMesh,
+            edgeObject,
+            edgeGeometry,
             geometry: geo
           });
         }
@@ -509,17 +665,33 @@ export function SceneView(props: SceneViewProps) {
       for (const entry of patchEntriesRef.current) {
         entry.geometry.disposeBoundsTree?.();
         entry.geometry.dispose();
+        entry.edgeGeometry?.dispose();
         (entry.mesh.material as THREE.Material).dispose();
-        (entry.edgeMesh.material as THREE.Material).dispose();
+        (entry.edgeObject.material as THREE.Material).dispose();
         group.remove(entry.mesh);
-        group.remove(entry.edgeMesh);
+        group.remove(entry.edgeObject);
       }
       patchEntriesRef.current = [];
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
 
-  // Fit camera strictly when cameraFitKey increments (initial load, open config, non-append import).
+  // Restore saved per-tab camera on mount / tabKey switch; auto-fit only if no saved camera exists.
+  useEffect(() => {
+    if (!threeCtx) return;
+    if (restoredTabKeyRef.current === tabKey) return;
+    const saved = initialCameraRef.current;
+    if (saved) {
+      restoredTabKeyRef.current = tabKey;
+      threeCtx.camera.position.set(saved.position[0], saved.position[1], saved.position[2]);
+      threeCtx.controls.target.set(saved.target[0], saved.target[1], saved.target[2]);
+      threeCtx.camera.updateProjectionMatrix();
+      threeCtx.controls.update();
+      lastFitKeyRef.current = cameraFitKey;
+    }
+  }, [tabKey, threeCtx, cameraFitKey]);
+
+  // Fit camera strictly when cameraFitKey increments (unless tab already restored a saved camera).
   useEffect(() => {
     if (!surface || !threeCtx) return;
     if (cameraFitKey === lastFitKeyRef.current) return;
@@ -541,15 +713,19 @@ export function SceneView(props: SceneViewProps) {
         entry.geometry.computeBoundingSphere();
       }
     }
-  }, [liveCoords]);
+  }, [liveCoords, surface, threeCtx]);
 
   // Update 3-state visibility, Surface/Surface+Edges/Wireframe renderMode, theme color & selection.
   useEffect(() => {
     const palette = theme === "light" ? ROLE_COLORS_LIGHT : ROLE_COLORS_DARK;
     const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
+    const activeEdgeColor = theme === "light" ? 0x0284c7 : 0x38bdf8;
     const selectedKeySet = new Set(selectedPatches.map((p) => `patch:${p.zoneIndex}:${p.name}`));
     if (selection.kind === "patch") {
       selectedKeySet.add(`patch:${selection.zoneIndex}:${selection.name}`);
+    }
+    if (activePatchSelection) {
+      selectedKeySet.add(`patch:${activePatchSelection.zoneIndex}:${activePatchSelection.patchName}`);
     }
 
     for (const entry of patchEntriesRef.current) {
@@ -561,10 +737,11 @@ export function SceneView(props: SceneViewProps) {
         hiddenKeys
       );
       const explicitOverride = surfaceModes[entry.key] !== undefined;
+      const isSelected = selectedKeySet.has(entry.key);
       const mat = entry.mesh.material as THREE.MeshStandardMaterial;
-      const edgeMat = entry.edgeMesh.material as THREE.MeshBasicMaterial;
+      const edgeMat = entry.edgeObject.material as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
       mat.color.setHex(palette[entry.role] ?? 0x64748b);
-      edgeMat.color.setHex(edgeColor);
+      edgeMat.color.setHex(isSelected ? activeEdgeColor : edgeColor);
 
       const wantEdges = renderMode === "surface_edges";
       const wantWire = renderMode === "wireframe";
@@ -578,12 +755,12 @@ export function SceneView(props: SceneViewProps) {
 
       if (mode === "hidden") {
         entry.mesh.visible = false;
-        entry.edgeMesh.visible = false;
+        entry.edgeObject.visible = false;
         entry.pickable = false;
       } else if (mode === "ghost") {
         entry.mesh.visible = true;
-        entry.edgeMesh.visible = wantEdges;
-        edgeMat.opacity = 0.12;
+        entry.edgeObject.visible = wantEdges || isSelected;
+        edgeMat.opacity = isSelected ? 0.85 : 0.14;
         // Exclude ghost surfaces from raycast picking so interior geometry is directly clickable.
         entry.pickable = false;
         mat.transparent = true;
@@ -591,8 +768,8 @@ export function SceneView(props: SceneViewProps) {
         mat.depthWrite = false;
       } else {
         entry.mesh.visible = true;
-        entry.edgeMesh.visible = wantEdges;
-        edgeMat.opacity = 0.32;
+        entry.edgeObject.visible = wantEdges || isSelected;
+        edgeMat.opacity = isSelected ? 0.85 : 0.36;
         entry.pickable = true;
         // Keep un-overridden fixed outer enclosures softly translucent when moving patches exist.
         const softFixed = !explicitOverride && hasMovingRef.current && entry.role === "fixed";
@@ -601,7 +778,6 @@ export function SceneView(props: SceneViewProps) {
         mat.depthWrite = !softFixed;
       }
 
-      const isSelected = selectedKeySet.has(entry.key);
       mat.emissive.setHex(isSelected ? 0x1a5fb4 : 0x000000);
       mat.emissiveIntensity = isSelected ? 0.35 : 0.0;
     }
@@ -614,7 +790,8 @@ export function SceneView(props: SceneViewProps) {
     hiddenKeys,
     renderMode,
     selection,
-    selectedPatches
+    selectedPatches,
+    activePatchSelection
   ]);
 
   // Render translucent obstacle STL overlays (MAG3).
@@ -649,7 +826,7 @@ export function SceneView(props: SceneViewProps) {
         group.remove(child);
       }
     };
-  }, [obstacles, showObstacles, hiddenKeys]);
+  }, [obstacles, showObstacles, hiddenKeys, threeCtx]);
 
   // Render reference geometry markers (unit sphere scaled to constant screen pixels) & axes.
   useEffect(() => {
@@ -692,7 +869,48 @@ export function SceneView(props: SceneViewProps) {
         group.remove(child);
       }
     };
-  }, [refGeom, hiddenKeys, selection]);
+  }, [refGeom, hiddenKeys, selection, threeCtx]);
+
+  // Render 2-point measurement markers & connecting line segment.
+  useEffect(() => {
+    const group = measureGroupRef.current;
+    if (!group) return;
+    const pts: THREE.Mesh[] = [];
+    const list = measurePoints ?? [];
+    if (list.length > 0) {
+      const mColor = theme === "light" ? 0xdc2626 : 0xf87171;
+      for (const p of list.slice(0, 2)) {
+        const g = new THREE.SphereGeometry(1, 14, 12);
+        const m = new THREE.MeshBasicMaterial({ color: mColor, depthTest: false });
+        const s = new THREE.Mesh(g, m);
+        s.position.set(p[0], p[1], p[2]);
+        s.renderOrder = 20;
+        group.add(s);
+        pts.push(s);
+      }
+      if (list.length >= 2) {
+        const lg = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(list[0][0], list[0][1], list[0][2]),
+          new THREE.Vector3(list[1][0], list[1][1], list[1][2])
+        ]);
+        const lm = new THREE.LineBasicMaterial({ color: mColor, depthTest: false });
+        const line = new THREE.Line(lg, lm);
+        line.renderOrder = 19;
+        group.add(line);
+      }
+    }
+    measureMeshesRef.current = pts;
+    return () => {
+      measureMeshesRef.current = [];
+      while (group.children.length > 0) {
+        const child = group.children[0] as THREE.Object3D;
+        const maybe = child as { geometry?: THREE.BufferGeometry; material?: THREE.Material };
+        maybe.geometry?.dispose();
+        maybe.material?.dispose();
+        group.remove(child);
+      }
+    };
+  }, [measurePoints, theme, threeCtx]);
 
   // Render volume slice scaled-Jacobian heatmap (SJ <= 0 bright magenta).
   useEffect(() => {
@@ -727,7 +945,7 @@ export function SceneView(props: SceneViewProps) {
         group.remove(child);
       }
     };
-  }, [sliceEnabled, sliceData]);
+  }, [sliceEnabled, sliceData, threeCtx]);
 
   // Pick marker sphere position (constant screen-pixel scaling happens in renderLoop).
   useEffect(() => {
@@ -739,11 +957,10 @@ export function SceneView(props: SceneViewProps) {
     } else {
       m.visible = false;
     }
-  }, [lastPick]);
+  }, [lastPick, threeCtx]);
 
   const violatedMsgs = constraints.filter((c) => c.violated).map((c) => `${c.name}: ${c.message || "violated"}`);
-  const renderLabel =
-    renderMode === "surface" ? "Surface" : renderMode === "surface_edges" ? "Edges" : "Wire";
+  const showEvalTelemetry = !readOnly && effectiveShowFfd;
 
   return (
     <div className="viewport-wrap">
@@ -759,8 +976,9 @@ export function SceneView(props: SceneViewProps) {
         activeFfdBlockIndex={activeFfdBlockIndex}
         cpCoords={cpCoords}
         liveBlockCpCoords={liveBlockCpCoords}
-        visible={showFfd}
-        gizmoActive={toolMode === "gizmo"}
+        visible={effectiveShowFfd}
+        soloActiveFfd={soloActiveFfd}
+        gizmoActive={effectiveGizmoActive}
         ffdEditMode={ffdEditMode}
         selectedCpIndex={selection.kind === "cp" ? selection.index : null}
         onSelectCp={onSelectCp}
@@ -779,8 +997,9 @@ export function SceneView(props: SceneViewProps) {
 
       <div className="viewport-hud">
         <span>
-          Mode: {toolMode} | Surface: {globalSurfaceMode} | Eval: {evalMs.toFixed(1)} ms
-          {constraintsStale ? " | Constraints: stale" : ""}
+          Mode: {TOOL_MODE_LABELS[toolMode]} | Surface: {SURFACE_RENDER_LABELS[renderMode]}
+          {showEvalTelemetry ? ` | Eval: ${evalMs.toFixed(1)} ms` : ""}
+          {showEvalTelemetry && constraintsStale ? " | Constraints: stale" : ""}
         </span>
         {lastPick && (
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 6 }}>
@@ -789,60 +1008,12 @@ export function SceneView(props: SceneViewProps) {
               className="hud-clear-btn"
               title="Clear picked point (Esc)"
               aria-label="Clear picked point"
-              onClick={onClearPick}
+              onClick={() => onClearPick?.()}
             >
               ×
             </button>
           </span>
         )}
-      </div>
-
-      <div className="tool-pill">
-        <button
-          className={`tool-btn ${toolMode === "orbit" ? "active" : ""}`}
-          title="Orbit Camera"
-          onClick={() => onToolMode("orbit")}
-        >
-          Orbit
-        </button>
-        <button
-          className={`tool-btn ${toolMode === "pick_point" ? "active" : ""}`}
-          title="Pick Surface Point"
-          onClick={() => onToolMode("pick_point")}
-        >
-          Point
-        </button>
-        <button
-          className={`tool-btn ${toolMode === "pick_face" ? "active" : ""}`}
-          title="Pick Surface Face"
-          onClick={() => onToolMode("pick_face")}
-        >
-          Face
-        </button>
-        <button
-          className={`tool-btn ${toolMode === "gizmo" ? "active" : ""}`}
-          title="FFD Control Point Gizmo"
-          onClick={() => onToolMode("gizmo")}
-        >
-          Gizmo
-        </button>
-        <button
-          className={`tool-btn ${renderMode !== "surface" ? "active" : ""}`}
-          title="Cycle Surface / Surface with Edges / Wireframe"
-          onClick={onCycleRenderMode}
-        >
-          {renderLabel}
-        </button>
-        <button
-          className={`tool-btn ${sliceEnabled ? "active" : ""}`}
-          title="Toggle Volume Slice Heatmap"
-          onClick={onToggleSlice}
-        >
-          Slice
-        </button>
-        <button className="tool-btn" title="Fit Camera to Geometry" onClick={fitCamera}>
-          Fit
-        </button>
       </div>
     </div>
   );

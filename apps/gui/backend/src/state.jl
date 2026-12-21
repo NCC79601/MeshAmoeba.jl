@@ -3,6 +3,7 @@ mutable struct SurfaceZoneCache
     verts0::Matrix{Float64}
     verts::Matrix{Float64}
     tris::Matrix{Int}
+    edges::Matrix{Int}
     vol_indices::Vector{Int}
     surf_map_indices::Vector{Int}
     patches::Vector{Dict{String, Any}}
@@ -39,6 +40,7 @@ mutable struct GUIState
     last_quality::Union{Nothing, Vector{Dict{String, Any}}}
     any_violated::Bool
     constraints_stale::Bool
+    workflow::Union{Nothing, Dict{String, Any}}
 end
 
 function GUIState()
@@ -46,8 +48,33 @@ function GUIState()
         ReentrantLock(), "", nothing, nothing, Float64[], zeros(Float64, 3, 0),
         Vector{Float64}[], Vector{Vector{Float64}}[], SurfaceZoneCache[],
         ObstacleCache[], Matrix{Float64}[], Bool[], Dict{String, Any}[],
-        nothing, false, false
+        nothing, false, false, nothing
     )
+end
+
+function _deep_str_keys(x)
+    if x isa AbstractDict
+        return Dict{String, Any}(String(k) => _deep_str_keys(v) for (k, v) in x)
+    elseif x isa AbstractVector
+        return Any[_deep_str_keys(v) for v in x]
+    elseif x isa AbstractString
+        return String(x)
+    end
+    return x
+end
+
+@inline function _push_unique_edge!(
+        edges_list::Vector{NTuple{2, Int}},
+        seen::Set{Tuple{Int, Int}},
+        a::Int,
+        b::Int
+)
+    key = a < b ? (a, b) : (b, a)
+    if !(key in seen)
+        push!(seen, key)
+        push!(edges_list, key)
+    end
+    return nothing
 end
 
 function _extract_all_zone_surface(
@@ -61,6 +88,7 @@ function _extract_all_zone_surface(
     node_to_local = Dict{Int, Int}()
     vol_indices = Int[]
     tris_list = NTuple{3, Int}[]
+    edges_list = NTuple{2, Int}[]
     patches_meta = Dict{String, Any}[]
 
     local_id(gv::Int) = get!(node_to_local, gv) do
@@ -71,15 +99,26 @@ function _extract_all_zone_surface(
     for pname in pnames
         patch = zone.patches[pname]
         t_start = length(tris_list)
+        e_start = length(edges_list)
+        seen_edges = Set{Tuple{Int, Int}}()
         for f in 1:n_faces(patch)
             fv = patch_face_vertices(patch, f)
             if length(fv) == 3
-                push!(tris_list, (local_id(fv[1]), local_id(fv[2]), local_id(fv[3])))
+                i1, i2, i3 = local_id(fv[1]), local_id(fv[2]), local_id(fv[3])
+                push!(tris_list, (i1, i2, i3))
+                _push_unique_edge!(edges_list, seen_edges, i1, i2)
+                _push_unique_edge!(edges_list, seen_edges, i2, i3)
+                _push_unique_edge!(edges_list, seen_edges, i3, i1)
             elseif length(fv) == 4
                 i1, i2, i3, i4 = local_id(fv[1]), local_id(fv[2]), local_id(fv[3]),
                 local_id(fv[4])
                 push!(tris_list, (i1, i2, i3))
                 push!(tris_list, (i1, i3, i4))
+                # Record only the four outer quad edges (omit the triangulation diagonal).
+                _push_unique_edge!(edges_list, seen_edges, i1, i2)
+                _push_unique_edge!(edges_list, seen_edges, i2, i3)
+                _push_unique_edge!(edges_list, seen_edges, i3, i4)
+                _push_unique_edge!(edges_list, seen_edges, i4, i1)
             end
         end
         push!(
@@ -88,7 +127,9 @@ function _extract_all_zone_surface(
                 "name" => pname,
                 "role" => get(role_map, pname, "free"),
                 "tri_start" => t_start,
-                "tri_count" => length(tris_list) - t_start
+                "tri_count" => length(tris_list) - t_start,
+                "edge_start" => e_start,
+                "edge_count" => length(edges_list) - e_start
             )
         )
     end
@@ -107,8 +148,13 @@ function _extract_all_zone_surface(
     @inbounds for (f, t) in enumerate(tris_list)
         tris[1, f], tris[2, f], tris[3, f] = t
     end
+    edges = Matrix{Int}(undef, 2, length(edges_list))
+    @inbounds for (e, ed) in enumerate(edges_list)
+        edges[1, e], edges[2, e] = ed
+    end
     return SurfaceZoneCache(
-        zone.name, verts0, copy(verts0), tris, vol_indices, surf_map_indices, patches_meta
+        zone.name, verts0, copy(verts0), tris, edges, vol_indices, surf_map_indices,
+        patches_meta
     )
 end
 
@@ -243,6 +289,10 @@ per-zone surface caches and obstacle meshes, and evaluate baseline telemetry.
 function load_case!(st::GUIState, cfg_path::AbstractString)::GUIState
     lock(st.lock) do
         cfg = load_config(cfg_path)
+        raw = MeshAmoeba.YAML.load_file(abspath(cfg_path))
+        st.workflow = (raw isa AbstractDict && haskey(raw, "workflow") &&
+                       raw["workflow"] isa AbstractDict) ?
+                      _deep_str_keys(raw["workflow"]) : nothing
         _install_session!(st, cfg, cfg_path; preserve_alpha = false,
             preserve_baselines = false)
     end
@@ -392,7 +442,8 @@ function _empty_state_dict()::Dict{String, Any}
         "surface_constraints" => [], "constraints" => [], "obstacles" => [],
         "idwarp" => nothing, "output" => nothing, "last_quality" => nothing,
         "any_violated" => false, "constraints_stale" => false,
-        "has_moving_patches" => false, "alpha" => Float64[]
+        "has_moving_patches" => false, "alpha" => Float64[],
+        "workflow" => nothing
     )
 end
 
@@ -506,7 +557,8 @@ function state_dict(st::GUIState)::Dict{String, Any}
             "has_moving_patches" => any(
                 any(p -> p.role == :moving, z.patches) for z in cfg.mesh.zones
             ),
-            "alpha" => copy(st.alpha)
+            "alpha" => copy(st.alpha),
+            "workflow" => st.workflow === nothing ? nothing : deepcopy(st.workflow)
         )
     end
 end
