@@ -1,0 +1,32 @@
+name = "MeshAmoebaGUI"
+uuid = "b8d2f419-6c3a-4e82-9a17-7f5e2c8d1b04"
+version = "0.1.0"
+authors = ["NCC79601 <ncc79601@163.com>"]
+
+[deps]
+HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MeshAmoeba = "a7c4e812-5b3f-4d91-9e2a-8f1c6d3b4e09"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+
+[sources]
+MeshAmoeba = {path = "../../.."}
+
+[compat]
+HTTP = "1"
+JSON3 = "1"
+LinearAlgebra = "1.11"
+MeshAmoeba = "0.1"
+Random = "1.11"
+Sockets = "1.11"
+StaticArrays = "1.9"
+julia = "1.13"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

@@ -38,10 +38,21 @@ julia --project=. scripts/coverage.jl --suite full --lcov lcov.info --clean
 
 ---
 
+## Interactive Web GUI
+
+An optional, decoupled 3D Web GUI lives under [`apps/gui/`](apps/gui/README.md) with a
+standalone Julia HTTP/WebSocket backend (`apps/gui/backend/`) and a React + TypeScript +
+Three.js frontend (`apps/gui/frontend/`). Zero web dependencies are added to the root
+`Project.toml`; see [`apps/gui/README.md`](apps/gui/README.md) for setup, launch, and
+development instructions.
+
+---
+
 ## Project Layout
 
 ```text
 ├── src/                  # Core library (config, mesh, io, quality)
+├── apps/gui/             # Optional decoupled Web GUI (backend + frontend)
 ├── scripts/              # LCOV coverage report generator
 ├── docs/                 # Documenter.jl guide, YAML reference, and API manual
 └── test/                 # QA (Aqua/JET) and unit test suites

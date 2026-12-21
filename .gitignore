@@ -55,3 +55,8 @@ node_modules/
 examples/*/meshes/*.cgns
 examples/*/meshes/*.stl
 !examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns
+
+# Decoupled Web GUI build outputs and local backend manifest
+apps/gui/frontend/node_modules/
+apps/gui/frontend/dist/
+apps/gui/backend/Manifest*.toml

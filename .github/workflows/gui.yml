@@ -1,0 +1,69 @@
+name: GUI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/gui/**'
+      - '.github/workflows/gui.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'apps/gui/**'
+      - '.github/workflows/gui.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: gui-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gui-backend:
+    name: GUI Backend (Julia)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/gui/backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.13'
+      - uses: julia-actions/cache@v3
+      - name: Check JuliaFormatter (SciMLStyle)
+        working-directory: .
+        run: |
+          julia --project=test -e '
+            using Pkg
+            Pkg.instantiate()
+            using JuliaFormatter
+            ok = format(["apps/gui/backend/src", "apps/gui/backend/bin", "apps/gui/backend/test"]; overwrite = false)
+            ok || error("Formatting check failed. Run JuliaFormatter with SciMLStyle.")
+          '
+      - name: Instantiate & Run Backend Tests
+        env:
+          JULIA_NUM_THREADS: '1'
+        run: |
+          julia --project=. -e 'using Pkg; Pkg.develop(path="../../.."); Pkg.instantiate(); Pkg.test()'
+
+  gui-frontend:
+    name: GUI Frontend (Node)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/gui/frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/gui/frontend/package-lock.json
+      - name: Install, Typecheck, Test & Build
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build

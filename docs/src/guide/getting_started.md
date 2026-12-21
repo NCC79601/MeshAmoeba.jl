@@ -188,3 +188,6 @@ See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) and
 - For turbomachinery domains using `meridional_2d` nesting, tip clearance, and conformal
   2D endwall following, see [FFD Parameterization](ffd_parameterization.md) and
   [IDWarp & Reverse AD](idwarp_adjoint.md).
+- For interactive 3D mesh inspection, FFD gizmo editing, live constraint telemetry, and
+  perturbation stress tests, see the decoupled Web GUI quick start in `apps/gui/README.md`
+  (zero web dependencies are added to the core `Project.toml`).
