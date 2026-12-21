@@ -490,25 +490,218 @@ end
         @test length(interior_free) == 8
         @test all(i -> abs(x1_strip[1, i] - x0_strip[1, i]) > 1.0e-3, interior_free)
 
-        # Unsupported configuration rejections (loud ConfigError, never silent drop)
-        cfg_bad_mb = joinpath(tmp, "bad_multiblock.yml")
+        # 2-block nested 3D FFD (:param_space and :physical_additive)
+        for nmode in ("param_space", "physical_additive")
+            cfg_mb = joinpath(tmp, "nested_$(nmode).yml")
+            write(
+                cfg_mb,
+                """
+                metadata: { name: nested_$(nmode), schema_version: 1 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cube1.cgns, unit: m }
+                  patches: { bottom: { role: fixed }, top: { role: moving } }
+                ffd:
+                  blocks:
+                    - { name: parent_b, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1] }
+                    - { name: child_b, type: box, dim: 3, min: [-0.1, -0.1, 0.5], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], parent: parent_b, nesting_mode: $(nmode) }
+                design_variables:
+                  - name: child_z
+                    type: local_shift
+                    target_indices: [13, 14, 15, 16]
+                    axis: [0.0, 0.0, 1.0]
+                    scale: 0.05
+                """
+            )
+            smb = build_session(cfg_mb; method = :tree, threaded = false)
+            @test smb.ffd_tree !== nothing && length(smb.ffd_tree.nodes) == 2
+            @test smb.ffd_2d === nothing
+            # Zero-alpha bit-exact identity
+            deform!(smb, [0.0])
+            @test smb.mesh.zones[1].coords == smb.pipeline.zones[1].X_vol0
+            # Positive deformation moves moving vertices
+            deform!(smb, [0.4])
+            @test maximum(abs.(smb.mesh.zones[1].coords .- smb.pipeline.zones[1].X_vol0)) >
+                  1.0e-3
+            # Forward AD vs central FD
+            a_mb = [0.25]
+            da_mb = [1.0]
+            dX_mb = [zeros(3, size(smb.pipeline.zones[1].X_vol0, 2))]
+            dg_mb = zeros(Float64, smb.n_constraints)
+            session_jvp!(dX_mb, dg_mb, smb, a_mb, da_mb)
+            h_fd = 1.0e-6
+            deform!(smb, a_mb .+ h_fd .* da_mb)
+            xp = copy(smb.mesh.zones[1].coords)
+            deform!(smb, a_mb .- h_fd .* da_mb)
+            xm = copy(smb.mesh.zones[1].coords)
+            dX_fd = (xp .- xm) ./ (2 * h_fd)
+            @test maximum(abs.(dX_mb[1] .- dX_fd)) < 1.0e-7
+            # Reverse AD (session_vjp!) vs central FD
+            w_vol = [sin.(collect(1.0:(3 * size(dX_mb[1], 2))))]
+            X_bar_mb = [reshape(w_vol[1], 3, size(dX_mb[1], 2))]
+            abar_mb = zeros(Float64, 1)
+            session_vjp!(abar_mb, smb, a_mb, X_bar_mb, Float64[])
+            @test isapprox(abar_mb[1], sum(X_bar_mb[1] .* dX_fd); rtol = 1.0e-6, atol = 1.0e-8)
+        end
+
+        # 2D meridional FFD + turbomachinery + endwall_projection + mixing_plane
+        cfg_turbo = joinpath(tmp, "turbo_merid.yml")
         write(
-            cfg_bad_mb,
+            cfg_turbo,
             """
-            metadata: { name: bad_mb, schema_version: 1 }
+            metadata: { name: turbo_merid, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: cube1.cgns, unit: m }
+              patches:
+                bottom: { role: fixed }
+                top: { role: moving }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.2, 0.0]
+                  max: [1.8, 1.8]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+            turbomachinery:
+              tip_clearance: 0.002
+              endwall_patches: [bottom]
+              mixing_plane_uv:
+                - [0.5, 0.0]
+                - [0.5, 0.5]
+                - [0.5, 1.0]
+              mixing_plane_patches: [top]
+            design_variables:
+              - name: merid_shift
+                type: local_shift
+                target_indices: [3, 4]
+                axis: [1.0, 0.0, 0.0]
+                scale: 0.05
+            surface_constraints:
+              - name: ew_hub
+                type: endwall_projection
+                patches: [bottom]
+              - name: mp_out
+                type: mixing_plane
+                patches: [top]
+            """
+        )
+        sturbo = build_session(cfg_turbo; method = :tree, threaded = false)
+        @test sturbo.ffd_tree === nothing
+        @test sturbo.ffd_2d !== nothing
+        @test length(sturbo.surface_constraints) == 2
+        deform!(sturbo, [0.2])
+        @test all(isfinite, sturbo.mesh.zones[1].coords)
+        # Verify 2D meridional Forward & Reverse AD at both alpha = 0 and alpha != 0
+        for a_val in (0.0, 0.2)
+            at = [a_val]
+            dat = [1.0]
+            nv_t = size(sturbo.pipeline.zones[1].X_vol0, 2)
+            dXt = [zeros(3, nv_t)]
+            dgt = zeros(Float64, sturbo.n_constraints)
+            session_jvp!(dXt, dgt, sturbo, at, dat)
+            ht = 1.0e-6
+            deform!(sturbo, at .+ ht .* dat)
+            xpt = copy(sturbo.mesh.zones[1].coords)
+            deform!(sturbo, at .- ht .* dat)
+            xmt = copy(sturbo.mesh.zones[1].coords)
+            dXt_fd = (xpt .- xmt) ./ (2 * ht)
+            @test maximum(abs.(dXt_fd)) > 1.0e-4
+            @test maximum(abs.(dXt[1] .- dXt_fd)) < 1.0e-7
+            X_bart = [reshape(cos.(collect(1.0:(3 * nv_t))), 3, nv_t)]
+            abart = zeros(Float64, 1)
+            session_vjp!(abart, sturbo, at, X_bart, Float64[])
+            @test isapprox(abart[1], sum(X_bart[1] .* dXt_fd); rtol = 1.0e-6, atol = 1.0e-8)
+        end
+
+        # plane_projection with patches (empty node_indices) resolves nodes automatically
+        cfg_pp_patch = joinpath(tmp, "pp_patches.yml")
+        write(
+            cfg_pp_patch,
+            """
+            metadata: { name: pp_patches, schema_version: 1 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
               patches: { bottom: { role: fixed }, top: { role: moving } }
-            ffd:
-              blocks:
-                - { name: b1, type: box, dim: 3, min: [0,0,0], max: [1,1,1], n_cp: [2,2,2], degrees: [1,1,1] }
-                - { name: b2, type: box, dim: 3, min: [0,0,0], max: [1,1,1], n_cp: [2,2,2], degrees: [1,1,1], parent: b1, nesting_mode: param_space }
+            surface_constraints:
+              - name: pp_top
+                type: plane_projection
+                patches: [top]
+                origin: [0.0, 0.0, 1.0]
+                normal: [0.0, 0.0, 1.0]
             """
         )
-        @test_throws ConfigError build_session(cfg_bad_mb)
+        spp = build_session(cfg_pp_patch; method = :tree, threaded = false)
+        @test length(spp.surface_constraints) == 1
+        @test !isempty(spp.surface_constraints[1].node_indices)
 
+        # menger_curvature_sq with >= 3 ordered points succeeds
+        cfg_mc_ok = joinpath(tmp, "ok_menger.yml")
+        write(
+            cfg_mc_ok,
+            """
+            metadata: { name: ok_mc, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              reader: { type: cgns, path: strip3.cgns, unit: m }
+              patches:
+                left: { role: fixed }
+                right: { role: moving }
+                free_sides: { role: free }
+            constraints:
+              - name: mc_pts
+                type: menger_curvature_sq
+                surface_patches: [left, right]
+                points:
+                  - [0.0, 0.0, 0.0]
+                  - [0.0, 1.0, 0.0]
+                  - [0.0, 1.0, 1.0]
+            """
+        )
+        smc = build_session(cfg_mc_ok; method = :tree, threaded = false)
+        @test smc.n_constraints == 1
+        g_mc = zeros(Float64, 1)
+        eval_session_constraints!(g_mc, smc, Float64[])
+        @test isfinite(g_mc[1]) && g_mc[1] >= 0.0
+
+        # Back-and-forth degenerate triplet [A, B, A] throws ConfigError
+        cfg_mc_bad_trip = joinpath(tmp, "bad_trip_menger.yml")
+        write(
+            cfg_mc_bad_trip,
+            """
+            metadata: { name: bad_trip_mc, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              reader: { type: cgns, path: strip3.cgns, unit: m }
+              patches:
+                left: { role: fixed }
+                right: { role: moving }
+                free_sides: { role: free }
+            constraints:
+              - name: mc_bad
+                type: menger_curvature_sq
+                surface_patches: [left, right]
+                points:
+                  - [0.0, 0.0, 0.0]
+                  - [0.0, 1.0, 0.0]
+                  - [0.0, 0.0, 0.0]
+            """
+        )
+        @test_throws ConfigError build_session(cfg_mc_bad_trip)
+
+        # Unsupported configuration rejections (loud ConfigError, never silent drop)
         cfg_bad_ew = joinpath(tmp, "bad_endwall.yml")
         write(
             cfg_bad_ew,

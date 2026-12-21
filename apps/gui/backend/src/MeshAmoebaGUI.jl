@@ -22,18 +22,25 @@ export GUIState,
        pack_mag2_surface,
        pack_mag3_obstacle,
        unpack_mag_frame,
+       eval_surface_fast!,
        eval_surface_and_constraints!,
+       eval_constraints_only!,
        apply_cp_delta!,
        run_volume_quality!,
        extract_volume_slice,
        run_stress_test!,
+       pick_system_path,
+       handle_surface_constraints!,
        handle_http_request,
        launch_gui
 
 include("protocol.jl")
 include("state.jl")
 include("ops.jl")
+include("ffd_ops.jl")
 include("diagnostics.jl")
+include("fs_picker.jl")
+include("mesh_ops.jl")
 include("server.jl")
 
 """

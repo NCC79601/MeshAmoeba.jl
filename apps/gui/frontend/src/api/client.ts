@@ -5,6 +5,7 @@ import type {
   Mag1Frame,
   Mag2SurfaceBundle,
   Mag3ObstacleMesh,
+  PeriodicityInfo,
   SliceResponse,
   StressSample,
   Vec3,
@@ -48,6 +49,65 @@ export const api = {
     return parseMag3Obstacle(await res.arrayBuffer());
   },
 
+  pickPath: (body: {
+    mode: "open_file" | "save_file" | "open_dir";
+    title?: string;
+    extensions?: string[];
+    multiple?: boolean;
+  }) =>
+    jsonRequest<{ cancelled: boolean; available?: boolean; paths: string[]; error?: string }>(
+      "/api/fs/pick",
+      {
+        method: "POST",
+        body: JSON.stringify(body)
+      }
+    ),
+
+  importMesh: (body: { paths: string[]; unit?: string; append?: boolean }) =>
+    jsonRequest<AppStatePayload>("/api/mesh/import", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  transformMesh: (body: {
+    zone_indices: number[];
+    op: "translate" | "rotate" | "scale" | "reset";
+    vector?: Vec3;
+    origin?: Vec3;
+    axis?: Vec3;
+    angle_deg?: number;
+    factors?: Vec3;
+  }) =>
+    jsonRequest<AppStatePayload>("/api/mesh/transform", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  patchAction: (body: {
+    zone_index: number;
+    action: "set_role" | "rename_alias" | "batch_alias_prefix";
+    patch_names: string[];
+    role?: string;
+    partner?: string;
+    new_name?: string;
+    prefix?: string;
+    periodicity?: PeriodicityInfo;
+  }) =>
+    jsonRequest<AppStatePayload>("/api/mesh/patches", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  updateConfigSection: (body: {
+    section: "metadata" | "coordinate_system" | "periodicity" | "symmetry_planes" | "idwarp" | "output";
+    zone_index?: number;
+    data: Record<string, unknown>;
+  }) =>
+    jsonRequest<AppStatePayload>("/api/config/sections", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
   loadConfig: (path: string) =>
     jsonRequest<AppStatePayload>("/api/config/load", {
       method: "POST",
@@ -80,6 +140,12 @@ export const api = {
 
   dvAction: (body: Record<string, unknown>) =>
     jsonRequest<AppStatePayload>("/api/dv", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  surfaceConstraintAction: (body: Record<string, unknown>) =>
+    jsonRequest<AppStatePayload>("/api/surface-constraints", {
       method: "POST",
       body: JSON.stringify(body)
     }),
@@ -151,10 +217,7 @@ export class DeformSocketClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.cancelPending();
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -167,22 +230,75 @@ export class DeformSocketClient {
     return this.seq;
   }
 
-  sendAlpha(alpha: number[]): number {
+  sendAlpha(alpha: number[], evalConstraints = true): number {
     const seq = this.nextSeq();
-    this.queueMessage({ type: "set_alpha", seq, alpha });
+    const msg: WsClientMessage = {
+      type: "set_alpha",
+      seq,
+      alpha,
+      eval_constraints: evalConstraints
+    };
+    if (evalConstraints) {
+      // Flush immediately and drop any queued fast-drag frame so commit cannot be overtaken.
+      this.cancelPending();
+      this.sendNow(msg);
+    } else {
+      this.queueMessage(msg);
+    }
     return seq;
   }
 
-  sendCpDelta(cpIndex1Based: number, delta: Vec3): number {
+  sendCpDelta(
+    cpIndex1Based: number,
+    delta: Vec3,
+    evalConstraints = true,
+    blockIndex = 1
+  ): number {
     const seq = this.nextSeq();
-    this.queueMessage({ type: "set_cp", seq, cp_index: cpIndex1Based, delta });
+    const msg: WsClientMessage = {
+      type: "set_cp",
+      seq,
+      cp_index: cpIndex1Based,
+      delta,
+      block_index: blockIndex,
+      eval_constraints: evalConstraints
+    };
+    if (evalConstraints) {
+      this.cancelPending();
+      this.sendNow(msg);
+    } else {
+      this.queueMessage(msg);
+    }
+    return seq;
+  }
+
+  sendEvalConstraints(): number {
+    const pending = this.cancelPending();
+    if (pending && (pending.type === "set_alpha" || pending.type === "set_cp")) {
+      const upgraded: WsClientMessage = { ...pending, eval_constraints: true };
+      this.sendNow(upgraded);
+      return upgraded.seq;
+    }
+    const seq = this.nextSeq();
+    this.sendNow({ type: "eval_constraints", seq });
     return seq;
   }
 
   sendReset(): number {
+    this.cancelPending();
     const seq = this.nextSeq();
     this.sendNow({ type: "reset", seq });
     return seq;
+  }
+
+  private cancelPending(): WsClientMessage | null {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    const pending = this.pendingMessage;
+    this.pendingMessage = null;
+    return pending;
   }
 
   private queueMessage(msg: WsClientMessage): void {

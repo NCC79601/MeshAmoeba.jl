@@ -21,7 +21,7 @@ function _cors_headers(origin::AbstractString)::Vector{Pair{String, String}}
         return ["Vary" => "Origin"]
     end
     return [
-        "Access-Control-Allow-Origin" => origin,
+        "Access-Control-Allow-Origin" => String(origin),
         "Access-Control-Allow-Methods" => "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers" => "Content-Type",
         "Vary" => "Origin"
@@ -61,7 +61,6 @@ function _serve_static(
     if !isfile(candidate)
         return HTTP.Response(404, _cors_headers(origin), "Not Found")
     end
-    # Resolve symlinks so links inside dist_dir cannot escape root.
     real_root = realpath(root)
     real_prefix = endswith(real_root, sep) ? real_root : real_root * sep
     real_cand = realpath(candidate)
@@ -75,8 +74,11 @@ function _serve_static(
 end
 
 function _route_api(
-        st::GUIState, method::AbstractString, path::AbstractString,
-        body, origin::AbstractString
+        st::GUIState,
+        method::AbstractString,
+        path::AbstractString,
+        body,
+        origin::AbstractString
 )::HTTP.Response
     if method == "GET" && path == "/api/health"
         return _json_resp(200, Dict("ok" => true, "status" => "ready"), origin)
@@ -102,24 +104,47 @@ function _route_api(
                 404, Dict("ok" => false, "error" => "Obstacle $idx not found."), origin
             )
         return _bin_resp(pack_mag3_obstacle(obs.name, obs.mode, obs.verts, obs.tris), origin)
+    elseif method == "POST" && path == "/api/fs/pick"
+        # Run native system file dialog OUTSIDE st.lock so live WS frames never block.
+        return _json_resp(200, pick_system_path(body), origin)
+    elseif method == "POST" && path == "/api/mesh/import"
+        return _json_resp(200, handle_mesh_import!(st, body), origin)
+    elseif method == "POST" && path == "/api/mesh/transform"
+        return _json_resp(200, handle_mesh_transform!(st, body), origin)
+    elseif method == "POST" && path == "/api/mesh/patches"
+        return _json_resp(200, handle_mesh_patches!(st, body), origin)
+    elseif method == "POST" && path == "/api/config/sections"
+        return _json_resp(200, handle_config_sections!(st, body), origin)
     elseif method == "POST" && path == "/api/config/load"
         load_case!(st, String(body["path"]))
         return _json_resp(200, state_dict(st), origin)
     elseif method == "POST" && path == "/api/config/save"
         dst = String(body["path"])
         rel = Bool(get(body, "relativize", true))
+        transformed_files = String[]
         lock(st.lock) do
             st.config === nothing && throw(ArgumentError("No active config loaded."))
-            save_config(dst, st.config; relativize = rel)
+            save_cfg, written = _write_transformed_cgns_and_repoint(
+                st, dirname(abspath(dst))
+            )
+            append!(transformed_files, written)
+            save_config(dst, save_cfg; relativize = rel)
         end
-        return _json_resp(200, Dict("ok" => true, "path" => abspath(dst)), origin)
+        return _json_resp(
+            200,
+            Dict("ok" => true, "path" => abspath(dst), "transformed_files" =>
+                transformed_files),
+            origin
+        )
     elseif method == "POST" && path == "/api/export"
         written = lock(st.lock) do
             st.session === nothing && throw(ArgumentError("No active session loaded."))
-            _deform_volume_with_cp_deltas!(st)
             out_dir = haskey(body, "output_dir") ? String(body["output_dir"]) :
                       st.config.output.directory
-            export_session(st.session; output_dir = out_dir)
+            _, tfiles = _write_transformed_cgns_and_repoint(st, out_dir)
+            _deform_volume_with_cp_deltas!(st)
+            exp_files = export_session(st.session; output_dir = out_dir)
+            vcat(exp_files, tfiles)
         end
         return _json_resp(200, Dict("ok" => true, "files" => written), origin)
     elseif method == "POST" && path == "/api/ref-geom"
@@ -128,10 +153,14 @@ function _route_api(
         return _json_resp(200, handle_ffd!(st, body), origin)
     elseif method == "POST" && path == "/api/dv"
         return _json_resp(200, handle_dv!(st, body), origin)
+    elseif method == "POST" && path == "/api/surface-constraints"
+        return _json_resp(200, handle_surface_constraints!(st, body), origin)
     elseif method == "POST" && path == "/api/constraints"
         return _json_resp(200, handle_constraints!(st, body), origin)
     elseif method == "POST" && path == "/api/volume/run"
-        return _json_resp(200, Dict("ok" => true, "quality" => run_volume_quality!(st)), origin)
+        return _json_resp(
+            200, Dict("ok" => true, "quality" => run_volume_quality!(st)), origin
+        )
     elseif method == "POST" && path == "/api/volume/slice"
         zidx = Int(get(body, "zone_index", 1))
         ax = String(get(body, "axis", "x"))
@@ -193,7 +222,7 @@ function _handle_ws_deform(st::GUIState, ws)
         txt = msg isa AbstractString ? String(msg) : String(copy(msg))
         data = try
             JSON3.read(txt, Dict{String, Any})
-        catch err
+        catch
             HTTP.WebSockets.send(
                 ws, JSON3.write(Dict("ok" => false, "error" => "Invalid JSON payload."))
             )
@@ -201,16 +230,25 @@ function _handle_ws_deform(st::GUIState, ws)
         end
         mtype = String(get(data, "type", ""))
         seq = Int(get(data, "seq", 0))
+        eval_c = Bool(get(data, "eval_constraints", true))
         frame = try
             lock(st.lock) do
                 eval_ms = if mtype == "set_alpha"
                     vals = Float64[Float64(x) for x in data["alpha"]]
                     length(vals) == length(st.alpha) ||
                         throw(ArgumentError("alpha length mismatch"))
+                    all(isfinite, vals) ||
+                        throw(ArgumentError("`alpha` values must be finite."))
                     copyto!(st.alpha, vals)
-                    eval_surface_and_constraints!(st)
+                    eval_c ? eval_surface_and_constraints!(st) : eval_surface_fast!(st)
                 elseif mtype == "set_cp"
-                    _apply_cp_delta_unlocked!(st, Int(data["cp_index"]), data["delta"])
+                    _apply_cp_delta_unlocked!(
+                        st, Int(data["cp_index"]), data["delta"];
+                        eval_constraints = eval_c,
+                        block_index = Int(get(data, "block_index", 1))
+                    )
+                elseif mtype == "eval_constraints"
+                    eval_constraints_only!(st)
                 elseif mtype == "reset"
                     fill!(st.alpha, 0.0)
                     fill!(st.cp_deltas, 0.0)
@@ -221,12 +259,15 @@ function _handle_ws_deform(st::GUIState, ws)
                 zverts = [sc.verts for sc in st.surfaces]
                 pack_mag1_frame(
                     seq, eval_ms, copy(st.alpha), deepcopy(st.cp_coords),
-                    deepcopy(st.last_constraints), st.any_violated, zverts
+                    deepcopy(st.last_constraints), st.any_violated, zverts;
+                    constraints_stale = st.constraints_stale,
+                    cp_block_coords = deepcopy(st.cp_block_coords)
                 )
             end
         catch err
-            JSON3.write(Dict("ok" => false, "seq" => seq, "error" =>
-                sprint(showerror, err)))
+            JSON3.write(
+                Dict("ok" => false, "seq" => seq, "error" => sprint(showerror, err))
+            )
         end
         HTTP.WebSockets.send(ws, frame)
     end

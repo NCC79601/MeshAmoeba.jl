@@ -1,12 +1,12 @@
 """
-    DeformationSession{T, F, D, S, P, C}
+    DeformationSession{T, F, D, S, P, C, F2}
 
 End-to-end orchestration handle bundling validated YAML configuration, baseline/deformed
-mesh state, reference geometry registry, optional FFD hierarchy, ordered design variables
-and surface constraints, a multi-zone [`DeformationPipeline`](@ref), and a heterogeneous
-[`ConstraintSet`](@ref) with per-constraint zone/surface index maps.
+mesh state, reference geometry registry, optional 3D/2D FFD hierarchies, ordered design
+variables and surface constraints, a multi-zone [`DeformationPipeline`](@ref), and a
+heterogeneous [`ConstraintSet`](@ref) with per-constraint zone/surface index maps.
 """
-struct DeformationSession{T <: AbstractFloat, F, D <: Tuple, S <: Tuple, P, C <: Tuple}
+struct DeformationSession{T <: AbstractFloat, F, D <: Tuple, S <: Tuple, P, C <: Tuple, F2}
     config::DeformationConfig
     mesh::DeformableMesh{T}
     ref_geom::RefGeometryRegistry
@@ -20,6 +20,30 @@ struct DeformationSession{T <: AbstractFloat, F, D <: Tuple, S <: Tuple, P, C <:
     zone_s2v::Vector{Vector{Int}}
     n_dv::Int
     n_constraints::Int
+    ffd_2d::F2
+end
+
+# Backward-compatible 13-argument constructor (defaults `ffd_2d = nothing`).
+function DeformationSession(
+        config::DeformationConfig,
+        mesh::DeformableMesh{T},
+        ref_geom::RefGeometryRegistry,
+        ffd_tree::F,
+        design_vars::D,
+        surface_constraints::S,
+        pipeline::P,
+        constraints::ConstraintSet{C},
+        constraint_zone_ids::Vector{Int},
+        constraint_local_maps::Vector{Vector{Int}},
+        zone_s2v::Vector{Vector{Int}},
+        n_dv::Int,
+        n_constraints::Int
+) where {T <: AbstractFloat, F, D <: Tuple, S <: Tuple, P, C <: Tuple}
+    return DeformationSession{T, F, D, S, P, C, Nothing}(
+        config, mesh, ref_geom, ffd_tree, design_vars, surface_constraints, pipeline,
+        constraints, constraint_zone_ids, constraint_local_maps, zone_s2v, n_dv,
+        n_constraints, nothing
+    )
 end
 
 function _apply_cp_constraints_tuple!(dP, ::Tuple{})
@@ -31,23 +55,160 @@ end
     return _apply_cp_constraints_tuple!(dP, Base.tail(scs))
 end
 
-@inline function _apply_surf_constraints_tuple!(X_s, ::Tuple{})
+@inline function _apply_surf_constraints_tuple!(X_s, ::Tuple{}, ::Any)
     return nothing
 end
-@inline function _apply_surf_constraints_tuple!(X_s, scs::Tuple)
+@inline function _apply_surf_constraints_tuple!(X_s, scs::Tuple, ffd2d_cp)
     sc = first(scs)
-    sc isa PlaneProjectionConstraint && apply_surface_constraint!(X_s, sc)
-    return _apply_surf_constraints_tuple!(X_s, Base.tail(scs))
+    if sc isa PlaneProjectionConstraint
+        apply_surface_constraint!(X_s, sc)
+    elseif sc isa EndwallProjectionConstraint && ffd2d_cp !== nothing
+        cps_buf = zeros(eltype(X_s), 2, size(ffd2d_cp, 2))
+        apply_endwall_projection!(X_s, sc, ffd2d_cp, cps_buf)
+    elseif sc isa MixingPlaneConstraint && ffd2d_cp !== nothing
+        n_pts = size(sc.uv_samples, 2)
+        q_buf = zeros(eltype(X_s), 2, n_pts)
+        cps_buf = zeros(eltype(X_s), 2, n_pts)
+        apply_mixing_plane_projection!(X_s, sc, ffd2d_cp, q_buf, cps_buf)
+    end
+    return _apply_surf_constraints_tuple!(X_s, Base.tail(scs), ffd2d_cp)
 end
 
-struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple}
+struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     has_ffd::Bool
     P0::Matrix{T}
-    n_cp::NTuple{3, Int}
-    clamped_faces::NTuple{3, Tuple{Int, Int}}
+    cp_offsets::Vector{Int}
+    n_cps::Vector{NTuple{3, Int}}
+    clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}}
     dvs::D
     surf_constraints::S
-    zone_embs::Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}
+    ffd_tree::F3
+    zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    ffd_2d::F2
+    zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}}
+    coord_sys::CS
+    mov_locals::Vector{Vector{Int}}
+end
+
+function _apply_2d_displacement_to_surface!(
+        Xs::AbstractMatrix{Te},
+        d2d::AbstractMatrix{Te},
+        mov_local::Vector{Int},
+        cs::AbstractCoordinateSystem
+) where {Te}
+    if cs isa CylindricalCoordSystem
+        origin = SVector{3, Te}(Te(cs.origin[1]), Te(cs.origin[2]), Te(cs.origin[3]))
+        e1f, e2f, e3f = orthonormal_frame(SVector{3, Float64}(cs.axis))
+        e1 = SVector{3, Te}(Te(e1f[1]), Te(e1f[2]), Te(e1f[3]))
+        e2 = SVector{3, Te}(Te(e2f[1]), Te(e2f[2]), Te(e2f[3]))
+        e3 = SVector{3, Te}(Te(e3f[1]), Te(e3f[2]), Te(e3f[3]))
+        tol = Te(1.0e-12)
+        @inbounds for si in mov_local
+            x = SVector{3, Te}(Xs[1, si], Xs[2, si], Xs[3, si])
+            d = x - origin
+            c1 = dot(d, e1)
+            c2 = dot(d, e2)
+            r2 = c1 * c1 + c2 * c2
+            r0 = r2 > zero(Te) ? sqrt(r2) : zero(Te)
+            dr_safe = max(-r0, d2d[2, si])
+            radial_shift = r0 > tol ? (dr_safe / r0) * (c1 * e1 + c2 * e2) :
+                           zero(SVector{3, Te})
+            xn = x + d2d[1, si] * e3 + radial_shift
+            Xs[1, si] = xn[1]
+            Xs[2, si] = xn[2]
+            Xs[3, si] = xn[3]
+        end
+    else
+        @inbounds for si in mov_local
+            Xs[1, si] += d2d[1, si]
+            Xs[2, si] += d2d[2, si]
+        end
+    end
+    return nothing
+end
+
+# Shared CP-clamping, mirror-constraint, 3D/2D FFD, and surface-constraint evaluation
+# kernel used by both `_SessionSurfMap` (AD path) and decoupled GUI surface previews.
+# Mutates `dP` (clamped and mirrored) and `X_surfs` in place, returning `dP`.
+function _apply_session_cp_and_surface!(
+        X_surfs::AbstractVector{<:AbstractMatrix},
+        sm::_SessionSurfMap{T},
+        dP::AbstractMatrix
+) where {T <: AbstractFloat}
+    Te = eltype(dP)
+    if sm.ffd_tree !== nothing
+        nb = length(sm.cp_offsets)
+        @inbounds for nid in 1:nb
+            off = sm.cp_offsets[nid]
+            n_cp = sm.n_cps[nid]
+            nt = n_cp[1] * n_cp[2] * n_cp[3]
+            apply_face_clamping_flat!(
+                @view(dP[:, (off + 1):(off + nt)]), n_cp, sm.clamped_faces[nid]
+            )
+        end
+        _apply_cp_constraints_tuple!(dP, sm.surf_constraints)
+        if nb == 1
+            @inbounds for iz in eachindex(sm.zone_pt_embs)
+                emb = sm.zone_pt_embs[iz][1]
+                emb === nothing && continue
+                eval_ffd_displacement!(X_surfs[iz], dP, emb)
+            end
+        else
+            tree = sm.ffd_tree
+            dP_blocks = Vector{Matrix{Te}}(undef, nb)
+            ws_tot = Vector{Matrix{Te}}(undef, nb)
+            ws_cl = Vector{Matrix{Te}}(undef, nb)
+            ws_par = Vector{Matrix{Te}}(undef, nb)
+            @inbounds for nid in 1:nb
+                off = sm.cp_offsets[nid]
+                ncp = sm.n_cps[nid]
+                nt = ncp[1] * ncp[2] * ncp[3]
+                dP_blocks[nid] = dP[:, (off + 1):(off + nt)]
+                ws_tot[nid] = zeros(Te, 3, nt)
+                ws_cl[nid] = zeros(Te, 3, nt)
+                ws_par[nid] = zeros(Te, 3, nt)
+            end
+            ws = FFDWorkspace{Te}(ws_tot, ws_cl, ws_par)
+            @inbounds for iz in eachindex(sm.zone_pt_embs)
+                pt_embs = sm.zone_pt_embs[iz]
+                any(!isnothing, pt_embs) || continue
+                X_base = copy(X_surfs[iz])
+                deform_nested_ffd!(
+                    X_surfs[iz], X_base, tree, pt_embs, sm.zone_par_embs[iz],
+                    dP_blocks, ws
+                )
+            end
+        end
+        ffd2d_cp = sm.ffd_2d === nothing ? nothing : sm.ffd_2d.nodes[1].block.control_points
+        _apply_surf_constraints_tuple!(X_surfs[1], sm.surf_constraints, ffd2d_cp)
+    elseif sm.ffd_2d !== nothing
+        n2_cp = sm.n_cps[1]
+        apply_face_clamping_flat!(dP, n2_cp, sm.clamped_faces[1])
+        _apply_cp_constraints_tuple!(dP, sm.surf_constraints)
+        dP_2d = dP[1:2, :]
+        # Evaluate unconditionally (no primal `any(!iszero, ...)` branch) so Enzyme
+        # preserves exact Forward/Reverse derivatives at baseline `alpha = 0`.
+        @inbounds for iz in eachindex(sm.zone_embs_2d)
+            emb2 = sm.zone_embs_2d[iz]
+            emb2 === nothing && continue
+            d2d = zeros(Te, 2, size(X_surfs[iz], 2))
+            eval_ffd_displacement!(d2d, dP_2d, emb2)
+            _apply_2d_displacement_to_surface!(
+                X_surfs[iz], d2d, sm.mov_locals[iz], sm.coord_sys
+            )
+        end
+        base_cp2 = sm.ffd_2d.nodes[1].block.control_points
+        ffd2d_cp = Array{Te, 3}(undef, 2, n2_cp[1], n2_cp[2])
+        @inbounds for j in 1:n2_cp[2], i in 1:n2_cp[1]
+
+            col = (j - 1) * n2_cp[1] + i
+            ffd2d_cp[1, i, j] = Te(base_cp2[1, i, j]) + dP_2d[1, col]
+            ffd2d_cp[2, i, j] = Te(base_cp2[2, i, j]) + dP_2d[2, col]
+        end
+        _apply_surf_constraints_tuple!(X_surfs[1], sm.surf_constraints, ffd2d_cp)
+    end
+    return dP
 end
 
 function (sm::_SessionSurfMap{T})(
@@ -58,14 +219,7 @@ function (sm::_SessionSurfMap{T})(
     P_def = Matrix{Te}(undef, size(sm.P0))
     apply_design_variables!(P_def, Matrix{Te}(sm.P0), sm.dvs, alpha)
     dP = P_def .- sm.P0
-    apply_face_clamping_flat!(dP, sm.n_cp, sm.clamped_faces)
-    _apply_cp_constraints_tuple!(dP, sm.surf_constraints)
-    @inbounds for iz in eachindex(sm.zone_embs)
-        emb = sm.zone_embs[iz]
-        emb === nothing && continue
-        eval_ffd_displacement!(X_surfs[iz], dP, emb)
-    end
-    _apply_surf_constraints_tuple!(X_surfs[1], sm.surf_constraints)
+    _apply_session_cp_and_surface!(X_surfs, sm, dP)
     return nothing
 end
 
@@ -75,8 +229,11 @@ end
 
 Construct a ready-to-use [`DeformationSession`](@ref) from a validated
 [`DeformationConfig`](@ref) or YAML file path: reads the mesh, builds reference geometry,
-optional FFD hierarchy and ordered design variables/surface constraints, per-zone IDWarp
-stages (with periodicity and planar symmetry), and all configured geometric constraints.
+optional 3D/2D FFD hierarchies and ordered design variables/surface constraints, per-zone
+IDWarp stages (with periodicity and planar symmetry), and all configured geometric
+constraints. When both 3D and 2D FFD blocks are present, `design_variables` target the
+concatenated 3D control-point tree while `ffd_2d` serves as meridional reference geometry
+for turbomachinery surface constraints (`endwall_projection`, `mixing_plane`).
 """
 function build_session(
         cfg::DeformationConfig;
@@ -85,14 +242,77 @@ function build_session(
 )::DeformationSession
     mesh = read_mesh(cfg)
     ref_reg = _build_ref_registry(cfg.ref_geom)
-    ffd_tree = _build_ffd_tree_from_config(cfg.ffd)
+    ffd_tree, ffd_2d = _build_ffd_trees_from_config(cfg.ffd)
+
+    iw_opts = cfg.idwarp === nothing ? IDWarpOptions() :
+              build_idwarp_options(cfg.idwarp)
+    extractor = cfg.idwarp === nothing ? ProcrustesRotationExtractor() :
+                build_rotation_extractor(cfg.idwarp)
+
+    n_z = n_zones(mesh)
+    stages = Vector{Any}(undef, n_z)
+    zone_s2v = Vector{Vector{Int}}(undef, n_z)
+    zone_v2s = Vector{Dict{Int, Int}}(undef, n_z)
+    zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
+    zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
+    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
+    mov_locals = Vector{Vector{Int}}(undef, n_z)
+
+    for iz in 1:n_z
+        zc = cfg.mesh.zones[iz]
+        zone = mesh.zones[iz]
+        stage, s2v, v2s, mov_local = _build_zone_stage(
+            cfg.mesh, zc, zone, iw_opts, extractor
+        )
+        stages[iz] = stage
+        zone_s2v[iz] = s2v
+        zone_v2s[iz] = v2s
+        mov_locals[iz] = mov_local
+        if ffd_tree !== nothing
+            pt_e, par_e = _build_zone_3d_embeddings(ffd_tree, stage.X_surf0, mov_local)
+            zone_pt_embs[iz] = pt_e
+            zone_par_embs[iz] = par_e
+        else
+            zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
+            zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
+        end
+        if ffd_2d !== nothing && ffd_tree === nothing && !isempty(mov_local)
+            pts2 = _coords_to_2d(cfg.mesh.coordinate_system, stage.X_surf0, mov_local)
+            zone_embs_2d[iz] = embed_points(
+                ffd_2d.nodes[1].block, pts2; point_indices = mov_local, check_residual = false
+            )
+        else
+            zone_embs_2d[iz] = nothing
+        end
+    end
 
     dvs_vec = AbstractDesignVariable[build_design_variable(d; ref_registry = ref_reg)
                                      for d in cfg.design_variables]
     scs_vec = AbstractBoundaryConstraint[]
     for sc in cfg.surface_constraints
         if sc.kind in (:mirrored_cp, :plane_projection)
-            push!(scs_vec, build_planar_constraint(sc; ref_registry = ref_reg))
+            if sc.kind === :plane_projection && isempty(sc.node_indices) &&
+               !isempty(sc.patch_names)
+                n_z == 1 || throw(
+                    ConfigError(
+                    "`build_session` supports patch-based `plane_projection` constraint `$(sc.name)` only on single-zone meshes (got $n_z zones)."
+                )
+                )
+                nidx = _resolve_sc_node_indices(sc, mesh.zones[1], zone_v2s[1])
+                sc_resolved = SurfaceConstraintConfig(
+                    sc.name, sc.kind, sc.patch_names, sc.src_indices,
+                    sc.mirror_indices, sc.clamped_indices, nidx,
+                    sc.origin, sc.normal, sc.ref_plane
+                )
+                push!(scs_vec, build_planar_constraint(sc_resolved; ref_registry = ref_reg))
+            else
+                push!(scs_vec, build_planar_constraint(sc; ref_registry = ref_reg))
+            end
+        elseif sc.kind in (:endwall_projection, :mixing_plane)
+            push!(
+                scs_vec,
+                _build_turbo_surface_constraint(sc, cfg, ffd_2d, mesh, zone_v2s)
+            )
         else
             throw(
                 ConfigError(
@@ -104,60 +324,66 @@ function build_session(
     dvs_tup = Tuple(dvs_vec)
     scs_tup = Tuple(scs_vec)
 
-    iw_opts = cfg.idwarp === nothing ? IDWarpOptions() :
-              build_idwarp_options(cfg.idwarp)
-    extractor = cfg.idwarp === nothing ? ProcrustesRotationExtractor() :
-                build_rotation_extractor(cfg.idwarp)
+    _validate_session_config_and_indices(cfg, ffd_tree, ffd_2d, scs_vec, stages)
 
-    n_z = n_zones(mesh)
-    stages = Vector{Any}(undef, n_z)
-    zone_s2v = Vector{Vector{Int}}(undef, n_z)
-    zone_v2s = Vector{Dict{Int, Int}}(undef, n_z)
-    zone_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(undef, n_z)
-
-    for iz in 1:n_z
-        zc = cfg.mesh.zones[iz]
-        zone = mesh.zones[iz]
-        stage, s2v, v2s, mov_local = _build_zone_stage(
-            cfg.mesh, zc, zone, iw_opts, extractor
-        )
-        stages[iz] = stage
-        zone_s2v[iz] = s2v
-        zone_v2s[iz] = v2s
-        if ffd_tree !== nothing && !isempty(mov_local)
-            root_ffd = ffd_tree.nodes[1].block
-            Xm0 = stage.X_surf0[:, mov_local]
-            zone_embs[iz] = embed_points(
-                root_ffd, Xm0; point_indices = mov_local, check_residual = false
-            )
-        else
-            zone_embs[iz] = nothing
+    has_ffd = (ffd_tree !== nothing || ffd_2d !== nothing) && !isempty(dvs_tup)
+    surf_map = if has_ffd && ffd_tree !== nothing
+        nb = length(ffd_tree.nodes)
+        cp_offsets = Vector{Int}(undef, nb)
+        n_cps = Vector{NTuple{3, Int}}(undef, nb)
+        clamped = Vector{NTuple{3, Tuple{Int, Int}}}(undef, nb)
+        off = 0
+        for nid in 1:nb
+            node = ffd_tree.nodes[nid]
+            cp_offsets[nid] = off
+            n_cps[nid] = node.n_cp
+            clamped[nid] = node.clamped_faces
+            off += size(node.base_cp_flat, 2)
         end
-    end
-
-    _validate_session_config_and_indices(cfg, ffd_tree, scs_vec, stages)
-
-    has_ffd = ffd_tree !== nothing && !isempty(dvs_tup)
-    surf_map = if has_ffd
-        node1 = ffd_tree.nodes[1]
+        P0_all = Matrix{Float64}(undef, 3, off)
+        for nid in 1:nb
+            node = ffd_tree.nodes[nid]
+            nt = size(node.base_cp_flat, 2)
+            o = cp_offsets[nid]
+            P0_all[:, (o + 1):(o + nt)] .= node.base_cp_flat
+        end
         _SessionSurfMap(
-            true, copy(node1.base_cp_flat), node1.n_cp, node1.clamped_faces,
-            dvs_tup, scs_tup, zone_embs
+            true, P0_all, cp_offsets, n_cps, clamped, dvs_tup, scs_tup,
+            ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            cfg.mesh.coordinate_system, mov_locals
+        )
+    elseif has_ffd && ffd_2d !== nothing
+        node2 = ffd_2d.nodes[1]
+        n2 = size(node2.base_cp_flat, 2)
+        P0_2d_3 = zeros(Float64, 3, n2)
+        P0_2d_3[1:2, :] .= node2.base_cp_flat
+        _SessionSurfMap(
+            true, P0_2d_3, Int[0],
+            NTuple{3, Int}[(node2.n_cp[1], node2.n_cp[2], 1)],
+            NTuple{3, Tuple{Int, Int}}[(
+                node2.clamped_faces[1], node2.clamped_faces[2], (0, 0))],
+            dvs_tup, scs_tup, nothing, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            cfg.mesh.coordinate_system, mov_locals
         )
     else
         _SessionSurfMap(
-            false, zeros(Float64, 3, 0), (1, 1, 1), ((0, 0), (0, 0), (0, 0)),
-            dvs_tup, scs_tup, zone_embs
+            false, zeros(Float64, 3, 0), Int[], NTuple{3, Int}[],
+            NTuple{3, Tuple{Int, Int}}[], dvs_tup, scs_tup, ffd_tree,
+            zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            cfg.mesh.coordinate_system, mov_locals
         )
     end
 
     pipe = DeformationPipeline(
         surf_map, Tuple(stages); method = method, threaded = threaded
     )
-    cset, c_zids, c_lmaps = _build_session_constraints(cfg, mesh, zone_v2s, threaded)
+    cset, c_zids, c_lmaps = _build_session_constraints(
+        cfg, mesh, zone_v2s, ref_reg, threaded
+    )
     return DeformationSession(
         cfg, mesh, ref_reg, ffd_tree, dvs_tup, scs_tup, pipe, cset,
-        c_zids, c_lmaps, zone_s2v, total_dv_params(dvs_tup), n_total_outputs(cset)
+        c_zids, c_lmaps, zone_s2v, total_dv_params(dvs_tup), n_total_outputs(cset),
+        ffd_2d
     )
 end
 

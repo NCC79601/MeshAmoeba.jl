@@ -1,3 +1,15 @@
+function _next_unique_name(
+        prefix::AbstractString, existing::AbstractVector{<:AbstractString}
+)::String
+    taken = Set{String}(existing)
+    i = 1
+    while true
+        cand = "$(prefix)_$(i)"
+        !(cand in taken) && return cand
+        i += 1
+    end
+end
+
 function _eval_constraints_report(
         cfg::DeformationConfig,
         sess::DeformationSession,
@@ -19,7 +31,6 @@ function _eval_constraints_report(
         viol = false
         msgs = String[]
         if c isa ObstacleContainmentConstraint
-            # Non-zero intersection length already guarantees topological invalidity.
             topo_ok = vals[2] > 1.0e-10 ? false : is_topologically_valid(c, X_loc)
             if vals[1] > 0.0
                 viol = true
@@ -45,61 +56,123 @@ function _eval_constraints_report(
         end
         any_viol |= viol
         reports[i] = Dict{String, Any}(
-            "name" => cc.name,
-            "type" => string(cc.type),
-            "values" => vals,
-            "violated" => viol,
-            "topologically_valid" => topo_ok,
+            "name" => cc.name, "type" => string(cc.type), "values" => vals,
+            "violated" => viol, "topologically_valid" => topo_ok,
             "message" => isempty(msgs) ? "ok" : join(msgs, "; ")
         )
     end
     return reports, any_viol
 end
 
-function _compute_deformed_surfaces(st::GUIState)
-    sess = st.session
-    X_surfs = [copy(z.X_surf0) for z in sess.pipeline.zones]
-    cp_pts = Vector{Float64}[]
-    if sess.ffd_tree !== nothing
-        node1 = sess.ffd_tree.nodes[1]
-        P0 = node1.base_cp_flat
-        P_def = similar(P0)
-        apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
-        dP = (P_def .- P0) .+ st.cp_deltas
-        apply_face_clamping_flat!(dP, node1.n_cp, node1.clamped_faces)
-        for sc in sess.surface_constraints
-            sc isa MirroredCPConstraint && apply_cp_constraint!(dP, sc)
-        end
-        cp_pts = _mat_to_pts(P0 .+ dP)
-        embs = sess.pipeline.surf_map!.zone_embs
-        @inbounds for iz in eachindex(embs)
-            emb = embs[iz]
-            emb === nothing && continue
-            eval_ffd_displacement!(X_surfs[iz], dP, emb)
-        end
-        for sc in sess.surface_constraints
-            sc isa PlaneProjectionConstraint && apply_surface_constraint!(X_surfs[1], sc)
-        end
+function _global_3d_cp_offset(cfg::DeformationConfig, block_index::Int)::Int
+    (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+        throw(ArgumentError("No active FFD block loaded."))
+    (1 <= block_index <= length(cfg.ffd.blocks)) ||
+        throw(ArgumentError("`block_index` ($block_index) out of range."))
+    b = cfg.ffd.blocks[block_index]
+    b.dim == 3 ||
+        throw(ArgumentError("Block `$(b.name)` is $(b.dim)D; live WS set_cp requires a 3D block."))
+    off = 0
+    for i in 1:(block_index - 1)
+        bi = cfg.ffd.blocks[i]
+        bi.dim == 3 && (off += prod(bi.n_cp))
     end
-    return X_surfs, cp_pts
+    return off
 end
 
-"""
-    eval_surface_and_constraints!(st::GUIState) -> Float64
-
-Evaluate FFD displacements (design variables + direct CP offsets + silent kinematic
-mirror/projection constraints), update cached surface coordinates, and refresh constraint
-violation telemetry. Returns elapsed wall time in milliseconds. Caller must hold `st.lock`.
-"""
-function eval_surface_and_constraints!(st::GUIState)::Float64
-    (st.session === nothing || st.config === nothing) && return 0.0
-    t0 = time_ns()
+function _compute_deformed_surfaces(st::GUIState)
     sess = st.session
     cfg = st.config
-    X_surfs, cp_pts = _compute_deformed_surfaces(st)
+    X_surfs = [copy(z.X_surf0) for z in sess.pipeline.zones]
+    cp_pts = Vector{Float64}[]
+    block_pts = Vector{Vector{Float64}}[]
+    sm = sess.pipeline.surf_map!
+    if sm.ffd_tree !== nothing || (sm.has_ffd && sm.ffd_2d !== nothing)
+        eval_sm, P0 = if sm.has_ffd
+            sm, sm.P0
+        else
+            # Build a temporary surf-map view with concatenated 3D CP metadata so direct
+            # GUI CP dragging reuses the exact core kernel even with zero design variables.
+            nodes = sm.ffd_tree.nodes
+            nb = length(nodes)
+            cp_offsets = Vector{Int}(undef, nb)
+            n_cps = Vector{NTuple{3, Int}}(undef, nb)
+            clamped = Vector{NTuple{3, Tuple{Int, Int}}}(undef, nb)
+            off = 0
+            for nid in 1:nb
+                node = nodes[nid]
+                cp_offsets[nid] = off
+                n_cps[nid] = node.n_cp
+                clamped[nid] = node.clamped_faces
+                off += size(node.base_cp_flat, 2)
+            end
+            P0_all = Matrix{Float64}(undef, 3, off)
+            for nid in 1:nb
+                node = nodes[nid]
+                nt = size(node.base_cp_flat, 2)
+                o = cp_offsets[nid]
+                P0_all[:, (o + 1):(o + nt)] .= node.base_cp_flat
+            end
+            tmp_sm = MeshAmoeba._SessionSurfMap(
+                true, P0_all, cp_offsets, n_cps, clamped, sm.dvs, sm.surf_constraints,
+                sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.ffd_2d,
+                sm.zone_embs_2d, sm.coord_sys, sm.mov_locals
+            )
+            tmp_sm, P0_all
+        end
+        P_def = similar(P0)
+        apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
+        dP = eval_sm.ffd_tree !== nothing ? (P_def .- P0) .+ st.cp_deltas : (P_def .- P0)
+        MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
+        if cfg !== nothing && cfg.ffd !== nothing
+            if eval_sm.ffd_tree !== nothing
+                k3 = 0
+                for b in cfg.ffd.blocks
+                    if b.dim == 3
+                        k3 += 1
+                        off = eval_sm.cp_offsets[k3]
+                        nt = prod(b.n_cp)
+                        pts = _mat_to_pts(
+                            P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+                        )
+                        k3 == 1 && (cp_pts = pts)
+                        push!(block_pts, pts)
+                    else
+                        push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
+                    end
+                end
+            elseif eval_sm.ffd_2d !== nothing
+                k2 = 0
+                for b in cfg.ffd.blocks
+                    if b.dim == 2 && k2 == 0
+                        k2 += 1
+                        push!(block_pts, _mat_to_pts((P0 .+ dP)[1:2, :]))
+                    else
+                        push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
+                    end
+                end
+            end
+        elseif eval_sm.ffd_tree !== nothing
+            off = eval_sm.cp_offsets[1]
+            nt = prod(eval_sm.n_cps[1])
+            cp_pts = _mat_to_pts(P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)])
+        end
+    elseif cfg !== nothing && cfg.ffd !== nothing
+        for b in cfg.ffd.blocks
+            push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
+        end
+    end
+    return X_surfs, cp_pts, block_pts
+end
+
+function _eval_surface_fast_unlocked!(st::GUIState)
+    t0 = time_ns()
+    sess = st.session
+    X_surfs, cp_pts, block_pts = _compute_deformed_surfaces(st)
     if sess.ffd_tree !== nothing
         st.cp_coords = cp_pts
     end
+    st.cp_block_coords = block_pts
     for iz in eachindex(st.surfaces)
         sc = st.surfaces[iz]
         copyto!(sc.verts, sc.verts0)
@@ -113,42 +186,99 @@ function eval_surface_and_constraints!(st::GUIState)::Float64
             end
         end
     end
-    reps, any_viol = _eval_constraints_report(cfg, sess, X_surfs)
+    st.constraints_stale = true
+    return (time_ns() - t0) / 1.0e6, X_surfs
+end
+
+"""
+    eval_surface_fast!(st::GUIState) -> Float64
+
+Fast surface-only evaluation skipping geometric constraints and marking
+`st.constraints_stale = true`. Caller must hold `st.lock`.
+"""
+function eval_surface_fast!(st::GUIState)::Float64
+    (st.session === nothing || st.config === nothing) && return 0.0
+    ms, _ = _eval_surface_fast_unlocked!(st)
+    return ms
+end
+
+"""
+    eval_surface_and_constraints!(st::GUIState) -> Float64
+
+Evaluate FFD displacements, update cached surface coordinates, and refresh constraint
+violation telemetry. Returns elapsed wall time in milliseconds. Caller must hold `st.lock`.
+"""
+function eval_surface_and_constraints!(st::GUIState)::Float64
+    (st.session === nothing || st.config === nothing) && return 0.0
+    t0 = time_ns()
+    _, X_surfs = _eval_surface_fast_unlocked!(st)
+    reps, any_viol = _eval_constraints_report(st.config, st.session, X_surfs)
     st.last_constraints = reps
     st.any_violated = any_viol
+    st.constraints_stale = false
     return (time_ns() - t0) / 1.0e6
 end
 
-function _apply_cp_delta_unlocked!(st::GUIState, cp_index::Int, delta)::Float64
+"""
+    eval_constraints_only!(st::GUIState) -> Float64
+
+Re-evaluate all configured geometric constraints on the current deformed surface, clearing
+`st.constraints_stale`. Caller must hold `st.lock`.
+"""
+function eval_constraints_only!(st::GUIState)::Float64
+    (st.session === nothing || st.config === nothing) && return 0.0
+    t0 = time_ns()
+    X_surfs, _, _ = _compute_deformed_surfaces(st)
+    reps, any_viol = _eval_constraints_report(st.config, st.session, X_surfs)
+    st.last_constraints = reps
+    st.any_violated = any_viol
+    st.constraints_stale = false
+    return (time_ns() - t0) / 1.0e6
+end
+
+function _apply_cp_delta_unlocked!(
+        st::GUIState, cp_index::Int, delta;
+        eval_constraints::Bool = true, block_index::Int = 1
+)::Float64
     sess = st.session
     (sess !== nothing && sess.ffd_tree !== nothing) ||
-        throw(ArgumentError("No active FFD block loaded."))
-    n_cp = size(st.cp_deltas, 2)
-    (1 <= cp_index <= n_cp) ||
-        throw(ArgumentError("`cp_index` ($cp_index) outside 1:$n_cp."))
+        throw(ArgumentError("No active 3D FFD block loaded."))
     length(delta) == 3 || throw(ArgumentError("`delta` must have 3 components."))
-    # Interpret `delta` as total offset from baseline P0 so alpha != 0 never double-counts.
-    node1 = sess.ffd_tree.nodes[1]
-    P0 = node1.base_cp_flat
-    P_def = similar(P0)
-    apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
-    st.cp_deltas[1, cp_index] = Float64(delta[1]) - (P_def[1, cp_index] - P0[1, cp_index])
-    st.cp_deltas[2, cp_index] = Float64(delta[2]) - (P_def[2, cp_index] - P0[2, cp_index])
-    st.cp_deltas[3, cp_index] = Float64(delta[3]) - (P_def[3, cp_index] - P0[3, cp_index])
-    return eval_surface_and_constraints!(st)
+    d1, d2, d3 = Float64(delta[1]), Float64(delta[2]), Float64(delta[3])
+    (isfinite(d1) && isfinite(d2) && isfinite(d3)) ||
+        throw(ArgumentError("`delta` components must be finite."))
+    off = _global_3d_cp_offset(st.config, block_index)
+    blk_ncp = prod(st.config.ffd.blocks[block_index].n_cp)
+    (1 <= cp_index <= blk_ncp) ||
+        throw(ArgumentError("`cp_index` ($cp_index) outside 1:$blk_ncp for block $block_index."))
+    gidx = off + cp_index
+    n_cp = size(st.cp_deltas, 2)
+    (1 <= gidx <= n_cp) ||
+        throw(ArgumentError("Global CP index ($gidx) outside 1:$n_cp."))
+    P0_all = reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
+    P_def = similar(P0_all)
+    apply_design_variables!(P_def, P0_all, sess.design_vars, st.alpha)
+    st.cp_deltas[1, gidx] = d1 - (P_def[1, gidx] - P0_all[1, gidx])
+    st.cp_deltas[2, gidx] = d2 - (P_def[2, gidx] - P0_all[2, gidx])
+    st.cp_deltas[3, gidx] = d3 - (P_def[3, gidx] - P0_all[3, gidx])
+    return eval_constraints ? eval_surface_and_constraints!(st) : eval_surface_fast!(st)
 end
 
 """
-    apply_cp_delta!(st::GUIState, cp_index::Int, delta) -> Float64
+    apply_cp_delta!(st::GUIState, cp_index::Int, delta; eval_constraints = true, block_index = 1) -> Float64
 
-Set 1-based FFD control point `cp_index` to desired total offset `delta = [dx, dy, dz]`
-relative to baseline `P0` (subtracting any active `alpha` contribution to prevent
-double-counting), re-apply face clamping and silent kinematic constraints, and update
-surface/constraint telemetry. Returns elapsed evaluation time in milliseconds.
+Set 1-based FFD control point `cp_index` in `block_index` to desired total offset `delta`
+relative to baseline `P0`, re-apply clamping/mirror constraints, and refresh telemetry.
 """
-function apply_cp_delta!(st::GUIState, cp_index::Int, delta)::Float64
+function apply_cp_delta!(
+        st::GUIState, cp_index::Int, delta;
+        eval_constraints::Bool = true, block_index::Int = 1
+)::Float64
     return lock(st.lock) do
-        _apply_cp_delta_unlocked!(st, cp_index, delta)
+        _apply_cp_delta_unlocked!(
+            st, cp_index, delta;
+            eval_constraints = eval_constraints, block_index = block_index
+        )
     end
 end
 
@@ -157,11 +287,27 @@ _vec3_s(v) = SVector{3, Float64}(Float64(v[1]), Float64(v[2]), Float64(v[3]))
 function _commit_validated_config!(
         st::GUIState,
         new_cfg::DeformationConfig;
-        preserve_alpha::Bool = false
+        preserve_alpha::Bool = false,
+        preserve_baselines::Bool = true
 )
     validate_config(new_cfg)
-    _install_session!(st, new_cfg, ""; preserve_alpha = preserve_alpha)
+    has_tx = preserve_baselines && st.session !== nothing &&
+             length(st.zone_transformed) == length(new_cfg.mesh.zones) &&
+             any(st.zone_transformed)
+    saved_vol0 = has_tx ? [copy(s.X_vol0) for s in st.session.pipeline.zones] : nothing
+    _install_session!(
+        st, new_cfg, "";
+        preserve_alpha = preserve_alpha,
+        preserve_baselines = preserve_baselines
+    )
+    saved_vol0 !== nothing && _rebuild_session_with_coords!(st, saved_vol0)
     return state_dict(st)
+end
+
+function _opt_name(body, prefix::String, existing::Vector{String})::String
+    raw = haskey(body, "name") && body["name"] !== nothing ? strip(String(body["name"])) :
+          ""
+    return isempty(raw) ? _next_unique_name(prefix, existing) : String(raw)
 end
 
 function handle_ref_geom!(st::GUIState, body)::Dict{String, Any}
@@ -171,12 +317,10 @@ function handle_ref_geom!(st::GUIState, body)::Dict{String, Any}
         action = string(get(body, "action", ""))
         refs = copy(cfg.ref_geom)
         if action == "create"
-            name = String(strip(String(body["name"])))
-            isempty(name) &&
-                throw(ArgumentError("Reference geometry name must be non-empty."))
+            kind = Symbol(lowercase(strip(String(body["kind"]))))
+            name = _opt_name(body, string(kind), [r.name for r in refs])
             any(r -> r.name == name, refs) &&
                 throw(ArgumentError("Duplicate reference geometry name `$name`."))
-            kind = Symbol(lowercase(strip(String(body["kind"]))))
             origin = haskey(body, "origin") ? _vec3_s(body["origin"]) :
                      SVector(0.0, 0.0, 0.0)
             vec = haskey(body, "vector") ? _vec3_s(body["vector"]) : SVector(0.0, 0.0, 1.0)
@@ -206,12 +350,55 @@ function handle_ref_geom!(st::GUIState, body)::Dict{String, Any}
             refs[idx] = RefGeomEntryConfig(
                 new_name, r.kind, r.origin, r.vector, r.points, r.dependencies
             )
+            dvs_new = DesignVarConfig[DesignVarConfig(
+                                          d.name, d.kind, d.target_indices, d.components,
+                                          d.origin, d.axis,
+                                          d.ref_axis == old_name ? new_name : d.ref_axis,
+                                          d.scale, d.scale_mask, d.bounds
+                                      )
+                                      for d in cfg.design_variables]
+            scs_new = SurfaceConstraintConfig[SurfaceConstraintConfig(
+                                                  sc.name, sc.kind, sc.patch_names,
+                                                  sc.src_indices, sc.mirror_indices,
+                                                  sc.clamped_indices, sc.node_indices,
+                                                  sc.origin, sc.normal,
+                                                  sc.ref_plane == old_name ? new_name :
+                                                  sc.ref_plane
+                                              )
+                                              for sc in cfg.surface_constraints]
+            cs_new = GeometricConstraintConfig{Float64}[GeometricConstraintConfig{Float64}(
+                                                            c.name, c.type,
+                                                            c.surface_patches,
+                                                            c.aggregation, c.ks_rho,
+                                                            c.relative, c.sense,
+                                                            c.has_min, c.min_value,
+                                                            c.has_max, c.max_value,
+                                                            c.projection_dir,
+                                                            c.grid_samples, c.points,
+                                                            c.curve_ref == old_name ?
+                                                            new_name : c.curve_ref,
+                                                            c.plane_ref == old_name ?
+                                                            new_name : c.plane_ref,
+                                                            c.mode, c.obstacle_file,
+                                                            c.min_clearance,
+                                                            c.obstacle_scale,
+                                                            c.obstacle_unit,
+                                                            c.normalize_ks
+                                                        )
+                                                        for c in cfg.constraints]
+            new_cfg = DeformationConfig(
+                cfg.metadata, cfg.mesh, cfg.output, refs, cfg.ffd,
+                dvs_new, scs_new, cfg.idwarp, cs_new
+            )
+            return _commit_validated_config!(st, new_cfg; preserve_alpha = true)
         elseif action == "delete"
             name = String(body["name"])
             any(d -> d.ref_axis == name, cfg.design_variables) &&
                 throw(ArgumentError("Cannot delete `$name`: referenced by a design variable."))
             any(s -> s.ref_plane == name, cfg.surface_constraints) &&
                 throw(ArgumentError("Cannot delete `$name`: referenced by a surface constraint."))
+            any(c -> c.curve_ref == name || c.plane_ref == name, cfg.constraints) &&
+                throw(ArgumentError("Cannot delete `$name`: referenced by a geometric constraint."))
             filter!(r -> r.name != name, refs)
         else
             throw(ArgumentError("Unsupported ref-geom action: `$action`."))
@@ -224,49 +411,39 @@ function handle_ref_geom!(st::GUIState, body)::Dict{String, Any}
     end
 end
 
-function handle_ffd!(st::GUIState, body)::Dict{String, Any}
-    return lock(st.lock) do
-        (st.config === nothing || st.session === nothing) &&
-            throw(ArgumentError("No active case loaded."))
-        cfg = st.config
-        action = string(get(body, "action", ""))
-        if action == "reset_cps"
-            fill!(st.cp_deltas, 0.0)
-            eval_surface_and_constraints!(st)
-            return state_dict(st)
-        elseif action == "create_default" || action == "update"
-            ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : [2, 2, 2]
-            all(>=(2), ncp_raw) || throw(ArgumentError("`n_cp` entries must be >= 2."))
-            degs = Int[min(n - 1, 3) for n in ncp_raw]
-            bmin = fill(Inf, 3)
-            bmax = fill(-Inf, 3)
-            for sc in st.surfaces
-                for k in axes(sc.verts0, 2)
-                    sc.surf_map_indices[k] == 0 && continue
-                    for d in 1:3
-                        bmin[d] = min(bmin[d], sc.verts0[d, k])
-                        bmax[d] = max(bmax[d], sc.verts0[d, k])
-                    end
-                end
-            end
-            for d in 1:3
-                span = max(bmax[d] - bmin[d], 1.0e-3)
-                bmin[d] -= 0.1 * span
-                bmax[d] += 0.1 * span
-            end
-            bname = haskey(body, "name") ? String(body["name"]) : "default_box"
-            blk = FFDBlockConfig(
-                bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing
-            )
-            ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)], nothing)
-            new_cfg = DeformationConfig(
-                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
-                DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
-            )
-            return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
-        end
-        throw(ArgumentError("Unsupported ffd action: `$action`."))
+function _parse_dv_entry(body, existing::Vector{String}; base = nothing)::DesignVarConfig
+    name = base !== nothing &&
+           (!haskey(body, "name") || isempty(strip(string(body["name"])))) ?
+           base.name : _opt_name(body, "dv", existing)
+    kind = haskey(body, "kind") ? Symbol(lowercase(String(body["kind"]))) :
+           (base === nothing ? :local_shift : base.kind)
+    kind in
+    (:bare_cp, :local_shift, :section_twist, :section_scale, :rigid_axis_rotation) ||
+        throw(ArgumentError("Unsupported design variable kind `:$kind`."))
+    tidx = haskey(body, "target_indices") ? Int[Int(x) for x in body["target_indices"]] :
+           (base === nothing ? Int[] : copy(base.target_indices))
+    comps = haskey(body, "components") ? Int[Int(x) for x in body["components"]] :
+            (base === nothing ? Int[] : copy(base.components))
+    orig = haskey(body, "origin") ? _vec3_s(body["origin"]) :
+           (base === nothing ? SVector(0.0, 0.0, 0.0) : base.origin)
+    ax = haskey(body, "axis") ? _vec3_s(body["axis"]) :
+         (base === nothing ? SVector(0.0, 0.0, 1.0) : base.axis)
+    ref_ax = haskey(body, "ref_axis") ? String(strip(String(body["ref_axis"]))) :
+             (base === nothing ? "" : base.ref_axis)
+    sc = haskey(body, "scale") ? Float64(body["scale"]) :
+         (base === nothing ? 1.0 : base.scale)
+    (isfinite(sc) && sc > 0.0) || throw(ArgumentError("`scale` must be finite and > 0."))
+    smask = haskey(body, "scale_mask") ? _vec3_s(body["scale_mask"]) :
+            (base === nothing ? SVector(1.0, 1.0, 1.0) : base.scale_mask)
+    bnds = if haskey(body, "bounds")
+        body["bounds"] === nothing ? (-Inf, Inf) :
+        (Float64(body["bounds"][1]), Float64(body["bounds"][2]))
+    else
+        base === nothing ? (-Inf, Inf) : base.bounds
     end
+    (isfinite(bnds[1]) && isfinite(bnds[2]) && bnds[1] > bnds[2]) &&
+        throw(ArgumentError("DV bounds must satisfy lo <= hi."))
+    return DesignVarConfig(name, kind, tidx, comps, orig, ax, ref_ax, sc, smask, bnds)
 end
 
 function handle_dv!(st::GUIState, body)::Dict{String, Any}
@@ -276,31 +453,10 @@ function handle_dv!(st::GUIState, body)::Dict{String, Any}
         action = string(get(body, "action", ""))
         dvs = copy(cfg.design_variables)
         if action == "create"
-            name = String(strip(String(body["name"])))
-            isempty(name) && throw(ArgumentError("Design variable name must be non-empty."))
-            any(d -> d.name == name, dvs) &&
-                throw(ArgumentError("Duplicate design variable name `$name`."))
-            kind = Symbol(lowercase(String(get(body, "kind", "local_shift"))))
-            tidx = Int[Int(x) for x in body["target_indices"]]
-            comps = haskey(body, "components") ? Int[Int(x) for x in body["components"]] :
-                    Int[]
-            orig = haskey(body, "origin") ? _vec3_s(body["origin"]) : SVector(0.0, 0.0, 0.0)
-            ax = haskey(body, "axis") ? _vec3_s(body["axis"]) : SVector(0.0, 0.0, 1.0)
-            ref_ax = String(get(body, "ref_axis", ""))
-            sc = Float64(get(body, "scale", 1.0))
-            (isfinite(sc) && sc > 0.0) ||
-                throw(ArgumentError("`scale` must be finite and > 0."))
-            bnds = haskey(body, "bounds") && body["bounds"] !== nothing ?
-                   (Float64(body["bounds"][1]), Float64(body["bounds"][2])) : (-Inf, Inf)
-            (isfinite(bnds[1]) && isfinite(bnds[2]) && bnds[1] > bnds[2]) &&
-                throw(ArgumentError("DV bounds must satisfy lo <= hi."))
-            push!(
-                dvs,
-                DesignVarConfig(
-                    name, kind, tidx, comps, orig, ax, ref_ax, sc,
-                    SVector(1.0, 1.0, 1.0), bnds
-                )
-            )
+            dv = _parse_dv_entry(body, String[d.name for d in dvs])
+            any(d -> d.name == dv.name, dvs) &&
+                throw(ArgumentError("Duplicate design variable name `$(dv.name)`."))
+            push!(dvs, dv)
         elseif action == "rename"
             old_name = String(body["name"])
             new_name = String(strip(String(body["new_name"])))
@@ -319,18 +475,26 @@ function handle_dv!(st::GUIState, body)::Dict{String, Any}
             name = String(body["name"])
             idx = findfirst(d -> d.name == name, dvs)
             idx === nothing && throw(ArgumentError("Design variable `$name` not found."))
-            d = dvs[idx]
-            sc = haskey(body, "scale") ? Float64(body["scale"]) : d.scale
-            (isfinite(sc) && sc > 0.0) ||
-                throw(ArgumentError("`scale` must be finite and > 0."))
-            bnds = haskey(body, "bounds") && body["bounds"] !== nothing ?
-                   (Float64(body["bounds"][1]), Float64(body["bounds"][2])) : d.bounds
-            (isfinite(bnds[1]) && isfinite(bnds[2]) && bnds[1] > bnds[2]) &&
-                throw(ArgumentError("DV bounds must satisfy lo <= hi."))
-            dvs[idx] = DesignVarConfig(
-                d.name, d.kind, d.target_indices, d.components, d.origin, d.axis,
-                d.ref_axis, sc, d.scale_mask, bnds
+            dvs[idx] = _parse_dv_entry(
+                body, String[d.name for (i, d) in enumerate(dvs) if i != idx];
+                base = dvs[idx]
             )
+        elseif action == "move"
+            name = String(body["name"])
+            dir = lowercase(strip(String(body["direction"])))
+            idx = findfirst(d -> d.name == name, dvs)
+            idx === nothing && throw(ArgumentError("Design variable `$name` not found."))
+            if dir == "up" && idx > 1
+                dvs[idx - 1], dvs[idx] = dvs[idx], dvs[idx - 1]
+            elseif dir == "down" && idx < length(dvs)
+                dvs[idx + 1], dvs[idx] = dvs[idx], dvs[idx + 1]
+            end
+        elseif action == "reorder"
+            order = String[String(x) for x in body["order"]]
+            by_name = Dict{String, DesignVarConfig}(d.name => d for d in dvs)
+            (length(order) == length(dvs) && Set(order) == Set(keys(by_name))) ||
+                throw(ArgumentError("`order` must be a permutation of existing design variable names."))
+            dvs = DesignVarConfig[by_name[n] for n in order]
         elseif action == "delete"
             name = String(body["name"])
             filter!(d -> d.name != name, dvs)
@@ -351,17 +515,28 @@ function handle_constraints!(st::GUIState, body)::Dict{String, Any}
         cfg = st.config
         action = string(get(body, "action", ""))
         cs = copy(cfg.constraints)
+        bdir = isempty(st.config_path) ? "" : dirname(st.config_path)
         if action == "create"
             item = Dict{String, Any}(
                 string(k) => v for (k, v) in pairs(body) if string(k) != "action"
             )
-            bdir = isempty(st.config_path) ? "" : dirname(st.config_path)
-            parsed = parse_constraints_config(
-                Dict("constraints" => [item]); base_dir = bdir
-            )
+            if !haskey(item, "name") || isempty(strip(string(item["name"])))
+                item["name"] = _next_unique_name("con", [c.name for c in cs])
+            end
+            parsed = parse_constraints_config(Dict("constraints" => [item]); base_dir = bdir)
             any(c -> c.name == parsed[1].name, cs) &&
                 throw(ArgumentError("Duplicate constraint name `$(parsed[1].name)`."))
             push!(cs, parsed[1])
+        elseif action == "update"
+            target = String(body["name"])
+            idx = findfirst(c -> c.name == target, cs)
+            idx === nothing && throw(ArgumentError("Constraint `$target` not found."))
+            item = Dict{String, Any}(
+                string(k) => v for (k, v) in pairs(body) if string(k) != "action"
+            )
+            haskey(item, "type") || (item["type"] = string(cs[idx].type))
+            parsed = parse_constraints_config(Dict("constraints" => [item]); base_dir = bdir)
+            cs[idx] = parsed[1]
         elseif action == "delete"
             name = String(body["name"])
             filter!(c -> c.name != name, cs)

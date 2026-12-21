@@ -197,6 +197,7 @@ function run_stress_test!(
         throw(ArgumentError("Invalid stress-test `method` `$method` (expected lhs or random)."))
     (isfinite(scale) && scale > 0.0) ||
         throw(ArgumentError("`scale` must be finite and > 0."))
+    seed >= 0 || throw(ArgumentError("`seed` must be >= 0."))
     return lock(st.lock) do
         (st.session === nothing || st.config === nothing) &&
             throw(ArgumentError("No active session loaded."))

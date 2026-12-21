@@ -20,6 +20,19 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
-    chunkSizeWarningLimit: 900
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("/three/") || id.includes("/three-mesh-bvh/")) return "three";
+          if (id.includes("/@fluentui/")) return "fluentui";
+          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) {
+            return "react";
+          }
+          return undefined;
+        }
+      }
+    }
   }
 });

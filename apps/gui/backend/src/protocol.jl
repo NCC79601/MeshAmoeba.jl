@@ -67,7 +67,9 @@ function pack_mag1_frame(
         cp_coords::Vector{Vector{Float64}},
         constraints::Vector{Dict{String, Any}},
         any_violated::Bool,
-        zone_verts::Vector{Matrix{Float64}}
+        zone_verts::Vector{Matrix{Float64}};
+        constraints_stale::Bool = false,
+        cp_block_coords = nothing
 )::Vector{UInt8}
     io, _ = _build_aligned_header(MAGIC_MAG1,
         base_off -> begin
@@ -82,15 +84,20 @@ function pack_mag1_frame(
                 )
                 off += nv * 3 * 4
             end
-            Dict{String, Any}(
+            hdr = Dict{String, Any}(
                 "seq" => seq,
                 "eval_ms" => eval_ms,
                 "alpha" => alpha,
                 "cp_coords" => cp_coords,
                 "constraints" => constraints,
                 "any_violated" => any_violated,
+                "constraints_stale" => constraints_stale,
                 "zones" => zones
             )
+            if cp_block_coords !== nothing
+                hdr["cp_block_coords"] = cp_block_coords
+            end
+            hdr
         end)
     for vmat in zone_verts
         _write_f32_le_vec!(io, vmat)

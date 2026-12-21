@@ -43,6 +43,7 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
           }
         ],
         any_violated: false,
+        constraints_stale: true,
         zones: [{ zone_index: 1, n_verts: 2, byte_offset: 0 }]
       };
       // Pre-compute byte offset matching the final JSON length.
@@ -59,6 +60,7 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
       const frame = parseMag1Frame(buf);
       expect(frame.header.seq).toBe(7);
       expect(frame.header.any_violated).toBe(false);
+      expect(frame.header.constraints_stale).toBe(true);
       expect(frame.header.cp_coords).toHaveLength(2);
       const decoded = frame.zoneCoords.get(1);
       expect(decoded).toBeDefined();

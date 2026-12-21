@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DeformSocketClient } from "../api/client";
 import type { AppStatePayload, Mag1Frame } from "../api/types";
-import { guiReducer, initialStoreState } from "../state/store";
+import { getPatchVisibility, guiReducer, initialStoreState } from "../state/store";
 
 const sampleApp: AppStatePayload = {
   ok: true,
@@ -79,5 +80,292 @@ describe("guiReducer store transitions", () => {
     st = guiReducer(st, { type: "SET_SLICE", patch: { axis: "x", position: 0.25, enabled: true } });
     expect(st.slice.axis).toBe("x");
     expect(st.slice.enabled).toBe(true);
+  });
+
+  it("supports theme toggle, 3-state surface visibility, isolate, and multi-select", () => {
+    expect(initialStoreState.theme).toBe("light");
+    expect(initialStoreState.liveConstraintsEnabled).toBe(false);
+    let st = guiReducer(initialStoreState, { type: "TOGGLE_THEME" });
+    expect(st.theme).toBe("dark");
+    st = guiReducer(st, { type: "SET_THEME", theme: "light" });
+    expect(st.theme).toBe("light");
+
+    st = guiReducer(st, { type: "SET_GLOBAL_SURFACE_MODE", mode: "ghost" });
+    expect(getPatchVisibility(st.globalSurfaceMode, st.surfaceModes, 1, "wall", st.hiddenKeys)).toBe("ghost");
+    st = guiReducer(st, { type: "SET_SURFACE_MODE", key: "zone:1", mode: "hidden" });
+    expect(getPatchVisibility(st.globalSurfaceMode, st.surfaceModes, 1, "wall", st.hiddenKeys)).toBe("hidden");
+    st = guiReducer(st, { type: "SET_SURFACE_MODE", key: "patch:1:wall", mode: "solid" });
+    expect(getPatchVisibility(st.globalSurfaceMode, st.surfaceModes, 1, "wall", st.hiddenKeys)).toBe("solid");
+
+    st = guiReducer(st, {
+      type: "ISOLATE_PATCH",
+      zoneIndex: 1,
+      name: "wall",
+      allKeys: ["patch:1:wall", "patch:1:farfield"]
+    });
+    expect(getPatchVisibility(st.globalSurfaceMode, st.surfaceModes, 1, "wall")).toBe("solid");
+    expect(getPatchVisibility(st.globalSurfaceMode, st.surfaceModes, 1, "farfield")).toBe("ghost");
+
+    st = guiReducer(st, {
+      type: "SET_SELECTED_PATCHES",
+      patches: [{ zoneIndex: 1, name: "wall" }, { zoneIndex: 1, name: "farfield" }]
+    });
+    expect(st.selectedPatches).toHaveLength(2);
+  });
+
+  it("tracks constraintsStale on fast MAG1 frames while preserving prior constraint list", () => {
+    let st = guiReducer(initialStoreState, { type: "SET_APP_STATE", payload: sampleApp });
+    const fullFrame: Mag1Frame = {
+      header: {
+        seq: 2,
+        eval_ms: 1.5,
+        alpha: [0.2],
+        cp_coords: [[0.2, 0, 0]],
+        constraints: [{ name: "c1", type: "gauss_volume", values: [1.0], violated: false, topologically_valid: null, message: "ok" }],
+        any_violated: false,
+        constraints_stale: false,
+        zones: [{ zone_index: 1, n_verts: 1, byte_offset: 0 }]
+      },
+      zoneCoords: new Map([[1, new Float32Array([0, 0, 0])]])
+    };
+    const staleFrame: Mag1Frame = {
+      header: {
+        seq: 3,
+        eval_ms: 0.4,
+        alpha: [0.4],
+        cp_coords: [[0.4, 0, 0]],
+        constraints: [],
+        any_violated: false,
+        constraints_stale: true,
+        zones: [{ zone_index: 1, n_verts: 1, byte_offset: 0 }]
+      },
+      zoneCoords: new Map([[1, new Float32Array([0.1, 0, 0])]])
+    };
+    st = guiReducer(st, { type: "APPLY_MAG1", frame: fullFrame });
+    expect(st.constraintsStale).toBe(false);
+    expect(st.liveConstraints).toHaveLength(1);
+    st = guiReducer(st, { type: "APPLY_MAG1", frame: staleFrame });
+    expect(st.constraintsStale).toBe(true);
+    expect(st.liveConstraints).toHaveLength(1);
+    expect(st.liveConstraints[0].name).toBe("c1");
+  });
+
+  it("clears patch overrides on global mode change and zone mode change", () => {
+    let st = guiReducer(initialStoreState, {
+      type: "ISOLATE_PATCH",
+      zoneIndex: 1,
+      name: "wall",
+      allKeys: ["patch:1:wall", "patch:1:farfield", "patch:2:blade"]
+    });
+    st = guiReducer(st, { type: "TOGGLE_VISIBILITY", key: "patch:1:farfield" });
+    st = guiReducer(st, { type: "SET_SURFACE_MODE", key: "zone:1", mode: "hidden" });
+    expect(st.surfaceModes["patch:1:wall"]).toBeUndefined();
+    expect(st.surfaceModes["patch:1:farfield"]).toBeUndefined();
+    expect(st.surfaceModes["patch:2:blade"]).toBe("ghost");
+
+    st = guiReducer(st, { type: "SET_GLOBAL_SURFACE_MODE", mode: "solid" });
+    expect(st.surfaceModes).toEqual({});
+    expect(st.hiddenKeys).toEqual({});
+  });
+
+  it("cycles renderMode, preserves cameraFitKey, switches ffdEditMode, and clears pick", () => {
+    expect(initialStoreState.renderMode).toBe("surface");
+    expect(initialStoreState.ffdEditMode).toBe("deform");
+    let st = guiReducer(initialStoreState, { type: "CYCLE_RENDER_MODE" });
+    expect(st.renderMode).toBe("surface_edges");
+    st = guiReducer(st, { type: "CYCLE_RENDER_MODE" });
+    expect(st.renderMode).toBe("wireframe");
+    st = guiReducer(st, { type: "CYCLE_RENDER_MODE" });
+    expect(st.renderMode).toBe("surface");
+    st = guiReducer(st, { type: "SET_RENDER_MODE", mode: "surface_edges" });
+    expect(st.renderMode).toBe("surface_edges");
+
+    const dummySurface = {
+      zones: [
+        {
+          meta: {
+            zone_index: 1,
+            name: "z1",
+            n_verts: 3,
+            n_tris: 1,
+            verts_byte_offset: 0,
+            tris_byte_offset: 0,
+            patches: []
+          },
+          positions: new Float32Array(9),
+          indices: new Uint32Array([0, 1, 2])
+        }
+      ]
+    };
+    st = guiReducer(st, { type: "SET_SURFACE", surface: dummySurface });
+    expect(st.cameraFitKey).toBe(1); // initial load always fits
+    st = guiReducer(st, { type: "SET_SURFACE", surface: dummySurface, fitCamera: false });
+    expect(st.cameraFitKey).toBe(1); // preserved on Run Volume / mutation refresh
+    st = guiReducer(st, { type: "SET_SURFACE", surface: dummySurface, fitCamera: true });
+    expect(st.cameraFitKey).toBe(2);
+
+    st = guiReducer(st, { type: "SET_FFD_EDIT_MODE", mode: "baseline" });
+    expect(st.ffdEditMode).toBe("baseline");
+
+    st = guiReducer(st, {
+      type: "SET_PICK",
+      hit: {
+        mode: "point",
+        zoneIndex: 1,
+        patchName: "wall",
+        point: [0, 0, 0],
+        normal: [0, 0, 1],
+        faceIndex: 0
+      }
+    });
+    expect(st.lastPick).not.toBeNull();
+    st = guiReducer(st, { type: "SET_PICK", hit: null });
+    expect(st.lastPick).toBeNull();
+  });
+
+  it("manages activeFfdBlockIndex with clamping and reset on RESET_SESSION_UI", () => {
+    const mkBlock = (index: number, name: string) => ({
+      index,
+      name,
+      kind: "box" as const,
+      dim: 3 as const,
+      bmin: [0, 0, 0],
+      bmax: [1, 1, 1],
+      n_cp: [2, 2, 2],
+      degrees: [1, 1, 1],
+      clamped_faces: [] as [number, number][],
+      parent: "",
+      nesting_mode: "root" as const,
+      cp_coords0: [[0, 0, 0]],
+      cp_coords: [[0, 0, 0]],
+      edges: [] as [number, number][],
+      cp_offset: 0
+    });
+    let st = guiReducer(initialStoreState, {
+      type: "SET_APP_STATE",
+      payload: { ...sampleApp, ffd_blocks: [mkBlock(1, "root"), mkBlock(2, "child")] }
+    });
+    expect(st.activeFfdBlockIndex).toBe(1);
+    st = guiReducer(st, { type: "SET_ACTIVE_FFD_BLOCK", index: 2 });
+    expect(st.activeFfdBlockIndex).toBe(2);
+
+    // Clamp back to 1 when ffd_blocks shrinks below activeFfdBlockIndex.
+    st = guiReducer(st, {
+      type: "SET_APP_STATE",
+      payload: { ...sampleApp, ffd_blocks: [mkBlock(1, "root")] }
+    });
+    expect(st.activeFfdBlockIndex).toBe(1);
+
+    // Reset back to 1 on RESET_SESSION_UI.
+    st = guiReducer(st, { type: "SET_ACTIVE_FFD_BLOCK", index: 2 });
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.activeFfdBlockIndex).toBe(1);
+    expect(st.liveBlockCpCoords).toEqual([]);
+  });
+
+  it("updates liveBlockCpCoords from MAG1 cp_block_coords and clears on RESET_SESSION_UI", () => {
+    const mkBlock = (index: number, name: string) => ({
+      index,
+      name,
+      kind: "box" as const,
+      dim: 3 as const,
+      bmin: [0, 0, 0],
+      bmax: [1, 1, 1],
+      n_cp: [2, 2, 2],
+      degrees: [1, 1, 1],
+      clamped_faces: [] as [number, number][],
+      parent: "",
+      nesting_mode: "root" as const,
+      cp_coords0: [[0, 0, 0]],
+      cp_coords: [[0, 0, 0]],
+      edges: [] as [number, number][],
+      cp_offset: 0
+    });
+    let st = guiReducer(initialStoreState, {
+      type: "SET_APP_STATE",
+      payload: { ...sampleApp, ffd_blocks: [mkBlock(1, "root"), mkBlock(2, "child")] }
+    });
+    expect(st.liveBlockCpCoords).toEqual([[[0, 0, 0]], [[0, 0, 0]]]);
+
+    const frame: Mag1Frame = {
+      header: {
+        seq: 5,
+        eval_ms: 1.2,
+        alpha: [0.1],
+        cp_coords: [[0.1, 0, 0]],
+        cp_block_coords: [[[0.1, 0, 0]], [[0.2, 0.3, 0.4]]],
+        constraints: [],
+        any_violated: false,
+        constraints_stale: false,
+        zones: []
+      },
+      zoneCoords: new Map()
+    };
+    st = guiReducer(st, { type: "APPLY_MAG1", frame });
+    expect(st.liveBlockCpCoords).toEqual([[[0.1, 0, 0]], [[0.2, 0.3, 0.4]]]);
+
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.liveBlockCpCoords).toEqual([]);
+  });
+});
+
+describe("DeformSocketClient rAF throttle cancellation", () => {
+  it("cancels queued fast-drag frames on commit, evalConstraints, and reset", () => {
+    const sent: string[] = [];
+    const fakeWs = { readyState: 1, send: (s: string) => sent.push(s), close: vi.fn() };
+    const cancelRaf = vi.fn();
+    let rafCb: (() => void) | null = null;
+    const origWindow = globalThis.window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: { protocol: "http:", host: "127.0.0.1:8080" },
+        requestAnimationFrame: (cb: () => void) => {
+          rafCb = cb;
+          return 17;
+        },
+        cancelAnimationFrame: cancelRaf,
+        setTimeout,
+        clearTimeout
+      }
+    });
+    try {
+      const client = new DeformSocketClient({
+        onFrame: () => {},
+        onStatus: () => {},
+        onError: () => {}
+      });
+      (client as unknown as { ws: unknown }).ws = fakeWs;
+
+      client.sendAlpha([0.1], false);
+      expect(sent).toHaveLength(0);
+      client.sendEvalConstraints();
+      expect(cancelRaf).toHaveBeenCalledWith(17);
+      expect(sent).toHaveLength(1);
+      expect(JSON.parse(sent[0])).toMatchObject({
+        type: "set_alpha",
+        alpha: [0.1],
+        eval_constraints: true
+      });
+
+      client.sendCpDelta(1, [0.1, 0, 0], false);
+      client.sendReset();
+      expect(cancelRaf).toHaveBeenCalledTimes(2);
+      expect(sent).toHaveLength(2);
+      expect(JSON.parse(sent[1])).toMatchObject({ type: "reset" });
+
+      client.sendAlpha([0.2], false);
+      client.sendAlpha([0.3], true);
+      expect(cancelRaf).toHaveBeenCalledTimes(3);
+      expect(sent).toHaveLength(3);
+      expect(JSON.parse(sent[2])).toMatchObject({
+        type: "set_alpha",
+        alpha: [0.3],
+        eval_constraints: true
+      });
+      expect(rafCb).not.toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
+    }
   });
 });

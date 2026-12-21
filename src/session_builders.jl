@@ -49,33 +49,257 @@ function _build_ffd_block(b::FFDBlockConfig)
     end
 end
 
-function _build_ffd_tree_from_config(ffd_cfg::Union{Nothing, FFDConfig})
-    ffd_cfg === nothing && return nothing
-    if ffd_cfg.turbomachinery !== nothing
+# Split configured FFD blocks into independent 3D and 2D `NestedFFDTree`s.
+# When both 3D and 2D blocks are present, `design_variables` target the 3D tree while
+# `ffd_2d` acts as meridional reference geometry for turbomachinery surface constraints.
+function _build_ffd_trees_from_config(ffd_cfg::Union{Nothing, FFDConfig})
+    ffd_cfg === nothing && return (nothing, nothing)
+    isempty(ffd_cfg.blocks) && begin
+        if ffd_cfg.turbomachinery !== nothing
+            throw(
+                ConfigError(
+                "`build_session` requires a 2D `meridional_2d` FFD block when `ffd.turbomachinery` is configured."
+            )
+            )
+        end
+        return (nothing, nothing)
+    end
+
+    blocks_3d = BSplineFFD{3, Float64}[]
+    blocks_2d = BSplineFFD{2, Float64}[]
+    name_to_slot = Dict{String, Tuple{Int, Int}}()
+    for b in ffd_cfg.blocks
+        obj = _build_ffd_block(b)
+        if b.dim == 3
+            push!(blocks_3d, obj)
+            name_to_slot[b.name] = (3, length(blocks_3d))
+        else
+            push!(blocks_2d, obj)
+            name_to_slot[b.name] = (2, length(blocks_2d))
+        end
+    end
+
+    parents_3d = zeros(Int, length(blocks_3d))
+    modes_3d = fill(:root, length(blocks_3d))
+    parents_2d = zeros(Int, length(blocks_2d))
+    modes_2d = fill(:root, length(blocks_2d))
+
+    for c in ffd_cfg.couplings
+        haskey(name_to_slot, c.block_name) ||
+            throw(ConfigError("FFD coupling references unknown block `$(c.block_name)`."))
+        cdim, cidx = name_to_slot[c.block_name]
+        if isempty(c.parent_name)
+            if cdim == 3
+                parents_3d[cidx] = 0
+                modes_3d[cidx] = c.mode
+            else
+                parents_2d[cidx] = 0
+                modes_2d[cidx] = c.mode
+            end
+        else
+            haskey(name_to_slot, c.parent_name) || throw(
+                ConfigError("FFD coupling references unknown parent block `$(c.parent_name)`.")
+            )
+            pdim, pidx = name_to_slot[c.parent_name]
+            if pdim != cdim
+                throw(
+                    ConfigError(
+                    "Cross-dimension FFD coupling is not supported between child `$(c.block_name)` (dim=$cdim) and parent `$(c.parent_name)` (dim=$pdim)."
+                )
+                )
+            end
+            if cdim == 3
+                parents_3d[cidx] = pidx
+                modes_3d[cidx] = c.mode
+            else
+                parents_2d[cidx] = pidx
+                modes_2d[cidx] = c.mode
+            end
+        end
+    end
+
+    ffd_3d = isempty(blocks_3d) ? nothing :
+             build_nested_ffd_tree(blocks_3d, parents_3d, modes_3d)
+    ffd_2d = isempty(blocks_2d) ? nothing :
+             build_nested_ffd_tree(blocks_2d, parents_2d, modes_2d)
+    if ffd_cfg.turbomachinery !== nothing && ffd_2d === nothing
         throw(
             ConfigError(
-            "`build_session` does not yet support `ffd.turbomachinery` sections."
+            "`build_session` requires a 2D `meridional_2d` FFD block when `ffd.turbomachinery` is configured."
         )
         )
     end
-    isempty(ffd_cfg.blocks) && return nothing
-    if length(ffd_cfg.blocks) > 1
-        throw(
-            ConfigError(
-            "`build_session` currently supports a single 3D FFD block; found $(length(ffd_cfg.blocks)) blocks."
-        )
-        )
+    return (ffd_3d, ffd_2d)
+end
+
+function _nested_3d_depths(tree::NestedFFDTree{3, Float64})::Vector{Int}
+    depths = zeros(Int, length(tree.nodes))
+    for nid in tree.eval_order
+        pid = tree.nodes[nid].parent_idx
+        depths[nid] = pid == 0 ? 0 : (depths[pid] + 1)
     end
-    b = ffd_cfg.blocks[1]
-    if b.dim != 3
-        throw(
-            ConfigError(
-            "`build_session` currently supports only 3D FFD blocks; block `$(b.name)` has dim = $(b.dim)."
+    return depths
+end
+
+function _node_aabb_3d(node::NestedFFDNode{3, Float64})
+    cp = node.base_cp_flat
+    bmin = SVector{3, Float64}(
+        minimum(@view cp[1, :]), minimum(@view cp[2, :]), minimum(@view cp[3, :])
+    )
+    bmax = SVector{3, Float64}(
+        maximum(@view cp[1, :]), maximum(@view cp[2, :]), maximum(@view cp[3, :])
+    )
+    span = bmax - bmin
+    pad = SVector{3, Float64}(
+        1.0e-10 * max(1.0, span[1]),
+        1.0e-10 * max(1.0, span[2]),
+        1.0e-10 * max(1.0, span[3])
+    )
+    vol = max(span[1], 0.0) * max(span[2], 0.0) * max(span[3], 0.0)
+    return bmin - pad, bmax + pad, vol
+end
+
+function _build_zone_3d_embeddings(
+        ffd_tree::NestedFFDTree{3, Float64},
+        X_surf0::Matrix{Float64},
+        mov_local::Vector{Int}
+)
+    nodes = ffd_tree.nodes
+    nb = length(nodes)
+    pt_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
+    par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
+    isempty(mov_local) && return (pt_embs, par_embs)
+
+    if nb == 1
+        Xm0 = X_surf0[:, mov_local]
+        pt_embs[1] = embed_points(
+            nodes[1].block, Xm0; point_indices = mov_local, check_residual = false
         )
-        )
+        return (pt_embs, par_embs)
     end
-    ffd_obj = _build_ffd_block(b)
-    return build_nested_ffd_tree(BSplineFFD{3, Float64}[ffd_obj], Int[0], Symbol[:root])
+
+    depths = _nested_3d_depths(ffd_tree)
+    boxes = [_node_aabb_3d(n) for n in nodes]
+    root_id = ffd_tree.eval_order[1]
+    assigned = [Int[] for _ in 1:nb]
+    for si in mov_local
+        x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
+        best_nid = 0
+        best_depth = -1
+        best_vol = Inf
+        for nid in 1:nb
+            bmin, bmax, vol = boxes[nid]
+            inside = (bmin[1] <= x1 <= bmax[1]) &&
+                     (bmin[2] <= x2 <= bmax[2]) &&
+                     (bmin[3] <= x3 <= bmax[3])
+            if inside && (depths[nid] > best_depth ||
+                (depths[nid] == best_depth && vol < best_vol))
+                best_nid = nid
+                best_depth = depths[nid]
+                best_vol = vol
+            end
+        end
+        push!(assigned[best_nid == 0 ? root_id : best_nid], si)
+    end
+
+    for nid in 1:nb
+        idxs = assigned[nid]
+        isempty(idxs) && continue
+        Xm = X_surf0[:, idxs]
+        pt_embs[nid] = embed_points(
+            nodes[nid].block, Xm; point_indices = idxs, check_residual = false
+        )
+        pid = nodes[nid].parent_idx
+        if pid > 0
+            par_embs[nid] = embed_points(
+                nodes[pid].block, Xm; point_indices = idxs, check_residual = false
+            )
+        end
+    end
+    return (pt_embs, par_embs)
+end
+
+function _coords_to_2d(
+        cs::AbstractCoordinateSystem,
+        X_surf0::Matrix{Float64},
+        mov_local::Vector{Int}
+)::Matrix{Float64}
+    n_pts = length(mov_local)
+    out = Matrix{Float64}(undef, 2, n_pts)
+    if cs isa CylindricalCoordSystem
+        origin = SVector{3, Float64}(cs.origin)
+        e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+        @inbounds for (k, si) in enumerate(mov_local)
+            d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
+            out[1, k] = dot(d, e3)
+            out[2, k] = hypot(dot(d, e1), dot(d, e2))
+        end
+    else
+        @inbounds for (k, si) in enumerate(mov_local)
+            out[1, k] = X_surf0[1, si]
+            out[2, k] = X_surf0[2, si]
+        end
+    end
+    return out
+end
+
+function _resolve_sc_node_indices(
+        sc::SurfaceConstraintConfig,
+        zone::UnstructuredZone{Float64},
+        v2s::Dict{Int, Int}
+)::Vector{Int}
+    if !isempty(sc.node_indices)
+        return copy(sc.node_indices)
+    end
+    idx_set = Set{Int}()
+    for pname in sc.patch_names
+        haskey(zone.patches, pname) || throw(
+            ConfigError("Surface constraint `$(sc.name)` references unknown patch `$pname`.")
+        )
+        for gv in zone.patches[pname].face_nodes
+            haskey(v2s, gv) || throw(
+                ConfigError("Surface constraint `$(sc.name)` patch `$pname` has vertices outside the zone IDWarp surface (:moving/:fixed).")
+            )
+            push!(idx_set, v2s[gv])
+        end
+    end
+    idxs = sort!(collect(idx_set))
+    isempty(idxs) && throw(
+        ConfigError("Surface constraint `$(sc.name)` resolved zero surface nodes.")
+    )
+    return idxs
+end
+
+function _build_turbo_surface_constraint(
+        sc::SurfaceConstraintConfig,
+        cfg::DeformationConfig,
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
+        mesh::DeformableMesh{Float64},
+        zone_v2s::Vector{Dict{Int, Int}}
+)::AbstractBoundaryConstraint
+    cs = cfg.mesh.coordinate_system
+    cs isa CylindricalCoordSystem || throw(
+        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a cylindrical coordinate system.")
+    )
+    ffd_2d !== nothing || throw(
+        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a 2D `meridional_2d` FFD block.")
+    )
+    n_zones(mesh) == 1 || throw(
+        ConfigError("`build_session` supports `:$(sc.kind)` constraint `$(sc.name)` only on single-zone meshes (got $(n_zones(mesh)) zones).")
+    )
+    nidx = _resolve_sc_node_indices(sc, mesh.zones[1], zone_v2s[1])
+    ffd2d_block = ffd_2d.nodes[1].block
+    if sc.kind === :endwall_projection
+        side = any(p -> occursin("shroud", lowercase(p)), sc.patch_names) ? :shroud : :hub
+        return EndwallProjectionConstraint(sc.name, cs, nidx, ffd2d_block; side = side)
+    else
+        tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+        (tc !== nothing && size(tc.mixing_plane_uv, 2) >= 2) || throw(
+            ConfigError("`mixing_plane` constraint `$(sc.name)` requires `ffd.turbomachinery.mixing_plane_uv` with >= 2 points.")
+        )
+        return MixingPlaneConstraint(
+            sc.name, cs, nidx, ffd2d_block, copy(tc.mixing_plane_uv))
+    end
 end
 
 function _build_zone_symmetry(mc::MeshConfig, zc::MeshZoneConfig)
@@ -248,6 +472,7 @@ end
 function _validate_session_config_and_indices(
         cfg::DeformationConfig,
         ffd_tree,
+        ffd_2d,
         scs_vec::Vector{AbstractBoundaryConstraint},
         stages
 )
@@ -260,7 +485,8 @@ function _validate_session_config_and_indices(
         )
     end
     for sc in cfg.surface_constraints
-        if !(sc.kind in (:mirrored_cp, :plane_projection))
+        if !(sc.kind in
+             (:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane))
             throw(
                 ConfigError(
                 "`build_session` does not yet support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
@@ -268,7 +494,8 @@ function _validate_session_config_and_indices(
             )
         end
     end
-    if ffd_tree === nothing
+    has_any_ffd = ffd_tree !== nothing || ffd_2d !== nothing
+    if !has_any_ffd
         if !isempty(cfg.design_variables)
             throw(
                 ConfigError(
@@ -286,7 +513,9 @@ function _validate_session_config_and_indices(
             end
         end
     else
-        n_cp_tot = size(ffd_tree.nodes[1].base_cp_flat, 2)
+        n_cp_tot = ffd_tree !== nothing ?
+                   sum(size(n.base_cp_flat, 2) for n in ffd_tree.nodes) :
+                   sum(size(n.base_cp_flat, 2) for n in ffd_2d.nodes)
         for dv in cfg.design_variables
             if !all(i -> 1 <= i <= n_cp_tot, dv.target_indices)
                 throw(
@@ -311,11 +540,12 @@ function _validate_session_config_and_indices(
         end
     end
     for sc in scs_vec
-        if sc isa PlaneProjectionConstraint
+        if sc isa PlaneProjectionConstraint || sc isa EndwallProjectionConstraint ||
+           sc isa MixingPlaneConstraint
             if length(stages) != 1
                 throw(
                     ConfigError(
-                    "`build_session` supports `plane_projection` constraint `$(sc.name)` only on single-zone meshes (got $(length(stages)) zones)."
+                    "`build_session` supports surface constraint `$(sc.name)` only on single-zone meshes (got $(length(stages)) zones)."
                 )
                 )
             end
@@ -332,9 +562,94 @@ function _validate_session_config_and_indices(
     return nothing
 end
 
+function _map_ordered_points_to_vertices(
+        coords::Matrix{Float64},
+        pts::Vector{SVector{3, Float64}},
+        cname::String
+)::Vector{Int}
+    n_v = size(coords, 2)
+    vidx = Int[]
+    for q in pts
+        best_i = 0
+        best_d2 = Inf
+        @inbounds for i in 1:n_v
+            dx = coords[1, i] - q[1]
+            dy = coords[2, i] - q[2]
+            dz = coords[3, i] - q[3]
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2
+                best_d2 = d2
+                best_i = i
+            end
+        end
+        if best_i > 0 && (isempty(vidx) || vidx[end] != best_i)
+            push!(vidx, best_i)
+        end
+    end
+    length(vidx) >= 3 || throw(
+        ConfigError(
+        "Constraint `$cname` (`:menger_curvature_sq`) mapped to $(length(vidx)) unique ordered vertex(ices); at least 3 are required."
+    )
+    )
+    for k in 2:(length(vidx) - 1)
+        if vidx[k - 1] == vidx[k + 1]
+            throw(
+                ConfigError(
+                "Constraint `$cname` (`:menger_curvature_sq`) contains degenerate back-and-forth triplet ($(vidx[k - 1]), $(vidx[k]), $(vidx[k + 1]))."
+            )
+            )
+        end
+    end
+    return vidx
+end
+
+function _resolve_menger_points(
+        cc::GeometricConstraintConfig{Float64},
+        ref_reg::RefGeometryRegistry
+)::Vector{SVector{3, Float64}}
+    if !isempty(cc.curve_ref)
+        haskey(ref_reg.items, cc.curve_ref) || throw(
+            ConfigError(
+            "Constraint `$(cc.name)` (`:menger_curvature_sq`) references unknown curve_ref `$(cc.curve_ref)`."
+        )
+        )
+        item = ref_reg.items[cc.curve_ref]
+        if !(item isa RefCurve) || !(item.curve isa AbstractVector)
+            throw(
+                ConfigError(
+                "Constraint `$(cc.name)` (`:menger_curvature_sq`) curve_ref `$(cc.curve_ref)` must be a polyline `RefCurve`."
+            )
+            )
+        end
+        pts = SVector{3, Float64}[SVector{3, Float64}(p[1], p[2], p[3]) for p in item.curve]
+        length(pts) >= 3 || throw(
+            ConfigError(
+            "Constraint `$(cc.name)` (`:menger_curvature_sq`) curve_ref `$(cc.curve_ref)` must have >= 3 points."
+        )
+        )
+        return pts
+    elseif length(cc.points) >= 3
+        for (k, p) in enumerate(cc.points)
+            length(p) == 3 || throw(
+                ConfigError(
+                "Constraint `$(cc.name)` point[$k] must have 3 coordinates; got $(length(p))."
+            )
+            )
+        end
+        return SVector{3, Float64}[_sv3(p) for p in cc.points]
+    else
+        throw(
+            ConfigError(
+            "`build_session` requires `menger_curvature_sq` (`$(cc.name)`) to specify either a polyline `curve_ref` (>= 3 points) or at least 3 ordered `points`."
+        )
+        )
+    end
+end
+
 function _build_single_constraint(
         cc::GeometricConstraintConfig{Float64},
         tm::SurfaceTriMesh{Float64},
+        ref_reg::RefGeometryRegistry,
         threaded::Bool
 )::AbstractGeometricConstraint
     t = cc.type
@@ -390,10 +705,11 @@ function _build_single_constraint(
             cc.name, tm.coords0, tm.tris; proj_normal = pn, relative = cc.relative
         )
     elseif t === :menger_curvature_sq
-        throw(
-            ConfigError(
-            "`build_session` does not yet support `menger_curvature_sq` (`$(cc.name)`) because ordered `curve_ref` vertex-chain wiring is not implemented."
-        )
+        pts = _resolve_menger_points(cc, ref_reg)
+        vidx = _map_ordered_points_to_vertices(tm.coords0, pts, cc.name)
+        return build_menger_curvature_constraint(
+            cc.name, tm.coords0, vidx;
+            aggregation = cc.aggregation, ks_rho = cc.ks_rho, relative = cc.relative
         )
     elseif t === :obstacle_containment
         obs_tm = read_stl(cc.obstacle_file; scale = cc.obstacle_scale)
@@ -410,6 +726,7 @@ function _build_session_constraints(
         cfg::DeformationConfig,
         mesh::DeformableMesh{Float64},
         zone_v2s::Vector{Dict{Int, Int}},
+        ref_reg::RefGeometryRegistry,
         threaded::Bool
 )
     cs = AbstractGeometricConstraint[]
@@ -427,7 +744,7 @@ function _build_session_constraints(
             )
         end
         lmap = Int[v2s[gv] for gv in local_s2v]
-        push!(cs, _build_single_constraint(cc, tm, threaded))
+        push!(cs, _build_single_constraint(cc, tm, ref_reg, threaded))
         push!(zone_ids, iz)
         push!(local_maps, lmap)
     end
