@@ -123,34 +123,110 @@ end
 const _VALID_PATCH_ROLES = (:moving, :fixed, :free, :periodic, :symmetry)
 
 """
+    PatchAtomSpec(include_all::Vector{String}, exclude_any::Vector{String})
+
+Exact Venn-partition face selector representing
+`(⋂_{r ∈ include_all} r) \\ (⋃_{e ∈ exclude_any} e)` over raw CGNS boundary sections.
+"""
+struct PatchAtomSpec
+    include_all::Vector{String}
+    exclude_any::Vector{String}
+end
+
+function Base.:(==)(a::PatchAtomSpec, b::PatchAtomSpec)
+    return a.include_all == b.include_all && a.exclude_any == b.exclude_any
+end
+
+function Base.hash(a::PatchAtomSpec, h::UInt)
+    return hash(a.exclude_any, hash(a.include_all, hash(:PatchAtomSpec, h)))
+end
+
+"""
     PatchConfig(name::String, cgns_patch::String, role::Symbol, partner::String)
+    PatchConfig(name::String, cgns_patches::Vector{String}, role::Symbol, partner::String)
+    PatchConfig(name::String, cgns_atoms::Vector{PatchAtomSpec}, role::Symbol, partner::String)
     PatchConfig(name::String, role::Symbol, partner::String)
 
 Boundary patch deformation role (`:moving`, `:fixed`, `:free`, `:periodic`, or `:symmetry`),
-optional source `cgns_patch` name for aliasing long or truncated CGNS patch names, and
-optional periodic `partner` name (referencing the configured alias `name`).
+optional source `cgns_patch` name (or `cgns_patches` union / `cgns_atoms` exact Venn
+partition specs), and optional periodic `partner` name (referencing the configured alias
+`name`).
 """
 struct PatchConfig
     name::String
     cgns_patch::String
     role::Symbol
     partner::String
+    cgns_patches::Vector{String}
+    cgns_atoms::Vector{PatchAtomSpec}
+end
+
+function Base.:(==)(a::PatchConfig, b::PatchConfig)
+    return a.name == b.name && a.cgns_patch == b.cgns_patch && a.role == b.role &&
+           a.partner == b.partner && a.cgns_patches == b.cgns_patches &&
+           a.cgns_atoms == b.cgns_atoms
+end
+
+function Base.hash(a::PatchConfig, h::UInt)
+    return hash(
+        a.cgns_atoms,
+        hash(
+            a.cgns_patches,
+            hash(
+                a.partner,
+                hash(a.role, hash(a.cgns_patch, hash(a.name, hash(:PatchConfig, h))))
+            )
+        )
+    )
+end
+
+function PatchConfig(
+        name::String, cgns_patch::String, role::Symbol, partner::String,
+        cgns_patches::Vector{String}
+)
+    return PatchConfig(name, cgns_patch, role, partner, cgns_patches, PatchAtomSpec[])
+end
+
+function PatchConfig(name::String, cgns_patch::String, role::Symbol, partner::String)
+    srcs = isempty(cgns_patch) ? String[] : String[cgns_patch]
+    return PatchConfig(name, cgns_patch, role, partner, srcs, PatchAtomSpec[])
 end
 
 function PatchConfig(name::String, role::Symbol, partner::String)
-    PatchConfig(
-        name, "", role, partner
-    )
+    return PatchConfig(name, "", role, partner, String[], PatchAtomSpec[])
+end
+
+function PatchConfig(
+        name::String, cgns_patches::Vector{String}, role::Symbol, partner::String
+)
+    first_src = isempty(cgns_patches) ? "" : cgns_patches[1]
+    return PatchConfig(name, first_src, role, partner, copy(cgns_patches), PatchAtomSpec[])
+end
+
+function PatchConfig(
+        name::String, cgns_atoms::Vector{PatchAtomSpec}, role::Symbol, partner::String
+)
+    return PatchConfig(name, "", role, partner, String[], copy(cgns_atoms))
 end
 
 """
     source_patch_name(p::PatchConfig) -> String
 
-Return the source CGNS patch name for `p`: `p.cgns_patch` when non-empty, otherwise
-`p.name`.
+Return the primary source CGNS patch name for `p`: `p.cgns_patch` when non-empty,
+otherwise `p.name`.
 """
 @inline source_patch_name(p::PatchConfig)::String = isempty(p.cgns_patch) ? p.name :
                                                     p.cgns_patch
+
+"""
+    source_patch_names(p::PatchConfig) -> Vector{String}
+
+Return all source CGNS patch names mapped to logical patch `p`: `p.cgns_patches` when
+non-empty, otherwise `[source_patch_name(p)]`.
+"""
+function source_patch_names(p::PatchConfig)::Vector{String}
+    return !isempty(p.cgns_patches) ? p.cgns_patches : String[source_patch_name(p)]
+end
 
 function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
     raw === nothing && return PatchConfig[]
@@ -162,7 +238,17 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
         entry = raw[key]
         entry isa AbstractDict ||
             throw(ConfigError("Expected a YAML mapping for patch `$pname` in `$(ctx)`."))
-        cgns_patch = _optional_string(entry, "cgns_patch", "")
+        has_single = haskey(entry, "cgns_patch") && entry["cgns_patch"] !== nothing &&
+                     !isempty(strip(String(entry["cgns_patch"])))
+        has_multi = haskey(entry, "cgns_patches") && entry["cgns_patches"] !== nothing
+        has_atoms = haskey(entry, "cgns_atoms") && entry["cgns_atoms"] !== nothing
+        if (has_single + has_multi + has_atoms) > 1
+            throw(
+                ConfigError(
+                "Patch `$pname` in `$(ctx)` may specify at most one of `cgns_patch`, `cgns_patches`, or `cgns_atoms`."
+            )
+            )
+        end
         role_str = lowercase(
             strip(String(_require_key(entry, "role", "$(ctx).patches.$(pname)")))
         )
@@ -173,7 +259,56 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
         )
         )
         partner = _optional_string(entry, "partner", "")
-        push!(patches, PatchConfig(pname, cgns_patch, role, partner))
+        if has_atoms
+            raw_atoms = entry["cgns_atoms"]
+            raw_atoms isa AbstractVector || throw(
+                ConfigError(
+                "Expected sequence for `$(ctx).patches.$(pname).cgns_atoms`."
+            )
+            )
+            isempty(raw_atoms) && throw(
+                ConfigError("Patch `$pname` in `$(ctx)` has empty `cgns_atoms`.")
+            )
+            atoms = PatchAtomSpec[]
+            for (ai, ra) in enumerate(raw_atoms)
+                actx = "$(ctx).patches.$(pname).cgns_atoms[$ai]"
+                ra isa AbstractDict || throw(ConfigError("Expected mapping for `$actx`."))
+                inc = _parse_string_vec(_require_key(ra, "include", actx), "$actx.include")
+                isempty(inc) && throw(ConfigError("`$actx.include` must not be empty."))
+                all(s -> !isempty(strip(s)), inc) ||
+                    throw(ConfigError("`$actx.include` contains an empty entry."))
+                exc = if haskey(ra, "exclude") && ra["exclude"] !== nothing
+                    _parse_string_vec(ra["exclude"], "$actx.exclude")
+                else
+                    String[]
+                end
+                all(s -> !isempty(strip(s)), exc) ||
+                    throw(ConfigError("`$actx.exclude` contains an empty entry."))
+                push!(atoms, PatchAtomSpec(inc, exc))
+            end
+            push!(patches, PatchConfig(pname, atoms, role, partner))
+        elseif has_multi
+            srcs = _parse_string_vec(
+                entry["cgns_patches"], "$(ctx).patches.$(pname).cgns_patches"
+            )
+            isempty(srcs) && throw(
+                ConfigError("Patch `$pname` in `$(ctx)` has empty `cgns_patches`.")
+            )
+            all(s -> !isempty(strip(s)), srcs) || throw(
+                ConfigError(
+                "Patch `$pname` in `$(ctx)` contains an empty entry in `cgns_patches`."
+            )
+            )
+            length(unique(srcs)) == length(srcs) || throw(
+                ConfigError(
+                "Patch `$pname` in `$(ctx)` contains duplicate entries in `cgns_patches`."
+            )
+            )
+            push!(patches, PatchConfig(pname, srcs, role, partner))
+        else
+            cgns_patch = _optional_string(entry, "cgns_patch", "")
+            push!(patches, PatchConfig(pname, cgns_patch, role, partner))
+        end
     end
     return patches
 end
@@ -297,19 +432,62 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
 
     patch_map = Dict{String, PatchConfig}()
     seen_sources = Dict{String, String}()
+    atom_include_sources = Dict{String, String}()
     for p in z.patches
         haskey(patch_map, p.name) &&
             throw(ConfigError("$(ctx): duplicate patch `$(p.name)`."))
         patch_map[p.name] = p
-        src_name = source_patch_name(p)
-        if haskey(seen_sources, src_name)
-            throw(
-                ConfigError(
-                "$(ctx): duplicate source CGNS patch `$src_name` mapped by `$(seen_sources[src_name])` and `$(p.name)`."
+        if !isempty(p.cgns_atoms)
+            for (ai, atom) in enumerate(p.cgns_atoms)
+                isempty(atom.include_all) && throw(
+                    ConfigError(
+                    "$(ctx): patch `$(p.name)` atom[$ai] has empty `include_all`."
+                )
+                )
+                all(s -> !isempty(strip(s)), atom.include_all) || throw(
+                    ConfigError(
+                    "$(ctx): patch `$(p.name)` atom[$ai] contains empty `include_all` entry."
+                )
+                )
+                all(s -> !isempty(strip(s)), atom.exclude_any) || throw(
+                    ConfigError(
+                    "$(ctx): patch `$(p.name)` atom[$ai] contains empty `exclude_any` entry."
+                )
+                )
+                for src_name in atom.include_all
+                    if haskey(seen_sources, src_name)
+                        throw(
+                            ConfigError(
+                            "$(ctx): raw CGNS patch `$src_name` cannot be mapped by both legacy patch `$(seen_sources[src_name])` and `cgns_atoms` patch `$(p.name)`."
+                        )
+                        )
+                    end
+                    get!(atom_include_sources, src_name, p.name)
+                end
+            end
+        else
+            srcs = source_patch_names(p)
+            length(unique(srcs)) == length(srcs) || throw(
+                ConfigError("$(ctx): duplicate entries in `cgns_patches` of patch `$(p.name)`.")
             )
-            )
+            for src_name in srcs
+                if haskey(atom_include_sources, src_name)
+                    throw(
+                        ConfigError(
+                        "$(ctx): raw CGNS patch `$src_name` cannot be mapped by both `cgns_atoms` patch `$(atom_include_sources[src_name])` and legacy patch `$(p.name)`."
+                    )
+                    )
+                end
+                if haskey(seen_sources, src_name)
+                    throw(
+                        ConfigError(
+                        "$(ctx): duplicate source CGNS patch `$src_name` mapped by `$(seen_sources[src_name])` and `$(p.name)`."
+                    )
+                    )
+                end
+                seen_sources[src_name] = p.name
+            end
         end
-        seen_sources[src_name] = p.name
     end
 
     n_periodic = 0

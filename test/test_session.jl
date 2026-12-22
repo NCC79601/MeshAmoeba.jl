@@ -84,8 +84,15 @@ function _write_box_stl_mm(path::AbstractString, x0, x1, y0, y1, z0, z1)
     return write_stl(path, coords, tris; binary = true, solid_name = "obs_mm")
 end
 
+function _session_progress(step::Int, total::Int, label::AbstractString)
+    println("[test_session $(step)/$(total)] $(label)...")
+    flush(stdout)
+    return nothing
+end
+
 @testset "DeformationSession End-to-End API & AD" begin
     mktempdir() do tmp
+        _session_progress(1, 17, "Single-zone FFD, export & round-trip")
         cgns1 = _write_synth_hex_cgns(joinpath(tmp, "cube1.cgns"), "Z1", 0.0)
         obs_stl = _write_box_stl_mm(
             joinpath(tmp, "obs_mm.stl"), 1.35, 1.85, 0.2, 0.8, 0.2, 0.8
@@ -216,6 +223,7 @@ end
         @test all(p -> isfile(p) && filesize(p) > 0, written)
 
         # JVP vs VJP (< 1e-12) and vs 4th-order central FD (< 1e-9)
+        _session_progress(2, 17, "Single-zone JVP/VJP & 4th-order FD")
         dalpha = [0.6, -0.5]
         dX_vols = [zeros(size(z.X_vol0)) for z in session.pipeline.zones]
         dg_fwd = zeros(session.n_constraints)
@@ -249,6 +257,7 @@ end
         @test abs(fwd_comb - fd4) < 1.0e-9
 
         # Multi-zone 2-zone session
+        _session_progress(3, 17, "Multi-zone session")
         cgns2 = _write_synth_hex_cgns(joinpath(tmp, "cube2.cgns"), "Z2", 2.0)
         cfg_mz = joinpath(tmp, "session_mz.yml")
         write(
@@ -315,6 +324,7 @@ end
         @test abs(sum(dot.(bars_mz, dXv_mz)) - abar_mz[1]) < 1.0e-12
 
         # Identity session (ffd === nothing, constraints empty)
+        _session_progress(4, 17, "Identity session")
         cfg_id = joinpath(tmp, "session_id.yml")
         write(
             cfg_id,
@@ -342,6 +352,7 @@ end
         @test sid.mesh.zones[1].coords ≈ sid.pipeline.zones[1].X_vol0
 
         # @view SubArray safety for dg_out and alpha_bar + length validation
+        _session_progress(5, 17, "SubArray view safety & length checks")
         dg_parent = zeros(session.n_constraints + 2)
         dg_view = @view dg_parent[2:(session.n_constraints + 1)]
         dXv_view = [zeros(size(z.X_vol0)) for z in session.pipeline.zones]
@@ -368,6 +379,7 @@ end
             zeros(1), session, alpha0, X_vol_bars, g_bar)
 
         # Free-patch interior node regression (3x1x1 hex strip: x=0 fixed, x=3 moving, sides free)
+        _session_progress(6, 17, "Free-patch interior node regression")
         strip_cgns = joinpath(tmp, "strip3.cgns")
         let
             xs = Float64[]
@@ -491,6 +503,7 @@ end
         @test all(i -> abs(x1_strip[1, i] - x0_strip[1, i]) > 1.0e-3, interior_free)
 
         # 2-block nested 3D FFD (:param_space and :physical_additive)
+        _session_progress(7, 17, "Nested 3D FFD & AD")
         for nmode in ("param_space", "physical_additive")
             cfg_mb = joinpath(tmp, "nested_$(nmode).yml")
             write(
@@ -546,6 +559,7 @@ end
         end
 
         # 2D meridional FFD + turbomachinery + endwall_projection + mixing_plane
+        _session_progress(8, 17, "2D meridional FFD, turbomachinery & AD")
         cfg_turbo = joinpath(tmp, "turbo_merid.yml")
         write(
             cfg_turbo,
@@ -623,6 +637,7 @@ end
         end
 
         # plane_projection with patches (empty node_indices) resolves nodes automatically
+        _session_progress(9, 17, "Plane projection, Menger curvature & error guards")
         cfg_pp_patch = joinpath(tmp, "pp_patches.yml")
         write(
             cfg_pp_patch,
@@ -757,5 +772,807 @@ end
             """
         )
         @test_throws ConfigError build_session(cfg_bad_free_con)
+
+        # 3D-only FFD + turbomachinery.endwall_patches (NO ffd_2d): real axisymmetric
+        _session_progress(10, 17, "3D FFD + spanwise endwall map & AD")
+        # endwall projection on both blade-root junctions and :free endwall nodes, with
+        # Enzyme Forward (session_jvp!) and Reverse (session_vjp!) AD vs central FD.
+        ann_path = joinpath(tmp, "annulus.cgns")
+        let
+            nz, nt, nr = 5, 3, 3
+            r_hub, r_shroud = 0.2, 0.4
+            n_pts = nz * nt * nr
+            xs = Vector{Float64}(undef, n_pts)
+            ys = Vector{Float64}(undef, n_pts)
+            zs = Vector{Float64}(undef, n_pts)
+            nid(i, j, k) = Int32(i + nz * ((j - 1) + nt * (k - 1)))
+            for k in 1:nr, j in 1:nt, i in 1:nz
+                z = (i - 1) / (nz - 1) * 0.4
+                theta = (j - 1) / (nt - 1) * 0.4
+                r = r_hub + (k - 1) / (nr - 1) * (r_shroud - r_hub)
+                idx = Int(nid(i, j, k))
+                xs[idx] = r * cos(theta)
+                ys[idx] = r * sin(theta)
+                zs[idx] = z
+            end
+            n_hex = (nz - 1) * (nt - 1) * (nr - 1)
+            hex_conn = Int32[]
+            for k in 1:(nr - 1), j in 1:(nt - 1), i in 1:(nz - 1)
+                append!(
+                    hex_conn,
+                    Int32[
+                        nid(i, j, k), nid(i, j, k + 1), nid(i, j + 1, k + 1),
+                        nid(i, j + 1, k), nid(i + 1, j, k), nid(i + 1, j, k + 1),
+                        nid(i + 1, j + 1, k + 1), nid(i + 1, j + 1, k)
+                    ]
+                )
+            end
+            hub_conn = Int32[]
+            shr_conn = Int32[]
+            bld_conn = Int32[]
+            for j in 1:(nt - 1), i in 1:(nz - 1)
+
+                append!(hub_conn, Int32[
+                    nid(i, j, 1), nid(i + 1, j, 1), nid(i + 1, j + 1, 1), nid(i, j + 1, 1)])
+                append!(shr_conn,
+                    Int32[nid(i, j, nr), nid(i + 1, j, nr),
+                        nid(i + 1, j + 1, nr), nid(i, j + 1, nr)])
+            end
+            for k in 1:(nr - 1), i in 1:(nz - 1)
+
+                append!(bld_conn, Int32[
+                    nid(i, 2, k), nid(i + 1, 2, k), nid(i + 1, 2, k + 1), nid(i, 2, k + 1)])
+            end
+            h5open(ann_path, "w") do f
+                attrs(f)["label"] = "CGNSLibraryVersion_t"
+                create_dataset(f, "CGNSLibraryVersion", Float32, (1,))[1] = 3.3f0
+                base = create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                attrs(base)["type"] = "I4"
+                create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+                zone = create_group(base, "Z1")
+                attrs(zone)["label"] = "Zone_t"
+                create_dataset(zone, " data", Int32, (3, 1))[:, 1] = Int32[n_pts, n_hex, 0]
+                zt = create_group(zone, "ZoneType")
+                attrs(zt)["label"] = "ZoneType_t"
+                create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+                gc = create_group(zone, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                for (nm, vals) in (("CoordinateX", xs), ("CoordinateY", ys), (
+                    "CoordinateZ", zs))
+                    cg = create_group(gc, nm)
+                    attrs(cg)["label"] = "DataArray_t"
+                    create_dataset(cg, " data", Float64, (n_pts,))[:] = vals
+                end
+                es = create_group(zone, "HexElements")
+                attrs(es)["label"] = "Elements_t"
+                create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+                create_dataset(create_group(es, "ElementRange"), " data", Int32, (2,))[:] = Int32[1, n_hex]
+                create_dataset(
+                    create_group(es, "ElementConnectivity"), " data", Int32, (length(hex_conn),)
+                )[:] = hex_conn
+                zbc = create_group(zone, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                fid = Int32(n_hex + 1)
+                for (pname, conn) in (("blade", bld_conn), ("hub", hub_conn), (
+                    "shroud", shr_conn))
+                    nf = div(length(conn), 4)
+                    ps = create_group(zone, "Sec_$pname")
+                    attrs(ps)["label"] = "Elements_t"
+                    create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                    create_dataset(create_group(ps, "ElementRange"), " data", Int32, (2,))[:] = Int32[fid, fid + nf - 1]
+                    create_dataset(
+                        create_group(ps, "ElementConnectivity"), " data", Int32, (length(conn),)
+                    )[:] = conn
+                    bc = create_group(zbc, pname)
+                    attrs(bc)["label"] = "BC_t"
+                    create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                    create_dataset(create_group(bc, "PointList"), " data", Int32, (1, nf))[
+                        1, :] = Int32.(fid:(fid + nf - 1))
+                    create_dataset(create_group(bc, "GridLocation"), " data",
+                        UInt8, (10,))[:] = Vector{UInt8}("FaceCenter")
+                    fid += Int32(nf)
+                end
+            end
+        end
+        cfg_ew3d = joinpath(tmp, "ew3d.yml")
+        write(
+            cfg_ew3d,
+            """
+            metadata: { name: ew3d, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { role: fixed }
+                shroud: { role: fixed }
+                blade: { role: moving }
+            ffd:
+              blocks:
+                - name: b3d
+                  type: box
+                  dim: 3
+                  min: [0.0, -0.1, -0.1]
+                  max: [0.5, 0.3, 0.5]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+            turbomachinery:
+              endwall_patches: [hub, shroud]
+            design_variables:
+              - name: radial_pull
+                type: local_shift
+                target_indices: [1, 2, 3, 4, 5, 6, 7, 8]
+                axis: [1.0, 0.0, 0.0]
+                scale: 0.02
+            """
+        )
+        sew = build_session(cfg_ew3d; method = :tree, threaded = false)
+        @test sew.ffd_tree !== nothing
+        @test sew.ffd_2d === nothing
+        @test !isnothing(sew.pipeline.surf_map!.spanwise_maps[1])
+        @test isempty(sew.post_volume_constraints[1])
+        deform!(sew, [0.5])
+        x_ew = sew.mesh.zones[1].coords
+        hub_nodes = unique(sew.mesh.zones[1].patches["hub"].face_nodes)
+        shr_nodes = unique(sew.mesh.zones[1].patches["shroud"].face_nodes)
+        @test maximum(abs.(hypot.(x_ew[1, hub_nodes], x_ew[2, hub_nodes]) .- 0.2)) < 1.0e-10
+        @test maximum(abs.(hypot.(x_ew[1, shr_nodes], x_ew[2, shr_nodes]) .- 0.4)) < 1.0e-10
+        # Verify Forward & Reverse AD through spanwise endwall map + IDWarp
+        a_ew = [0.3]
+        da_ew = [1.0]
+        nv_ew = size(sew.pipeline.zones[1].X_vol0, 2)
+        dX_ew = [zeros(3, nv_ew)]
+        dg_ew = zeros(Float64, sew.n_constraints)
+        session_jvp!(dX_ew, dg_ew, sew, a_ew, da_ew)
+        h_ew = 1.0e-6
+        deform!(sew, a_ew .+ h_ew .* da_ew)
+        xp_ew = copy(sew.mesh.zones[1].coords)
+        deform!(sew, a_ew .- h_ew .* da_ew)
+        xm_ew = copy(sew.mesh.zones[1].coords)
+        dX_ew_fd = (xp_ew .- xm_ew) ./ (2 * h_ew)
+        @test maximum(abs.(dX_ew[1] .- dX_ew_fd)) < 1.0e-6
+        X_bar_ew = [reshape(sin.(collect(1.0:(3 * nv_ew))), 3, nv_ew)]
+        abar_ew = zeros(Float64, 1)
+        session_vjp!(abar_ew, sew, a_ew, X_bar_ew, Float64[])
+        @test isapprox(abar_ew[1], sum(X_bar_ew[1] .* dX_ew_fd); rtol = 1.0e-5, atol = 1.0e-7)
+
+        # :free endwalls with attached blade build EndwallIDW slides (no post-IDWarp slam).
+        _session_progress(11, 17, "Free endwall 2D-IDW sliding")
+        cfg_ew_free = joinpath(tmp, "ew3d_free.yml")
+        write(
+            cfg_ew_free,
+            replace(read(cfg_ew3d, String), "role: fixed" => "role: free")
+        )
+        sew_free = build_session(cfg_ew_free; method = :tree, threaded = false)
+        @test isempty(sew_free.post_volume_constraints[1])
+        @test length(sew_free.pipeline.surf_map!.endwall_slides[1]) == 2
+        deform!(sew_free, [0.3])
+        xf = sew_free.mesh.zones[1].coords
+        @test maximum(abs.(hypot.(xf[1, hub_nodes], xf[2, hub_nodes]) .- 0.2)) < 1.0e-10
+        @test maximum(abs.(hypot.(xf[1, shr_nodes], xf[2, shr_nodes]) .- 0.4)) < 1.0e-10
+        # Verify Forward & Reverse AD through active EndwallIDW slides on :free endwalls
+        a_ef = [0.2]
+        da_ef = [1.0]
+        nv_ef = size(sew_free.pipeline.zones[1].X_vol0, 2)
+        dX_ef = [zeros(3, nv_ef)]
+        dg_ef = zeros(Float64, sew_free.n_constraints)
+        session_jvp!(dX_ef, dg_ef, sew_free, a_ef, da_ef)
+        h_ef = 1.0e-6
+        deform!(sew_free, a_ef .+ h_ef .* da_ef)
+        xp_ef = copy(sew_free.mesh.zones[1].coords)
+        deform!(sew_free, a_ef .- h_ef .* da_ef)
+        xm_ef = copy(sew_free.mesh.zones[1].coords)
+        dX_ef_fd = (xp_ef .- xm_ef) ./ (2 * h_ef)
+        @test maximum(abs.(dX_ef[1] .- dX_ef_fd)) < 1.0e-6
+        X_bar_ef = [reshape(cos.(collect(1.0:(3 * nv_ef))), 3, nv_ef)]
+        abar_ef = zeros(Float64, 1)
+        session_vjp!(abar_ef, sew_free, a_ef, X_bar_ef, Float64[])
+        @test isapprox(abar_ef[1], sum(X_bar_ef[1] .* dX_ef_fd); rtol = 1.0e-5, atol = 1.0e-7)
+
+        # Cross-dimension 2D meridional FFD -> 3D blade FFD parent coupling
+        _session_progress(12, 17, "Cross-dimension 2D->3D parent coupling")
+        cfg_2d3d = joinpath(tmp, "cross_2d3d.yml")
+        write(
+            cfg_2d3d,
+            """
+            metadata: { name: cross_2d3d, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { role: free }
+                shroud: { role: free }
+                blade: { role: moving }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+                - name: b3d
+                  type: box
+                  dim: 3
+                  min: [0.0, -0.05, -0.05]
+                  max: [0.45, 0.25, 0.45]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+                  parent: merid
+                  nesting_mode: physical_additive
+            turbomachinery:
+              endwall_patches: [hub, shroud]
+            design_variables:
+              - name: blade_x
+                type: local_shift
+                target_indices: [1, 2, 3, 4, 5, 6, 7, 8]
+                axis: [1.0, 0.0, 0.0]
+                scale: 0.01
+            """
+        )
+        s23 = build_session(cfg_2d3d; method = :tree, threaded = false)
+        @test s23.ffd_tree !== nothing && s23.ffd_2d !== nothing
+        sm23 = s23.pipeline.surf_map!
+        @test sm23.has_2d_parent
+        @test sm23.meridional_parents_3d == [1]
+        @test sm23.child3d_par_embs_2d[1] !== nothing
+        # 4-arg `_apply_session_cp_and_surface!` shifts child 3D CPs & surface cleanly
+        Xs_23 = [copy(s23.pipeline.zones[1].X_surf0)]
+        dP3_23 = zeros(Float64, 3, size(sm23.P0, 2))
+        dP2_23 = fill(0.02, 2, size(sm23.P0_2d, 2)) # uniform +0.02m in z and r
+        dP3_out = MeshAmoeba._apply_session_cp_and_surface!(Xs_23, sm23, dP3_23, dP2_23)
+        @test maximum(abs.(dP3_out[3, :] .- 0.02)) < 1.0e-10 # z shifted by +0.02
+        @test maximum(abs.(Xs_23[1] .- s23.pipeline.zones[1].X_surf0)) > 1.0e-3
+
+        # Hub/shroud cantilevered tip clearances (symmetric + baseline identity)
+        _session_progress(13, 17, "Hub/shroud cantilevered tip clearances")
+        cfg_tips = joinpath(tmp, "tips_session.yml")
+        write(
+            cfg_tips,
+            """
+            metadata: { name: tips_session, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { role: fixed }
+                shroud: { role: fixed }
+                blade: { role: moving }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+            turbomachinery:
+              endwall_patches: [hub, shroud]
+              hub_tip_patches: [blade]
+              hub_tip_clearance: 0.01
+              shroud_tip_patches: [blade]
+              shroud_tip_clearance: 0.02
+            design_variables:
+              - name: merid_r
+                type: local_shift
+                target_indices: [1, 2, 3, 4]
+                axis: [0.0, 1.0, 0.0]
+                scale: 0.02
+            """
+        )
+        stips = build_session(cfg_tips; method = :tree, threaded = false)
+        sm_t = stips.pipeline.surf_map!.spanwise_maps[1]
+        @test sm_t !== nothing
+        @test !sm_t.blade_touches_shroud
+        @test sm_t.hub_tip_clearance == 0.01
+        @test sm_t.tip_clearance == 0.02
+        deform!(stips, [0.0])
+        @test maximum(abs.(stips.mesh.zones[1].coords .- stips.pipeline.zones[1].X_vol0)) <
+              1.0e-12
+        deform!(stips, [0.5])
+        xt = stips.mesh.zones[1].coords
+        # Endwalls follow the 2D meridional FFD (+0.01 radial shift) together with the blade
+        @test maximum(abs.(hypot.(xt[1, hub_nodes], xt[2, hub_nodes]) .- 0.21)) < 1.0e-10
+        @test maximum(abs.(hypot.(xt[1, shr_nodes], xt[2, shr_nodes]) .- 0.41)) < 1.0e-10
+        # Verify blade shifts smoothly with deformed 2D FFD while keeping finite coordinates
+        @test all(isfinite, xt)
+
+        # Axisymmetric Inlet/Outlet (radial & conical r_span > z_span) + Enzyme Forward/Reverse AD
+        _session_progress(14, 17, "Axisymmetric Inlet/Outlet projection & AD")
+        io_path = joinpath(tmp, "inlet_outlet.cgns")
+        let
+            nz, nt, nr = 5, 3, 3
+            r_hub, r_shroud = 0.2, 0.4
+            n_pts = nz * nt * nr
+            xs = Vector{Float64}(undef, n_pts)
+            ys = Vector{Float64}(undef, n_pts)
+            zs = Vector{Float64}(undef, n_pts)
+            nid(i, j, k) = Int32(i + nz * ((j - 1) + nt * (k - 1)))
+            for k in 1:nr, j in 1:nt, i in 1:nz
+                r = r_hub + (k - 1) / (nr - 1) * (r_shroud - r_hub)
+                z_end = 0.4 + 0.1 * (r - r_hub) / (r_shroud - r_hub) # conical outlet: r_span > z_span
+                z = (i - 1) / (nz - 1) * z_end
+                theta = (j - 1) / (nt - 1) * 0.4
+                idx = Int(nid(i, j, k))
+                xs[idx] = r * cos(theta)
+                ys[idx] = r * sin(theta)
+                zs[idx] = z
+            end
+            n_hex = (nz - 1) * (nt - 1) * (nr - 1)
+            hex_conn = Int32[]
+            for k in 1:(nr - 1), j in 1:(nt - 1), i in 1:(nz - 1)
+                append!(
+                    hex_conn,
+                    Int32[
+                        nid(i, j, k), nid(i, j, k + 1), nid(i, j + 1, k + 1),
+                        nid(i, j + 1, k), nid(i + 1, j, k), nid(i + 1, j, k + 1),
+                        nid(i + 1, j + 1, k + 1), nid(i + 1, j + 1, k)
+                    ]
+                )
+            end
+            hub_conn = Int32[]
+            shr_conn = Int32[]
+            bld_conn = Int32[]
+            inl_conn = Int32[]
+            out_conn = Int32[]
+            for j in 1:(nt - 1), i in 1:(nz - 1)
+
+                append!(hub_conn, Int32[
+                    nid(i, j, 1), nid(i + 1, j, 1), nid(i + 1, j + 1, 1), nid(i, j + 1, 1)])
+                append!(shr_conn,
+                    Int32[
+                        nid(i, j, nr), nid(i + 1, j, nr), nid(i + 1, j + 1, nr), nid(
+                            i, j +
+                               1, nr)])
+            end
+            for k in 1:(nr - 1), i in 1:(nz - 1)
+
+                append!(bld_conn, Int32[
+                    nid(i, 2, k), nid(i + 1, 2, k), nid(i + 1, 2, k + 1), nid(i, 2, k + 1)])
+            end
+            for k in 1:(nr - 1), j in 1:(nt - 1)
+
+                append!(inl_conn, Int32[
+                    nid(1, j, k), nid(1, j + 1, k), nid(1, j + 1, k + 1), nid(1, j, k + 1)])
+                append!(out_conn,
+                    Int32[
+                        nid(nz, j, k), nid(nz, j + 1, k), nid(nz, j + 1, k + 1), nid(nz, j, k +
+                                                                                            1)])
+            end
+            h5open(io_path, "w") do f
+                attrs(f)["label"] = "CGNSLibraryVersion_t"
+                create_dataset(f, "CGNSLibraryVersion", Float32, (1,))[1] = 3.3f0
+                base = create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                attrs(base)["type"] = "I4"
+                create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+                zone = create_group(base, "Z1")
+                attrs(zone)["label"] = "Zone_t"
+                create_dataset(zone, " data", Int32, (3, 1))[:, 1] = Int32[n_pts, n_hex, 0]
+                zt = create_group(zone, "ZoneType")
+                attrs(zt)["label"] = "ZoneType_t"
+                create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+                gc = create_group(zone, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                for (nm, vals) in (("CoordinateX", xs), ("CoordinateY", ys), (
+                    "CoordinateZ", zs))
+                    cg = create_group(gc, nm)
+                    attrs(cg)["label"] = "DataArray_t"
+                    create_dataset(cg, " data", Float64, (n_pts,))[:] = vals
+                end
+                es = create_group(zone, "HexElements")
+                attrs(es)["label"] = "Elements_t"
+                create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+                create_dataset(create_group(es, "ElementRange"), " data", Int32, (2,))[:] = Int32[1, n_hex]
+                create_dataset(
+                    create_group(es, "ElementConnectivity"), " data", Int32, (length(hex_conn),)
+                )[:] = hex_conn
+                zbc = create_group(zone, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                fid = Int32(n_hex + 1)
+                for (pname, conn) in (
+                    ("blade", bld_conn), ("hub", hub_conn), ("shroud", shr_conn),
+                    ("inlet", inl_conn), ("outlet", out_conn)
+                )
+                    nf = div(length(conn), 4)
+                    ps = create_group(zone, "Sec_$pname")
+                    attrs(ps)["label"] = "Elements_t"
+                    create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                    create_dataset(create_group(ps, "ElementRange"), " data", Int32, (2,))[:] = Int32[fid, fid + nf - 1]
+                    create_dataset(
+                        create_group(ps, "ElementConnectivity"), " data", Int32, (length(conn),)
+                    )[:] = conn
+                    bc = create_group(zbc, pname)
+                    attrs(bc)["label"] = "BC_t"
+                    create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                    create_dataset(create_group(bc, "PointList"), " data", Int32, (1, nf))[
+                        1, :] = Int32.(fid:(fid + nf - 1))
+                    create_dataset(create_group(bc, "GridLocation"), " data",
+                        UInt8, (10,))[:] = Vector{UInt8}("FaceCenter")
+                    fid += Int32(nf)
+                end
+            end
+        end
+        cfg_io = joinpath(tmp, "axisym_io.yml")
+        write(
+            cfg_io,
+            """
+            metadata: { name: axisym_io, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: inlet_outlet.cgns, unit: m }
+              patches:
+                hub: { role: free }
+                shroud: { role: free }
+                blade: { role: moving }
+                inlet: { role: free }
+                outlet: { role: free }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.6, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+            turbomachinery:
+              endwall_patches: [hub, shroud]
+              mixing_plane_patches: [inlet, outlet]
+            design_variables:
+              - name: merid_z
+                type: local_shift
+                target_indices: [1, 2, 3, 4]
+                axis: [1.0, 0.0, 0.0]
+                scale: 0.02
+            """
+        )
+        sio = build_session(cfg_io; method = :tree, threaded = false)
+        @test length(sio.pipeline.surf_map!.axisym_boundaries[1]) == 2
+        x0_io = copy(sio.pipeline.zones[1].X_vol0)
+        inl_nodes = unique(sio.mesh.zones[1].patches["inlet"].face_nodes)
+        out_nodes = unique(sio.mesh.zones[1].patches["outlet"].face_nodes)
+        deform!(sio, [0.4])
+        x1_io = sio.mesh.zones[1].coords
+        # Every inlet/outlet node moved axially by +0.008m while preserving azimuth theta
+        for v in (inl_nodes..., out_nodes...)
+            t0 = atan(x0_io[2, v], x0_io[1, v])
+            t1 = atan(x1_io[2, v], x1_io[1, v])
+            @test abs(atan(sin(t1 - t0), cos(t1 - t0))) < 1.0e-12
+            @test isapprox(x1_io[3, v] - x0_io[3, v], 0.008; atol = 1.0e-10)
+        end
+        # Verify Forward & Reverse AD vs central FD through axisymmetric boundaries
+        a_io = [0.25]
+        da_io = [1.0]
+        nv_io = size(x0_io, 2)
+        dX_io = [zeros(3, nv_io)]
+        dg_io = zeros(Float64, sio.n_constraints)
+        session_jvp!(dX_io, dg_io, sio, a_io, da_io)
+        h_io = 1.0e-6
+        deform!(sio, a_io .+ h_io .* da_io)
+        xp_io = copy(sio.mesh.zones[1].coords)
+        deform!(sio, a_io .- h_io .* da_io)
+        xm_io = copy(sio.mesh.zones[1].coords)
+        dX_io_fd = (xp_io .- xm_io) ./ (2 * h_io)
+        @test maximum(abs.(dX_io[1] .- dX_io_fd)) < 1.0e-6
+        X_bar_io = [reshape(sin.(collect(1.0:(3 * nv_io))), 3, nv_io)]
+        abar_io = zeros(Float64, 1)
+        session_vjp!(abar_io, sio, a_io, X_bar_io, Float64[])
+        @test isapprox(abar_io[1], sum(X_bar_io[1] .* dX_io_fd); rtol = 1.0e-5, atol = 1.0e-7)
+
+        # Multi-zone session with duplicate patch names and ZoneName:PatchName qualifiers
+        _session_progress(15, 17, "Multi-zone duplicate patch names")
+        cp(joinpath(tmp, "annulus.cgns"), joinpath(tmp, "annulus_s1.cgns"); force = true)
+        cfg_mz = joinpath(tmp, "mz_dup.yml")
+        write(
+            cfg_mz,
+            """
+            metadata: { name: mz_dup, schema_version: 1 }
+            mesh:
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              zones:
+                - name: R1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: annulus.cgns, unit: m }
+                  patches:
+                    hub: { role: fixed }
+                    shroud: { role: fixed }
+                    blade: { role: moving }
+                - name: S1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: annulus_s1.cgns, unit: m }
+                  patches:
+                    hub: { role: fixed }
+                    shroud: { role: fixed }
+                    blade: { role: moving }
+            ffd:
+              blocks:
+                - name: b3d
+                  type: box
+                  dim: 3
+                  min: [0.0, -0.1, -0.1]
+                  max: [0.5, 0.3, 0.5]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+            turbomachinery:
+              endwall_patches: ["R1:hub", "R1:shroud", "S1:hub", "S1:shroud"]
+              shroud_tip_patches: ["R1:blade"]
+              shroud_tip_clearance: 0.015
+              hub_tip_patches: ["S1:blade"]
+              hub_tip_clearance: 0.01
+            design_variables:
+              - name: radial_pull
+                type: local_shift
+                target_indices: [1, 2, 3, 4, 5, 6, 7, 8]
+                axis: [1.0, 0.0, 0.0]
+                scale: 0.02
+            """
+        )
+        smz = build_session(cfg_mz; method = :tree, threaded = false)
+        @test length(smz.mesh.zones) == 2
+        sm_r1 = smz.pipeline.surf_map!.spanwise_maps[1]
+        sm_s1 = smz.pipeline.surf_map!.spanwise_maps[2]
+        @test sm_r1 !== nothing && sm_r1.tip_clearance == 0.015 &&
+              sm_r1.hub_tip_clearance == 0.0
+        @test sm_s1 !== nothing && sm_s1.tip_clearance == 0.0 &&
+              sm_s1.hub_tip_clearance == 0.01
+        deform!(smz, [0.2])
+        for iz in 1:2
+            xz = smz.mesh.zones[iz].coords
+            @test maximum(abs.(hypot.(xz[1, hub_nodes], xz[2, hub_nodes]) .- 0.2)) < 1.0e-10
+            @test maximum(abs.(hypot.(xz[1, shr_nodes], xz[2, shr_nodes]) .- 0.4)) < 1.0e-10
+        end
+
+        # Disconnected shroud + periodic endwall edges follow 2D meridional FFD
+        _session_progress(16, 17, "Disconnected shroud & periodic endwalls follow 2D FFD")
+        disc_path = joinpath(tmp, "disc_per.cgns")
+        let
+            nz, nt, nr = 5, 3, 4
+            r_hub, r_shroud = 0.2, 0.4
+            n_pts = nz * nt * nr
+            xs = Vector{Float64}(undef, n_pts)
+            ys = Vector{Float64}(undef, n_pts)
+            zs = Vector{Float64}(undef, n_pts)
+            nid(i, j, k) = Int32(i + nz * ((j - 1) + nt * (k - 1)))
+            for k in 1:nr, j in 1:nt, i in 1:nz
+                z = (i - 1) / (nz - 1) * 0.4
+                theta = (j - 1) / (nt - 1) * 0.4
+                r = r_hub + (k - 1) / (nr - 1) * (r_shroud - r_hub)
+                idx = Int(nid(i, j, k))
+                xs[idx] = r * cos(theta)
+                ys[idx] = r * sin(theta)
+                zs[idx] = z
+            end
+            n_hex = (nz - 1) * (nt - 1) * (nr - 1)
+            hex_conn = Int32[]
+            for k in 1:(nr - 1), j in 1:(nt - 1), i in 1:(nz - 1)
+                append!(
+                    hex_conn,
+                    Int32[
+                        nid(i, j, k), nid(i, j, k + 1), nid(i, j + 1, k + 1),
+                        nid(i, j + 1, k), nid(i + 1, j, k), nid(i + 1, j, k + 1),
+                        nid(i + 1, j + 1, k + 1), nid(i + 1, j + 1, k)
+                    ]
+                )
+            end
+            hub_conn = Int32[]
+            shr_conn = Int32[]
+            bld_conn = Int32[]
+            per1_conn = Int32[]
+            per2_conn = Int32[]
+            for j in 1:(nt - 1), i in 1:(nz - 1)
+
+                append!(
+                    hub_conn,
+                    Int32[nid(i, j, 1), nid(i + 1, j, 1), nid(i + 1, j + 1, 1),
+                        nid(i, j + 1, 1)]
+                )
+                append!(
+                    shr_conn,
+                    Int32[nid(i, j, nr), nid(i + 1, j, nr), nid(i + 1, j + 1, nr),
+                        nid(i, j + 1, nr)]
+                )
+            end
+            # Blade stops at k = nr - 1 (detached from shroud -> tip gap!)
+            for k in 1:(nr - 2), i in 1:(nz - 1)
+
+                append!(
+                    bld_conn,
+                    Int32[nid(i, 2, k), nid(i + 1, 2, k), nid(i + 1, 2, k + 1),
+                        nid(i, 2, k + 1)]
+                )
+            end
+            for k in 1:(nr - 1), i in 1:(nz - 1)
+
+                append!(
+                    per1_conn,
+                    Int32[nid(i, 1, k), nid(i + 1, 1, k), nid(i + 1, 1, k + 1),
+                        nid(i, 1, k + 1)]
+                )
+                append!(
+                    per2_conn,
+                    Int32[nid(i, nt, k), nid(i + 1, nt, k), nid(i + 1, nt, k + 1),
+                        nid(i, nt, k + 1)]
+                )
+            end
+            h5open(disc_path, "w") do f
+                attrs(f)["label"] = "CGNSLibraryVersion_t"
+                create_dataset(f, "CGNSLibraryVersion", Float32, (1,))[1] = 3.3f0
+                base = create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                attrs(base)["type"] = "I4"
+                create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+                zone = create_group(base, "Z1")
+                attrs(zone)["label"] = "Zone_t"
+                create_dataset(zone, " data", Int32, (3, 1))[:, 1] = Int32[n_pts, n_hex, 0]
+                zt = create_group(zone, "ZoneType")
+                attrs(zt)["label"] = "ZoneType_t"
+                create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+                gc = create_group(zone, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                for (nm, vals) in (
+                    ("CoordinateX", xs), ("CoordinateY", ys), ("CoordinateZ", zs)
+                )
+                    cg = create_group(gc, nm)
+                    attrs(cg)["label"] = "DataArray_t"
+                    create_dataset(cg, " data", Float64, (n_pts,))[:] = vals
+                end
+                es = create_group(zone, "HexElements")
+                attrs(es)["label"] = "Elements_t"
+                create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+                create_dataset(
+                    create_group(es, "ElementRange"), " data", Int32, (2,)
+                )[:] = Int32[1, n_hex]
+                create_dataset(
+                    create_group(es, "ElementConnectivity"), " data", Int32,
+                    (length(hex_conn),)
+                )[:] = hex_conn
+                zbc = create_group(zone, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                fid = Int32(n_hex + 1)
+                for (pname, conn) in (
+                    ("blade", bld_conn), ("hub", hub_conn), ("shroud", shr_conn),
+                    ("per1", per1_conn), ("per2", per2_conn)
+                )
+                    nf = div(length(conn), 4)
+                    ps = create_group(zone, "Sec_$pname")
+                    attrs(ps)["label"] = "Elements_t"
+                    create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                    create_dataset(
+                        create_group(ps, "ElementRange"), " data", Int32, (2,)
+                    )[:] = Int32[fid, fid + nf - 1]
+                    create_dataset(
+                        create_group(ps, "ElementConnectivity"), " data", Int32,
+                        (length(conn),)
+                    )[:] = conn
+                    bc = create_group(zbc, pname)
+                    attrs(bc)["label"] = "BC_t"
+                    create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                    create_dataset(
+                        create_group(bc, "PointList"), " data", Int32, (1, nf)
+                    )[1, :] = Int32.(fid:(fid + nf - 1))
+                    create_dataset(
+                        create_group(bc, "GridLocation"), " data", UInt8, (10,)
+                    )[:] = Vector{UInt8}("FaceCenter")
+                    fid += Int32(nf)
+                end
+            end
+        end
+        cfg_dp = joinpath(tmp, "disc_per.yml")
+        write(
+            cfg_dp,
+            """
+            metadata: { name: disc_per, schema_version: 1 }
+            mesh:
+              name: z1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: disc_per.cgns, unit: m }
+              periodicity: { type: rotational, n_blades: 16 }
+              patches:
+                hub: { role: free }
+                shroud: { role: fixed }
+                blade: { role: moving }
+                per1: { role: periodic, partner: per2 }
+                per2: { role: periodic, partner: per1 }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+            turbomachinery:
+              endwall_patches: [hub, shroud]
+              shroud_tip_patches: [blade]
+              shroud_tip_clearance: 0.01
+            design_variables:
+              - name: merid_r
+                type: local_shift
+                target_indices: [1, 2, 3, 4]
+                axis: [0.0, 1.0, 0.0]
+                scale: 0.02
+            """
+        )
+        sdp = build_session(cfg_dp; method = :tree, threaded = false)
+        deform!(sdp, [0.5]) # +0.01m radial shift across entire 2D meridional FFD
+        xdp = sdp.mesh.zones[1].coords
+        dh_nodes = unique(sdp.mesh.zones[1].patches["hub"].face_nodes)
+        ds_nodes = unique(sdp.mesh.zones[1].patches["shroud"].face_nodes)
+        # Disconnected shroud AND periodic edges on both hub & shroud follow 2D FFD
+        @test maximum(abs.(hypot.(xdp[1, dh_nodes], xdp[2, dh_nodes]) .- 0.21)) < 1.0e-10
+        @test maximum(abs.(hypot.(xdp[1, ds_nodes], xdp[2, ds_nodes]) .- 0.41)) < 1.0e-10
+        # Periodic-edge vertices on hub are NOT pinned at 0.2
+        @test !any(is_fx -> is_fx, sdp.pipeline.surf_map!.endwall_slides[1][1].is_fixed)
+
+        # ZoneName:PatchName explicit endwall exclusion in build_session
+        _session_progress(17, 17, "Qualified ZoneName:PatchName explicit exclusion")
+        cfg_qex = joinpath(tmp, "qex.yml")
+        write(
+            cfg_qex,
+            """
+            metadata: { name: qex, schema_version: 1 }
+            mesh:
+              name: R1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { role: fixed }
+                shroud: { role: fixed }
+                blade: { role: moving }
+            ffd:
+              blocks:
+                - name: merid
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+            turbomachinery:
+              endwall_patches: ["R1:hub", "R1:shroud"]
+            surface_constraints:
+              - name: explicit_shroud
+                type: endwall_projection
+                patches: ["R1:shroud"]
+            """
+        )
+        sqex = build_session(cfg_qex; method = :tree, threaded = false)
+        @test sqex.pipeline.surf_map!.spanwise_maps[1].has_hub
+        @test !sqex.pipeline.surf_map!.spanwise_maps[1].has_shroud
     end
 end
