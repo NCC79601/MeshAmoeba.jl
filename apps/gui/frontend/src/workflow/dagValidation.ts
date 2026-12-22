@@ -137,12 +137,16 @@ export function validateConnection(
     }
   ];
   for (const n of nodes) {
-    if (n.type === "coordinate_transform") {
+    if (
+      n.type === "coordinate_transform" ||
+      n.type === "mesh_transform" ||
+      n.type === "coordinate_system"
+    ) {
       if (hasUpstreamKind(byId, augmented, n.id, FFD_KINDS)) {
         return {
           valid: false,
           reason:
-            "Coordinate Transform must be placed strictly upstream of FFD nodes (cannot follow an FFD block)."
+            "Mesh Transform and Coordinate System must be placed strictly upstream of FFD nodes."
         };
       }
     }

@@ -2,10 +2,14 @@ import { parseMag1Frame, parseMag2Surface, parseMag3Obstacle } from "./protocol"
 import type {
   ApiResponse,
   AppStatePayload,
+  FlowpathResponse,
   Mag1Frame,
   Mag2SurfaceBundle,
   Mag3ObstacleMesh,
+  NegativeCellsPayload,
   PeriodicityInfo,
+  PeriodicInferResponse,
+  RawPatchInfo,
   SliceResponse,
   StressSample,
   Vec3,
@@ -45,6 +49,24 @@ export const api = {
     return parseMag2Surface(await res.arrayBuffer());
   },
 
+  async fetchDeformedFrame(): Promise<Mag1Frame> {
+    const res = await fetch("/api/mesh/deformed");
+    if (!res.ok) throw new Error(`Failed to fetch deformed mesh frame (HTTP ${res.status})`);
+    return parseMag1Frame(await res.arrayBuffer());
+  },
+
+  resetSession: () =>
+    jsonRequest<AppStatePayload>("/api/session/reset", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  setPreviewIdwarp: (enabled: boolean) =>
+    jsonRequest<AppStatePayload>("/api/idwarp/preview", {
+      method: "POST",
+      body: JSON.stringify({ enabled })
+    }),
+
   async fetchObstacleMesh(index: number): Promise<Mag3ObstacleMesh> {
     const res = await fetch(`/api/mesh/obstacle/${index}`);
     if (!res.ok) throw new Error(`Failed to fetch obstacle ${index} (HTTP ${res.status})`);
@@ -65,7 +87,13 @@ export const api = {
       }
     ),
 
-  importMesh: (body: { paths: string[]; unit?: string; append?: boolean }) =>
+  importMesh: (body: {
+    paths: string[];
+    unit?: string;
+    append?: boolean;
+    zone_name?: string;
+    node_id?: string;
+  }) =>
     jsonRequest<AppStatePayload>("/api/mesh/import", {
       method: "POST",
       body: JSON.stringify(body)
@@ -79,31 +107,98 @@ export const api = {
     axis?: Vec3;
     angle_deg?: number;
     factors?: Vec3;
+    node_id?: string;
   }) =>
     jsonRequest<AppStatePayload>("/api/mesh/transform", {
       method: "POST",
       body: JSON.stringify(body)
     }),
 
+  fetchRawPatches: (nodeId?: string) =>
+    jsonRequest<{ zones: Array<{ zone_index: number; name?: string; raw_patches: RawPatchInfo[] }> }>(
+      nodeId
+        ? `/api/mesh/raw-patches?node_id=${encodeURIComponent(nodeId)}`
+        : "/api/mesh/raw-patches"
+    ),
+
   patchAction: (body: {
     zone_index: number;
-    action: "set_role" | "rename_alias" | "batch_alias_prefix";
+    action:
+      | "set_role"
+      | "rename_alias"
+      | "batch_alias_prefix"
+      | "merge_patches"
+      | "split_patch"
+      | "set_preserve";
     patch_names: string[];
+    cgns_patches?: string[];
+    raw_patch?: string;
+    preserved?: boolean;
     role?: string;
     partner?: string;
     new_name?: string;
     prefix?: string;
     periodicity?: PeriodicityInfo;
+    node_id?: string;
   }) =>
     jsonRequest<AppStatePayload>("/api/mesh/patches", {
       method: "POST",
       body: JSON.stringify(body)
     }),
 
+  setPatchPreserve: (body: {
+    zone_index: number;
+    raw_patch: string;
+    preserved: boolean;
+    node_id?: string;
+  }) =>
+    jsonRequest<AppStatePayload>("/api/mesh/patches", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "set_preserve",
+        patch_names: [body.raw_patch],
+        ...body
+      })
+    }),
+
+  fetchNodeState: (nodeId: string) =>
+    jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/state`),
+
+  async fetchNodeSurface(nodeId: string): Promise<Mag2SurfaceBundle> {
+    const res = await fetch(`/api/node/${encodeURIComponent(nodeId)}/surface`);
+    if (!res.ok) throw new Error(`Failed to fetch stage surface for ${nodeId} (HTTP ${res.status})`);
+    return parseMag2Surface(await res.arrayBuffer());
+  },
+
+  updateNode: (nodeId: string) =>
+    jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/update`, {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  resetNode: (nodeId: string) =>
+    jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/reset`, {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  nodeAction: (nodeId: string, body: Record<string, unknown>) =>
+    jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/action`, {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  updateAllNodes: () =>
+    jsonRequest<AppStatePayload>("/api/workflow/update-all", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
   updateConfigSection: (body: {
     section: "metadata" | "coordinate_system" | "periodicity" | "symmetry_planes" | "idwarp" | "output";
     zone_index?: number;
     data: Record<string, unknown>;
+    node_id?: string;
   }) =>
     jsonRequest<AppStatePayload>("/api/config/sections", {
       method: "POST",
@@ -125,7 +220,10 @@ export const api = {
     }),
 
   saveWorkflowState: (workflow: WorkflowGraph | null) =>
-    jsonRequest<{ workflow: WorkflowGraph | null }>("/api/workflow/state", {
+    jsonRequest<{
+      workflow: WorkflowGraph | null;
+      node_statuses?: Record<string, { status: import("./types").WorkflowNodeStatus; message: string }>;
+    }>("/api/workflow/state", {
       method: "POST",
       body: JSON.stringify({ workflow })
     }),
@@ -178,10 +276,19 @@ export const api = {
       body: JSON.stringify(body)
     }),
 
-  runVolume: () =>
-    jsonRequest<{ quality: ZoneQualityItem[] }>("/api/volume/run", {
+  runVolume: (maxNegativeCells = 200) =>
+    jsonRequest<{ quality: ZoneQualityItem[]; negative_cells?: NegativeCellsPayload }>(
+      "/api/volume/run",
+      {
+        method: "POST",
+        body: JSON.stringify({ max_negative_cells: maxNegativeCells })
+      }
+    ),
+
+  fetchNegativeCells: (maxCells: number) =>
+    jsonRequest<NegativeCellsPayload>("/api/volume/negative-cells", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify({ max_cells: maxCells })
     }),
 
   fetchVolumeSlice: (params: {
@@ -205,6 +312,43 @@ export const api = {
     jsonRequest<{ samples: StressSample[] }>("/api/stress-test", {
       method: "POST",
       body: JSON.stringify(params)
+    }),
+
+  undo: () =>
+    jsonRequest<AppStatePayload>("/api/history/undo", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  redo: () =>
+    jsonRequest<AppStatePayload>("/api/history/redo", {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+
+  inferPeriodicity: (body: {
+    zone_index: number;
+    node_id?: string;
+    patch_a?: string;
+    patch_b?: string;
+    patches_a?: string[];
+    patches_b?: string[];
+    mode?: "auto" | "rotational" | "translational";
+  }) =>
+    jsonRequest<PeriodicInferResponse>("/api/mesh/periodic/infer", {
+      method: "POST",
+      body: JSON.stringify(body)
+    }),
+
+  fetchFlowpath: (body?: {
+    zone_index?: number;
+    node_id?: string;
+    hub_patches?: string[];
+    shroud_patches?: string[];
+  }) =>
+    jsonRequest<FlowpathResponse>("/api/mesh/flowpath", {
+      method: "POST",
+      body: JSON.stringify(body ?? {})
     })
 };
 
@@ -252,15 +396,16 @@ export class DeformSocketClient {
     return this.seq;
   }
 
-  sendAlpha(alpha: number[], evalConstraints = true): number {
+  sendAlpha(alpha: number[], evalConstraints = true, runPreview = evalConstraints): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
       type: "set_alpha",
       seq,
       alpha,
-      eval_constraints: evalConstraints
+      eval_constraints: evalConstraints,
+      run_preview: runPreview
     };
-    if (evalConstraints) {
+    if (evalConstraints || runPreview) {
       // Flush immediately and drop any queued fast-drag frame so commit cannot be overtaken.
       this.cancelPending();
       this.sendNow(msg);
@@ -272,9 +417,10 @@ export class DeformSocketClient {
 
   sendCpDelta(
     cpIndex1Based: number,
-    delta: Vec3,
+    delta: Vec3 | [number, number],
     evalConstraints = true,
-    blockIndex = 1
+    blockIndex = 1,
+    runPreview = evalConstraints
   ): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
@@ -283,9 +429,34 @@ export class DeformSocketClient {
       cp_index: cpIndex1Based,
       delta,
       block_index: blockIndex,
-      eval_constraints: evalConstraints
+      eval_constraints: evalConstraints,
+      run_preview: runPreview
     };
-    if (evalConstraints) {
+    if (evalConstraints || runPreview) {
+      this.cancelPending();
+      this.sendNow(msg);
+    } else {
+      this.queueMessage(msg);
+    }
+    return seq;
+  }
+
+  sendCpsBatch(
+    updates: Array<{ cp_index: number; delta: number[] }>,
+    evalConstraints = true,
+    blockIndex = 1,
+    runPreview = evalConstraints
+  ): number {
+    const seq = this.nextSeq();
+    const msg: WsClientMessage = {
+      type: "set_cps",
+      seq,
+      block_index: blockIndex,
+      updates,
+      eval_constraints: evalConstraints,
+      run_preview: runPreview
+    };
+    if (evalConstraints || runPreview) {
       this.cancelPending();
       this.sendNow(msg);
     } else {
@@ -296,13 +467,35 @@ export class DeformSocketClient {
 
   sendEvalConstraints(): number {
     const pending = this.cancelPending();
-    if (pending && (pending.type === "set_alpha" || pending.type === "set_cp")) {
+    if (
+      pending &&
+      (pending.type === "set_alpha" || pending.type === "set_cp" || pending.type === "set_cps")
+    ) {
       const upgraded: WsClientMessage = { ...pending, eval_constraints: true };
       this.sendNow(upgraded);
       return upgraded.seq;
     }
     const seq = this.nextSeq();
     this.sendNow({ type: "eval_constraints", seq });
+    return seq;
+  }
+
+  sendEvalPreview(): number {
+    const pending = this.cancelPending();
+    if (
+      pending &&
+      (pending.type === "set_alpha" || pending.type === "set_cp" || pending.type === "set_cps")
+    ) {
+      const upgraded: WsClientMessage = {
+        ...pending,
+        eval_constraints: true,
+        run_preview: true
+      };
+      this.sendNow(upgraded);
+      return upgraded.seq;
+    }
+    const seq = this.nextSeq();
+    this.sendNow({ type: "eval_preview", seq });
     return seq;
   }
 

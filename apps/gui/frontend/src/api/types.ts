@@ -3,6 +3,31 @@ export type VisibilityMode = "solid" | "ghost" | "hidden";
 export type ThemeMode = "light" | "dark";
 export type SurfaceRenderMode = "surface" | "surface_edges" | "wireframe";
 export type FfdEditMode = "deform" | "baseline";
+export type ProjectionMode = "perspective" | "orthographic";
+export type SurfaceColorMode = "role" | "patch";
+export type GizmoTransformMode = "translate" | "scale" | "rotate";
+export type CpDofStatus = "selected_dv" | "other_dv" | "clamped" | "fixed";
+
+export interface Ffd2dPreviewData {
+  blockName: string;
+  nCp: [number, number];
+  cpFlat: [number, number][];
+  curves: [number, number][][];
+  origin: Vec3;
+  axis: Vec3;
+  thetaMin: number;
+  thetaMax: number;
+}
+
+export interface NegativeCellsPayload {
+  total_negative: number;
+  n_inverted?: number;
+  shown_count: number;
+  tri_positions: number[];
+  edge_positions: number[];
+  centroids: number[][];
+  min_sj: number;
+}
 
 export interface CoordinateSystemConfig {
   type: "cartesian" | "cylindrical";
@@ -55,11 +80,26 @@ export interface OutputInfo {
   vtk_volume: boolean;
 }
 
+export interface RawPatchOverlap {
+  patch: string;
+  shared_faces: number;
+}
+
+export interface RawPatchInfo {
+  name: string;
+  n_faces: number;
+  overlaps: RawPatchOverlap[];
+  owned_by?: string;
+}
+
 export interface PatchInfo {
   name: string;
   role: string;
+  n_faces?: number;
   cgns_patch?: string;
+  cgns_patches?: string[];
   partner?: string;
+  locked?: boolean;
 }
 
 export interface ZoneInfo {
@@ -68,9 +108,11 @@ export interface ZoneInfo {
   n_nodes: number;
   n_cells: number;
   patches: PatchInfo[];
+  raw_patches?: RawPatchInfo[];
   source_path?: string;
   transformed?: boolean;
   periodicity?: PeriodicityInfo;
+  periodicity_applied?: boolean;
   symmetry_planes?: SymmetryPlaneInfo[];
 }
 
@@ -110,6 +152,7 @@ export interface FFDBlockInfo {
   cp_coords0: number[][];
   cp_coords: number[][];
   edges: [number, number][];
+  boundary_curves?: number[][][];
   cp_offset: number;
 }
 
@@ -119,6 +162,10 @@ export interface TurbomachineryInfo {
   endwall_patches: string[];
   mixing_plane_patches: string[];
   mixing_plane_uv: [number, number][];
+  hub_tip_patches?: string[];
+  hub_tip_clearance?: number | null;
+  shroud_tip_patches?: string[];
+  shroud_tip_clearance?: number | null;
 }
 
 export interface DesignVarItem {
@@ -221,8 +268,17 @@ export interface AppStatePayload {
   last_quality: ZoneQualityItem[] | null;
   any_violated: boolean;
   constraints_stale?: boolean;
+  volume_stale?: boolean;
+  preview_idwarp?: boolean;
   has_moving_patches?: boolean;
   workflow?: WorkflowGraph | null;
+  node_statuses?: Record<string, { status: WorkflowNodeStatus; message: string }>;
+  node_id?: string;
+  node_kind?: WorkflowNodeKind;
+  node_status?: WorkflowNodeStatus;
+  status_message?: string;
+  can_undo?: boolean;
+  can_redo?: boolean;
   alpha: number[];
 }
 
@@ -267,6 +323,7 @@ export interface Mag1Header {
   constraints: ConstraintTelemetry[];
   any_violated: boolean;
   constraints_stale?: boolean;
+  volume_stale?: boolean;
   zones: Mag1ZoneRef[];
 }
 
@@ -279,6 +336,8 @@ export type WorkflowNodeKind =
   | "import_mesh"
   | "patch_rename"
   | "mesh_assembly"
+  | "coordinate_system"
+  | "mesh_transform"
   | "coordinate_transform"
   | "periodic_interfaces"
   | "define_2d_ffd"
@@ -291,14 +350,16 @@ export type WorkflowNodeKind =
 
 export type WorkflowPortKind = "mesh" | "ffd" | "ref_geom" | "design_vars" | "constraints";
 export type WorkflowEdgeStyle = "bezier" | "smoothstep";
+export type WorkflowNodeStatus = "unconnected" | "outdated" | "updating" | "ready" | "warning" | "error";
 
 export interface WorkflowNodeData {
   label: string;
   nodeType: WorkflowNodeKind;
   phase: "3A" | "3B" | "3C";
-  status?: "ready" | "warning" | "error";
+  status?: WorkflowNodeStatus;
   statusMessage?: string;
   configRef?: string;
+  spec?: Record<string, unknown>;
 }
 
 export interface WorkflowNode {
@@ -317,11 +378,60 @@ export interface WorkflowEdge {
   data?: { portKind: WorkflowPortKind };
 }
 
+export interface PatchGroup {
+  name: string;
+  zone_index: number;
+  patches: string[];
+}
+
 export interface WorkflowGraph {
   version: number;
   edge_style: WorkflowEdgeStyle;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
+  patch_groups?: PatchGroup[];
+  flowpath_hub_patches?: string[];
+  flowpath_shroud_patches?: string[];
+}
+
+export interface PeriodicGhostPreview {
+  enabled: boolean;
+  zoneIndex?: number;
+  type: "rotational" | "translational";
+  n_blades?: number;
+  origin?: Vec3;
+  axis?: Vec3;
+  pitch_vector?: Vec3;
+}
+
+export interface PeriodicInferResponse {
+  ok: true;
+  recommended_type: "rotational" | "translational";
+  n_blades: number;
+  delta_theta_deg: number;
+  angular_residual_deg: number;
+  origin: Vec3;
+  axis: Vec3;
+  pitch_vector: Vec3;
+  distance: number;
+  centroid_a: Vec3;
+  centroid_b: Vec3;
+}
+
+export interface FlowpathPatch {
+  zone_index: number;
+  name: string;
+  role: string;
+  segments: [number, number, number, number][];
+}
+
+export interface FlowpathResponse {
+  ok: true;
+  axis_source: string;
+  bounds: { z_min: number; z_max: number; r_min: number; r_max: number };
+  patches: FlowpathPatch[];
+  hub_curve: [number, number][];
+  shroud_curve: [number, number][];
 }
 
 export interface WorkflowCompileResult {
@@ -334,6 +444,8 @@ export interface WorkflowCompileResult {
 export interface TabCameraState {
   position: Vec3;
   target: Vec3;
+  up?: Vec3;
+  orthoZoom?: number;
 }
 
 export interface EditorTab {
@@ -445,16 +557,32 @@ export interface SliceSettings {
 
 export type WsStatus = "connecting" | "connected" | "disconnected";
 export type WsClientMessage =
-  | { type: "set_alpha"; seq: number; alpha: number[]; eval_constraints?: boolean }
+  | {
+      type: "set_alpha";
+      seq: number;
+      alpha: number[];
+      eval_constraints?: boolean;
+      run_preview?: boolean;
+    }
   | {
       type: "set_cp";
       seq: number;
       cp_index: number;
-      delta: Vec3;
+      delta: Vec3 | [number, number];
       block_index?: number;
       eval_constraints?: boolean;
+      run_preview?: boolean;
+    }
+  | {
+      type: "set_cps";
+      seq: number;
+      block_index?: number;
+      updates: Array<{ cp_index: number; delta: number[] }>;
+      eval_constraints?: boolean;
+      run_preview?: boolean;
     }
   | { type: "eval_constraints"; seq: number }
+  | { type: "eval_preview"; seq: number }
   | { type: "reset"; seq: number };
 
 export interface SceneViewProps {
@@ -484,6 +612,13 @@ export interface SceneViewProps {
   constraintsStale?: boolean;
   cameraFitKey: number;
   ffdEditMode: FfdEditMode;
+  projectionMode?: ProjectionMode;
+  showGrid?: boolean;
+  showAxes?: boolean;
+  surfaceColorMode?: SurfaceColorMode;
+  referenceAxis?: { origin: Vec3; axis: Vec3 } | null;
+  selectedCpIndices?: number[];
+  gizmoTransformMode?: GizmoTransformMode;
   onToolMode: (m: ToolMode) => void;
   onGlobalSurfaceMode?: (mode: VisibilityMode) => void;
   onCycleRenderMode?: () => void;
@@ -491,9 +626,11 @@ export interface SceneViewProps {
   onPickHit?: (hit: PickedSurfaceHit) => void;
   onClearPick?: () => void;
   onSelectCp?: (idx1Based: number) => void;
+  onSelectCpIndices?: (idxs1Based: number[]) => void;
   onCpDelta?: (idx1Based: number, delta: Vec3) => void;
   onCpDragEnd?: (idx1Based: number, delta: Vec3) => void;
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
+  onBaselineCpsBatchChange?: (updates: { cp_index: number; position: Vec3 }[]) => void;
   onViewportContextMenu?: (target: ViewportContextTarget, clientX: number, clientY: number) => void;
   lastPick: PickedSurfaceHit | null;
   evalMs: number;
@@ -506,7 +643,24 @@ export interface SceneViewProps {
   measurePoints?: Vec3[];
   onAddMeasurePoint?: (pt: Vec3) => void;
   soloActiveFfd?: boolean;
+  periodicGhostPreview?: PeriodicGhostPreview | null;
+  showBsplineOutline?: boolean;
   readOnly?: boolean;
   showFfdControls?: boolean;
   onFitCamera?: () => void;
+  xrayUnselectedOnSelect?: boolean;
+  boxSelectTarget?: "patch" | "cp";
+  negativeCells?: NegativeCellsPayload | null;
+  showNegativeCells?: boolean;
+  cpStatusMap?: Record<number, CpDofStatus>;
+  onSelectPatches?: (patches: SelectedPatchRef[], additive: boolean) => void;
+  onTogglePatchSelection?: (patch: SelectedPatchRef) => void;
+  onCpsBatchDelta?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
+  onCpsBatchDragEnd?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
+  selectionBoxMode?: "aabb" | "local";
+  show2dFfdIn3d?: boolean;
+  ffd2dPreviews?: Ffd2dPreviewData[];
+  brushSelect?: boolean;
+  cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;
+  isCurvilinearParamSpace?: boolean;
 }

@@ -12,6 +12,7 @@ export interface NodeCatalogEntry {
   category: "Mesh Setup" | "Parameterization" | "Deformation & Constraints";
   phase: "3A" | "3B" | "3C";
   description: string;
+  keywords: string[];
   opensDialog?: boolean;
   inputs: NodePortSpec[];
   outputs: NodePortSpec[];
@@ -24,15 +25,17 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     category: "Mesh Setup",
     phase: "3A",
     description: "Load CGNS mesh files, inspect zones and patches, and measure baseline geometry.",
+    keywords: ["cgns", "load", "file", "zone", "measure", "geometry"],
     inputs: [],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
   {
     kind: "patch_rename",
-    title: "Patch Rename & Roles",
+    title: "Patch Manager",
     category: "Mesh Setup",
     phase: "3A",
-    description: "Pick faces directly in 3D to assign readable aliases and semantic deformation roles.",
+    description: "Rename, merge, split, and inspect boundary patches and raw CGNS sections.",
+    keywords: ["patch", "patch manager", "group", "merge", "split", "alias", "rename", "boundary", "cgns"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
@@ -41,26 +44,38 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Mesh Assembly",
     category: "Mesh Setup",
     phase: "3A",
-    description: "Combine and inspect multiple CGNS zones inside one multi-zone case.",
-    opensDialog: true,
+    description: "Combine multiple upstream mesh zones into one multi-zone domain and manage zone names.",
+    keywords: ["multi-zone", "assembly", "append", "merge", "zones", "cgns"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
   {
-    kind: "coordinate_transform",
-    title: "Coordinate Transform",
+    kind: "coordinate_system",
+    title: "Coordinate System",
     category: "Mesh Setup",
     phase: "3A",
-    description: "Translate, rotate, or scale baseline zones and configure Cartesian or Cylindrical axes.",
+    description: "Configure Cartesian or Cylindrical (origin, rotation axis) reference frame.",
+    keywords: ["coordinate", "system", "cylindrical", "cartesian", "axis", "origin", "frame"],
+    inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
+    outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
+  },
+  {
+    kind: "mesh_transform",
+    title: "Mesh Transform",
+    category: "Mesh Setup",
+    phase: "3A",
+    description: "Translate, rotate, or scale baseline mesh zones prior to parameterization.",
+    keywords: ["transform", "translate", "rotate", "scale", "move", "baseline"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
   {
     kind: "periodic_interfaces",
-    title: "Periodic & Symmetry",
+    title: "Periodic Interfaces",
     category: "Mesh Setup",
     phase: "3B",
-    description: "Configure rotational or translational periodicity and planar symmetry boundaries.",
+    description: "Configure rotational or translational periodicity, auto-detect pitch, and preview ghost copies.",
+    keywords: ["periodic", "periodic interface", "rotational", "translational", "pitch", "blades", "symmetry", "ghost"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
@@ -70,6 +85,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     category: "Parameterization",
     phase: "3B",
     description: "Pick points, axes, planes, and curves on surfaces as reusable geometric references.",
+    keywords: ["reference", "point", "axis", "plane", "curve", "pick", "ref_geom"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "ref-out", label: "Reference Geometry", kind: "ref_geom" }]
   },
@@ -78,7 +94,8 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Define 2D Meridional FFD",
     category: "Parameterization",
     phase: "3B",
-    description: "Author 2D (z, r) meridional B-spline control grids and turbomachinery couplings.",
+    description: "Author 2D (z, r) meridional B-spline control grids over projected flowpath geometry.",
+    keywords: ["2d ffd", "meridional", "flowpath", "hub", "shroud", "bspline", "turbomachinery"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "Parent FFD", kind: "ffd" }
@@ -91,6 +108,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     category: "Parameterization",
     phase: "3B",
     description: "Build single-block or nested 3D B-spline FFD volumes and reshape baseline control points.",
+    keywords: ["3d ffd", "box", "nested", "control points", "bspline", "volume", "lattice"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "Parent FFD", kind: "ffd" }
@@ -99,10 +117,11 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
   },
   {
     kind: "surface_projection",
-    title: "Surface Constraints",
+    title: "Surface Projection",
     category: "Deformation & Constraints",
     phase: "3B",
-    description: "Enforce mirrored control points, plane projection, endwall projection, or mixing planes.",
+    description: "Enforce endwall projection, hub/shroud tip clearance, axisymmetric inlet/outlet boundaries, and surface constraints.",
+    keywords: ["projection", "surface projection", "endwall", "tip clearance", "axisymmetric", "inlet", "outlet", "mirror", "plane"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "FFD", kind: "ffd" },
@@ -116,6 +135,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     category: "Parameterization",
     phase: "3C",
     description: "Create ordered bare CP, local shift, twist, scale, and rigid axis rotation operators.",
+    keywords: ["dv", "design variable", "twist", "shift", "scale", "rotation", "alpha", "operator"],
     inputs: [
       { id: "ffd-in", label: "FFD", kind: "ffd" },
       { id: "ref-in", label: "Reference", kind: "ref_geom" }
@@ -128,6 +148,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     category: "Deformation & Constraints",
     phase: "3C",
     description: "Configure thickness, volume, area, curvature, and STL obstacle containment constraints.",
+    keywords: ["constraint", "thickness", "volume", "area", "curvature", "obstacle", "stl", "clearance"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ref-in", label: "Reference", kind: "ref_geom" }
@@ -139,7 +160,8 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Deform Mesh",
     category: "Deformation & Constraints",
     phase: "3A",
-    description: "Interactive FFD deformation preview, IDWarp volume solve, quality audit, slice heatmap, and export.",
+    description: "Interactive FFD deformation preview, boundary roles, IDWarp volume solve, quality audit, slice heatmap, and export.",
+    keywords: ["deform", "idwarp", "volume", "quality", "slice", "stress", "export", "boundary roles"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "FFD", kind: "ffd" },
@@ -150,9 +172,18 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
   }
 ];
 
-export const NODE_CATALOG_BY_KIND: Record<WorkflowNodeKind, NodeCatalogEntry> = Object.fromEntries(
-  NODE_CATALOG.map((entry) => [entry.kind, entry])
-) as Record<WorkflowNodeKind, NodeCatalogEntry>;
+const MESH_TRANSFORM_ENTRY = NODE_CATALOG.find((e) => e.kind === "mesh_transform")!;
+
+export const NODE_CATALOG_BY_KIND: Record<WorkflowNodeKind, NodeCatalogEntry> = {
+  ...(Object.fromEntries(NODE_CATALOG.map((entry) => [entry.kind, entry])) as Record<
+    WorkflowNodeKind,
+    NodeCatalogEntry
+  >),
+  coordinate_transform: {
+    ...MESH_TRANSFORM_ENTRY,
+    kind: "coordinate_transform"
+  }
+};
 
 export function getPortSpec(
   nodeKind: WorkflowNodeKind,

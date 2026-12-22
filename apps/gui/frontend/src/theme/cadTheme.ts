@@ -60,7 +60,7 @@ export const cadLightTheme: Theme = {
   colorStatusWarningForeground1: "#b86b00",
   colorStatusDangerForeground1: "#c50f1f",
   fontFamilyBase: '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
-  fontFamilyMonospace: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  fontFamilyMonospace: '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
   fontSizeBase200: "11px",
   fontSizeBase300: "12px",
   fontSizeBase400: "13px",
@@ -104,7 +104,7 @@ export const cadDarkTheme: Theme = {
   colorStatusWarningForeground1: "#d29922",
   colorStatusDangerForeground1: "#f85149",
   fontFamilyBase: '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
-  fontFamilyMonospace: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  fontFamilyMonospace: '-apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif',
   fontSizeBase200: "11px",
   fontSizeBase300: "12px",
   fontSizeBase400: "13px",
@@ -128,33 +128,38 @@ export const PATCH_ROLE_META: Record<string, RoleVisualMeta> = {
     code: "Deforming",
     label: "Deforming",
     description: "Driven by FFD parameterization",
-    color: "#2563eb"
+    color: "#E8641B"
   },
   fixed: {
     code: "Fixed",
     label: "Fixed",
     description: "Held stationary during deformation",
-    color: "#64748b"
+    color: "#94a3b8"
   },
   free: {
     code: "Volume-Follow",
     label: "Volume-Follow",
     description: "Deforms freely via IDWarp volume solver",
-    color: "#0d9488"
+    color: "#38bdf8"
   },
   periodic: {
     code: "Periodic",
     label: "Periodic",
     description: "Matched rotational or translational periodic pair",
-    color: "#7c3aed"
+    color: "#8b5cf6"
   },
   symmetry: {
     code: "Symmetry",
     label: "Symmetry",
     description: "Slides tangentially on a symmetry plane",
-    color: "#d97706"
+    color: "#f59e0b"
   }
 };
+
+export function getRoleSwatchColor(role: string, theme: "light" | "dark" = "light"): string {
+  if (role === "moving") return theme === "dark" ? "#FB923C" : "#E8641B";
+  return (PATCH_ROLE_META[role] ?? PATCH_ROLE_META.free).color;
+}
 
 export const PORT_KIND_META: Record<string, { label: string; color: string }> = {
   mesh: { label: "Mesh", color: "#2563eb" },

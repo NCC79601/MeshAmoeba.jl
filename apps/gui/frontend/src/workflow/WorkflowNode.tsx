@@ -1,20 +1,25 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { Tooltip } from "@fluentui/react-components";
+import { Spinner, Tooltip } from "@fluentui/react-components";
 import {
+  ArrowClockwise16Regular,
   ArrowMove20Regular,
   ArrowSync20Regular,
   Box20Regular,
+  CheckmarkCircle16Filled,
+  Circle16Regular,
+  CompassNorthwest20Regular,
   Cube20Regular,
   DocumentAdd20Regular,
+  ErrorCircle16Filled,
   Grid20Regular,
   Layer20Regular,
+  Options20Regular,
   Play20Regular,
   ShieldCheckmark20Regular,
-  Options20Regular,
   Tag20Regular,
   Target20Regular
 } from "@fluentui/react-icons";
-import type { WorkflowNodeData, WorkflowNodeKind } from "../api/types";
+import type { WorkflowNodeData, WorkflowNodeKind, WorkflowNodeStatus } from "../api/types";
 import { PORT_KIND_META } from "../theme/cadTheme";
 import { NODE_CATALOG_BY_KIND } from "./nodeCatalog";
 
@@ -26,6 +31,9 @@ export function renderNodeIcon(kind: WorkflowNodeKind) {
       return <Tag20Regular />;
     case "mesh_assembly":
       return <Layer20Regular />;
+    case "coordinate_system":
+      return <CompassNorthwest20Regular />;
+    case "mesh_transform":
     case "coordinate_transform":
       return <ArrowMove20Regular />;
     case "periodic_interfaces":
@@ -47,12 +55,51 @@ export function renderNodeIcon(kind: WorkflowNodeKind) {
   }
 }
 
+function renderStatusIcon(status: WorkflowNodeStatus) {
+  switch (status) {
+    case "ready":
+      return <CheckmarkCircle16Filled />;
+    case "outdated":
+    case "warning":
+      return <ArrowClockwise16Regular />;
+    case "updating":
+      return <Spinner size="extra-tiny" />;
+    case "error":
+      return <ErrorCircle16Filled />;
+    case "unconnected":
+    default:
+      return <Circle16Regular />;
+  }
+}
+
+function defaultStatusLabel(status: WorkflowNodeStatus): string {
+  switch (status) {
+    case "ready":
+      return "Up to date";
+    case "outdated":
+      return "Outdated — upstream changed";
+    case "warning":
+      return "Warning";
+    case "updating":
+      return "Updating stage...";
+    case "error":
+      return "Stage error";
+    case "unconnected":
+    default:
+      return "Unconnected";
+  }
+}
+
 export function WorkflowNodeCard(props: NodeProps) {
   const data = props.data as unknown as WorkflowNodeData;
   const spec = NODE_CATALOG_BY_KIND[data.nodeType];
-  const status = data.status ?? "ready";
-  const statusDotClass =
-    status === "error" ? "err" : status === "warning" ? "warn" : "ok";
+  const status: WorkflowNodeStatus = data.status ?? "unconnected";
+  const borderStatusClass =
+    status === "error"
+      ? "status-error"
+      : status === "outdated" || status === "warning"
+        ? "status-warning"
+        : "";
 
   const inputs = spec?.inputs ?? [];
   const outputs = spec?.outputs ?? [];
@@ -60,7 +107,7 @@ export function WorkflowNodeCard(props: NodeProps) {
 
   return (
     <div
-      className={`wf-node-card ${props.selected ? "selected" : ""} status-${status}`}
+      className={`wf-node-card ${props.selected ? "selected" : ""} ${borderStatusClass}`.trim()}
       data-node-kind={data.nodeType}
     >
       <div className="wf-node-header">
@@ -69,14 +116,16 @@ export function WorkflowNodeCard(props: NodeProps) {
           {data.label}
         </span>
         <Tooltip
-          content={data.statusMessage || (status === "ready" ? "Ready" : status)}
+          content={data.statusMessage || defaultStatusLabel(status)}
           relationship="label"
         >
-          <span className={`status-dot ${statusDotClass}`} />
+          <span className={`wf-node-status-icon status-${status}`} aria-label={defaultStatusLabel(status)}>
+            {renderStatusIcon(status)}
+          </span>
         </Tooltip>
       </div>
 
-      <div className="wf-node-ports" style={{ minHeight: Math.max(24, maxPorts * 20) }}>
+      <div className="wf-node-ports" style={{ minHeight: Math.max(26, maxPorts * 20) }}>
         <div className="wf-port-col left">
           {inputs.map((port) => {
             const meta = PORT_KIND_META[port.kind] ?? { label: port.kind, color: "#64748b" };
@@ -113,13 +162,6 @@ export function WorkflowNodeCard(props: NodeProps) {
             );
           })}
         </div>
-      </div>
-
-      <div className="wf-node-footer">
-        <span className="wf-node-category">{spec?.category ?? "Component"}</span>
-        <span className="wf-node-hint">
-          {spec?.opensDialog ? "Double-click to configure" : "Double-click to open"}
-        </span>
       </div>
     </div>
   );

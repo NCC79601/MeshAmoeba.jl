@@ -3,15 +3,20 @@ import type {
   ConstraintTelemetry,
   EditorTab,
   FfdEditMode,
+  GizmoTransformMode,
   Mag1Frame,
   Mag2SurfaceBundle,
   Mag3ObstacleMesh,
+  NegativeCellsPayload,
+  PeriodicGhostPreview,
   PickedSurfaceHit,
+  ProjectionMode,
   SelectedPatchRef,
   SelectionItem,
   SliceResponse,
   SliceSettings,
   StressSample,
+  SurfaceColorMode,
   SurfaceRenderMode,
   TabCameraState,
   ThemeMode,
@@ -19,7 +24,9 @@ import type {
   Vec3,
   VisibilityMode,
   WorkflowGraph,
+  WorkflowNodeStatus,
   WsStatus,
+  ZoneInfo,
   ZoneQualityItem
 } from "../api/types";
 
@@ -42,6 +49,12 @@ export interface GuiStoreState {
   wsStatus: WsStatus;
   toolMode: ToolMode;
   renderMode: SurfaceRenderMode;
+  projectionMode: ProjectionMode;
+  showGrid: boolean;
+  showAxes: boolean;
+  surfaceColorMode: SurfaceColorMode;
+  selectedCpIndices: number[];
+  gizmoTransformMode: GizmoTransformMode;
   cameraFitKey: number;
   ffdEditMode: FfdEditMode;
   activeFfdBlockIndex: number;
@@ -60,13 +73,25 @@ export interface GuiStoreState {
   errorBanner: string | null;
   toastInfo: string | null;
   workflow: WorkflowGraph | null;
+  workflowPast: WorkflowGraph[];
+  workflowFuture: WorkflowGraph[];
   openTabs: EditorTab[];
   activeTabId: string;
   tabViewStates: Record<string, { camera?: TabCameraState; hiddenKeys?: string[] }>;
   activePatchSelection: { zoneIndex: number; patchName: string } | null;
   measurePoints: Vec3[];
   soloActiveFfd: boolean;
+  periodicGhostPreview: PeriodicGhostPreview | null;
+  negativeCells: NegativeCellsPayload | null;
+  showNegativeCells: boolean;
+  maxNegativeCells: number;
+  stageStateByTab: Record<string, AppStatePayload>;
+  stageSurfaceByTab: Record<string, Mag2SurfaceBundle>;
+  selectionBoxMode: "aabb" | "local";
+  show2dFfdIn3d: boolean;
 }
+
+const MAX_WORKFLOW_HISTORY = 40;
 
 const DEFAULT_WORKFLOW_TAB: EditorTab = {
   id: "workflow",
@@ -94,6 +119,12 @@ export const initialStoreState: GuiStoreState = {
   wsStatus: "connecting",
   toolMode: "orbit",
   renderMode: "surface",
+  projectionMode: "perspective",
+  showGrid: true,
+  showAxes: true,
+  surfaceColorMode: "role",
+  selectedCpIndices: [],
+  gizmoTransformMode: "translate",
   cameraFitKey: 0,
   ffdEditMode: "deform",
   activeFfdBlockIndex: 1,
@@ -119,12 +150,22 @@ export const initialStoreState: GuiStoreState = {
   errorBanner: null,
   toastInfo: null,
   workflow: null,
+  workflowPast: [],
+  workflowFuture: [],
   openTabs: [DEFAULT_WORKFLOW_TAB],
   activeTabId: "workflow",
   tabViewStates: {},
   activePatchSelection: null,
   measurePoints: [],
-  soloActiveFfd: false
+  soloActiveFfd: false,
+  periodicGhostPreview: null,
+  negativeCells: null,
+  showNegativeCells: true,
+  maxNegativeCells: 200,
+  stageStateByTab: {},
+  stageSurfaceByTab: {},
+  selectionBoxMode: "local",
+  show2dFfdIn3d: true
 };
 
 export type GuiAction =
@@ -133,7 +174,7 @@ export type GuiAction =
   | { type: "SET_APP_STATE"; payload: AppStatePayload }
   | { type: "SET_SURFACE"; surface: Mag2SurfaceBundle; fitCamera?: boolean }
   | { type: "CLEAR_OBSTACLES" }
-  | { type: "RESET_SESSION_UI" }
+  | { type: "RESET_SESSION_UI"; preserveActiveTab?: boolean }
   | { type: "SET_OBSTACLE"; index: number; mesh: Mag3ObstacleMesh }
   | { type: "APPLY_MAG1"; frame: Mag1Frame }
   | { type: "SET_ALPHA_LOCAL"; alpha: number[]; pushHistory?: boolean }
@@ -142,6 +183,12 @@ export type GuiAction =
   | { type: "SET_TOOL_MODE"; mode: ToolMode }
   | { type: "CYCLE_RENDER_MODE" }
   | { type: "SET_RENDER_MODE"; mode: SurfaceRenderMode }
+  | { type: "SET_PROJECTION_MODE"; mode: ProjectionMode }
+  | { type: "SET_SHOW_GRID"; show: boolean }
+  | { type: "SET_SHOW_AXES"; show: boolean }
+  | { type: "SET_SURFACE_COLOR_MODE"; mode: SurfaceColorMode }
+  | { type: "SET_SELECTED_CP_INDICES"; indices: number[] }
+  | { type: "SET_GIZMO_TRANSFORM_MODE"; mode: GizmoTransformMode }
   | { type: "FIT_CAMERA" }
   | { type: "SET_FFD_EDIT_MODE"; mode: FfdEditMode }
   | { type: "SET_ACTIVE_FFD_BLOCK"; index: number }
@@ -151,7 +198,12 @@ export type GuiAction =
   | { type: "SET_SURFACE_MODE"; key: string; mode: VisibilityMode }
   | { type: "SET_MANY_SURFACE_MODES"; entries: Array<{ key: string; mode: VisibilityMode }> }
   | { type: "ISOLATE_PATCH"; zoneIndex: number; name: string; allKeys: string[]; othersMode?: VisibilityMode }
-  | { type: "SET_SELECTED_PATCHES"; patches: SelectedPatchRef[] }
+  | { type: "SET_SELECTED_PATCHES"; patches: SelectedPatchRef[]; additive?: boolean }
+  | { type: "TOGGLE_SELECTED_PATCH"; patch: SelectedPatchRef }
+  | { type: "CLEAR_LIVE_COORDS" }
+  | { type: "SET_NEGATIVE_CELLS"; cells: NegativeCellsPayload | null }
+  | { type: "SET_SHOW_NEGATIVE_CELLS"; show: boolean }
+  | { type: "SET_MAX_NEGATIVE_CELLS"; maxCells: number }
   | { type: "SET_LIVE_CONSTRAINTS"; enabled: boolean }
   | { type: "SET_CONSTRAINTS_STALE"; stale: boolean }
   | { type: "SET_SELECTION"; selection: SelectionItem }
@@ -166,14 +218,62 @@ export type GuiAction =
   | { type: "SET_ERROR"; error: string | null }
   | { type: "SET_TOAST"; message: string | null }
   | { type: "SET_WORKFLOW"; workflow: WorkflowGraph | null }
+  | { type: "PUSH_WORKFLOW_HISTORY"; workflow: WorkflowGraph }
+  | { type: "UNDO_WORKFLOW" }
+  | { type: "REDO_WORKFLOW" }
   | { type: "OPEN_OR_FOCUS_TAB"; tab: EditorTab }
   | { type: "CLOSE_TAB"; tabId: string }
+  | { type: "REORDER_TABS"; fromIndex: number; toIndex: number }
   | { type: "SET_TAB_CAMERA"; tabId: string; camera: TabCameraState }
   | { type: "SET_TAB_HIDDEN_KEYS"; tabId: string; hiddenKeys: string[] }
   | { type: "SET_ACTIVE_PATCH_SELECTION"; selection: { zoneIndex: number; patchName: string } | null }
   | { type: "ADD_MEASURE_POINT"; point: Vec3 }
   | { type: "CLEAR_MEASURE" }
-  | { type: "SET_SOLO_ACTIVE_FFD"; solo: boolean };
+  | { type: "SET_SOLO_ACTIVE_FFD"; solo: boolean }
+  | { type: "SET_PERIODIC_GHOST"; preview: PeriodicGhostPreview | null }
+  | {
+      type: "SET_NODE_STATUSES";
+      nodeStatuses: Record<string, { status: WorkflowNodeStatus; message: string }>;
+    }
+  | {
+      type: "OPTIMISTIC_STAGE_FFD_CPS";
+      tabId: string;
+      blockIndex: number;
+      updates: Array<{ cp_index: number; position: number[] }>;
+    }
+  | {
+      type: "OPTIMISTIC_DEFORM_CPS";
+      blockIndex: number;
+      updates: Array<{ cp_index: number; position: number[] }>;
+    }
+  | { type: "SET_TAB_STAGE_STATE"; tabId: string; payload: AppStatePayload }
+  | { type: "SET_TAB_STAGE_SURFACE"; tabId: string; surface: Mag2SurfaceBundle | null; fitCamera?: boolean }
+  | { type: "CLEAR_ALL_TAB_STAGES" }
+  | { type: "SET_SELECTION_BOX_MODE"; mode: "aabb" | "local" }
+  | { type: "SET_SHOW_2D_FFD_IN_3D"; show: boolean };
+
+function applyNodeStatusesToWorkflow(
+  wf: WorkflowGraph | null,
+  statuses?: Record<string, { status: WorkflowNodeStatus; message: string }>
+): WorkflowGraph | null {
+  if (!wf || !statuses) return wf;
+  let changed = false;
+  const nodes = wf.nodes.map((n) => {
+    const st = statuses[n.id];
+    if (!st) return n;
+    if (n.data.status === st.status && n.data.statusMessage === st.message) return n;
+    changed = true;
+    return {
+      ...n,
+      data: {
+        ...n.data,
+        status: st.status,
+        statusMessage: st.message
+      }
+    };
+  });
+  return changed ? { ...wf, nodes } : wf;
+}
 
 export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreState {
   switch (action.type) {
@@ -186,8 +286,10 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       const blocks = p.ffd_blocks;
       let nextBlockIdx = state.activeFfdBlockIndex;
       if (blocks && blocks.length > 0) {
-        if (nextBlockIdx < 1 || nextBlockIdx > blocks.length) {
-          nextBlockIdx = 1;
+        const current = blocks.find((b) => b.index === nextBlockIdx);
+        const first3d = blocks.find((b) => b.dim === 3);
+        if (!current) {
+          nextBlockIdx = first3d ? first3d.index : blocks[0].index;
         }
       } else {
         nextBlockIdx = 1;
@@ -211,7 +313,11 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         })),
         anyViolated: p.any_violated,
         constraintsStale: p.constraints_stale ?? false,
-        workflow: p.workflow !== null && p.workflow !== undefined ? p.workflow : state.workflow,
+        negativeCells: p.last_quality ? state.negativeCells : null,
+        workflow: applyNodeStatusesToWorkflow(
+          p.workflow !== null && p.workflow !== undefined ? p.workflow : state.workflow,
+          p.node_statuses
+        ),
         errorBanner: null
       };
     }
@@ -232,12 +338,17 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
     }
     case "CLEAR_OBSTACLES":
       return { ...state, obstacles: {} };
-    case "RESET_SESSION_UI":
+    case "RESET_SESSION_UI": {
+      const keepTabs = action.preserveActiveTab === true;
       return {
         ...state,
+        surface: null,
+        liveCoords: {},
+        liveCpCoords: [],
         obstacles: {},
         surfaceModes: {},
         selectedPatches: [],
+        selectedCpIndices: [],
         hiddenKeys: {},
         alphaHistory: [],
         lastPick: null,
@@ -247,13 +358,21 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         liveBlockCpCoords: [],
         constraintsStale: false,
         slice: { ...state.slice, data: null },
-        openTabs: [DEFAULT_WORKFLOW_TAB],
-        activeTabId: "workflow",
-        tabViewStates: {},
+        openTabs: keepTabs ? state.openTabs : [DEFAULT_WORKFLOW_TAB],
+        activeTabId: keepTabs ? state.activeTabId : "workflow",
+        tabViewStates: keepTabs ? state.tabViewStates : {},
         activePatchSelection: null,
         measurePoints: [],
-        soloActiveFfd: false
+        soloActiveFfd: false,
+        workflowPast: [],
+        workflowFuture: [],
+        periodicGhostPreview: null,
+        negativeCells: null,
+        showNegativeCells: true,
+        stageStateByTab: {},
+        stageSurfaceByTab: {}
       };
+    }
     case "SET_OBSTACLE":
       return {
         ...state,
@@ -271,8 +390,13 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       });
       const isStale = header.constraints_stale ?? false;
       const keepExistingConstraints = isStale && header.constraints.length === 0;
+      const nextApp =
+        state.app && header.volume_stale !== undefined
+          ? { ...state.app, volume_stale: header.volume_stale }
+          : state.app;
       return {
         ...state,
+        app: nextApp,
         liveCoords: nextCoords,
         liveCpCoords: header.cp_coords.length > 0 ? header.cp_coords : state.liveCpCoords,
         liveBlockCpCoords:
@@ -282,6 +406,7 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         liveConstraints: keepExistingConstraints ? state.liveConstraints : header.constraints,
         anyViolated: keepExistingConstraints ? state.anyViolated : header.any_violated,
         constraintsStale: isStale,
+        negativeCells: header.volume_stale ? null : state.negativeCells,
         alpha: [...header.alpha],
         evalMs: header.eval_ms,
         lastSeq: header.seq > 0 ? header.seq : state.lastSeq
@@ -317,12 +442,34 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
     }
     case "SET_RENDER_MODE":
       return { ...state, renderMode: action.mode };
+    case "SET_PROJECTION_MODE":
+      return { ...state, projectionMode: action.mode };
+    case "SET_SHOW_GRID":
+      return { ...state, showGrid: action.show };
+    case "SET_SHOW_AXES":
+      return { ...state, showAxes: action.show };
+    case "SET_SURFACE_COLOR_MODE":
+      return { ...state, surfaceColorMode: action.mode };
+    case "SET_SELECTED_CP_INDICES": {
+      const nextIndices = [...action.indices];
+      let nextSelection = state.selection;
+      if (state.selection.kind === "cp") {
+        if (nextIndices.length === 0) {
+          nextSelection = { kind: "none" };
+        } else if (!nextIndices.includes(state.selection.index)) {
+          nextSelection = { kind: "cp", index: nextIndices[nextIndices.length - 1] };
+        }
+      }
+      return { ...state, selectedCpIndices: nextIndices, selection: nextSelection };
+    }
+    case "SET_GIZMO_TRANSFORM_MODE":
+      return { ...state, gizmoTransformMode: action.mode };
     case "FIT_CAMERA":
       return { ...state, cameraFitKey: state.cameraFitKey + 1 };
     case "SET_FFD_EDIT_MODE":
       return { ...state, ffdEditMode: action.mode };
     case "SET_ACTIVE_FFD_BLOCK":
-      return { ...state, activeFfdBlockIndex: action.index };
+      return { ...state, activeFfdBlockIndex: action.index, selectedCpIndices: [] };
     case "TOGGLE_FFD":
       return { ...state, showFfd: !state.showFfd };
     case "TOGGLE_OBSTACLES":
@@ -370,8 +517,37 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         surfaceModes: next
       };
     }
-    case "SET_SELECTED_PATCHES":
+    case "SET_SELECTED_PATCHES": {
+      if (action.additive) {
+        const merged = [...state.selectedPatches];
+        for (const p of action.patches) {
+          if (!merged.some((m) => m.zoneIndex === p.zoneIndex && m.name === p.name)) {
+            merged.push(p);
+          }
+        }
+        return { ...state, selectedPatches: merged };
+      }
       return { ...state, selectedPatches: [...action.patches] };
+    }
+    case "TOGGLE_SELECTED_PATCH": {
+      const exists = state.selectedPatches.some(
+        (m) => m.zoneIndex === action.patch.zoneIndex && m.name === action.patch.name
+      );
+      const next = exists
+        ? state.selectedPatches.filter(
+            (m) => !(m.zoneIndex === action.patch.zoneIndex && m.name === action.patch.name)
+          )
+        : [...state.selectedPatches, action.patch];
+      return { ...state, selectedPatches: next };
+    }
+    case "CLEAR_LIVE_COORDS":
+      return { ...state, liveCoords: {} };
+    case "SET_NEGATIVE_CELLS":
+      return { ...state, negativeCells: action.cells };
+    case "SET_SHOW_NEGATIVE_CELLS":
+      return { ...state, showNegativeCells: action.show };
+    case "SET_MAX_NEGATIVE_CELLS":
+      return { ...state, maxNegativeCells: Math.max(0, Math.round(action.maxCells)) };
     case "SET_LIVE_CONSTRAINTS":
       return { ...state, liveConstraintsEnabled: action.enabled };
     case "SET_CONSTRAINTS_STALE":
@@ -406,10 +582,47 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, toastInfo: action.message };
     case "SET_WORKFLOW":
       return { ...state, workflow: action.workflow };
+    case "PUSH_WORKFLOW_HISTORY": {
+      const nextPast = [
+        ...state.workflowPast.slice(-(MAX_WORKFLOW_HISTORY - 1)),
+        cloneWorkflow(action.workflow)
+      ];
+      return { ...state, workflowPast: nextPast, workflowFuture: [] };
+    }
+    case "UNDO_WORKFLOW": {
+      if (state.workflowPast.length === 0) return state;
+      const prev = state.workflowPast[state.workflowPast.length - 1];
+      const nextPast = state.workflowPast.slice(0, -1);
+      const nextFuture = state.workflow
+        ? [...state.workflowFuture.slice(-(MAX_WORKFLOW_HISTORY - 1)), cloneWorkflow(state.workflow)]
+        : state.workflowFuture;
+      return {
+        ...state,
+        workflow: cloneWorkflow(prev),
+        workflowPast: nextPast,
+        workflowFuture: nextFuture
+      };
+    }
+    case "REDO_WORKFLOW": {
+      if (state.workflowFuture.length === 0) return state;
+      const next = state.workflowFuture[state.workflowFuture.length - 1];
+      const nextFuture = state.workflowFuture.slice(0, -1);
+      const nextPast = state.workflow
+        ? [...state.workflowPast.slice(-(MAX_WORKFLOW_HISTORY - 1)), cloneWorkflow(state.workflow)]
+        : state.workflowPast;
+      return {
+        ...state,
+        workflow: cloneWorkflow(next),
+        workflowPast: nextPast,
+        workflowFuture: nextFuture
+      };
+    }
     case "OPEN_OR_FOCUS_TAB":
       return openOrFocusTab(state, action.tab);
     case "CLOSE_TAB":
       return closeTab(state, action.tabId);
+    case "REORDER_TABS":
+      return { ...state, openTabs: reorderTabs(state.openTabs, action.fromIndex, action.toIndex) };
     case "SET_TAB_CAMERA":
       return setTabCamera(state, action.tabId, action.camera);
     case "SET_TAB_HIDDEN_KEYS":
@@ -422,9 +635,161 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return clearMeasure(state);
     case "SET_SOLO_ACTIVE_FFD":
       return setSoloActiveFfd(state, action.solo);
+    case "SET_PERIODIC_GHOST":
+      return { ...state, periodicGhostPreview: action.preview };
+    case "SET_NODE_STATUSES":
+      return {
+        ...state,
+        app: state.app ? { ...state.app, node_statuses: action.nodeStatuses } : state.app,
+        workflow: applyNodeStatusesToWorkflow(state.workflow, action.nodeStatuses)
+      };
+    case "OPTIMISTIC_STAGE_FFD_CPS": {
+      const stage = state.stageStateByTab[action.tabId];
+      if (!stage?.ffd_blocks) return state;
+      let changed = false;
+      const nextBlocks = stage.ffd_blocks.map((b) => {
+        if (b.index !== action.blockIndex) return b;
+        const next0 = b.cp_coords0.map((p) => [...p]);
+        const nextC = b.cp_coords.map((p) => [...p]);
+        for (const u of action.updates) {
+          const i0 = u.cp_index - 1;
+          if (i0 >= 0 && i0 < next0.length) {
+            next0[i0] = [...u.position];
+            changed = true;
+          }
+          if (i0 >= 0 && i0 < nextC.length) {
+            nextC[i0] = [...u.position];
+          }
+        }
+        return { ...b, cp_coords0: next0, cp_coords: nextC };
+      });
+      if (!changed) return state;
+      const first3d = nextBlocks.find((b) => b.dim === 3);
+      const nextFfd =
+        stage.ffd && first3d
+          ? {
+              ...stage.ffd,
+              cp_coords0: first3d.cp_coords0.map((p) => [...p] as Vec3),
+              cp_coords: first3d.cp_coords.map((p) => [...p] as Vec3)
+            }
+          : stage.ffd;
+      return {
+        ...state,
+        stageStateByTab: {
+          ...state.stageStateByTab,
+          [action.tabId]: {
+            ...stage,
+            ffd_blocks: nextBlocks,
+            ffd: nextFfd
+          }
+        }
+      };
+    }
+    case "OPTIMISTIC_DEFORM_CPS": {
+      const blocks = state.app?.ffd_blocks;
+      const bArrayIdx = action.blockIndex - 1;
+      if (bArrayIdx < 0) return state;
+      const nextBlockCoords = state.liveBlockCpCoords.map((arr) => arr.map((p) => [...p]));
+      if (!nextBlockCoords[bArrayIdx]) {
+        const src = blocks?.find((b) => b.index === action.blockIndex);
+        if (!src) return state;
+        nextBlockCoords[bArrayIdx] = src.cp_coords.map((p) => [...p]);
+      }
+      const target = nextBlockCoords[bArrayIdx];
+      let changed = false;
+      for (const u of action.updates) {
+        const i0 = u.cp_index - 1;
+        if (i0 >= 0 && i0 < target.length) {
+          target[i0] = [...u.position];
+          changed = true;
+        }
+      }
+      if (!changed) return state;
+      const first3d = blocks?.find((b) => b.dim === 3);
+      const nextLiveCpCoords =
+        first3d && first3d.index === action.blockIndex
+          ? target.map((p) => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0] as Vec3)
+          : state.liveCpCoords;
+      return {
+        ...state,
+        liveBlockCpCoords: nextBlockCoords,
+        liveCpCoords: nextLiveCpCoords
+      };
+    }
+    case "SET_TAB_STAGE_STATE":
+      return {
+        ...state,
+        app:
+          state.app && action.payload.node_statuses
+            ? { ...state.app, node_statuses: action.payload.node_statuses }
+            : state.app,
+        workflow: applyNodeStatusesToWorkflow(state.workflow, action.payload.node_statuses),
+        stageStateByTab: { ...state.stageStateByTab, [action.tabId]: action.payload }
+      };
+    case "SET_TAB_STAGE_SURFACE": {
+      const nextMap = { ...state.stageSurfaceByTab };
+      if (action.surface === null) {
+        delete nextMap[action.tabId];
+      } else {
+        nextMap[action.tabId] = action.surface;
+      }
+      return {
+        ...state,
+        stageSurfaceByTab: nextMap,
+        cameraFitKey: action.fitCamera ? state.cameraFitKey + 1 : state.cameraFitKey
+      };
+    }
+    case "CLEAR_ALL_TAB_STAGES":
+      return { ...state, stageStateByTab: {}, stageSurfaceByTab: {} };
+    case "SET_SELECTION_BOX_MODE":
+      return { ...state, selectionBoxMode: action.mode };
+    case "SET_SHOW_2D_FFD_IN_3D":
+      return { ...state, show2dFfdIn3d: action.show };
     default:
       return state;
   }
+}
+
+function cloneWorkflow(wf: WorkflowGraph): WorkflowGraph {
+  return {
+    version: wf.version,
+    edge_style: wf.edge_style,
+    nodes: wf.nodes.map((n) => ({
+      ...n,
+      position: { x: n.position.x, y: n.position.y },
+      data: { ...n.data }
+    })),
+    edges: wf.edges.map((e) => ({
+      ...e,
+      data: e.data ? { ...e.data } : undefined
+    })),
+    ...(wf.patch_groups
+      ? {
+          patch_groups: wf.patch_groups.map((g) => ({
+            ...g,
+            patches: [...g.patches]
+          }))
+        }
+      : {}),
+    ...(wf.flowpath_hub_patches ? { flowpath_hub_patches: [...wf.flowpath_hub_patches] } : {}),
+    ...(wf.flowpath_shroud_patches ? { flowpath_shroud_patches: [...wf.flowpath_shroud_patches] } : {})
+  };
+}
+
+export function reorderTabs(tabs: EditorTab[], fromIndex: number, toIndex: number): EditorTab[] {
+  if (
+    fromIndex <= 0 ||
+    toIndex <= 0 ||
+    fromIndex >= tabs.length ||
+    toIndex >= tabs.length ||
+    fromIndex === toIndex
+  ) {
+    return tabs;
+  }
+  const next = [...tabs];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
 }
 
 export function openOrFocusTab(state: GuiStoreState, tab: EditorTab): GuiStoreState {
@@ -452,7 +817,36 @@ export function closeTab(state: GuiStoreState, tabId: string): GuiStoreState {
     state.activeTabId === tabId
       ? finalTabs[Math.max(0, Math.min(idx - 1, finalTabs.length - 1))].id
       : state.activeTabId;
-  return { ...state, openTabs: finalTabs, activeTabId: nextActive };
+  const nextStageStates = { ...state.stageStateByTab };
+  const nextStageSurfaces = { ...state.stageSurfaceByTab };
+  delete nextStageStates[tabId];
+  delete nextStageSurfaces[tabId];
+  return {
+    ...state,
+    openTabs: finalTabs,
+    activeTabId: nextActive,
+    stageStateByTab: nextStageStates,
+    stageSurfaceByTab: nextStageSurfaces
+  };
+}
+
+/**
+ * Formats a patch label with a subtle zone disambiguation tag ONLY when
+ * the same patch name exists in two or more zones.
+ */
+export function formatPatchDisplayName(
+  zoneName: string,
+  patchName: string,
+  allZones: ZoneInfo[]
+): { name: string; zoneTag?: string } {
+  let count = 0;
+  for (const z of allZones) {
+    if (z.patches.some((p) => p.name === patchName)) {
+      count += 1;
+      if (count >= 2) break;
+    }
+  }
+  return count >= 2 ? { name: patchName, zoneTag: zoneName } : { name: patchName };
 }
 
 export function setTabCamera(

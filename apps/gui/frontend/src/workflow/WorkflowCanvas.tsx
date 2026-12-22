@@ -3,9 +3,9 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import {
   Background,
   BackgroundVariant,
-  Controls,
   MarkerType,
   MiniMap,
+  PanOnScrollMode,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
@@ -32,16 +32,21 @@ import {
   MenuItem,
   MenuList,
   MenuPopover,
+  Spinner,
   Tooltip
 } from "@fluentui/react-components";
 import {
   Add16Regular,
-  BranchFork16Regular,
+  ArrowClockwise16Regular,
+  ArrowResetRegular,
   CheckmarkCircle16Regular,
-  DocumentAdd16Regular,
-  FolderOpen16Regular,
+  Delete16Regular,
+  Edit16Regular,
   FullScreenMaximize16Regular,
-  OrganizationHorizontal16Regular
+  Open16Regular,
+  OrganizationHorizontal16Regular,
+  ZoomIn16Regular,
+  ZoomOut16Regular
 } from "@fluentui/react-icons";
 import type {
   ThemeMode,
@@ -52,22 +57,25 @@ import type {
   WorkflowNodeData,
   WorkflowNodeKind
 } from "../api/types";
+import { FluentDropdown } from "../components/FloatingMicaCard";
 import { PORT_KIND_META } from "../theme/cadTheme";
 import { computeAutoLayout } from "./autoLayout";
-import { ComponentPicker } from "./ComponentPicker";
 import { validateConnection } from "./dagValidation";
 import { NODE_CATALOG_BY_KIND } from "./nodeCatalog";
+import { QuickInsertPopover } from "./QuickInsertPopover";
 import { WorkflowNodeCard } from "./WorkflowNode";
 
 export interface WorkflowCanvasProps {
   graph: WorkflowGraph;
   theme: ThemeMode;
-  pickerRequestSeq: number;
-  autoLayoutRequestSeq: number;
+  openNodeIds: string[];
+  updatingAll?: boolean;
   onGraphChange: (next: WorkflowGraph) => void;
   onOpenNode: (node: WorkflowNode) => void;
-  onQuickImportMesh: () => void;
-  onQuickOpenConfig: () => void;
+  onUpdateNode?: (node: WorkflowNode) => void;
+  onResetNode?: (node: WorkflowNode) => void;
+  onUpdateAll?: () => void;
+  onNodeDeleted?: (node: WorkflowNode) => void;
   onValidateGraph: () => void;
   onNotify: (intent: "info" | "success" | "warning" | "error", title: string, body?: string) => void;
 }
@@ -76,6 +84,8 @@ const NODE_TYPES: NodeTypes = {
   import_mesh: WorkflowNodeCard,
   patch_rename: WorkflowNodeCard,
   mesh_assembly: WorkflowNodeCard,
+  coordinate_system: WorkflowNodeCard,
+  mesh_transform: WorkflowNodeCard,
   coordinate_transform: WorkflowNodeCard,
   periodic_interfaces: WorkflowNodeCard,
   define_2d_ffd: WorkflowNodeCard,
@@ -87,13 +97,25 @@ const NODE_TYPES: NodeTypes = {
   deform_mesh: WorkflowNodeCard
 };
 
-function toRfNodes(nodes: WorkflowNode[]): Node[] {
-  return nodes.map((n) => ({
-    id: n.id,
-    type: n.type,
-    position: { x: n.position.x, y: n.position.y },
-    data: { ...n.data } as unknown as Record<string, unknown>
-  }));
+const EDGE_STYLE_OPTIONS = [
+  { value: "bezier", label: "Bezier" },
+  { value: "smoothstep", label: "SmoothStep" }
+];
+
+function toRfNodes(nodes: WorkflowNode[], prevNodes?: Node[]): Node[] {
+  const prevById = new Map((prevNodes ?? []).map((p) => [p.id, p]));
+  return nodes.map((n) => {
+    const prev = prevById.get(n.id);
+    return {
+      id: n.id,
+      type: n.type,
+      position: { x: n.position.x, y: n.position.y },
+      initialWidth: 228,
+      initialHeight: 112,
+      ...(prev?.measured ? { measured: prev.measured } : {}),
+      data: { ...n.data } as unknown as Record<string, unknown>
+    };
+  });
 }
 
 function toRfEdges(edges: WorkflowEdge[], edgeStyle: WorkflowEdgeStyle): Edge[] {
@@ -108,6 +130,8 @@ function toRfEdges(edges: WorkflowEdge[], edgeStyle: WorkflowEdgeStyle): Edge[] 
       targetHandle: e.targetHandle,
       type: edgeStyle === "smoothstep" ? "smoothstep" : "default",
       animated: false,
+      selectable: true,
+      interactionWidth: 20,
       style: { stroke: color, strokeWidth: 2 },
       markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
       data: { portKind }
@@ -155,54 +179,111 @@ interface NodeMenuState {
   node: WorkflowNode;
 }
 
+interface EdgeMenuState {
+  x: number;
+  y: number;
+  edgeId: string;
+}
+
+interface QuickInsertState {
+  screenX: number;
+  screenY: number;
+  flowPos: { x: number; y: number } | null;
+}
+
+function makeVirtualRect(x: number, y: number) {
+  return {
+    getBoundingClientRect: () => ({
+      width: 0,
+      height: 0,
+      x,
+      y,
+      top: y,
+      left: x,
+      right: x,
+      bottom: y,
+      toJSON: () => ({})
+    })
+  };
+}
+
 function WorkflowCanvasInner(props: WorkflowCanvasProps) {
-  const { graph, theme, onGraphChange, onOpenNode, onNotify } = props;
+  const { graph, theme, openNodeIds, onGraphChange, onOpenNode, onNodeDeleted, onNotify } = props;
   const rf = useReactFlow();
+  const canvasShellRef = useRef<HTMLDivElement | null>(null);
 
   const [rfNodes, setRfNodes] = useState<Node[]>(() => toRfNodes(graph.nodes));
   const [rfEdges, setRfEdges] = useState<Edge[]>(() => toRfEdges(graph.edges, graph.edge_style));
   const [zoomPct, setZoomPct] = useState(100);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [pendingPos, setPendingPos] = useState<{ x: number; y: number } | null>(null);
+  const [quickInsert, setQuickInsert] = useState<QuickInsertState | null>(null);
   const [nodeMenu, setNodeMenu] = useState<NodeMenuState | null>(null);
+  const [edgeMenu, setEdgeMenu] = useState<EdgeMenuState | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string } | null>(null);
+  const [confirmDeleteNodes, setConfirmDeleteNodes] = useState<WorkflowNode[] | null>(null);
   const internalSyncRef = useRef(false);
 
   const fitViewPadding = useMemo(
-    () => ({ top: "76px" as const, right: "10%" as const, bottom: "10%" as const, left: "10%" as const }),
+    () => ({ top: "88px" as const, right: "8%" as const, bottom: "16%" as const, left: "8%" as const }),
     []
   );
+  const fitViewOptions = useMemo(
+    () => ({ padding: fitViewPadding, maxZoom: 1.0 }),
+    [fitViewPadding]
+  );
 
-  // Sync external graph changes (YAML load, compile status, menu auto-layout, edge style)
+  // Sync external graph changes (YAML load, Undo/Redo, compile status)
   useEffect(() => {
     if (internalSyncRef.current) {
       internalSyncRef.current = false;
       return;
     }
-    setRfNodes(toRfNodes(graph.nodes));
+    setRfNodes((prev) => toRfNodes(graph.nodes, prev));
     setRfEdges(toRfEdges(graph.edges, graph.edge_style));
   }, [graph]);
-
-  useEffect(() => {
-    if (props.pickerRequestSeq > 0) {
-      setPendingPos(null);
-      setPickerOpen(true);
-    }
-  }, [props.pickerRequestSeq]);
 
   const commitGraph = useCallback(
     (nextNodes: WorkflowNode[], nextEdges: WorkflowEdge[], nextStyle = graph.edge_style) => {
       internalSyncRef.current = true;
-      setRfNodes(toRfNodes(nextNodes));
+      setRfNodes((prev) => toRfNodes(nextNodes, prev));
       setRfEdges(toRfEdges(nextEdges, nextStyle));
       onGraphChange({
+        ...graph,
         version: graph.version || 1,
         edge_style: nextStyle,
         nodes: nextNodes,
         edges: nextEdges
       });
     },
-    [graph.edge_style, graph.version, onGraphChange]
+    [graph, onGraphChange]
+  );
+
+  const executeDeleteNodes = useCallback(
+    (targets: WorkflowNode[]) => {
+      const idSet = new Set(targets.map((n) => n.id));
+      const curNodes = fromRfNodes(rfNodes).filter((n) => !idSet.has(n.id));
+      const curEdges = fromRfEdges(rfEdges).filter(
+        (e) => !idSet.has(e.source) && !idSet.has(e.target)
+      );
+      commitGraph(curNodes, curEdges);
+      for (const node of targets) {
+        onNodeDeleted?.(node);
+      }
+    },
+    [rfNodes, rfEdges, commitGraph, onNodeDeleted]
+  );
+
+  const requestDeleteNodes = useCallback(
+    (targets: WorkflowNode[]) => {
+      if (targets.length === 0) return;
+      const openSet = new Set(openNodeIds);
+      const affectsOpenTab = targets.some((n) => openSet.has(n.id));
+      if (affectsOpenTab) {
+        setConfirmDeleteNodes(targets);
+      } else {
+        executeDeleteNodes(targets);
+      }
+    },
+    [openNodeIds, executeDeleteNodes]
   );
 
   const handleAutoLayout = useCallback(() => {
@@ -210,7 +291,7 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
     const curEdges = fromRfEdges(rfEdges);
     const rawLaidOut = computeAutoLayout(curNodes, curEdges);
     const minY = rawLaidOut.reduce((acc, n) => Math.min(acc, n.position.y), Infinity);
-    const yShift = Number.isFinite(minY) && minY < 88 ? 88 - minY : 0;
+    const yShift = Number.isFinite(minY) && minY < 96 ? 96 - minY : 0;
     const laidOut =
       yShift > 0
         ? rawLaidOut.map((n) => ({
@@ -221,67 +302,146 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
     commitGraph(laidOut, curEdges, graph.edge_style);
     window.requestAnimationFrame(() => {
       window.requestAnimationFrame(() => {
-        void rf.fitView({ padding: fitViewPadding, duration: 220 });
+        void rf.fitView({ padding: fitViewPadding, maxZoom: 1.0, duration: 220 });
       });
     });
   }, [rfNodes, rfEdges, commitGraph, graph.edge_style, rf, fitViewPadding]);
 
-  useEffect(() => {
-    if (props.autoLayoutRequestSeq > 0) {
-      handleAutoLayout();
-    }
-  }, [props.autoLayoutRequestSeq, handleAutoLayout]);
-
   const handleNodesChange = useCallback(
     (changes: NodeChangeset<Node>) => {
-      setRfNodes((prev) => {
-        const updated = changes.applyTo(prev);
-        let meaningful = false;
-        for (const c of changes) {
-          if (c.type === "remove" || (c.type === "position" && c.dragging === false)) {
-            meaningful = true;
-            break;
+      const removedIds: string[] = [];
+      for (const c of changes) {
+        if (c.type === "remove") removedIds.push(c.id);
+      }
+      if (removedIds.length > 0) {
+        const curNodes = fromRfNodes(rfNodes);
+        const targets = curNodes.filter((n) => removedIds.includes(n.id));
+        const openSet = new Set(openNodeIds);
+        if (targets.some((n) => openSet.has(n.id))) {
+          setConfirmDeleteNodes(targets);
+          return;
+        }
+        executeDeleteNodes(targets);
+        return;
+      }
+
+      const updated = changes.applyTo(rfNodes);
+      setRfNodes(updated);
+      let meaningful = false;
+      for (const c of changes) {
+        if (c.type === "position" && c.dragging === false) {
+          meaningful = true;
+          break;
+        }
+      }
+      if (meaningful) {
+        internalSyncRef.current = true;
+        onGraphChange({
+          ...graph,
+          version: graph.version || 1,
+          edge_style: graph.edge_style,
+          nodes: fromRfNodes(updated),
+          edges: fromRfEdges(rfEdges)
+        });
+      }
+    },
+    [graph, onGraphChange, rfNodes, rfEdges, openNodeIds, executeDeleteNodes]
+  );
+
+  const markAffectedStatuses = useCallback(
+    (nodes: WorkflowNode[], edges: WorkflowEdge[], targetId: string): WorkflowNode[] => {
+      const hasInputKind = (id: string, kind: string) =>
+        edges.some((e) => e.target === id && e.data?.portKind === kind);
+      const isConnected = (n: WorkflowNode) => {
+        const t = n.data.nodeType;
+        if (t === "import_mesh") return true;
+        if (t === "define_2d_ffd" || t === "define_3d_ffd" || t === "surface_projection") {
+          return hasInputKind(n.id, "mesh") || hasInputKind(n.id, "ffd");
+        }
+        if (t === "define_design_variables") return hasInputKind(n.id, "ffd");
+        return hasInputKind(n.id, "mesh");
+      };
+      const visited = new Set<string>();
+      const queue = [targetId];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        for (const e of edges) {
+          if (e.source === cur && !visited.has(e.target)) {
+            queue.push(e.target);
           }
         }
-        if (meaningful) {
-          internalSyncRef.current = true;
-          onGraphChange({
-            version: graph.version || 1,
-            edge_style: graph.edge_style,
-            nodes: fromRfNodes(updated),
-            edges: fromRfEdges(rfEdges)
-          });
+      }
+      return nodes.map((n) => {
+        if (!visited.has(n.id)) return n;
+        if (!isConnected(n)) {
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              status: "unconnected",
+              statusMessage:
+                n.data.nodeType === "define_design_variables"
+                  ? "Connect an upstream FFD."
+                  : n.data.nodeType === "define_2d_ffd" ||
+                      n.data.nodeType === "define_3d_ffd" ||
+                      n.data.nodeType === "surface_projection"
+                    ? "Connect an upstream Mesh or FFD."
+                    : "Connect an upstream Mesh."
+            }
+          };
         }
-        return updated;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            status: "outdated",
+            statusMessage:
+              n.id === targetId
+                ? "Input changed — update required."
+                : "Upstream changed — update required."
+          }
+        };
       });
     },
-    [graph.edge_style, graph.version, onGraphChange, rfEdges]
+    []
   );
 
   const handleEdgesChange = useCallback(
     (changes: EdgeChangeset<Edge>) => {
-      setRfEdges((prev) => {
-        const updated = changes.applyTo(prev);
-        let meaningful = false;
-        for (const c of changes) {
-          if (c.type === "remove") {
-            meaningful = true;
-            break;
-          }
+      const removedTargets: string[] = [];
+      for (const c of changes) {
+        if (c.type === "remove") {
+          const hit = rfEdges.find((e) => e.id === c.id);
+          if (hit) removedTargets.push(hit.target);
         }
-        if (meaningful) {
-          internalSyncRef.current = true;
-          onGraphChange({
-            version: graph.version || 1,
-            edge_style: graph.edge_style,
-            nodes: fromRfNodes(rfNodes),
-            edges: fromRfEdges(updated)
-          });
+      }
+      const updated = changes.applyTo(rfEdges);
+      setRfEdges(updated);
+      if (removedTargets.length > 0) {
+        let nextNodes = fromRfNodes(rfNodes);
+        const nextEdges = fromRfEdges(updated);
+        for (const tid of removedTargets) {
+          nextNodes = markAffectedStatuses(nextNodes, nextEdges, tid);
         }
-        return updated;
-      });
+        commitGraph(nextNodes, nextEdges);
+      }
     },
-    [graph.edge_style, graph.version, onGraphChange, rfNodes]
+    [rfNodes, rfEdges, markAffectedStatuses, commitGraph]
+  );
+
+  const handleDeleteEdge = useCallback(
+    (edgeId: string) => {
+      const curEdgesAll = fromRfEdges(rfEdges);
+      const removed = curEdgesAll.find((e) => e.id === edgeId);
+      const curEdges = curEdgesAll.filter((e) => e.id !== edgeId);
+      const curNodes = removed
+        ? markAffectedStatuses(fromRfNodes(rfNodes), curEdges, removed.target)
+        : fromRfNodes(rfNodes);
+      commitGraph(curNodes, curEdges);
+    },
+    [rfNodes, rfEdges, markAffectedStatuses, commitGraph]
   );
 
   const handleIsValidConnection = useCallback(
@@ -319,9 +479,11 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         targetHandle: conn.targetHandle ?? "",
         data: { portKind: res.portKind }
       };
-      commitGraph(curNodes, [...curEdges, nextEdge]);
+      const nextEdges = [...curEdges, nextEdge];
+      const nextNodes = markAffectedStatuses(curNodes, nextEdges, conn.target!);
+      commitGraph(nextNodes, nextEdges);
     },
-    [rfNodes, rfEdges, commitGraph, onNotify]
+    [rfNodes, rfEdges, markAffectedStatuses, commitGraph, onNotify]
   );
 
   const handleConnectEnd: OnConnectEnd = useCallback(
@@ -374,10 +536,20 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         id = `${kind}_${suffix}`;
         suffix += 1;
       }
-      const pos = pendingPos ?? {
-        x: 80 + curNodes.length * 42,
-        y: 90 + (curNodes.length % 4) * 48
+      const pos = quickInsert?.flowPos ?? {
+        x: 88 + curNodes.length * 42,
+        y: 96 + (curNodes.length % 4) * 48
       };
+      const initialMsg =
+        kind === "import_mesh"
+          ? "No CGNS file selected."
+          : kind === "define_design_variables"
+            ? "Connect an upstream FFD."
+            : kind === "define_2d_ffd" ||
+                kind === "define_3d_ffd" ||
+                kind === "surface_projection"
+              ? "Connect an upstream Mesh or FFD."
+              : "Connect an upstream Mesh.";
       const nextNode: WorkflowNode = {
         id,
         type: kind,
@@ -386,18 +558,20 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           label: count === 0 ? spec.title : `${spec.title} ${count + 1}`,
           nodeType: kind,
           phase: spec.phase,
-          status: "ready",
-          statusMessage: ""
+          status: "unconnected",
+          statusMessage: initialMsg
         }
       };
       commitGraph([...curNodes, nextNode], curEdges);
-      setPendingPos(null);
+      setQuickInsert(null);
     },
-    [rfNodes, rfEdges, pendingPos, commitGraph]
+    [rfNodes, rfEdges, quickInsert, commitGraph]
   );
 
   const handlePaneClick = useCallback(() => {
     setNodeMenu(null);
+    setEdgeMenu(null);
+    setQuickInsert(null);
   }, []);
 
   const handlePaneDoubleClick = useCallback(
@@ -405,53 +579,23 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
       const targetEl = e.target as HTMLElement | null;
       if (!targetEl?.closest(".react-flow__pane")) return;
       const flowPos = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
-      setPendingPos({ x: flowPos.x - 110, y: flowPos.y - 44 });
-      setPickerOpen(true);
+      setQuickInsert({
+        screenX: e.clientX,
+        screenY: e.clientY,
+        flowPos: { x: flowPos.x - 110, y: flowPos.y - 36 }
+      });
     },
     [rf]
   );
 
-  const virtualMenuTarget = useMemo(() => {
-    if (!nodeMenu) return undefined;
-    const { x, y } = nodeMenu;
-    return {
-      getBoundingClientRect: () => ({
-        width: 0,
-        height: 0,
-        x,
-        y,
-        top: y,
-        left: x,
-        right: x,
-        bottom: y,
-        toJSON: () => ({})
-      })
-    };
-  }, [nodeMenu]);
-
-  const handleDuplicateNode = (node: WorkflowNode) => {
-    const curNodes = fromRfNodes(rfNodes);
-    const curEdges = fromRfEdges(rfEdges);
-    let idx = curNodes.length + 1;
-    let id = `${node.type}_${idx}`;
-    while (curNodes.some((n) => n.id === id)) {
-      idx += 1;
-      id = `${node.type}_${idx}`;
-    }
-    const copy: WorkflowNode = {
-      ...node,
-      id,
-      position: { x: node.position.x + 36, y: node.position.y + 36 },
-      data: { ...node.data, label: `${node.data.label} Copy` }
-    };
-    commitGraph([...curNodes, copy], curEdges);
-  };
-
-  const handleDeleteNode = (nodeId: string) => {
-    const curNodes = fromRfNodes(rfNodes).filter((n) => n.id !== nodeId);
-    const curEdges = fromRfEdges(rfEdges).filter((e) => e.source !== nodeId && e.target !== nodeId);
-    commitGraph(curNodes, curEdges);
-  };
+  const virtualNodeTarget = useMemo(
+    () => (nodeMenu ? makeVirtualRect(nodeMenu.x, nodeMenu.y) : undefined),
+    [nodeMenu]
+  );
+  const virtualEdgeTarget = useMemo(
+    () => (edgeMenu ? makeVirtualRect(edgeMenu.x, edgeMenu.y) : undefined),
+    [edgeMenu]
+  );
 
   const handleCommitRename = () => {
     if (!renameTarget || !renameTarget.label.trim()) {
@@ -465,63 +609,118 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
     setRenameTarget(null);
   };
 
-  const nextEdgeStyle: WorkflowEdgeStyle = graph.edge_style === "bezier" ? "smoothstep" : "bezier";
-
   return (
-    <div className="wf-canvas-shell" onDoubleClick={handlePaneDoubleClick}>
-      {/* Floating Mica Workflow Toolbar */}
+    <div
+      ref={canvasShellRef}
+      tabIndex={-1}
+      className="wf-canvas-shell"
+      onDoubleClick={handlePaneDoubleClick}
+    >
+      {/* Files-Style Floating Acrylic Workflow Toolbar */}
       <div className="wf-floating-bar mica-surface">
-        <Button
-          size="small"
-          appearance="primary"
-          icon={<Add16Regular />}
-          onClick={() => {
-            setPendingPos(null);
-            setPickerOpen(true);
-          }}
-        >
-          Add Component
-        </Button>
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<OrganizationHorizontal16Regular />}
-          disabled={rfNodes.length === 0}
-          onClick={handleAutoLayout}
-        >
-          Auto-Layout
-        </Button>
-        <Tooltip
-          content={`Switch connectors to ${nextEdgeStyle === "smoothstep" ? "Orthogonal SmoothStep" : "Curved Bezier"}`}
-          relationship="label"
-        >
+        <Tooltip content="Insert Component" relationship="label" positioning="below">
+          <Button
+            size="small"
+            appearance="primary"
+            className="fluent-cta-btn"
+            icon={<Add16Regular />}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              setQuickInsert({
+                screenX: rect.left,
+                screenY: rect.bottom + 6,
+                flowPos: null
+              });
+            }}
+          >
+            Add
+          </Button>
+        </Tooltip>
+
+        <span className="menubar-divider" />
+
+        <Tooltip content="Auto-Layout" relationship="label" positioning="below">
           <Button
             size="small"
             appearance="subtle"
-            icon={<BranchFork16Regular />}
-            onClick={() => commitGraph(fromRfNodes(rfNodes), fromRfEdges(rfEdges), nextEdgeStyle)}
-          >
-            {graph.edge_style === "bezier" ? "Bezier" : "SmoothStep"}
-          </Button>
+            aria-label="Auto-Layout"
+            icon={<OrganizationHorizontal16Regular />}
+            disabled={rfNodes.length === 0}
+            onClick={handleAutoLayout}
+          />
         </Tooltip>
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<CheckmarkCircle16Regular />}
-          onClick={props.onValidateGraph}
-        >
-          Validate
-        </Button>
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<FullScreenMaximize16Regular />}
-          disabled={rfNodes.length === 0}
-          onClick={() => void rf.fitView({ padding: fitViewPadding, duration: 220 })}
-        >
-          Fit View
-        </Button>
-        <span className="wf-zoom-pill mono">{zoomPct}%</span>
+
+        <Tooltip content="Validate Graph" relationship="label" positioning="below">
+          <Button
+            size="small"
+            appearance="subtle"
+            aria-label="Validate Graph"
+            icon={<CheckmarkCircle16Regular />}
+            onClick={props.onValidateGraph}
+          />
+        </Tooltip>
+
+        {props.onUpdateAll && (
+          <Tooltip content="Update Project" relationship="label" positioning="below">
+            <Button
+              size="small"
+              appearance="subtle"
+              icon={props.updatingAll ? <Spinner size="tiny" /> : <ArrowClockwise16Regular />}
+              disabled={props.updatingAll || rfNodes.length === 0}
+              onClick={props.onUpdateAll}
+            >
+              Update Project
+            </Button>
+          </Tooltip>
+        )}
+
+        <span className="menubar-divider" />
+
+        <div className="wf-style-wrap">
+          <FluentDropdown
+            ariaLabel="Connector Edge Style"
+            className="wf-edge-select"
+            value={graph.edge_style}
+            options={EDGE_STYLE_OPTIONS}
+            onChange={(val) =>
+              commitGraph(fromRfNodes(rfNodes), fromRfEdges(rfEdges), val as WorkflowEdgeStyle)
+            }
+          />
+        </div>
+      </div>
+
+      {/* Fluent Bottom-Left Custom Zoom Control Bar */}
+      <div className="wf-zoom-bar mica-surface" aria-label="Canvas Zoom Controls">
+        <Tooltip content="Zoom Out" relationship="label">
+          <Button
+            size="small"
+            appearance="subtle"
+            aria-label="Zoom Out"
+            icon={<ZoomOut16Regular />}
+            onClick={() => void rf.zoomOut({ duration: 160 })}
+          />
+        </Tooltip>
+        <span className="wf-zoom-value">{zoomPct}%</span>
+        <Tooltip content="Zoom In" relationship="label">
+          <Button
+            size="small"
+            appearance="subtle"
+            aria-label="Zoom In"
+            icon={<ZoomIn16Regular />}
+            onClick={() => void rf.zoomIn({ duration: 160 })}
+          />
+        </Tooltip>
+        <span className="menubar-divider" />
+        <Tooltip content="Fit View" relationship="label">
+          <Button
+            size="small"
+            appearance="subtle"
+            aria-label="Fit View"
+            icon={<FullScreenMaximize16Regular />}
+            disabled={rfNodes.length === 0}
+            onClick={() => void rf.fitView({ padding: fitViewPadding, maxZoom: 1.0, duration: 220 })}
+          />
+        </Tooltip>
       </div>
 
       <ReactFlow
@@ -536,18 +735,28 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         isValidConnection={handleIsValidConnection}
         onPaneClick={handlePaneClick}
         zoomOnDoubleClick={false}
+        panOnScroll={true}
+        panOnScrollMode={PanOnScrollMode.Free}
+        zoomOnPinch={true}
+        zoomOnScroll={false}
         onNodeDoubleClick={(_, node) => {
           const found = fromRfNodes([node])[0];
           if (found) onOpenNode(found);
         }}
         onNodeContextMenu={(e, node) => {
           e.preventDefault();
+          setEdgeMenu(null);
           const found = fromRfNodes([node])[0];
           if (found) setNodeMenu({ x: e.clientX, y: e.clientY, node: found });
         }}
+        onEdgeContextMenu={(e, edge) => {
+          e.preventDefault();
+          setNodeMenu(null);
+          setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id });
+        }}
         onMoveEnd={(_, vp) => setZoomPct(Math.round(vp.zoom * 100))}
         fitView
-        fitViewOptions={{ padding: fitViewPadding }}
+        fitViewOptions={fitViewOptions}
         minZoom={0.25}
         maxZoom={2.0}
         deleteKeyCode={["Backspace", "Delete"]}
@@ -559,10 +768,10 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           size={1.2}
           color={theme === "dark" ? "#363c46" : "#c7d0dc"}
         />
-        <Controls showInteractive={false} />
         <MiniMap
           pannable
           zoomable
+          className="wf-minimap"
           nodeColor={(n) => {
             const d = n.data as unknown as WorkflowNodeData | undefined;
             if (d?.status === "error") return "#c50f1f";
@@ -572,40 +781,19 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         />
       </ReactFlow>
 
-      {/* Empty Canvas Prompt */}
+      {/* Clean Minimal Empty Canvas Hint (Zero Box Card or Duplicate Buttons) */}
       {rfNodes.length === 0 && (
         <div className="wf-empty-overlay">
-          <div className="wf-empty-card">
-            <div className="wf-empty-title">Double-click anywhere to add a component</div>
-            <div className="wf-empty-sub">
-              Build a mesh deformation pipeline visually, or open an existing YAML configuration.
-            </div>
-            <div className="wf-empty-actions">
-              <Button
-                size="medium"
-                appearance="primary"
-                icon={<DocumentAdd16Regular />}
-                onClick={props.onQuickImportMesh}
-              >
-                Import CGNS Mesh
-              </Button>
-              <Button
-                size="medium"
-                appearance="secondary"
-                icon={<FolderOpen16Regular />}
-                onClick={props.onQuickOpenConfig}
-              >
-                Open YAML Configuration
-              </Button>
-            </div>
-          </div>
+          <div className="wf-empty-hint">Double-click anywhere to add a component</div>
         </div>
       )}
 
-      {/* Searchable Component Picker */}
-      <ComponentPicker
-        open={pickerOpen}
-        onClose={() => setPickerOpen(false)}
+      {/* Simulink-Style Inline Quick-Insert Popover */}
+      <QuickInsertPopover
+        open={quickInsert !== null}
+        anchor={quickInsert ? { x: quickInsert.screenX, y: quickInsert.screenY } : null}
+        onClose={() => setQuickInsert(null)}
+        onReturnFocus={() => canvasShellRef.current?.focus({ preventScroll: true })}
         onPick={handleAddNode}
       />
 
@@ -617,24 +805,51 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
             if (!data.open) setNodeMenu(null);
           }}
           positioning={{
-            target: virtualMenuTarget,
+            target: virtualNodeTarget,
             position: "below",
             align: "start",
             fallbackPositions: ["above-start", "below-end", "above-end"]
           }}
         >
-          <MenuPopover>
+          <MenuPopover className="acrylic-popover">
             <MenuList>
               <MenuItem
+                icon={<Open16Regular />}
                 onClick={() => {
                   const target = nodeMenu.node;
                   setNodeMenu(null);
                   onOpenNode(target);
                 }}
               >
-                Open Editor
+                Open
               </MenuItem>
+              {props.onUpdateNode && (
+                <MenuItem
+                  icon={<ArrowClockwise16Regular />}
+                  onClick={() => {
+                    const target = nodeMenu.node;
+                    setNodeMenu(null);
+                    props.onUpdateNode?.(target);
+                  }}
+                >
+                  Update
+                </MenuItem>
+              )}
+              {props.onResetNode && (
+                <MenuItem
+                  icon={<ArrowResetRegular fontSize={16} />}
+                  onClick={() => {
+                    const target = nodeMenu.node;
+                    setNodeMenu(null);
+                    props.onResetNode?.(target);
+                  }}
+                >
+                  Reset
+                </MenuItem>
+              )}
+              <MenuDivider />
               <MenuItem
+                icon={<Edit16Regular />}
                 onClick={() => {
                   const target = nodeMenu.node;
                   setNodeMenu(null);
@@ -644,20 +859,11 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
                 Rename
               </MenuItem>
               <MenuItem
+                icon={<Delete16Regular />}
                 onClick={() => {
                   const target = nodeMenu.node;
                   setNodeMenu(null);
-                  handleDuplicateNode(target);
-                }}
-              >
-                Duplicate
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem
-                onClick={() => {
-                  const id = nodeMenu.node.id;
-                  setNodeMenu(null);
-                  handleDeleteNode(id);
+                  requestDeleteNodes([target]);
                 }}
               >
                 Delete
@@ -667,6 +873,71 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         </Menu>
       )}
 
+      {/* Right-Click Edge Context Menu */}
+      {edgeMenu && (
+        <Menu
+          open={true}
+          onOpenChange={(_, data) => {
+            if (!data.open) setEdgeMenu(null);
+          }}
+          positioning={{
+            target: virtualEdgeTarget,
+            position: "below",
+            align: "start",
+            fallbackPositions: ["above-start", "below-end", "above-end"]
+          }}
+        >
+          <MenuPopover className="acrylic-popover">
+            <MenuList>
+              <MenuItem
+                icon={<Delete16Regular />}
+                onClick={() => {
+                  const edgeId = edgeMenu.edgeId;
+                  setEdgeMenu(null);
+                  handleDeleteEdge(edgeId);
+                }}
+              >
+                Delete Connection
+              </MenuItem>
+            </MenuList>
+          </MenuPopover>
+        </Menu>
+      )}
+
+      {/* Confirm Delete Node with Open Tab Dialog */}
+      <Dialog
+        open={confirmDeleteNodes !== null}
+        onOpenChange={(_, data) => {
+          if (!data.open) setConfirmDeleteNodes(null);
+        }}
+      >
+        <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 400, width: "90vw" }}>
+          <DialogBody>
+            <DialogTitle>Remove Component</DialogTitle>
+            <DialogContent>
+              {confirmDeleteNodes && confirmDeleteNodes.length === 1
+                ? `Remove "${confirmDeleteNodes[0].data.label}" from the workflow and close its open editor tab?`
+                : `Remove ${confirmDeleteNodes?.length ?? 0} selected components and close their open editor tabs?`}
+            </DialogContent>
+            <DialogActions>
+              <Button size="small" appearance="secondary" onClick={() => setConfirmDeleteNodes(null)}>
+                Cancel
+              </Button>
+              <Button
+                size="small"
+                appearance="primary"
+                onClick={() => {
+                  if (confirmDeleteNodes) executeDeleteNodes(confirmDeleteNodes);
+                  setConfirmDeleteNodes(null);
+                }}
+              >
+                Remove
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+
       {/* Rename Node Dialog */}
       <Dialog
         open={renameTarget !== null}
@@ -674,7 +945,7 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           if (!data.open) setRenameTarget(null);
         }}
       >
-        <DialogSurface style={{ maxWidth: 380, width: "90vw" }}>
+        <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 380, width: "90vw" }}>
           <DialogBody>
             <DialogTitle>Rename Component</DialogTitle>
             <DialogContent>

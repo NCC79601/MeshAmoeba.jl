@@ -7,13 +7,28 @@ import {
   clearMeasure,
   closeTab,
   computeMeasureStats,
+  formatPatchDisplayName,
   getPatchVisibility,
   guiReducer,
   initialStoreState,
   openOrFocusTab,
+  reorderTabs,
   setTabCamera
 } from "../state/store";
-import { pruneReverseTranslateHandles } from "../viewport/FFDGizmo";
+import { getRoleSwatchColor } from "../theme/cadTheme";
+import { validateConnection } from "../workflow/dagValidation";
+import { applyGroupTransform, pruneReverseTranslateHandles } from "../viewport/FFDGizmo";
+import {
+  classifyWheelGesture,
+  getPatchColorCss,
+  getPatchColorHex,
+  slerpDirection
+} from "../viewport/SceneView";
+import {
+  evalClampedUniformBSplineCurve,
+  sample2DBlockBoundaryCurves,
+  sample3DBlockBoundaryCurves
+} from "../viewport/bsplineEval";
 
 const sampleApp: AppStatePayload = {
   ok: true,
@@ -436,7 +451,7 @@ describe("Phase 3A tabs, camera state, measure stats, and gizmo pruning", () => 
     expect(st.measurePoints).toEqual([]);
   });
 
-  it("prunes only negative-axis translate cones/pickers from TransformControls helper", () => {
+  it("prunes negative-axis translate cones/pickers and center XYZ octahedron from TransformControls helper", () => {
     const mkBakedMesh = (name: string, x: number, y: number, z: number) => {
       const geo = new THREE.CylinderGeometry(0, 0.04, 0.1, 8);
       geo.translate(x, y, z);
@@ -461,7 +476,8 @@ describe("Phase 3A tabs, camera state, measure stats, and gizmo pruning", () => 
     const pNegX = mkBakedMesh("X", -0.3, 0, 0);
     const pNegY = mkBakedMesh("Y", 0, -0.3, 0);
     const pNegZ = mkBakedMesh("Z", 0, 0, -0.3);
-    pickerTranslate.add(pPosZ, pNegX, pNegY, pNegZ);
+    const pXyz = mkBakedMesh("XYZ", 0, 0, 0);
+    pickerTranslate.add(pPosZ, pNegX, pNegY, pNegZ, pXyz);
 
     const gizmoRoot = Object.assign(new THREE.Object3D(), {
       isTransformControlsGizmo: true,
@@ -472,9 +488,11 @@ describe("Phase 3A tabs, camera state, measure stats, and gizmo pruning", () => 
     rootHelper.add(gizmoRoot);
 
     const pruned = pruneReverseTranslateHandles(rootHelper);
-    expect(pruned).toBe(6);
-    expect(gizmoTranslate.children).toEqual([posX, shaftX, xyz, planeXY]);
+    expect(pruned).toBe(8);
+    expect(gizmoTranslate.children).toEqual([posX, shaftX, planeXY]);
     expect(pickerTranslate.children).toEqual([pPosZ]);
+    expect(gizmoTranslate.children).not.toContain(xyz);
+    expect(pickerTranslate.children).not.toContain(pXyz);
     expect(gizmoTranslate.children).not.toContain(negX);
     expect(gizmoTranslate.children).not.toContain(negY);
     expect(gizmoTranslate.children).not.toContain(negZ);
@@ -543,5 +561,400 @@ describe("Phase 3A tabs, camera state, measure stats, and gizmo pruning", () => 
     expect(st.activePatchSelection).toBeNull();
     expect(st.measurePoints).toEqual([]);
     expect(st.soloActiveFfd).toBe(false);
+  });
+});
+
+describe("Wave 1 tab reorder, workflow undo/redo, periodic ghost, and wheel gestures", () => {
+  it("reorders non-pinned tabs while guarding pinned workflow tab at index 0", () => {
+    const tabs = [
+      { id: "workflow", kind: "workflow" as const, title: "Workflow", pinned: true },
+      { id: "a", kind: "import_mesh" as const, title: "A" },
+      { id: "b", kind: "patch_rename" as const, title: "B" },
+      { id: "c", kind: "deform_mesh" as const, title: "C" }
+    ];
+    expect(reorderTabs(tabs, 0, 2)).toBe(tabs);
+    expect(reorderTabs(tabs, 2, 0)).toBe(tabs);
+    expect(reorderTabs(tabs, 1, 9)).toBe(tabs);
+    expect(reorderTabs(tabs, 2, 2)).toBe(tabs);
+
+    const moved = reorderTabs(tabs, 1, 3);
+    expect(moved.map((t) => t.id)).toEqual(["workflow", "b", "c", "a"]);
+
+    let st: typeof initialStoreState = { ...initialStoreState, openTabs: tabs };
+    st = guiReducer(st, { type: "REORDER_TABS", fromIndex: 3, toIndex: 1 });
+    expect(st.openTabs.map((t) => t.id)).toEqual(["workflow", "c", "a", "b"]);
+  });
+
+  it("handles PUSH_WORKFLOW_HISTORY, UNDO_WORKFLOW, REDO_WORKFLOW, and RESET_SESSION_UI", () => {
+    const mkWf = (label: string) => ({
+      version: 1,
+      edge_style: "bezier" as const,
+      nodes: [
+        {
+          id: "n1",
+          type: "import_mesh" as const,
+          position: { x: 0, y: 0 },
+          data: { label, nodeType: "import_mesh" as const, phase: "3A" as const }
+        }
+      ],
+      edges: []
+    });
+    const g0 = mkWf("G0");
+    const g1 = mkWf("G1");
+    const g2 = mkWf("G2");
+
+    let st = guiReducer(initialStoreState, { type: "SET_WORKFLOW", workflow: g0 });
+    st = guiReducer(st, { type: "PUSH_WORKFLOW_HISTORY", workflow: g0 });
+    st = guiReducer(st, { type: "SET_WORKFLOW", workflow: g1 });
+    expect(st.workflowPast).toHaveLength(1);
+    expect(st.workflowFuture).toHaveLength(0);
+
+    st = guiReducer(st, { type: "PUSH_WORKFLOW_HISTORY", workflow: g1 });
+    st = guiReducer(st, { type: "SET_WORKFLOW", workflow: g2 });
+    expect(st.workflowPast).toHaveLength(2);
+
+    st = guiReducer(st, { type: "UNDO_WORKFLOW" });
+    expect(st.workflow?.nodes[0].data.label).toBe("G1");
+    expect(st.workflowPast).toHaveLength(1);
+    expect(st.workflowFuture).toHaveLength(1);
+
+    st = guiReducer(st, { type: "REDO_WORKFLOW" });
+    expect(st.workflow?.nodes[0].data.label).toBe("G2");
+    expect(st.workflowPast).toHaveLength(2);
+    expect(st.workflowFuture).toHaveLength(0);
+
+    // Undo and push a new branch clears future stack.
+    st = guiReducer(st, { type: "UNDO_WORKFLOW" });
+    st = guiReducer(st, { type: "PUSH_WORKFLOW_HISTORY", workflow: g1 });
+    expect(st.workflowFuture).toHaveLength(0);
+
+    // Enforce max stack depth of 40 and reset on RESET_SESSION_UI.
+    for (let i = 0; i < 50; i += 1) {
+      st = guiReducer(st, { type: "PUSH_WORKFLOW_HISTORY", workflow: mkWf(`H${i}`) });
+    }
+    expect(st.workflowPast).toHaveLength(40);
+    st = guiReducer(st, {
+      type: "SET_PERIODIC_GHOST",
+      preview: { enabled: true, type: "rotational", n_blades: 12 }
+    });
+    expect(st.periodicGhostPreview?.enabled).toBe(true);
+
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.workflowPast).toEqual([]);
+    expect(st.workflowFuture).toEqual([]);
+    expect(st.periodicGhostPreview).toBeNull();
+  });
+
+  it("classifies wheel gestures for pinch zoom, mouse wheel, trackpad orbit/inertia, and shift pan", () => {
+    expect(classifyWheelGesture({ ctrlKey: true, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -4 })).toBe("zoom");
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 1, deltaX: 0, deltaY: 3 })).toBe("zoom");
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 })).toBe("zoom");
+    // Fast vertical trackpad swipe (non-multiple of 120) stays orbit.
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 90 })).toBe("orbit");
+    // Trackpad inertia latch keeps stray 120-px events as orbit.
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 }, true)).toBe("orbit");
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 5, deltaY: -8 })).toBe("orbit");
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 12 })).toBe("orbit");
+    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: true, deltaMode: 0, deltaX: -6, deltaY: 10 })).toBe("pan");
+  });
+
+  it("evaluates clamped uniform B-spline curves and 2D/3D block boundaries accurately", () => {
+    // Quadratic Bezier [0,0], [0.5, 1.0], [1,0] -> midpoint at u=0.5 is [0.5, 0.5].
+    const curve = evalClampedUniformBSplineCurve(
+      [
+        [0, 0],
+        [0.5, 1],
+        [1, 0]
+      ],
+      2,
+      5
+    );
+    expect(curve).toHaveLength(5);
+    expect(curve[0][0]).toBeCloseTo(0, 12);
+    expect(curve[0][1]).toBeCloseTo(0, 12);
+    expect(curve[2][0]).toBeCloseTo(0.5, 12);
+    expect(curve[2][1]).toBeCloseTo(0.5, 12);
+    expect(curve[4][0]).toBeCloseTo(1, 12);
+    expect(curve[4][1]).toBeCloseTo(0, 12);
+
+    // 2D 3x3 block -> 4 boundary curves.
+    const cps2d: number[][] = [];
+    for (let j = 0; j < 3; j += 1) {
+      for (let i = 0; i < 3; i += 1) {
+        cps2d.push([i, j + (i === 1 && j === 0 ? 0.5 : 0)]);
+      }
+    }
+    const curves2d = sample2DBlockBoundaryCurves(cps2d, [3, 3], [2, 2], 9);
+    expect(curves2d).toHaveLength(4);
+    expect(curves2d[0][4][1]).toBeCloseTo(0.25, 12);
+
+    // 3D 3x2x2 block -> 12 boundary curves.
+    const cps3d: number[][] = [];
+    for (let k = 0; k < 2; k += 1) {
+      for (let j = 0; j < 2; j += 1) {
+        for (let i = 0; i < 3; i += 1) {
+          cps3d.push([i, j + (i === 1 && j === 0 && k === 0 ? 1.0 : 0), k]);
+        }
+      }
+    }
+    const curves3d = sample3DBlockBoundaryCurves(cps3d, [3, 2, 2], [2, 1, 1], 9);
+    expect(curves3d).toHaveLength(12);
+    expect(curves3d[0][4][1]).toBeCloseTo(0.5, 12);
+  });
+});
+
+describe("Round 10 view state, patch palette, preserveActiveTab, and group transform", () => {
+  it("updates projectionMode, surfaceColorMode, grid/axes toggles, and gizmo transform mode", () => {
+    let st = guiReducer(initialStoreState, { type: "SET_PROJECTION_MODE", mode: "orthographic" });
+    expect(st.projectionMode).toBe("orthographic");
+    st = guiReducer(st, { type: "SET_SURFACE_COLOR_MODE", mode: "patch" });
+    expect(st.surfaceColorMode).toBe("patch");
+    st = guiReducer(st, { type: "SET_SHOW_GRID", show: false });
+    st = guiReducer(st, { type: "SET_SHOW_AXES", show: false });
+    expect(st.showGrid).toBe(false);
+    expect(st.showAxes).toBe(false);
+    st = guiReducer(st, { type: "SET_SELECTED_CP_INDICES", indices: [2, 5] });
+    expect(st.selectedCpIndices).toEqual([2, 5]);
+    st = guiReducer(st, { type: "SET_GIZMO_TRANSFORM_MODE", mode: "rotate" });
+    expect(st.gizmoTransformMode).toBe("rotate");
+  });
+
+  it("preserves active tab on RESET_SESSION_UI when preserveActiveTab is true", () => {
+    let st = openOrFocusTab(initialStoreState, {
+      id: "node:import_1",
+      kind: "import_mesh",
+      title: "Import Mesh",
+      nodeId: "import_1"
+    });
+    st = guiReducer(st, { type: "SET_SELECTED_CP_INDICES", indices: [1, 3] });
+    st = guiReducer(st, { type: "RESET_SESSION_UI", preserveActiveTab: true });
+    expect(st.activeTabId).toBe("node:import_1");
+    expect(st.openTabs).toHaveLength(2);
+    expect(st.selectedCpIndices).toEqual([]);
+  });
+
+  it("preserves valid 2D block selection when a 3D block exists and clears selectedCpIndices on block switch", () => {
+    const mkBlk = (index: number, dim: 2 | 3) => ({
+      index,
+      name: `blk_${index}`,
+      kind: dim === 2 ? ("meridional_2d" as const) : ("box" as const),
+      dim,
+      bmin: [0, 0, 0],
+      bmax: [1, 1, 1],
+      n_cp: dim === 2 ? [2, 2] : [2, 2, 2],
+      degrees: dim === 2 ? [1, 1] : [1, 1, 1],
+      clamped_faces: [] as [number, number][],
+      parent: "",
+      nesting_mode: "root" as const,
+      cp_coords0: [[0, 0, 0]],
+      cp_coords: [[0, 0, 0]],
+      edges: [] as [number, number][],
+      cp_offset: 0
+    });
+    let st = guiReducer(initialStoreState, { type: "SET_ACTIVE_FFD_BLOCK", index: 1 });
+    st = guiReducer(st, {
+      type: "SET_APP_STATE",
+      payload: { ...sampleApp, ffd_blocks: [mkBlk(1, 2), mkBlk(2, 3)] }
+    });
+    expect(st.activeFfdBlockIndex).toBe(1);
+
+    // Falls back to first 3D block when active index is missing/deleted.
+    st = guiReducer(st, { type: "SET_ACTIVE_FFD_BLOCK", index: 99 });
+    st = guiReducer(st, {
+      type: "SET_APP_STATE",
+      payload: { ...sampleApp, ffd_blocks: [mkBlk(1, 2), mkBlk(2, 3)] }
+    });
+    expect(st.activeFfdBlockIndex).toBe(2);
+
+    // Switching blocks clears multi-CP selection.
+    st = guiReducer(st, { type: "SET_SELECTED_CP_INDICES", indices: [1, 4, 7] });
+    st = guiReducer(st, { type: "SET_ACTIVE_FFD_BLOCK", index: 1 });
+    expect(st.selectedCpIndices).toEqual([]);
+  });
+
+  it("computes exact group translate, scale (with >=0.05 clamp), and rotate updates around centroid", () => {
+    const start: Array<{ cp_index: number; position: [number, number, number] }> = [
+      { cp_index: 1, position: [0, 0, 0] },
+      { cp_index: 2, position: [2, 0, 0] }
+    ];
+    const centroid: [number, number, number] = [1, 0, 0];
+
+    const tr = applyGroupTransform(start, centroid, "translate", [0, 3, -1], [0, 0, 0, 1], [1, 1, 1]);
+    expect(tr[0].position).toEqual([0, 3, -1]);
+    expect(tr[1].position).toEqual([2, 3, -1]);
+
+    const sc = applyGroupTransform(start, centroid, "scale", [0, 0, 0], [0, 0, 0, 1], [2, 1, 1]);
+    expect(sc[0].position).toEqual([-1, 0, 0]);
+    expect(sc[1].position).toEqual([3, 0, 0]);
+
+    const scClamp = applyGroupTransform(start, centroid, "scale", [0, 0, 0], [0, 0, 0, 1], [-1, 0, 0]);
+    expect(scClamp[0].position[0]).toBeCloseTo(0.95, 10);
+    expect(scClamp[1].position[0]).toBeCloseTo(1.05, 10);
+
+    const s = Math.SQRT1_2;
+    const rt = applyGroupTransform(start, centroid, "rotate", [0, 0, 0], [0, 0, s, s], [1, 1, 1]);
+    expect(rt[0].position[0]).toBeCloseTo(1, 10);
+    expect(rt[0].position[1]).toBeCloseTo(-1, 10);
+    expect(rt[1].position[0]).toBeCloseTo(1, 10);
+    expect(rt[1].position[1]).toBeCloseTo(1, 10);
+  });
+
+  it("spherical-slerps antipodal ViewCube transitions without passing through the origin", () => {
+    const midFB = slerpDirection(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, -1), 0.5);
+    expect(midFB.length()).toBeCloseTo(1, 10);
+    expect(Number.isFinite(midFB.x) && Number.isFinite(midFB.y) && Number.isFinite(midFB.z)).toBe(true);
+
+    const midTB = slerpDirection(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, -1, 0), 0.5);
+    expect(midTB.length()).toBeCloseTo(1, 10);
+    expect(Math.abs(midTB.y)).toBeLessThan(1e-6);
+  });
+
+  it("returns deterministic hex and CSS colors for patch palette wrapping", () => {
+    expect(getPatchColorHex(0, "light")).toBe(getPatchColorHex(16, "light"));
+    expect(getPatchColorCss(3, "light")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(getPatchColorCss(3, "dark")).toMatch(/^#[0-9a-f]{6}$/);
+  });
+
+  it("manages negative cells, additive/toggle patch selection, and full session reset", () => {
+    let st = guiReducer(initialStoreState, {
+      type: "SET_NEGATIVE_CELLS",
+      cells: {
+        total_negative: 4,
+        shown_count: 2,
+        tri_positions: [0, 0, 0, 1, 0, 0, 0, 1, 0],
+        edge_positions: [0, 0, 0, 1, 0, 0],
+        centroids: [[0.3, 0.3, 0]],
+        min_sj: -0.15
+      }
+    });
+    expect(st.negativeCells?.total_negative).toBe(4);
+    st = guiReducer(st, { type: "SET_SHOW_NEGATIVE_CELLS", show: false });
+    expect(st.showNegativeCells).toBe(false);
+    st = guiReducer(st, { type: "SET_MAX_NEGATIVE_CELLS", maxCells: 500 });
+    expect(st.maxNegativeCells).toBe(500);
+
+    st = guiReducer(st, {
+      type: "SET_SELECTED_PATCHES",
+      patches: [{ zoneIndex: 1, name: "BLADE" }]
+    });
+    st = guiReducer(st, {
+      type: "SET_SELECTED_PATCHES",
+      patches: [{ zoneIndex: 1, name: "HUB" }],
+      additive: true
+    });
+    expect(st.selectedPatches.map((p) => p.name)).toEqual(["BLADE", "HUB"]);
+    st = guiReducer(st, {
+      type: "TOGGLE_SELECTED_PATCH",
+      patch: { zoneIndex: 1, name: "BLADE" }
+    });
+    expect(st.selectedPatches.map((p) => p.name)).toEqual(["HUB"]);
+
+    st = guiReducer(st, { type: "CLEAR_LIVE_COORDS" });
+    expect(st.liveCoords).toEqual({});
+
+    st = guiReducer(st, { type: "RESET_SESSION_UI", preserveActiveTab: false });
+    expect(st.surface).toBeNull();
+    expect(st.negativeCells).toBeNull();
+    expect(st.showNegativeCells).toBe(true);
+    expect(st.selectedPatches).toEqual([]);
+  });
+
+  it("formats multi-zone patch display names with zoneTag only for duplicate patch names", () => {
+    const mkPatch = (name: string) => ({
+      name,
+      cgns_patch: name,
+      role: "free" as const,
+      partner: ""
+    });
+    const singleZone = [
+      { zone_index: 1, name: "Rotor", n_nodes: 10, n_cells: 4, patches: [mkPatch("BLADE")] }
+    ];
+    expect(formatPatchDisplayName("Rotor", "BLADE", singleZone)).toEqual({
+      name: "BLADE"
+    });
+
+    const multiZone = [
+      {
+        zone_index: 1,
+        name: "Rotor",
+        n_nodes: 10,
+        n_cells: 4,
+        patches: [mkPatch("BLADE"), mkPatch("ROTOR_ONLY")]
+      },
+      {
+        zone_index: 2,
+        name: "Stator",
+        n_nodes: 10,
+        n_cells: 4,
+        patches: [mkPatch("BLADE"), mkPatch("STATOR_ONLY")]
+      }
+    ];
+    expect(formatPatchDisplayName("Rotor", "BLADE", multiZone)).toEqual({
+      zoneTag: "Rotor",
+      name: "BLADE"
+    });
+    expect(formatPatchDisplayName("Stator", "BLADE", multiZone)).toEqual({
+      zoneTag: "Stator",
+      name: "BLADE"
+    });
+    expect(formatPatchDisplayName("Rotor", "ROTOR_ONLY", multiZone)).toEqual({
+      name: "ROTOR_ONLY"
+    });
+  });
+
+  it("tracks isolated per-tab stage snapshots, selectionBoxMode, show2dFfdIn3d, and role colors", () => {
+    let st = guiReducer(initialStoreState, {
+      type: "SET_TAB_STAGE_STATE",
+      tabId: "node:n1",
+      payload: sampleApp
+    });
+    expect(st.stageStateByTab["node:n1"]).toBe(sampleApp);
+    st = guiReducer(st, { type: "SET_SELECTION_BOX_MODE", mode: "aabb" });
+    expect(st.selectionBoxMode).toBe("aabb");
+    st = guiReducer(st, { type: "SET_SHOW_2D_FFD_IN_3D", show: false });
+    expect(st.show2dFfdIn3d).toBe(false);
+
+    st = guiReducer(st, { type: "CLEAR_ALL_TAB_STAGES" });
+    expect(st.stageStateByTab).toEqual({});
+    expect(st.stageSurfaceByTab).toEqual({});
+
+    expect(getRoleSwatchColor("moving", "light")).toBe("#E8641B");
+    expect(getRoleSwatchColor("moving", "dark")).toBe("#FB923C");
+
+    // Verify split coordinate_system and mesh_transform nodes are rejected downstream of FFD
+    const ffdNode = {
+      id: "ffd3d_1",
+      type: "define_3d_ffd" as const,
+      position: { x: 0, y: 0 },
+      data: { label: "Define 3D FFD", nodeType: "define_3d_ffd" as const, phase: "3B" as const }
+    };
+    const csNode = {
+      id: "cs_1",
+      type: "coordinate_system" as const,
+      position: { x: 200, y: 0 },
+      data: { label: "Coordinate System", nodeType: "coordinate_system" as const, phase: "3A" as const }
+    };
+    const mtNode = {
+      id: "mt_1",
+      type: "mesh_transform" as const,
+      position: { x: 200, y: 120 },
+      data: { label: "Mesh Transform", nodeType: "mesh_transform" as const, phase: "3A" as const }
+    };
+    expect(
+      validateConnection([ffdNode, csNode], [], {
+        source: "ffd3d_1",
+        sourceHandle: "mesh_ffd_out",
+        target: "cs_1",
+        targetHandle: "mesh_in"
+      }).valid
+    ).toBe(false);
+    expect(
+      validateConnection([ffdNode, mtNode], [], {
+        source: "ffd3d_1",
+        sourceHandle: "mesh_ffd_out",
+        target: "mt_1",
+        targetHandle: "mesh_in"
+      }).valid
+    ).toBe(false);
   });
 });
