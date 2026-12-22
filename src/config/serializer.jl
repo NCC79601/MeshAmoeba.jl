@@ -22,7 +22,21 @@ function _zone_to_dict(z::MeshZoneConfig, base_dir::AbstractString)::Dict{String
     patches = Dict{String, Any}()
     for p in z.patches
         pd = Dict{String, Any}("role" => string(p.role))
-        !isempty(p.cgns_patch) && (pd["cgns_patch"] = p.cgns_patch)
+        if !isempty(p.cgns_atoms)
+            pd["cgns_atoms"] = [begin
+                                    ad = Dict{String, Any}(
+                                        "include" => copy(a.include_all)
+                                    )
+                                    !isempty(a.exclude_any) &&
+                                        (ad["exclude"] = copy(a.exclude_any))
+                                    ad
+                                end
+                                for a in p.cgns_atoms]
+        elseif length(p.cgns_patches) > 1
+            pd["cgns_patches"] = copy(p.cgns_patches)
+        elseif !isempty(p.cgns_patch)
+            pd["cgns_patch"] = p.cgns_patch
+        end
         !isempty(p.partner) && (pd["partner"] = p.partner)
         patches[p.name] = pd
     end
@@ -170,6 +184,12 @@ function _turbo_to_dict(tc::TurbomachineryConfig)::Dict{String, Any}
         (d["mixing_plane_uv"] = _mat_cols_to_rows(tc.mixing_plane_uv))
     !isempty(tc.mixing_plane_patches) &&
         (d["mixing_plane_patches"] = copy(tc.mixing_plane_patches))
+    !isempty(tc.hub_tip_patches) && (d["hub_tip_patches"] = copy(tc.hub_tip_patches))
+    tc.hub_tip_clearance !== nothing && (d["hub_tip_clearance"] = tc.hub_tip_clearance)
+    !isempty(tc.shroud_tip_patches) &&
+        (d["shroud_tip_patches"] = copy(tc.shroud_tip_patches))
+    tc.shroud_tip_clearance !== nothing &&
+        (d["shroud_tip_clearance"] = tc.shroud_tip_clearance)
     return d
 end
 

@@ -1,0 +1,903 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Button, Input, Spinner, Switch, ToggleButton, Tooltip } from "@fluentui/react-components";
+import {
+  Add16Regular,
+  ArrowExport16Regular,
+  ArrowResetRegular,
+  Eye16Regular,
+  Play16Filled,
+  Save16Regular
+} from "@fluentui/react-icons";
+import type {
+  AppStatePayload,
+  ConstraintTelemetry,
+  Ffd2dPreviewData,
+  FfdEditMode,
+  Mag2SurfaceBundle,
+  Mag3ObstacleMesh,
+  NegativeCellsPayload,
+  PeriodicGhostPreview,
+  PickedSurfaceHit,
+  ProjectionMode,
+  SelectedPatchRef,
+  SelectionItem,
+  SliceSettings,
+  SurfaceColorMode,
+  SurfaceRenderMode,
+  TabCameraState,
+  ThemeMode,
+  ToolMode,
+  Vec3,
+  ViewportContextTarget,
+  VisibilityMode
+} from "../../api/types";
+import { formatPatchDisplayName } from "../../state/store";
+import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
+import { ConfigSectionEditor } from "../ConfigSectionEditor";
+import { ConstraintEditor } from "../ConstraintEditor";
+import { DesignVarEditor } from "../DesignVarEditor";
+import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { MeridionalMiniOverlay } from "./MeridionalMiniOverlay";
+import { ViewportCommandBar } from "./ViewportCommandBar";
+
+export interface DeformMeshEditorProps {
+  tabId: string;
+  theme: ThemeMode;
+  app: AppStatePayload | null;
+  surface: Mag2SurfaceBundle | null;
+  liveCoords: Record<number, Float32Array>;
+  obstacles: Record<number, Mag3ObstacleMesh>;
+  liveCpCoords: Vec3[];
+  liveBlockCpCoords: number[][][];
+  liveConstraints: ConstraintTelemetry[];
+  anyViolated: boolean;
+  constraintsStale: boolean;
+  liveConstraintsEnabled: boolean;
+  alpha: number[];
+  unitMode: "dimensionless" | "dimensional";
+  renderMode: SurfaceRenderMode;
+  projectionMode: ProjectionMode;
+  showGrid: boolean;
+  showAxes: boolean;
+  surfaceColorMode: SurfaceColorMode;
+  toolMode: ToolMode;
+  ffdEditMode: FfdEditMode;
+  activeFfdBlockIndex: number;
+  selectedCpIndices: number[];
+  selectionBoxMode: "aabb" | "local";
+  show2dFfdIn3d: boolean;
+  soloActiveFfd: boolean;
+  showFfd: boolean;
+  showObstacles: boolean;
+  negativeCells: NegativeCellsPayload | null;
+  showNegativeCells: boolean;
+  maxNegativeCells: number;
+  slice: SliceSettings;
+  cameraFitKey: number;
+  initialCamera?: TabCameraState;
+  globalSurfaceMode: VisibilityMode;
+  surfaceModes: Record<string, VisibilityMode>;
+  hiddenKeys: Record<string, boolean>;
+  selectedPatches: SelectedPatchRef[];
+  selection: SelectionItem;
+  lastPick: PickedSurfaceHit | null;
+  evalMs: number;
+  toastInfo: string | null;
+  busy?: boolean;
+  onToolMode: (m: ToolMode) => void;
+  onRenderModeChange: (mode: SurfaceRenderMode) => void;
+  onToggleFfd: () => void;
+  onToggleSlice: () => void;
+  onCameraChange: (cam: TabCameraState) => void;
+  onFitView: () => void;
+  onSelectFfdBlock: (index: number) => void;
+  onToggleSoloActiveFfd: (solo: boolean) => void;
+  onCreateDefaultFfd: () => void;
+  onSelectCp: (idx: number) => void;
+  onSelectCpIndices: (idxs: number[]) => void;
+  onCpDelta: (idx: number, delta: Vec3) => void;
+  onCpDragEnd: (idx: number, delta: Vec3) => void;
+  onCpsBatchDelta: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
+  onCpsBatchDragEnd: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
+  onCp2dDelta: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCp2dDragEnd: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onBaselineCpChange: (idx: number, pos: Vec3) => void;
+  onTogglePreviewIdwarp: (enabled: boolean) => void;
+  onToggleShowNegativeCells: (show: boolean) => void;
+  onMaxNegativeCellsChange: (maxCells: number) => void;
+  onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
+  onPickHit: (hit: PickedSurfaceHit) => void;
+  onClearPick: () => void;
+  onUnitMode: (m: "dimensionless" | "dimensional") => void;
+  onAlphaChange: (nextAlpha: number[]) => void;
+  onAlphaCommit: (nextAlpha: number[]) => void;
+  onResetAlpha: () => void;
+  onDvAction: (body: Record<string, unknown>) => Promise<boolean>;
+  onConstraintAction: (body: Record<string, unknown>) => Promise<boolean>;
+  onPatchAction: (body: {
+    zone_index: number;
+    action: "set_role" | "rename_alias" | "batch_alias_prefix" | "merge_patches" | "split_patch";
+    patch_names: string[];
+    role?: string;
+    partner?: string;
+    new_name?: string;
+    prefix?: string;
+  }) => Promise<boolean>;
+  onToggleLiveConstraints: (enabled: boolean) => void;
+  onEvaluateConstraints: () => void;
+  onSelect: (sel: SelectionItem) => void;
+  onUpdateConfigSection: (body: {
+    section:
+      | "metadata"
+      | "coordinate_system"
+      | "periodicity"
+      | "symmetry_planes"
+      | "idwarp"
+      | "output";
+    zone_index?: number;
+    data: Record<string, unknown>;
+  }) => void;
+  onRunVolume: () => void;
+  onSliceChange: (patch: Partial<SliceSettings>) => void;
+  onFetchSlice: () => void;
+  onOpenStress: () => void;
+  onSaveConfig: () => void;
+  onExport: () => void;
+}
+
+const ASSIGNABLE_ROLE_OPTIONS = [
+  { value: "moving", label: "Deforming" },
+  { value: "fixed", label: "Fixed" },
+  { value: "free", label: "Volume-Follow" },
+  { value: "symmetry", label: "Symmetry" }
+];
+
+const SLICE_AXIS_OPTIONS = [
+  { value: "x", label: "X" },
+  { value: "y", label: "Y" },
+  { value: "z", label: "Z" }
+];
+
+function formatVol(v: number): string {
+  if (!Number.isFinite(v)) return "NaN";
+  if (Math.abs(v) < 1e-2 && v !== 0) return v.toExponential(2);
+  return v.toFixed(4);
+}
+
+export function DeformMeshEditor(props: DeformMeshEditorProps) {
+  const {
+    app,
+    surface,
+    slice,
+    surfaceColorMode,
+    theme,
+    busy,
+    onToggleSoloActiveFfd,
+    soloActiveFfd
+  } = props;
+  const [selectedRolePatch, setSelectedRolePatch] = useState<{
+    zoneIndex: number;
+    patchName: string;
+  } | null>(null);
+  const [slicePosDraft, setSlicePosDraft] = useState<string>(String(slice.position));
+  const [maxNegDraft, setMaxNegDraft] = useState<string>(String(props.maxNegativeCells));
+  const [showPeriodicGhost, setShowPeriodicGhost] = useState(false);
+  const [runningVolume, setRunningVolume] = useState(false);
+  const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!busy) setRunningVolume(false);
+  }, [busy]);
+
+  useEffect(() => {
+    setMaxNegDraft(String(props.maxNegativeCells));
+  }, [props.maxNegativeCells]);
+
+  const isRunningVolume = runningVolume && Boolean(busy);
+  const ffdBlocks = app?.ffd_blocks ?? [];
+  const activeBlock = useMemo(
+    () => ffdBlocks.find((b) => b.index === props.activeFfdBlockIndex) ?? ffdBlocks[0] ?? null,
+    [ffdBlocks, props.activeFfdBlockIndex]
+  );
+  const cylindricalFrame = useMemo(() => {
+    const cs = app?.coordinate_system;
+    if (!cs || cs.type !== "cylindrical") return null;
+    return { origin: cs.origin, axis: cs.axis };
+  }, [app?.coordinate_system]);
+  const isCurvilinearParamSpace = Boolean(
+    activeBlock && activeBlock.parent && activeBlock.nesting_mode === "param_space"
+  );
+  const ffd2dPreviews = useMemo<Ffd2dPreviewData[]>(() => {
+    const b2d = ffdBlocks.filter((b) => b.dim === 2);
+    if (b2d.length === 0) return [];
+    const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
+    const axis: Vec3 = cylindricalFrame?.axis ?? [0, 0, 1];
+    return b2d.map((b) => {
+      const live = props.liveBlockCpCoords[b.index - 1];
+      const src = live && live.length === b.cp_coords0.length ? live : b.cp_coords;
+      const cpFlat = src.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const curves = sample2DBlockBoundaryCurves(
+        cpFlat,
+        [b.n_cp[0] ?? 2, b.n_cp[1] ?? 2],
+        [b.degrees[0] ?? 1, b.degrees[1] ?? 1],
+        20
+      ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
+      return {
+        blockName: b.name,
+        nCp: [b.n_cp[0] ?? 2, b.n_cp[1] ?? 2],
+        cpFlat,
+        curves,
+        origin,
+        axis,
+        thetaMin: -Math.PI / 6,
+        thetaMax: Math.PI / 6
+      };
+    });
+  }, [ffdBlocks, props.liveBlockCpCoords, cylindricalFrame]);
+  const hasZones = Boolean(app && app.zones.length > 0);
+  const hasFfd = Boolean(app?.ffd || ffdBlocks.length > 0);
+  const hasMovingPatches = useMemo(
+    () => Boolean(app?.zones.some((z) => z.patches.some((p) => p.role === "moving"))),
+    [app?.zones]
+  );
+
+  const periodicZone = useMemo(
+    () => app?.zones.find((z) => z.periodicity && z.periodicity.type !== "none") ?? null,
+    [app?.zones]
+  );
+
+  const deformGhostPreview = useMemo<PeriodicGhostPreview | null>(() => {
+    if (!showPeriodicGhost || !periodicZone || !periodicZone.periodicity) return null;
+    const per = periodicZone.periodicity;
+    if (per.type === "none") return null;
+    const cs = app?.coordinate_system;
+    return {
+      enabled: true,
+      zoneIndex: periodicZone.zone_index,
+      type: per.type,
+      n_blades: per.type === "rotational" ? Math.max(2, per.n_blades ?? 2) : undefined,
+      origin: cs?.origin ?? [0, 0, 0],
+      axis: cs?.axis ?? [0, 0, 1],
+      pitch_vector: per.type === "translational" ? (per.pitch_vector ?? [0, 1, 0]) : undefined
+    };
+  }, [showPeriodicGhost, periodicZone, app?.coordinate_system]);
+
+  const flatPatchIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    let idx = 0;
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        map.set(`${z.zone_index}:${p.name}`, idx);
+        idx += 1;
+      }
+    }
+    return map;
+  }, [app?.zones]);
+
+  useEffect(() => {
+    setSlicePosDraft(String(slice.position));
+  }, [slice.position]);
+
+  useEffect(() => {
+    if (!selectedRolePatch) return;
+    const stillExists = Boolean(
+      app?.zones.some(
+        (z) =>
+          z.zone_index === selectedRolePatch.zoneIndex &&
+          z.patches.some((p) => p.name === selectedRolePatch.patchName)
+      )
+    );
+    if (!stillExists) setSelectedRolePatch(null);
+  }, [app, selectedRolePatch]);
+
+  useEffect(() => {
+    if (ffdBlocks.length <= 1 && soloActiveFfd) {
+      onToggleSoloActiveFfd(false);
+    }
+  }, [ffdBlocks.length, soloActiveFfd, onToggleSoloActiveFfd]);
+
+  useEffect(() => {
+    if (!selectedRolePatch) return;
+    const key = `role:${selectedRolePatch.zoneIndex}:${selectedRolePatch.patchName}`;
+    roleRowRefs.current[key]?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedRolePatch]);
+
+  const constraintStatusPill = props.constraintsStale ? (
+    <span className="status-badge warn">Stale</span>
+  ) : props.anyViolated ? (
+    <span className="status-badge err">Violated</span>
+  ) : undefined;
+
+  const ffdBlockOptions = useMemo(() => {
+    if (ffdBlocks.length > 0) {
+      return ffdBlocks.map((b) => ({
+        value: String(b.index),
+        label: `${b.name} (${b.dim}D)`
+      }));
+    }
+    return [{ value: "1", label: `${app?.ffd?.name ?? "FFD Block 1"} (3D)` }];
+  }, [ffdBlocks, app?.ffd?.name]);
+
+  const zoneSliceOptions = useMemo(
+    () => (app?.zones ?? []).map((z) => ({ value: String(z.zone_index), label: z.name })),
+    [app?.zones]
+  );
+
+  const rightCommandSlot = (
+    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      {hasFfd ? (
+        <>
+          <FluentDropdown
+            ariaLabel="Active FFD Block Navigator"
+            style={{ width: 158 }}
+            value={String(props.activeFfdBlockIndex)}
+            options={ffdBlockOptions}
+            onChange={(v) => props.onSelectFfdBlock(parseInt(v, 10) || 1)}
+          />
+          {ffdBlocks.length > 1 && (
+            <Tooltip
+              content={soloActiveFfd ? "Show all FFD blocks" : "Solo active FFD block"}
+              relationship="label"
+              positioning="below"
+            >
+              <ToggleButton
+                size="small"
+                appearance="subtle"
+                checked={soloActiveFfd}
+                onClick={() => onToggleSoloActiveFfd(!soloActiveFfd)}
+              >
+                {soloActiveFfd ? "Solo Block" : `All (${ffdBlocks.length})`}
+              </ToggleButton>
+            </Tooltip>
+          )}
+        </>
+      ) : (
+        <Button
+          size="small"
+          appearance="primary"
+          className="fluent-cta-btn"
+          icon={<Add16Regular />}
+          disabled={!hasZones || busy}
+          onClick={props.onCreateDefaultFfd}
+        >
+          Create Default 3D FFD
+        </Button>
+      )}
+
+      <span className="menubar-divider" />
+
+      <Tooltip
+        content={app?.config_path ? `Save ${app.config_path}` : "Save YAML configuration"}
+        relationship="label"
+        positioning="below"
+      >
+        <Button
+          size="small"
+          appearance="secondary"
+          style={{ whiteSpace: "nowrap" }}
+          icon={<Save16Regular />}
+          disabled={!hasZones || busy}
+          onClick={props.onSaveConfig}
+        >
+          Save YAML
+        </Button>
+      </Tooltip>
+      <Button
+        size="small"
+        appearance="secondary"
+        style={{ whiteSpace: "nowrap" }}
+        icon={<ArrowExport16Regular />}
+        disabled={!hasZones || busy}
+        onClick={props.onExport}
+      >
+        Export
+      </Button>
+    </div>
+  );
+
+  const combinedSelectedPatches = selectedRolePatch
+    ? [{ zoneIndex: selectedRolePatch.zoneIndex, name: selectedRolePatch.patchName }]
+    : props.selectedPatches;
+
+  return (
+    <div className="editor-workspace">
+      <ViewportCommandBar
+        toolMode={props.toolMode}
+        renderMode={props.renderMode}
+        showPickTools={true}
+        showMeasureTool={false}
+        showGizmoTool={hasFfd}
+        showFfdToggle={hasFfd}
+        showFfd={props.showFfd}
+        showSliceToggle={hasZones}
+        sliceEnabled={slice.enabled}
+        onToolMode={props.onToolMode}
+        onRenderModeChange={props.onRenderModeChange}
+        onToggleFfd={props.onToggleFfd}
+        onToggleSlice={props.onToggleSlice}
+        onFitView={props.onFitView}
+        rightSlot={rightCommandSlot}
+      />
+
+      <div className="editor-viewport-stage">
+        <SceneView
+          tabKey={props.tabId}
+          theme={theme}
+          surface={surface}
+          liveCoords={props.liveCoords}
+          obstacles={props.obstacles}
+          refGeom={app?.ref_geom ?? []}
+          ffd={app?.ffd ?? null}
+          ffdBlocks={app?.ffd_blocks}
+          activeFfdBlockIndex={props.activeFfdBlockIndex}
+          soloActiveFfd={props.soloActiveFfd}
+          cpCoords={props.liveCpCoords}
+          liveBlockCpCoords={props.liveBlockCpCoords}
+          selectedCpIndices={props.selectedCpIndices}
+          boxSelectTarget="cp"
+          selectionBoxMode={props.selectionBoxMode}
+          show2dFfdIn3d={props.show2dFfdIn3d}
+          ffd2dPreviews={ffd2dPreviews}
+          cylindricalFrame={cylindricalFrame}
+          isCurvilinearParamSpace={isCurvilinearParamSpace}
+          negativeCells={props.negativeCells}
+          showNegativeCells={props.showNegativeCells}
+          periodicGhostPreview={deformGhostPreview}
+          sliceData={slice.data}
+          sliceEnabled={slice.enabled}
+          renderMode={props.renderMode}
+          projectionMode={props.projectionMode}
+          showGrid={props.showGrid}
+          showAxes={props.showAxes}
+          surfaceColorMode={surfaceColorMode}
+          cameraFitKey={props.cameraFitKey}
+          ffdEditMode={props.ffdEditMode}
+          showFfd={props.showFfd}
+          showObstacles={props.showObstacles}
+          globalSurfaceMode={props.globalSurfaceMode}
+          surfaceModes={props.surfaceModes}
+          hiddenKeys={props.hiddenKeys}
+          selectedPatches={combinedSelectedPatches}
+          activePatchSelection={selectedRolePatch}
+          onSelectPatch={setSelectedRolePatch}
+          toolMode={props.toolMode}
+          selection={props.selection}
+          constraints={props.liveConstraints}
+          anyViolated={props.anyViolated}
+          constraintsStale={props.constraintsStale}
+          initialCamera={props.initialCamera}
+          onCameraChange={props.onCameraChange}
+          onToolMode={props.onToolMode}
+          onToggleSlice={props.onToggleSlice}
+          onPickHit={props.onPickHit}
+          onClearPick={props.onClearPick}
+          onSelectCp={props.onSelectCp}
+          onSelectCpIndices={props.onSelectCpIndices}
+          onCpDelta={props.onCpDelta}
+          onCpDragEnd={props.onCpDragEnd}
+          onCpsBatchDelta={props.onCpsBatchDelta}
+          onCpsBatchDragEnd={props.onCpsBatchDragEnd}
+          onBaselineCpChange={props.onBaselineCpChange}
+          onViewportContextMenu={props.onViewportContextMenu}
+          lastPick={props.lastPick}
+          evalMs={props.evalMs}
+          toastInfo={props.toastInfo}
+        />
+
+        {activeBlock && activeBlock.dim === 2 && (
+          <MeridionalMiniOverlay
+            block={activeBlock}
+            liveBlockCps={props.liveBlockCpCoords[activeBlock.index - 1]}
+            theme={theme}
+            zoneIndex={app?.zones[0]?.zone_index}
+            onCp2dDelta={props.onCp2dDelta}
+            onCp2dDragEnd={props.onCp2dDragEnd}
+            onResetAll={props.onResetAlpha}
+          />
+        )}
+
+        <FloatingMicaRail railLabel="Deform Mesh Panels" width={346}>
+          {!hasZones || !app ? (
+            <FloatingMicaCard title="Volume Deformation" defaultOpen={true}>
+              <div className="hint-text">
+                Import a mesh or open a YAML configuration to run deformations.
+              </div>
+            </FloatingMicaCard>
+          ) : (
+            <>
+              <FloatingMicaCard
+                title="Volume Deformation"
+                defaultOpen={true}
+                highlighted
+                statusPill={
+                  app.volume_stale ? (
+                    <span className="status-badge warn">Volume outdated</span>
+                  ) : undefined
+                }
+              >
+                {!hasMovingPatches && (
+                  <div className="hint-text" style={{ marginBottom: 6, color: "var(--cad-warn)" }}>
+                    Assign at least one Deforming patch in Boundary Roles before running volume
+                    deformation.
+                  </div>
+                )}
+                {app.volume_stale && (
+                  <div className="hint-text" style={{ marginBottom: 6, color: "var(--cad-warn)" }}>
+                    Volume mesh outdated — re-run volume deformation to update interior cells.
+                  </div>
+                )}
+                <div className="field-row">
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    className="fluent-cta-btn"
+                    icon={isRunningVolume ? <Spinner size="tiny" /> : <Play16Filled />}
+                    style={{ flex: 1, whiteSpace: "nowrap" }}
+                    disabled={busy || !hasMovingPatches}
+                    onClick={() => {
+                      setRunningVolume(true);
+                      props.onRunVolume();
+                    }}
+                  >
+                    Run Volume Deformation
+                  </Button>
+                  <Button
+                    size="small"
+                    appearance="secondary"
+                    style={{ whiteSpace: "nowrap" }}
+                    icon={<ArrowResetRegular fontSize={16} />}
+                    disabled={busy}
+                    onClick={props.onResetAlpha}
+                    title="Reset design variables to baseline"
+                  >
+                    Reset
+                  </Button>
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Preview IDWarp Deformation</span>
+                  <Switch
+                    checked={app.preview_idwarp ?? true}
+                    disabled={busy}
+                    onChange={(_, d) => props.onTogglePreviewIdwarp(d.checked)}
+                  />
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Show ±1 Pitch Ghost</span>
+                  {periodicZone ? (
+                    <Switch
+                      checked={showPeriodicGhost}
+                      onChange={(_, d) => setShowPeriodicGhost(d.checked)}
+                    />
+                  ) : (
+                    <Tooltip
+                      content="Configure rotational or translational periodicity first"
+                      relationship="label"
+                    >
+                      <span>
+                        <Switch checked={false} disabled />
+                      </span>
+                    </Tooltip>
+                  )}
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Max Negative Cells</span>
+                  <Input
+                    size="small"
+                    type="number"
+                    style={{ width: 92 }}
+                    value={maxNegDraft}
+                    onChange={(_, d) => setMaxNegDraft(d.value)}
+                    onBlur={() => {
+                      const n = parseInt(maxNegDraft, 10);
+                      const next = Number.isFinite(n) ? Math.max(0, n) : props.maxNegativeCells;
+                      setMaxNegDraft(String(next));
+                      if (next !== props.maxNegativeCells) {
+                        props.onMaxNegativeCellsChange(next);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        const n = parseInt(maxNegDraft, 10);
+                        const next = Number.isFinite(n) ? Math.max(0, n) : props.maxNegativeCells;
+                        setMaxNegDraft(String(next));
+                        props.onMaxNegativeCellsChange(next);
+                      }
+                    }}
+                  />
+                </div>
+
+                {props.negativeCells && props.negativeCells.total_negative > 0 && (
+                  <div className="field-row">
+                    <ToggleButton
+                      size="small"
+                      appearance={props.showNegativeCells ? "primary" : "secondary"}
+                      icon={<Eye16Regular />}
+                      style={{ width: "100%" }}
+                      checked={props.showNegativeCells}
+                      onClick={() => props.onToggleShowNegativeCells(!props.showNegativeCells)}
+                    >
+                      {props.showNegativeCells ? "Hide" : "Show"} Negative Cells (
+                      {props.negativeCells.shown_count}/{props.negativeCells.total_negative})
+                    </ToggleButton>
+                  </div>
+                )}
+
+                <div className="field-row" style={{ marginBottom: 0 }}>
+                  <Button
+                    size="small"
+                    appearance="secondary"
+                    style={{ width: "100%", whiteSpace: "nowrap" }}
+                    onClick={props.onOpenStress}
+                  >
+                    Perturbation Stress Test...
+                  </Button>
+                </div>
+
+                {app.last_quality && app.last_quality.length > 0 && (
+                  <div
+                    className="quality-zone-list"
+                    style={app.volume_stale ? { opacity: 0.58 } : undefined}
+                  >
+                    {app.last_quality.map((q) => (
+                      <div key={q.zone_index} className="quality-zone-card">
+                        <div className="quality-zone-head">
+                          <span className="quality-zone-name" title={q.name}>
+                            {q.name}
+                          </span>
+                          <span
+                            className={`status-badge ${
+                              app.volume_stale ? "warn" : q.n_inverted > 0 ? "err" : "ok"
+                            }`}
+                          >
+                            {q.n_inverted > 0
+                              ? app.volume_stale
+                                ? `${q.n_inverted} Inverted (Outdated)`
+                                : `${q.n_inverted} Inverted`
+                              : app.volume_stale
+                                ? "Valid (Outdated)"
+                                : "Valid"}
+                          </span>
+                        </div>
+                        <div className="kv-grid">
+                          <span className="kv-k">Min Scaled Jacobian</span>
+                          <span
+                            className="kv-v"
+                            style={{
+                              color: q.n_inverted > 0 ? "var(--cad-err)" : "var(--cad-ok)",
+                              fontWeight: 600
+                            }}
+                          >
+                            {q.min_scaled_jacobian.toFixed(4)}
+                          </span>
+                          <span className="kv-k">Min Volume</span>
+                          <span className="kv-v">{formatVol(q.min_volume)}</span>
+                          <span className="kv-k">Min Dihedral Angle</span>
+                          <span className="kv-v">{q.min_angle_deg.toFixed(1)}°</span>
+                          <span className="kv-k">Inverted Cells</span>
+                          <span
+                            className="kv-v"
+                            style={{ color: q.n_inverted > 0 ? "var(--cad-err)" : "inherit" }}
+                          >
+                            {q.n_inverted}
+                          </span>
+                          <span className="kv-k">Evaluation Time</span>
+                          <span className="kv-v">{q.eval_ms.toFixed(1)} ms</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </FloatingMicaCard>
+
+              <FloatingMicaCard title="Design Variables" defaultOpen={true}>
+                <DesignVarEditor
+                  app={app}
+                  alpha={props.alpha}
+                  unitMode={props.unitMode}
+                  selection={props.selection}
+                  busy={busy}
+                  embedded
+                  onUnitMode={props.onUnitMode}
+                  onAlphaChange={props.onAlphaChange}
+                  onAlphaCommit={props.onAlphaCommit}
+                  onDvAction={props.onDvAction}
+                  onSelectDv={(name) => props.onSelect({ kind: "dv", name })}
+                />
+              </FloatingMicaCard>
+
+              <FloatingMicaCard title="Boundary Roles" defaultOpen={!hasMovingPatches}>
+                <div className="mica-scroll-list mica-scroll-fade">
+                  {app.zones.map((z) => (
+                    <div key={z.zone_index} style={{ marginBottom: 6 }}>
+                      {app.zones.length > 1 && (
+                        <div className="insp-subtitle" style={{ marginTop: 2 }}>
+                          {z.name}
+                        </div>
+                      )}
+                      {z.patches.map((p) => {
+                        const rowKey = `role:${z.zone_index}:${p.name}`;
+                        const isSel =
+                          selectedRolePatch?.zoneIndex === z.zone_index &&
+                          selectedRolePatch?.patchName === p.name;
+                        const flatIdx = flatPatchIndexMap.get(`${z.zone_index}:${p.name}`) ?? 0;
+                        const swatchColor =
+                          surfaceColorMode === "patch"
+                            ? getPatchColorCss(flatIdx, theme)
+                            : getRoleSwatchColor(p.role, theme);
+                        const disp = formatPatchDisplayName(z.name, p.name, app.zones);
+                        const isPeriodic = p.role === "periodic";
+                        return (
+                          <div
+                            key={rowKey}
+                            ref={(el) => {
+                              roleRowRefs.current[rowKey] = el;
+                            }}
+                            className={`role-assign-row ${isSel ? "selected" : ""}`}
+                            onClick={() =>
+                              setSelectedRolePatch({ zoneIndex: z.zone_index, patchName: p.name })
+                            }
+                          >
+                            <span className="tree-label">
+                              <span className="role-swatch" style={{ background: swatchColor }} />
+                              <span className="tree-label-text" title={p.name}>
+                                {disp.name}
+                              </span>
+                              {disp.zoneTag && (
+                                <span className="zone-tag-muted">{disp.zoneTag}</span>
+                              )}
+                            </span>
+                            {isPeriodic ? (
+                              <Tooltip
+                                content="Periodic pairs are configured in Periodic & Symmetry"
+                                relationship="label"
+                              >
+                                <span className="role-pill">Periodic</span>
+                              </Tooltip>
+                            ) : (
+                              <div onClick={(e) => e.stopPropagation()}>
+                                <FluentDropdown
+                                  ariaLabel={`Role for ${p.name}`}
+                                  className="role-inline-select"
+                                  disabled={busy}
+                                  value={p.role}
+                                  options={ASSIGNABLE_ROLE_OPTIONS}
+                                  onChange={(val) =>
+                                    void props.onPatchAction({
+                                      zone_index: z.zone_index,
+                                      action: "set_role",
+                                      patch_names: [p.name],
+                                      role: val
+                                    })
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              </FloatingMicaCard>
+
+              <FloatingMicaCard
+                title="Geometric Constraints"
+                defaultOpen={false}
+                statusPill={constraintStatusPill}
+              >
+                <ConstraintEditor
+                  app={app}
+                  liveConstraints={props.liveConstraints}
+                  selection={props.selection}
+                  lastPick={props.lastPick}
+                  liveConstraintsEnabled={props.liveConstraintsEnabled}
+                  constraintsStale={props.constraintsStale}
+                  busy={busy}
+                  embedded
+                  onToggleLiveConstraints={props.onToggleLiveConstraints}
+                  onEvaluateConstraints={props.onEvaluateConstraints}
+                  onConstraintAction={props.onConstraintAction}
+                  onSelectConstraint={(name) => props.onSelect({ kind: "constraint", name })}
+                />
+              </FloatingMicaCard>
+
+              <FloatingMicaCard title="IDWarp" defaultOpen={false}>
+                <ConfigSectionEditor
+                  app={app}
+                  selection={{ kind: "idwarp" }}
+                  busy={busy}
+                  embedded
+                  onUpdateConfigSection={props.onUpdateConfigSection}
+                />
+              </FloatingMicaCard>
+
+              <FloatingMicaCard
+                title="Volume Slice"
+                defaultOpen={false}
+                headerActions={
+                  <Switch
+                    checked={slice.enabled}
+                    onChange={(_, d) => props.onSliceChange({ enabled: d.checked })}
+                  />
+                }
+              >
+                {app.zones.length > 1 && (
+                  <div className="field-row">
+                    <span className="field-label">Zone</span>
+                    <FluentDropdown
+                      ariaLabel="Slice Zone"
+                      style={{ width: 150 }}
+                      value={String(slice.zoneIndex)}
+                      options={zoneSliceOptions}
+                      onChange={(v) => props.onSliceChange({ zoneIndex: parseInt(v, 10) || 1 })}
+                    />
+                  </div>
+                )}
+                <div className="field-row">
+                  <span className="field-label">Slice Axis</span>
+                  <FluentDropdown
+                    ariaLabel="Slice Axis"
+                    style={{ width: 96 }}
+                    value={slice.axis}
+                    options={SLICE_AXIS_OPTIONS}
+                    onChange={(v) => props.onSliceChange({ axis: v as "x" | "y" | "z" })}
+                  />
+                </div>
+                <div className="field-row">
+                  <span className="field-label">Slice Position</span>
+                  <input
+                    className="cad-input"
+                    style={{ width: 96 }}
+                    type="text"
+                    inputMode="decimal"
+                    value={slicePosDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setSlicePosDraft(raw);
+                      const parsed = parseFloat(raw);
+                      if (Number.isFinite(parsed)) {
+                        props.onSliceChange({ position: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseFloat(slicePosDraft);
+                      if (Number.isFinite(parsed)) {
+                        props.onSliceChange({ position: parsed });
+                        setSlicePosDraft(String(parsed));
+                      } else {
+                        setSlicePosDraft(String(slice.position));
+                      }
+                    }}
+                  />
+                </div>
+                <Button
+                  size="small"
+                  appearance="secondary"
+                  style={{ width: "100%" }}
+                  onClick={props.onFetchSlice}
+                >
+                  Compute Volume Slice
+                </Button>
+                {slice.data && (
+                  <div className="kv-grid" style={{ marginTop: 6 }}>
+                    <span className="kv-k">Slice Triangles</span>
+                    <span className="kv-v">{slice.data.n_tris}</span>
+                    <span className="kv-k">Min Scaled Jacobian</span>
+                    <span className="kv-v">{slice.data.min_sj.toFixed(4)}</span>
+                    <span className="kv-k">Inverted Cells</span>
+                    <span className="kv-v">{slice.data.n_inverted}</span>
+                  </div>
+                )}
+              </FloatingMicaCard>
+            </>
+          )}
+        </FloatingMicaRail>
+      </div>
+    </div>
+  );
+}

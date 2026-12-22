@@ -49,33 +49,972 @@ function _build_ffd_block(b::FFDBlockConfig)
     end
 end
 
-function _build_ffd_tree_from_config(ffd_cfg::Union{Nothing, FFDConfig})
-    ffd_cfg === nothing && return nothing
-    if ffd_cfg.turbomachinery !== nothing
+# Split configured FFD blocks into independent 3D and 2D `NestedFFDTree`s, returning
+# `(ffd_3d, ffd_2d, meridional_parents_3d)`. Cross-dimension 2D -> 3D couplings record
+# each 3D block's parent 2D block index in `meridional_parents_3d`.
+function _build_ffd_trees_from_config(ffd_cfg::Union{Nothing, FFDConfig})
+    ffd_cfg === nothing && return (nothing, nothing, Int[])
+    if isempty(ffd_cfg.blocks)
+        if ffd_cfg.turbomachinery !== nothing &&
+           isempty(ffd_cfg.turbomachinery.endwall_patches)
+            throw(
+                ConfigError(
+                "`build_session` requires a 2D `meridional_2d` FFD block or non-empty `turbomachinery.endwall_patches` when `ffd.turbomachinery` is configured."
+            )
+            )
+        end
+        return (nothing, nothing, Int[])
+    end
+
+    blocks_3d = BSplineFFD{3, Float64}[]
+    blocks_2d = BSplineFFD{2, Float64}[]
+    name_to_slot = Dict{String, Tuple{Int, Int}}()
+    for b in ffd_cfg.blocks
+        obj = _build_ffd_block(b)
+        if b.dim == 3
+            push!(blocks_3d, obj)
+            name_to_slot[b.name] = (3, length(blocks_3d))
+        else
+            push!(blocks_2d, obj)
+            name_to_slot[b.name] = (2, length(blocks_2d))
+        end
+    end
+
+    parents_3d = zeros(Int, length(blocks_3d))
+    modes_3d = fill(:root, length(blocks_3d))
+    merid_parents_3d = zeros(Int, length(blocks_3d))
+    parents_2d = zeros(Int, length(blocks_2d))
+    modes_2d = fill(:root, length(blocks_2d))
+
+    for c in ffd_cfg.couplings
+        haskey(name_to_slot, c.block_name) ||
+            throw(ConfigError("FFD coupling references unknown block `$(c.block_name)`."))
+        cdim, cidx = name_to_slot[c.block_name]
+        if isempty(c.parent_name)
+            if cdim == 3
+                parents_3d[cidx] = 0
+                modes_3d[cidx] = c.mode
+            else
+                parents_2d[cidx] = 0
+                modes_2d[cidx] = c.mode
+            end
+        else
+            haskey(name_to_slot, c.parent_name) || throw(
+                ConfigError("FFD coupling references unknown parent block `$(c.parent_name)`.")
+            )
+            pdim, pidx = name_to_slot[c.parent_name]
+            if pdim == 2 && cdim == 3
+                merid_parents_3d[cidx] = pidx
+                parents_3d[cidx] = 0
+                modes_3d[cidx] = :root
+            elseif pdim != cdim
+                throw(
+                    ConfigError(
+                    "Cross-dimension FFD coupling is not supported between child `$(c.block_name)` (dim=$cdim) and parent `$(c.parent_name)` (dim=$pdim)."
+                )
+                )
+            elseif cdim == 3
+                parents_3d[cidx] = pidx
+                modes_3d[cidx] = c.mode
+            else
+                parents_2d[cidx] = pidx
+                modes_2d[cidx] = c.mode
+            end
+        end
+    end
+
+    ffd_3d = isempty(blocks_3d) ? nothing :
+             build_nested_ffd_tree(blocks_3d, parents_3d, modes_3d)
+    ffd_2d = isempty(blocks_2d) ? nothing :
+             build_nested_ffd_tree(blocks_2d, parents_2d, modes_2d)
+    if ffd_cfg.turbomachinery !== nothing && ffd_2d === nothing &&
+       isempty(ffd_cfg.turbomachinery.endwall_patches)
         throw(
             ConfigError(
-            "`build_session` does not yet support `ffd.turbomachinery` sections."
+            "`build_session` requires a 2D `meridional_2d` FFD block or non-empty `turbomachinery.endwall_patches` when `ffd.turbomachinery` is configured."
         )
         )
     end
-    isempty(ffd_cfg.blocks) && return nothing
-    if length(ffd_cfg.blocks) > 1
-        throw(
-            ConfigError(
-            "`build_session` currently supports a single 3D FFD block; found $(length(ffd_cfg.blocks)) blocks."
+    return (ffd_3d, ffd_2d, merid_parents_3d)
+end
+
+function _nested_3d_depths(tree::NestedFFDTree{3, Float64})::Vector{Int}
+    depths = zeros(Int, length(tree.nodes))
+    for nid in tree.eval_order
+        pid = tree.nodes[nid].parent_idx
+        depths[nid] = pid == 0 ? 0 : (depths[pid] + 1)
+    end
+    return depths
+end
+
+function _node_aabb_3d(node::NestedFFDNode{3, Float64})
+    cp = node.base_cp_flat
+    bmin = SVector{3, Float64}(
+        minimum(@view cp[1, :]), minimum(@view cp[2, :]), minimum(@view cp[3, :])
+    )
+    bmax = SVector{3, Float64}(
+        maximum(@view cp[1, :]), maximum(@view cp[2, :]), maximum(@view cp[3, :])
+    )
+    span = bmax - bmin
+    pad = SVector{3, Float64}(
+        1.0e-10 * max(1.0, span[1]),
+        1.0e-10 * max(1.0, span[2]),
+        1.0e-10 * max(1.0, span[3])
+    )
+    vol = max(span[1], 0.0) * max(span[2], 0.0) * max(span[3], 0.0)
+    return bmin - pad, bmax + pad, vol
+end
+
+function _fit_meridional_group_curve(
+        coords::Matrix{Float64},
+        cs::CylindricalCoordSystem,
+        node_ids::Vector{Int},
+        label::String
+)::MeridionalCurve{Float64}
+    origin = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    n = length(node_ids)
+    n >= 2 || throw(
+        ConfigError("Endwall group `$label` requires at least 2 nodes; got $n.")
+    )
+    zs = Vector{Float64}(undef, n)
+    rs = Vector{Float64}(undef, n)
+    @inbounds for (k, vi) in enumerate(node_ids)
+        d = SVector{3, Float64}(coords[1, vi], coords[2, vi], coords[3, vi]) - origin
+        zs[k] = dot(d, e3)
+        rs[k] = hypot(dot(d, e1), dot(d, e2))
+    end
+    z_lo, z_hi = extrema(zs)
+    r_lo, r_hi = extrema(rs)
+    z_span = z_hi - z_lo
+    r_span = r_hi - r_lo
+    use_z = z_span >= r_span && z_span > 1.0e-12 * max(1.0, abs(z_hi))
+    param = use_z ? zs : rs
+    p_lo, p_hi = use_z ? (z_lo, z_hi) : (r_lo, r_hi)
+    p_span = p_hi - p_lo
+    p_span > 1.0e-12 * max(1.0, abs(p_hi)) || throw(
+        ConfigError("Endwall group `$label` has degenerate zero axial/radial extent.")
+    )
+
+    # Anchor exact boundary endpoints (sorted by param) and increase bin resolution
+    # so contoured inlet/outlet endwall corners are never pulled inward at baseline.
+    n_unique = length(unique(round.(param; digits = 10)))
+    n_bins = min(64, max(4, n_unique))
+    bin_z = zeros(Float64, n_bins)
+    bin_r = zeros(Float64, n_bins)
+    bin_cnt = zeros(Int, n_bins)
+    inv_span = 1.0 / p_span
+    idx_lo = argmin(param)
+    idx_hi = argmax(param)
+    @inbounds for k in 1:n
+        b = clamp(Int(floor((param[k] - p_lo) * inv_span * n_bins)) + 1, 1, n_bins)
+        bin_z[b] += zs[k]
+        bin_r[b] += rs[k]
+        bin_cnt[b] += 1
+    end
+    pts_z = Float64[]
+    pts_r = Float64[]
+    for b in 1:n_bins
+        bin_cnt[b] == 0 && continue
+        push!(pts_z, bin_z[b] / bin_cnt[b])
+        push!(pts_r, bin_r[b] / bin_cnt[b])
+    end
+    # Replace first/last interior bin averages with exact boundary endpoints if needed.
+    if hypot(pts_z[1] - zs[idx_lo], pts_r[1] - rs[idx_lo]) > 1.0e-10 * max(1.0, p_span)
+        pushfirst!(pts_z, zs[idx_lo])
+        pushfirst!(pts_r, rs[idx_lo])
+    else
+        pts_z[1] = zs[idx_lo]
+        pts_r[1] = rs[idx_lo]
+    end
+    if hypot(pts_z[end] - zs[idx_hi], pts_r[end] - rs[idx_hi]) > 1.0e-10 * max(1.0, p_span)
+        push!(pts_z, zs[idx_hi])
+        push!(pts_r, rs[idx_hi])
+    else
+        pts_z[end] = zs[idx_hi]
+        pts_r[end] = rs[idx_hi]
+    end
+    m = length(pts_z)
+    m >= 2 || throw(
+        ConfigError("Endwall group `$label` produced fewer than 2 distinct meridional bins.")
+    )
+    pts_2d = Matrix{Float64}(undef, 2, m)
+    @inbounds for k in 1:m
+        pts_2d[1, k] = pts_z[k]
+        pts_2d[2, k] = pts_r[k]
+    end
+    return MeridionalCurve(pts_2d; degree = min(3, m - 1))
+end
+
+function _resolve_zone_patch_names(
+        zone::UnstructuredZone,
+        specs::AbstractVector{<:AbstractString}
+)::Vector{String}
+    out = String[]
+    seen = Set{String}()
+    for raw in specs
+        spec = String(raw)
+        matched = if haskey(zone.patches, spec)
+            spec
+        elseif occursin(':', spec)
+            parts = split(spec, ':'; limit = 2)
+            (parts[1] == zone.name && haskey(zone.patches, parts[2])) ?
+            String(parts[2]) : ""
+        else
+            ""
+        end
+        if !isempty(matched) && !(matched in seen)
+            push!(out, matched)
+            push!(seen, matched)
+        end
+    end
+    return out
+end
+
+struct _SpanwiseEndwallMap{T <: AbstractFloat}
+    cs::CylindricalCoordSystem
+    has_hub::Bool
+    has_shroud::Bool
+    hub_curve::MeridionalCurve{T}
+    shroud_curve::MeridionalCurve{T}
+    tip_clearance::T
+    hub_tip_clearance::T
+    blade_touches_shroud::Bool
+    mov_local::Vector{Int}
+    s_norm::Vector{T}
+    hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+    shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+end
+
+function _SpanwiseEndwallMap(
+        cs::CylindricalCoordSystem,
+        has_hub::Bool,
+        has_shroud::Bool,
+        hub_curve::MeridionalCurve{T},
+        shroud_curve::MeridionalCurve{T},
+        tip_clearance::T,
+        blade_touches_shroud::Bool,
+        mov_local::Vector{Int},
+        s_norm::Vector{T},
+        hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+) where {T <: AbstractFloat}
+    return _SpanwiseEndwallMap{T}(
+        cs, has_hub, has_shroud, hub_curve, shroud_curve,
+        tip_clearance, zero(T), blade_touches_shroud,
+        mov_local, s_norm, hub_cp_emb, shroud_cp_emb
+    )
+end
+
+struct _AutoEndwallSlide{T <: AbstractFloat}
+    cs::CylindricalCoordSystem
+    curve0::MeridionalCurve{T}
+    curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+    endwall_local_indices::Vector{Int}
+    is_blade_junction::Vector{Bool}
+    is_fixed::Vector{Bool}
+    blade_pos_in_ew::Vector{Int}
+    state::EndwallIDWState{T}
+    u_init::Vector{T}
+    theta_init::Vector{T}
+end
+
+struct _AutoAxisymmetricBoundary{T <: AbstractFloat}
+    cs::CylindricalCoordSystem
+    curve0::MeridionalCurve{T}
+    curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+    local_indices::Vector{Int}
+    u_init::Vector{T}
+    cos_theta::Vector{T}
+    sin_theta::Vector{T}
+    on_axis::Vector{Bool}
+end
+
+function _extract_endwall_groups(
+        zone::UnstructuredZone{Float64},
+        cs::CylindricalCoordSystem,
+        ew_here::Vector{String}
+)
+    origin = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    hub_patches = String[]
+    shroud_patches = String[]
+    ambig_patches = String[]
+    for pname in ew_here
+        lp = lowercase(pname)
+        if occursin("shroud", lp) || occursin("casing", lp)
+            push!(shroud_patches, pname)
+        elseif occursin("hub", lp) || occursin("root", lp)
+            push!(hub_patches, pname)
+        else
+            push!(ambig_patches, pname)
+        end
+    end
+    if !isempty(ambig_patches)
+        if length(ambig_patches) >= 2 && isempty(hub_patches) && isempty(shroud_patches)
+            means = Pair{String, Float64}[]
+            for pname in ambig_patches
+                ns = unique(zone.patches[pname].face_nodes)
+                r_sum = 0.0
+                for vi in ns
+                    d = SVector{3, Float64}(
+                        zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+                    ) - origin
+                    r_sum += hypot(dot(d, e1), dot(d, e2))
+                end
+                push!(means, pname => r_sum / max(1, length(ns)))
+            end
+            r_mid = 0.5 * (minimum(last, means) + maximum(last, means))
+            for (pname, rm) in means
+                rm <= r_mid ? push!(hub_patches, pname) : push!(shroud_patches, pname)
+            end
+        else
+            append!(hub_patches, ambig_patches)
+        end
+    end
+    groups = Tuple{String, Vector{String}}[]
+    !isempty(hub_patches) && push!(groups, ("hub", hub_patches))
+    !isempty(shroud_patches) && push!(groups, ("shroud", shroud_patches))
+    return groups
+end
+
+function _build_zone_endwall_maps(
+        cfg::DeformationConfig,
+        zc::MeshZoneConfig,
+        zone::UnstructuredZone{Float64},
+        X_surf0::Matrix{Float64},
+        s2v::Vector{Int},
+        v2s::Dict{Int, Int},
+        mov_local::Vector{Int},
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}}
+)
+    span_map = nothing
+    slides = _AutoEndwallSlide{Float64}[]
+    tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+    (tc === nothing || isempty(tc.endwall_patches)) && return (span_map, slides)
+
+    cs = cfg.mesh.coordinate_system
+    cs isa CylindricalCoordSystem || return (span_map, slides)
+    explicit_ew_specs = String[]
+    for sc in cfg.surface_constraints
+        if sc.kind === :endwall_projection
+            append!(explicit_ew_specs, sc.patch_names)
+        end
+    end
+    explicit_ew_patches = Set{String}(_resolve_zone_patch_names(zone, explicit_ew_specs))
+    ew_candidates = _resolve_zone_patch_names(zone, tc.endwall_patches)
+    ew_here = String[p for p in ew_candidates if !(p in explicit_ew_patches)]
+    isempty(ew_here) && return (span_map, slides)
+
+    groups = _extract_endwall_groups(zone, cs, ew_here)
+    isempty(groups) && return (span_map, slides)
+
+    origin = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
+    ew_set_all = Set{String}(ew_here)
+    mov_local_set = Set{Int}(mov_local)
+    mov_vol_set = Set{Int}(s2v[si] for si in mov_local)
+    other_vol_set = Set{Int}()
+    for p in zc.patches
+        haskey(zone.patches, p.name) || continue
+        (p.name in ew_set_all || p.role === :moving || p.role === :periodic) && continue
+        union!(other_vol_set, zone.patches[p.name].face_nodes)
+    end
+
+    pitch_theta = zc.periodicity isa RotationalPeriodicityConfig ?
+                  (2.0 * pi / zc.periodicity.n_blades) : 0.0
+    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[1].block
+
+    has_hub = false
+    has_shroud = false
+    hub_curve = nothing
+    shroud_curve = nothing
+    blade_touches_shroud = false
+    seen_vol = Set{Int}()
+
+    for (label, pnames) in groups
+        v_set = Set{Int}()
+        for pname in pnames
+            union!(v_set, zone.patches[pname].face_nodes)
+        end
+        setdiff!(v_set, seen_vol)
+        isempty(v_set) && continue
+        union!(seen_vol, v_set)
+        vol_idx = sort!(collect(v_set))
+        curve = _fit_meridional_group_curve(
+            zone.coords, cs, vol_idx, "$(zone.name)_$(label)"
         )
+        if label == "hub"
+            has_hub = true
+            hub_curve = curve
+        else
+            has_shroud = true
+            shroud_curve = curve
+            if any(vi -> vi in mov_vol_set, vol_idx)
+                blade_touches_shroud = true
+            end
+        end
+
+        # Build 2D-IDW endwall slide ONLY for groups with BOTH blade-attached moving nodes
+        # and :free endwall nodes (disconnected endwalls stay static/2D-FFD driven).
+        ew_local = Int[v2s[vi] for vi in vol_idx if haskey(v2s, vi)]
+        isempty(ew_local) && continue
+        blade_pos = Int[]
+        fixed_pos = Int[]
+        has_free_ew = any(p -> get(role_by_name, p, :free) in (:free, :moving), pnames)
+        u0 = Vector{Float64}(undef, length(ew_local))
+        t0 = Vector{Float64}(undef, length(ew_local))
+        is_bj = falses(length(ew_local))
+        is_fx = falses(length(ew_local))
+        for (k, si) in enumerate(ew_local)
+            vi = s2v[si]
+            x = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si])
+            d = x - origin
+            qz = dot(d, e3)
+            c1 = dot(d, e1)
+            c2 = dot(d, e2)
+            qr = hypot(c1, c2)
+            u0[k] = project_meridional_param(
+                curve.cps, curve.degree, curve.knots, qz, qr
+            )
+            t0[k] = atan(c2, c1)
+            if si in mov_local_set
+                push!(blade_pos, k)
+                is_bj[k] = true
+            elseif vi in other_vol_set || any(
+                p -> get(role_by_name, p, :free) === :fixed &&
+                     vi in zone.patches[p].face_nodes,
+                pnames
+            )
+                push!(fixed_pos, k)
+                is_fx[k] = true
+            end
+        end
+        if has_free_ew && !isempty(blade_pos) &&
+           length(blade_pos) + length(fixed_pos) < length(ew_local)
+            # Order blade-junction vertices around their (u, theta) centroid for tangents.
+            if length(blade_pos) >= 3
+                u_c = sum(u0[k] for k in blade_pos) / length(blade_pos)
+                t_ref = t0[blade_pos[1]]
+                t_uw = Float64[t_ref + atan(sin(t0[k] - t_ref), cos(t0[k] - t_ref))
+                               for k in blade_pos]
+                t_c = sum(t_uw) / length(t_uw)
+                order = sortperm(
+                    eachindex(blade_pos);
+                    by = j -> atan(t_uw[j] - t_c, u0[blade_pos[j]] - u_c)
+                )
+                blade_pos = blade_pos[order]
+            end
+            # Unwrap theta relative to first blade junction node so blade loop is continuous.
+            t_ref = t0[blade_pos[1]]
+            for k in eachindex(t0)
+                t0[k] = t_ref + atan(sin(t0[k] - t_ref), cos(t0[k] - t_ref))
+            end
+            ew_state = EndwallIDWState(
+                curve, u0, t0, blade_pos, fixed_pos;
+                pitch_theta = pitch_theta,
+                window_periods = 2,
+                closed_blade_loop = length(blade_pos) >= 3
+            )
+            c_emb = ffd2_blk === nothing ? nothing :
+                    embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
+            push!(
+                slides,
+                _AutoEndwallSlide{Float64}(
+                    cs, curve, c_emb, ew_local, collect(is_bj), collect(is_fx),
+                    blade_pos, ew_state, u0, t0
+                )
+            )
+        end
+    end
+
+    if (has_hub || has_shroud) && !isempty(mov_local)
+        hc = has_hub ? hub_curve : shroud_curve
+        sc = has_shroud ? shroud_curve : hub_curve
+        shroud_tip_here = _resolve_zone_patch_names(zone, tc.shroud_tip_patches)
+        hub_tip_here = _resolve_zone_patch_names(zone, tc.hub_tip_patches)
+        has_shroud_tip_match = !isempty(shroud_tip_here)
+        has_hub_tip_match = !isempty(hub_tip_here)
+        if has_shroud_tip_match
+            blade_touches_shroud = false
+        end
+        δ_tip = if has_shroud && !blade_touches_shroud
+            if has_shroud_tip_match
+                tc.shroud_tip_clearance !== nothing ? tc.shroud_tip_clearance :
+                (tc.tip_clearance !== nothing ? tc.tip_clearance : 0.0)
+            elseif isempty(tc.shroud_tip_patches) && tc.tip_clearance !== nothing
+                tc.tip_clearance
+            else
+                0.0
+            end
+        else
+            0.0
+        end
+        δ_hub = (has_hub && has_hub_tip_match) ?
+                (tc.hub_tip_clearance !== nothing ? tc.hub_tip_clearance : 0.0) : 0.0
+        s_norm = Vector{Float64}(undef, length(mov_local))
+        for (j, si) in enumerate(mov_local)
+            d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
+            qz = dot(d, e3)
+            qr = hypot(dot(d, e1), dot(d, e2))
+            if has_hub && has_shroud
+                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                rh = eval_meridional_curve(hc, uh)[2] + δ_hub
+                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                rs = eval_meridional_curve(sc, us)[2]
+                rt = rs - δ_tip
+                denom = rt - rh
+                s_norm[j] = abs(denom) > 1.0e-12 ? (qr - rh) / denom : 0.5
+            elseif has_hub
+                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                s_norm[j] = qr - (eval_meridional_curve(hc, uh)[2] + δ_hub)
+            else
+                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                s_norm[j] = qr - (eval_meridional_curve(sc, us)[2] - δ_tip)
+            end
+        end
+        h_emb = (has_hub && ffd2_blk !== nothing) ?
+                embed_points(ffd2_blk, copy(hc.cps); check_residual = false) : nothing
+        s_emb = (has_shroud && ffd2_blk !== nothing) ?
+                embed_points(ffd2_blk, copy(sc.cps); check_residual = false) : nothing
+        span_map = _SpanwiseEndwallMap{Float64}(
+            cs, has_hub, has_shroud, hc, sc, δ_tip, δ_hub, blade_touches_shroud,
+            copy(mov_local), s_norm, h_emb, s_emb
         )
     end
-    b = ffd_cfg.blocks[1]
-    if b.dim != 3
-        throw(
-            ConfigError(
-            "`build_session` currently supports only 3D FFD blocks; block `$(b.name)` has dim = $(b.dim)."
-        )
-        )
+    return (span_map, slides)
+end
+
+function _make_axisym_boundary(
+        cs::CylindricalCoordSystem,
+        origin::SVector{3, Float64},
+        e1::SVector{3, Float64},
+        e2::SVector{3, Float64},
+        e3::SVector{3, Float64},
+        ffd2_blk,
+        coords::Matrix{Float64},
+        X_surf0::Matrix{Float64},
+        vol_idx::Vector{Int},
+        local_idx::Vector{Int},
+        label::String
+)::Union{Nothing, _AutoAxisymmetricBoundary{Float64}}
+    (length(vol_idx) >= 2 && !isempty(local_idx)) || return nothing
+    curve = _fit_meridional_group_curve(coords, cs, vol_idx, label)
+    n_loc = length(local_idx)
+    u0 = Vector{Float64}(undef, n_loc)
+    cos_t = Vector{Float64}(undef, n_loc)
+    sin_t = Vector{Float64}(undef, n_loc)
+    on_axis = Vector{Bool}(undef, n_loc)
+    tol2 = 1.0e-24
+    @inbounds for (k, si) in enumerate(local_idx)
+        d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
+        qz = dot(d, e3)
+        c1 = dot(d, e1)
+        c2 = dot(d, e2)
+        r2 = c1 * c1 + c2 * c2
+        if r2 <= tol2
+            on_axis[k] = true
+            cos_t[k] = 1.0
+            sin_t[k] = 0.0
+            qr = 0.0
+        else
+            qr = sqrt(r2)
+            on_axis[k] = false
+            cos_t[k] = c1 / qr
+            sin_t[k] = c2 / qr
+        end
+        u0[k] = project_meridional_param(curve.cps, curve.degree, curve.knots, qz, qr)
     end
-    ffd_obj = _build_ffd_block(b)
-    return build_nested_ffd_tree(BSplineFFD{3, Float64}[ffd_obj], Int[0], Symbol[:root])
+    c_emb = ffd2_blk === nothing ? nothing :
+            embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
+    return _AutoAxisymmetricBoundary{Float64}(
+        cs, curve, c_emb, local_idx, u0, cos_t, sin_t, on_axis
+    )
+end
+
+function _build_zone_axisym_boundaries(
+        cfg::DeformationConfig,
+        zone::UnstructuredZone{Float64},
+        X_surf0::Matrix{Float64},
+        v2s::Dict{Int, Int},
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
+        mp_patches::Vector{String};
+        zc::Union{Nothing, MeshZoneConfig} = nothing,
+        mov_local::Vector{Int} = Int[],
+        slides::Vector{_AutoEndwallSlide{Float64}} = _AutoEndwallSlide{Float64}[]
+)::Vector{_AutoAxisymmetricBoundary{Float64}}
+    bnds = _AutoAxisymmetricBoundary{Float64}[]
+    cs = cfg.mesh.coordinate_system
+    cs isa CylindricalCoordSystem || return bnds
+
+    origin = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[1].block
+    mp_here = _resolve_zone_patch_names(zone, mp_patches)
+
+    # 1. Endwall 2D-FFD follow for disconnected endwalls (e.g. shrouded rotor tips,
+    # cantilevered hubs), non-sliding :fixed endwalls, and any periodic-edge endwall
+    # vertices not already moved by `_AutoEndwallSlide` or `_SpanwiseEndwallMap`.
+    tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+    if ffd2_blk !== nothing && tc !== nothing && !isempty(tc.endwall_patches)
+        zc_eff = if zc !== nothing
+            zc
+        else
+            zidx = findfirst(z -> z.name == zone.name, cfg.mesh.zones)
+            zidx === nothing ? nothing : cfg.mesh.zones[zidx]
+        end
+        if zc_eff !== nothing
+            explicit_ew_specs = String[]
+            for sc in cfg.surface_constraints
+                sc.kind === :endwall_projection &&
+                    append!(explicit_ew_specs, sc.patch_names)
+            end
+            exp_ew_here = Set{String}(_resolve_zone_patch_names(zone, explicit_ew_specs))
+            ew_here = String[p
+                             for p in _resolve_zone_patch_names(zone, tc.endwall_patches)
+                             if !(p in exp_ew_here)]
+            if !isempty(ew_here)
+                ew_set_all = Set{String}(ew_here)
+                mp_set_all = Set{String}(mp_here)
+                mov_set = Set{Int}(mov_local)
+                slide_covered = Set{Int}()
+                for sl in slides
+                    for i in eachindex(sl.endwall_local_indices)
+                        (sl.is_blade_junction[i] || sl.is_fixed[i]) && continue
+                        push!(slide_covered, sl.endwall_local_indices[i])
+                    end
+                end
+                other_vol_set = Set{Int}()
+                mp_vol_set = Set{Int}()
+                for p in zc_eff.patches
+                    haskey(zone.patches, p.name) || continue
+                    if p.name in mp_set_all
+                        union!(mp_vol_set, zone.patches[p.name].face_nodes)
+                        continue
+                    end
+                    (p.name in ew_set_all || p.role === :moving || p.role === :periodic) &&
+                        continue
+                    union!(other_vol_set, zone.patches[p.name].face_nodes)
+                end
+                seen_vol = Set{Int}()
+                for (label, pnames) in _extract_endwall_groups(zone, cs, ew_here)
+                    v_set = Set{Int}()
+                    for pname in pnames
+                        union!(v_set, zone.patches[pname].face_nodes)
+                    end
+                    setdiff!(v_set, seen_vol)
+                    isempty(v_set) && continue
+                    union!(seen_vol, v_set)
+                    vol_idx = sort!(collect(v_set))
+                    follow_loc = Int[]
+                    for vi in vol_idx
+                        haskey(v2s, vi) || continue
+                        (vi in other_vol_set || vi in mp_vol_set) && continue
+                        si = v2s[vi]
+                        (si in mov_set || si in slide_covered) && continue
+                        push!(follow_loc, si)
+                    end
+                    isempty(follow_loc) && continue
+                    bnd = _make_axisym_boundary(
+                        cs, origin, e1, e2, e3, ffd2_blk, zone.coords, X_surf0,
+                        vol_idx, follow_loc, "$(zone.name)_ew_follow_$(label)"
+                    )
+                    bnd !== nothing && push!(bnds, bnd)
+                end
+            end
+        end
+    end
+
+    # 2. Explicit axisymmetric inlet/outlet / mixing-plane boundaries.
+    for pname in mp_here
+        vol_idx = sort!(unique(zone.patches[pname].face_nodes))
+        local_idx = Int[v2s[vi] for vi in vol_idx if haskey(v2s, vi)]
+        bnd = _make_axisym_boundary(
+            cs, origin, e1, e2, e3, ffd2_blk, zone.coords, X_surf0,
+            vol_idx, local_idx, "$(zone.name)_$(pname)"
+        )
+        bnd !== nothing && push!(bnds, bnd)
+    end
+    return bnds
+end
+
+function _build_auto_endwall_constraints(
+        cfg::DeformationConfig,
+        mesh::DeformableMesh{Float64},
+        zone_v2s::Vector{Dict{Int, Int}}
+)
+    n_z = n_zones(mesh)
+    surf_ew = AbstractBoundaryConstraint[]
+    post_vol_ew = [EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]
+    tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+    (tc === nothing || isempty(tc.endwall_patches)) && return (surf_ew, post_vol_ew)
+
+    cs = cfg.mesh.coordinate_system
+    cs isa CylindricalCoordSystem || throw(
+        ConfigError(
+        "`turbomachinery.endwall_patches` requires `mesh.coordinate_system.type: cylindrical`."
+    )
+    )
+    origin = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+
+    explicit_ew_specs = String[]
+    for sc in cfg.surface_constraints
+        if sc.kind === :endwall_projection
+            append!(explicit_ew_specs, sc.patch_names)
+        end
+    end
+
+    for iz in 1:n_z
+        zone = mesh.zones[iz]
+        explicit_ew_patches = Set{String}(_resolve_zone_patch_names(zone, explicit_ew_specs))
+        ew_here = String[p
+                         for p in _resolve_zone_patch_names(zone, tc.endwall_patches)
+                         if !(p in explicit_ew_patches)]
+        isempty(ew_here) && continue
+
+        hub_patches = String[]
+        shroud_patches = String[]
+        ambig_patches = String[]
+        for pname in ew_here
+            lp = lowercase(pname)
+            if occursin("shroud", lp) || occursin("casing", lp)
+                push!(shroud_patches, pname)
+            elseif occursin("hub", lp) || occursin("root", lp)
+                push!(hub_patches, pname)
+            else
+                push!(ambig_patches, pname)
+            end
+        end
+
+        if !isempty(ambig_patches)
+            if length(ambig_patches) >= 2 && isempty(hub_patches) && isempty(shroud_patches)
+                means = Pair{String, Float64}[]
+                for pname in ambig_patches
+                    ns = unique(zone.patches[pname].face_nodes)
+                    r_sum = 0.0
+                    for vi in ns
+                        d = SVector{3, Float64}(
+                            zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+                        ) - origin
+                        r_sum += hypot(dot(d, e1), dot(d, e2))
+                    end
+                    push!(means, pname => r_sum / max(1, length(ns)))
+                end
+                r_mid = 0.5 * (minimum(last, means) + maximum(last, means))
+                for (pname, rm) in means
+                    if rm <= r_mid
+                        push!(hub_patches, pname)
+                    else
+                        push!(shroud_patches, pname)
+                    end
+                end
+            else
+                append!(hub_patches, ambig_patches)
+            end
+        end
+
+        groups = Tuple{String, Vector{String}}[]
+        !isempty(hub_patches) && push!(groups, ("hub", hub_patches))
+        !isempty(shroud_patches) && push!(groups, ("shroud", shroud_patches))
+
+        seen_vol = Set{Int}()
+        v2s = zone_v2s[iz]
+        role_by_name = Dict{String, Symbol}(
+            p.name => p.role for p in cfg.mesh.zones[iz].patches
+        )
+        for (label, pnames) in groups
+            v_set = Set{Int}()
+            dirichlet_set = Set{Int}()
+            for pname in pnames
+                fn = zone.patches[pname].face_nodes
+                union!(v_set, fn)
+                if get(role_by_name, pname, :free) in (:fixed, :moving)
+                    union!(dirichlet_set, fn)
+                end
+            end
+            setdiff!(v_set, seen_vol)
+            setdiff!(dirichlet_set, seen_vol)
+            isempty(v_set) && continue
+            union!(seen_vol, v_set)
+            vol_idx = sort!(collect(v_set))
+            curve = _fit_meridional_group_curve(
+                zone.coords, cs, vol_idx, "$(zone.name)_$(label)"
+            )
+            # Only enforce post-IDWarp volume projection on :fixed/:moving endwall
+            # patches; slamming :free endwalls without moving interior boundary-layer
+            # cells causes cell inversion.
+            if !isempty(dirichlet_set)
+                pv_idx = sort!(collect(dirichlet_set))
+                push!(
+                    post_vol_ew[iz],
+                    EndwallProjectionConstraint(
+                        "auto_ew_vol_$(zone.name)_$(label)", cs, pv_idx, curve
+                    )
+                )
+            end
+            # Surface junction constraints pin :moving blade-endwall intersection nodes
+            # (`v2s` contains only :moving/:fixed surface vertices) before IDWarp.
+            if n_z == 1
+                s_idx = Int[v2s[vi] for vi in vol_idx if haskey(v2s, vi)]
+                if !isempty(s_idx)
+                    push!(
+                        surf_ew,
+                        EndwallProjectionConstraint(
+                            "auto_ew_surf_$(zone.name)_$(label)", cs, s_idx, curve
+                        )
+                    )
+                end
+            end
+        end
+    end
+    return (surf_ew, post_vol_ew)
+end
+
+function _build_zone_3d_embeddings(
+        ffd_tree::NestedFFDTree{3, Float64},
+        X_surf0::Matrix{Float64},
+        mov_local::Vector{Int}
+)
+    nodes = ffd_tree.nodes
+    nb = length(nodes)
+    pt_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
+    par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
+    isempty(mov_local) && return (pt_embs, par_embs)
+
+    if nb == 1
+        Xm0 = X_surf0[:, mov_local]
+        pt_embs[1] = embed_points(
+            nodes[1].block, Xm0; point_indices = mov_local, check_residual = false
+        )
+        return (pt_embs, par_embs)
+    end
+
+    depths = _nested_3d_depths(ffd_tree)
+    boxes = [_node_aabb_3d(n) for n in nodes]
+    root_id = ffd_tree.eval_order[1]
+    assigned = [Int[] for _ in 1:nb]
+    for si in mov_local
+        x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
+        best_nid = 0
+        best_depth = -1
+        best_vol = Inf
+        for nid in 1:nb
+            bmin, bmax, vol = boxes[nid]
+            inside = (bmin[1] <= x1 <= bmax[1]) &&
+                     (bmin[2] <= x2 <= bmax[2]) &&
+                     (bmin[3] <= x3 <= bmax[3])
+            if inside && (depths[nid] > best_depth ||
+                (depths[nid] == best_depth && vol < best_vol))
+                best_nid = nid
+                best_depth = depths[nid]
+                best_vol = vol
+            end
+        end
+        push!(assigned[best_nid == 0 ? root_id : best_nid], si)
+    end
+
+    for nid in 1:nb
+        idxs = assigned[nid]
+        isempty(idxs) && continue
+        Xm = X_surf0[:, idxs]
+        pt_embs[nid] = embed_points(
+            nodes[nid].block, Xm; point_indices = idxs, check_residual = false
+        )
+        pid = nodes[nid].parent_idx
+        if pid > 0
+            par_embs[nid] = embed_points(
+                nodes[pid].block, Xm; point_indices = idxs, check_residual = false
+            )
+        end
+    end
+    return (pt_embs, par_embs)
+end
+
+function _coords_to_2d(
+        cs::AbstractCoordinateSystem,
+        X_surf0::Matrix{Float64},
+        mov_local::Vector{Int}
+)::Matrix{Float64}
+    n_pts = length(mov_local)
+    out = Matrix{Float64}(undef, 2, n_pts)
+    if cs isa CylindricalCoordSystem
+        origin = SVector{3, Float64}(cs.origin)
+        e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+        @inbounds for (k, si) in enumerate(mov_local)
+            d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
+            out[1, k] = dot(d, e3)
+            out[2, k] = hypot(dot(d, e1), dot(d, e2))
+        end
+    else
+        @inbounds for (k, si) in enumerate(mov_local)
+            out[1, k] = X_surf0[1, si]
+            out[2, k] = X_surf0[2, si]
+        end
+    end
+    return out
+end
+
+function _resolve_sc_node_indices(
+        sc::SurfaceConstraintConfig,
+        zone::UnstructuredZone{Float64},
+        v2s::Dict{Int, Int}
+)::Vector{Int}
+    if !isempty(sc.node_indices)
+        return copy(sc.node_indices)
+    end
+    idx_set = Set{Int}()
+    for spec in sc.patch_names
+        resolved = _resolve_zone_patch_names(zone, [spec])
+        isempty(resolved) && throw(
+            ConfigError("Surface constraint `$(sc.name)` references unknown patch `$spec`.")
+        )
+        pname = resolved[1]
+        for gv in zone.patches[pname].face_nodes
+            haskey(v2s, gv) || throw(
+                ConfigError("Surface constraint `$(sc.name)` patch `$pname` has vertices outside the zone IDWarp surface (:moving/:fixed).")
+            )
+            push!(idx_set, v2s[gv])
+        end
+    end
+    idxs = sort!(collect(idx_set))
+    isempty(idxs) && throw(
+        ConfigError("Surface constraint `$(sc.name)` resolved zero surface nodes.")
+    )
+    return idxs
+end
+
+function _build_turbo_surface_constraint(
+        sc::SurfaceConstraintConfig,
+        cfg::DeformationConfig,
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
+        mesh::DeformableMesh{Float64},
+        zone_v2s::Vector{Dict{Int, Int}}
+)::AbstractBoundaryConstraint
+    cs = cfg.mesh.coordinate_system
+    cs isa CylindricalCoordSystem || throw(
+        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a cylindrical coordinate system.")
+    )
+    ffd_2d !== nothing || throw(
+        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a 2D `meridional_2d` FFD block.")
+    )
+    n_zones(mesh) == 1 || throw(
+        ConfigError("`build_session` supports `:$(sc.kind)` constraint `$(sc.name)` only on single-zone meshes (got $(n_zones(mesh)) zones).")
+    )
+    nidx = _resolve_sc_node_indices(sc, mesh.zones[1], zone_v2s[1])
+    ffd2d_block = ffd_2d.nodes[1].block
+    if sc.kind === :endwall_projection
+        side = any(p -> occursin("shroud", lowercase(p)), sc.patch_names) ? :shroud : :hub
+        return EndwallProjectionConstraint(sc.name, cs, nidx, ffd2d_block; side = side)
+    else
+        tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+        (tc !== nothing && size(tc.mixing_plane_uv, 2) >= 2) || throw(
+            ConfigError("`mixing_plane` constraint `$(sc.name)` requires `ffd.turbomachinery.mixing_plane_uv` with >= 2 points.")
+        )
+        return MixingPlaneConstraint(
+            sc.name, cs, nidx, ffd2d_block, copy(tc.mixing_plane_uv))
+    end
 end
 
 function _build_zone_symmetry(mc::MeshConfig, zc::MeshZoneConfig)
@@ -103,14 +1042,21 @@ function _build_zone_symmetry(mc::MeshConfig, zc::MeshZoneConfig)
 end
 
 function _extract_zone_idwarp_surface(
-        zone::UnstructuredZone{Float64}, zc::MeshZoneConfig
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig,
+        ew_patches::Vector{String} = String[],
+        mp_patches::Vector{String} = String[]
 )
-    # Only :moving and :fixed patches act as Dirichlet boundary surfaces; :free patches
-    # deform freely in the interior via IDWarp.
+    # Include :moving, :fixed, AND any configured `turbomachinery.endwall_patches` /
+    # `mixing_plane_patches` inside the Dirichlet surface so disconnected endwalls and
+    # axisymmetric inlet/outlet boundaries stay locked on exact meridional curves while
+    # blade-attached endwalls can slide via 2D EndwallIDW.
+    ew_set = Set{String}(_resolve_zone_patch_names(zone, ew_patches))
+    mp_set = Set{String}(_resolve_zone_patch_names(zone, mp_patches))
     surf_patches = String[p.name
                           for p in zc.patches
-                          if p.role in (:moving, :fixed) &&
-        haskey(zone.patches, p.name)]
+                          if (p.role in (:moving, :fixed) || p.name in ew_set ||
+                              p.name in mp_set) && haskey(zone.patches, p.name)]
     isempty(surf_patches) && (surf_patches = sort!(collect(keys(zone.patches))))
     node_set = Set{Int}()
     tris_list = NTuple{3, Int}[]
@@ -144,10 +1090,17 @@ function _extract_zone_idwarp_surface(
 
     mov_set = Set{Int}()
     fix_set = Set{Int}()
+    has_non_ew_mov = any(
+        p -> p.role === :moving && !(p.name in ew_set) && !(p.name in mp_set) &&
+             haskey(zone.patches, p.name),
+        zc.patches
+    )
     for p in zc.patches
         haskey(zone.patches, p.name) || continue
         if p.role === :moving
-            union!(mov_set, zone.patches[p.name].face_nodes)
+            if !has_non_ew_mov || (!(p.name in ew_set) && !(p.name in mp_set))
+                union!(mov_set, zone.patches[p.name].face_nodes)
+            end
         elseif p.role === :fixed
             union!(fix_set, zone.patches[p.name].face_nodes)
         end
@@ -159,9 +1112,13 @@ end
 
 function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
-        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor
+        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor,
+        ew_patches::Vector{String} = String[],
+        mp_patches::Vector{String} = String[]
 )
-    s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(zone, zc)
+    s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(
+        zone, zc, ew_patches, mp_patches
+    )
     n_s = size(x_surf0, 2)
     areas = zeros(Float64, n_s)
     normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), n_s)
@@ -248,6 +1205,7 @@ end
 function _validate_session_config_and_indices(
         cfg::DeformationConfig,
         ffd_tree,
+        ffd_2d,
         scs_vec::Vector{AbstractBoundaryConstraint},
         stages
 )
@@ -260,7 +1218,8 @@ function _validate_session_config_and_indices(
         )
     end
     for sc in cfg.surface_constraints
-        if !(sc.kind in (:mirrored_cp, :plane_projection))
+        if !(sc.kind in
+             (:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane))
             throw(
                 ConfigError(
                 "`build_session` does not yet support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
@@ -268,7 +1227,8 @@ function _validate_session_config_and_indices(
             )
         end
     end
-    if ffd_tree === nothing
+    has_any_ffd = ffd_tree !== nothing || ffd_2d !== nothing
+    if !has_any_ffd
         if !isempty(cfg.design_variables)
             throw(
                 ConfigError(
@@ -286,7 +1246,9 @@ function _validate_session_config_and_indices(
             end
         end
     else
-        n_cp_tot = size(ffd_tree.nodes[1].base_cp_flat, 2)
+        n_cp_tot = ffd_tree !== nothing ?
+                   sum(size(n.base_cp_flat, 2) for n in ffd_tree.nodes) :
+                   sum(size(n.base_cp_flat, 2) for n in ffd_2d.nodes)
         for dv in cfg.design_variables
             if !all(i -> 1 <= i <= n_cp_tot, dv.target_indices)
                 throw(
@@ -311,11 +1273,12 @@ function _validate_session_config_and_indices(
         end
     end
     for sc in scs_vec
-        if sc isa PlaneProjectionConstraint
+        if sc isa PlaneProjectionConstraint || sc isa EndwallProjectionConstraint ||
+           sc isa MixingPlaneConstraint
             if length(stages) != 1
                 throw(
                     ConfigError(
-                    "`build_session` supports `plane_projection` constraint `$(sc.name)` only on single-zone meshes (got $(length(stages)) zones)."
+                    "`build_session` supports surface constraint `$(sc.name)` only on single-zone meshes (got $(length(stages)) zones)."
                 )
                 )
             end
@@ -332,9 +1295,94 @@ function _validate_session_config_and_indices(
     return nothing
 end
 
+function _map_ordered_points_to_vertices(
+        coords::Matrix{Float64},
+        pts::Vector{SVector{3, Float64}},
+        cname::String
+)::Vector{Int}
+    n_v = size(coords, 2)
+    vidx = Int[]
+    for q in pts
+        best_i = 0
+        best_d2 = Inf
+        @inbounds for i in 1:n_v
+            dx = coords[1, i] - q[1]
+            dy = coords[2, i] - q[2]
+            dz = coords[3, i] - q[3]
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2
+                best_d2 = d2
+                best_i = i
+            end
+        end
+        if best_i > 0 && (isempty(vidx) || vidx[end] != best_i)
+            push!(vidx, best_i)
+        end
+    end
+    length(vidx) >= 3 || throw(
+        ConfigError(
+        "Constraint `$cname` (`:menger_curvature_sq`) mapped to $(length(vidx)) unique ordered vertex(ices); at least 3 are required."
+    )
+    )
+    for k in 2:(length(vidx) - 1)
+        if vidx[k - 1] == vidx[k + 1]
+            throw(
+                ConfigError(
+                "Constraint `$cname` (`:menger_curvature_sq`) contains degenerate back-and-forth triplet ($(vidx[k - 1]), $(vidx[k]), $(vidx[k + 1]))."
+            )
+            )
+        end
+    end
+    return vidx
+end
+
+function _resolve_menger_points(
+        cc::GeometricConstraintConfig{Float64},
+        ref_reg::RefGeometryRegistry
+)::Vector{SVector{3, Float64}}
+    if !isempty(cc.curve_ref)
+        haskey(ref_reg.items, cc.curve_ref) || throw(
+            ConfigError(
+            "Constraint `$(cc.name)` (`:menger_curvature_sq`) references unknown curve_ref `$(cc.curve_ref)`."
+        )
+        )
+        item = ref_reg.items[cc.curve_ref]
+        if !(item isa RefCurve) || !(item.curve isa AbstractVector)
+            throw(
+                ConfigError(
+                "Constraint `$(cc.name)` (`:menger_curvature_sq`) curve_ref `$(cc.curve_ref)` must be a polyline `RefCurve`."
+            )
+            )
+        end
+        pts = SVector{3, Float64}[SVector{3, Float64}(p[1], p[2], p[3]) for p in item.curve]
+        length(pts) >= 3 || throw(
+            ConfigError(
+            "Constraint `$(cc.name)` (`:menger_curvature_sq`) curve_ref `$(cc.curve_ref)` must have >= 3 points."
+        )
+        )
+        return pts
+    elseif length(cc.points) >= 3
+        for (k, p) in enumerate(cc.points)
+            length(p) == 3 || throw(
+                ConfigError(
+                "Constraint `$(cc.name)` point[$k] must have 3 coordinates; got $(length(p))."
+            )
+            )
+        end
+        return SVector{3, Float64}[_sv3(p) for p in cc.points]
+    else
+        throw(
+            ConfigError(
+            "`build_session` requires `menger_curvature_sq` (`$(cc.name)`) to specify either a polyline `curve_ref` (>= 3 points) or at least 3 ordered `points`."
+        )
+        )
+    end
+end
+
 function _build_single_constraint(
         cc::GeometricConstraintConfig{Float64},
         tm::SurfaceTriMesh{Float64},
+        ref_reg::RefGeometryRegistry,
         threaded::Bool
 )::AbstractGeometricConstraint
     t = cc.type
@@ -390,10 +1438,11 @@ function _build_single_constraint(
             cc.name, tm.coords0, tm.tris; proj_normal = pn, relative = cc.relative
         )
     elseif t === :menger_curvature_sq
-        throw(
-            ConfigError(
-            "`build_session` does not yet support `menger_curvature_sq` (`$(cc.name)`) because ordered `curve_ref` vertex-chain wiring is not implemented."
-        )
+        pts = _resolve_menger_points(cc, ref_reg)
+        vidx = _map_ordered_points_to_vertices(tm.coords0, pts, cc.name)
+        return build_menger_curvature_constraint(
+            cc.name, tm.coords0, vidx;
+            aggregation = cc.aggregation, ks_rho = cc.ks_rho, relative = cc.relative
         )
     elseif t === :obstacle_containment
         obs_tm = read_stl(cc.obstacle_file; scale = cc.obstacle_scale)
@@ -410,6 +1459,7 @@ function _build_session_constraints(
         cfg::DeformationConfig,
         mesh::DeformableMesh{Float64},
         zone_v2s::Vector{Dict{Int, Int}},
+        ref_reg::RefGeometryRegistry,
         threaded::Bool
 )
     cs = AbstractGeometricConstraint[]
@@ -427,7 +1477,7 @@ function _build_session_constraints(
             )
         end
         lmap = Int[v2s[gv] for gv in local_s2v]
-        push!(cs, _build_single_constraint(cc, tm, threaded))
+        push!(cs, _build_single_constraint(cc, tm, ref_reg, threaded))
         push!(zone_ids, iz)
         push!(local_maps, lmap)
     end

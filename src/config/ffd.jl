@@ -35,7 +35,8 @@ end
     NestedCouplingConfig
 
 Immutable configuration linking a child FFD block to a parent block via `:root`,
-`:param_space`, or `:physical_additive`.
+`:param_space`, or `:physical_additive`. Supports both same-dimension hierarchies and
+cross-dimension 2D meridional (`dim = 2`) to 3D (`dim = 3`) parent couplings.
 """
 struct NestedCouplingConfig
     block_name::String
@@ -55,6 +56,24 @@ struct TurbomachineryConfig
     endwall_patches::Vector{String}
     mixing_plane_uv::Matrix{Float64}
     mixing_plane_patches::Vector{String}
+    hub_tip_patches::Vector{String}
+    hub_tip_clearance::Union{Nothing, Float64}
+    shroud_tip_patches::Vector{String}
+    shroud_tip_clearance::Union{Nothing, Float64}
+end
+
+# Backward-compatible 5-argument constructor.
+function TurbomachineryConfig(
+        tip_clearance::Union{Nothing, Float64},
+        tip_clearance_profile::Vector{Float64},
+        endwall_patches::Vector{String},
+        mixing_plane_uv::Matrix{Float64},
+        mixing_plane_patches::Vector{String}
+)
+    return TurbomachineryConfig(
+        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
+        mixing_plane_patches, String[], nothing, String[], nothing
+    )
 end
 
 """
@@ -178,7 +197,9 @@ end
 function _parse_turbomachinery_config(raw)::TurbomachineryConfig
     allowed = Set([
         "tip_clearance", "tip_clearance_profile", "endwall_patches",
-        "mixing_plane_uv", "mixing_plane_patches"
+        "mixing_plane_uv", "mixing_plane_patches",
+        "hub_tip_patches", "hub_tip_clearance",
+        "shroud_tip_patches", "shroud_tip_clearance"
     ])
     raw isa AbstractDict || throw(ConfigError("Expected mapping for `turbomachinery`."))
     _reject_unknown_keys(raw, allowed, "turbomachinery")
@@ -207,7 +228,25 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
            _parse_string_vec(
         raw["mixing_plane_patches"], "turbomachinery.mixing_plane_patches"
     ) : String[]
-    return TurbomachineryConfig(tc, tc_prof, ew, mp_uv, mp_p)
+    ht_p = haskey(raw, "hub_tip_patches") ?
+           _parse_string_vec(raw["hub_tip_patches"], "turbomachinery.hub_tip_patches") :
+           String[]
+    ht_c = haskey(raw, "hub_tip_clearance") && raw["hub_tip_clearance"] !== nothing ?
+           _parse_float(raw["hub_tip_clearance"], "turbomachinery.hub_tip_clearance") :
+           nothing
+    ht_c !== nothing && ht_c < 0.0 &&
+        throw(ConfigError("`turbomachinery.hub_tip_clearance` must be >= 0."))
+    st_p = haskey(raw, "shroud_tip_patches") ?
+           _parse_string_vec(
+        raw["shroud_tip_patches"], "turbomachinery.shroud_tip_patches"
+    ) : String[]
+    st_c = haskey(raw, "shroud_tip_clearance") && raw["shroud_tip_clearance"] !== nothing ?
+           _parse_float(
+        raw["shroud_tip_clearance"], "turbomachinery.shroud_tip_clearance"
+    ) : nothing
+    st_c !== nothing && st_c < 0.0 &&
+        throw(ConfigError("`turbomachinery.shroud_tip_clearance` must be >= 0."))
+    return TurbomachineryConfig(tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c)
 end
 
 function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)

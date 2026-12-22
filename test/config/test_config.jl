@@ -404,4 +404,341 @@ using StaticArrays: SVector
             @test_throws ConfigError load_config(dup_src_yml)
         end
     end
+
+    @testset "Multi-Raw-Patch Union & Overlap Detection (`cgns_patches`)" begin
+        pm = PatchConfig("per_low", ["Passage PER1", "INBlock PER1"], :periodic, "per_high")
+        @test source_patch_name(pm) == "Passage PER1"
+        @test source_patch_names(pm) == ["Passage PER1", "INBlock PER1"]
+        @test source_patch_names(PatchConfig("blade", :moving, "")) == ["blade"]
+        @test source_patch_names(PatchConfig("blade", "RawBlade", :moving, "")) ==
+              ["RawBlade"]
+
+        mktempdir() do dir
+            merge_yml = joinpath(dir, "merge.yml")
+            write(
+                merge_yml,
+                """
+                mesh:
+                  reader:
+                    type: "cgns"
+                    path: "stage.cgns"
+                  patches:
+                    per_low:
+                      cgns_patches: ["Passage PER1", "INBlock PER1"]
+                      role: "moving"
+                    hub:
+                      cgns_patch: "HubWall"
+                      role: "fixed"
+                """
+            )
+            cfg = load_config(merge_yml)
+            z = only(cfg.mesh.zones)
+            pmap = Dict(p.name => p for p in z.patches)
+            @test source_patch_names(pmap["per_low"]) == ["Passage PER1", "INBlock PER1"]
+
+            # Round-trip serialization preserves `cgns_patches`
+            rt_yml = joinpath(dir, "merge_rt.yml")
+            save_config(rt_yml, cfg)
+            cfg2 = load_config(rt_yml)
+            pmap2 = Dict(p.name => p for p in only(cfg2.mesh.zones).patches)
+            @test source_patch_names(pmap2["per_low"]) == ["Passage PER1", "INBlock PER1"]
+            @test source_patch_name(pmap2["hub"]) == "HubWall"
+
+            # Reject both cgns_patch and cgns_patches on same entry
+            both_yml = joinpath(dir, "both.yml")
+            write(
+                both_yml,
+                """
+                mesh:
+                  reader: { type: "cgns", path: "a.cgns" }
+                  patches:
+                    p1:
+                      cgns_patch: "A"
+                      cgns_patches: ["A", "B"]
+                      role: "moving"
+                """
+            )
+            @test_throws ConfigError load_config(both_yml)
+
+            # Reject overlapping raw source claimed by two logical patches
+            claim_yml = joinpath(dir, "claim.yml")
+            write(
+                claim_yml,
+                """
+                mesh:
+                  reader: { type: "cgns", path: "a.cgns" }
+                  patches:
+                    p1: { cgns_patches: ["A", "B"], role: "moving" }
+                    p2: { cgns_patch: "B", role: "fixed" }
+                """
+            )
+            @test_throws ConfigError load_config(claim_yml)
+        end
+
+        # Direct overlap detection and deduplicated merge test
+        coords = Float64[0 1 0 1; 0 0 1 1; 0 0 0 0]
+        p_a = BoundaryPatch("raw_a", UInt8[CGNS_TRI_3, CGNS_TRI_3], [1, 2, 3, 2, 4, 3], [
+            1, 4, 7])
+        p_b = BoundaryPatch("raw_b", UInt8[CGNS_TRI_3], [3, 2, 1], [1, 4]) # same face, reversed winding
+        z_raw = UnstructuredZone{Float64}(
+            "z", coords, UInt8[], Int[], Int[1],
+            Dict("raw_a" => p_a, "raw_b" => p_b)
+        )
+        ov = detect_cgns_patch_overlaps(z_raw)
+        @test ov["raw_a"] == [("raw_b", 1)]
+        @test ov["raw_b"] == [("raw_a", 1)]
+
+        zcfg = MeshZoneConfig(
+            "z", "", CGNSReader(), "dummy.cgns", 1.0,
+            [PatchConfig("merged", ["raw_a", "raw_b"], :moving, "")],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        z_merged = MeshAmoeba._apply_patch_aliases(z_raw, zcfg)
+        @test haskey(z_merged.patches, "merged")
+        @test n_faces(z_merged.patches["merged"]) == 2
+        @test isempty(detect_cgns_patch_overlaps(z_merged))
+    end
+
+    @testset "Cross-Dimension 2D -> 3D FFD Coupling Round-Trip" begin
+        mktempdir() do dir
+            p = joinpath(dir, "cross_ffd.yml")
+            write(
+                p,
+                """
+                mesh:
+                  coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches: { blade: { role: moving } }
+                ffd:
+                  blocks:
+                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2] }
+                    - { name: ffd_3d, type: box, dim: 3, min: [0, -0.1, 0], max: [1, 0.5, 1], n_cp: [2, 2, 2], parent: ffd_2d, nesting_mode: physical_additive }
+                """
+            )
+            cfg = load_config(p)
+            @test length(cfg.ffd.blocks) == 2
+            rt = joinpath(dir, "cross_ffd_rt.yml")
+            save_config(rt, cfg)
+            cfg2 = load_config(rt)
+            c2 = only(filter(c -> c.block_name == "ffd_3d", cfg2.ffd.couplings))
+            @test c2.parent_name == "ffd_2d"
+            @test c2.mode == :physical_additive
+        end
+    end
+
+    @testset "PatchAtomSpec, cgns_atoms & Venn Partitioning" begin
+        mktempdir() do dir
+            p = joinpath(dir, "atoms.yml")
+            write(
+                p,
+                """
+                mesh:
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches:
+                    hub_clean:
+                      role: fixed
+                      cgns_atoms:
+                        - include: [raw_hub]
+                          exclude: [raw_blade]
+                    hub_junction:
+                      role: moving
+                      cgns_atoms:
+                        - include: [raw_hub, raw_blade]
+                    blade_only:
+                      role: moving
+                      cgns_atoms:
+                        - include: [raw_blade]
+                          exclude: [raw_hub]
+                """
+            )
+            cfg = load_config(p)
+            @test length(cfg.mesh.zones[1].patches) == 3
+            by_name = Dict(pc.name => pc for pc in cfg.mesh.zones[1].patches)
+            @test by_name["hub_clean"].cgns_atoms ==
+                  [PatchAtomSpec(["raw_hub"], ["raw_blade"])]
+            rt = joinpath(dir, "atoms_rt.yml")
+            save_config(rt, cfg)
+            cfg2 = load_config(rt)
+            by_name2 = Dict(pc.name => pc for pc in cfg2.mesh.zones[1].patches)
+            @test by_name2["hub_clean"].cgns_atoms ==
+                  [PatchAtomSpec(["raw_hub"], ["raw_blade"])]
+            @test by_name2["hub_junction"].cgns_atoms ==
+                  [PatchAtomSpec(["raw_hub", "raw_blade"], String[])]
+
+            # Mutual exclusivity with cgns_patch / cgns_patches
+            p_bad = joinpath(dir, "atoms_bad.yml")
+            write(
+                p_bad,
+                """
+                mesh:
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches:
+                    bad:
+                      role: moving
+                      cgns_patch: raw_hub
+                      cgns_atoms:
+                        - include: [raw_hub]
+                """
+            )
+            @test_throws ConfigError load_config(p_bad)
+
+            # Empty include rejected
+            p_empty = joinpath(dir, "atoms_empty.yml")
+            write(
+                p_empty,
+                """
+                mesh:
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches:
+                    bad:
+                      role: moving
+                      cgns_atoms:
+                        - include: []
+                """
+            )
+            @test_throws ConfigError load_config(p_empty)
+        end
+
+        # Synthetic zone with overlapping raw patches (faces 1..3, 2..4, and disjoint 5)
+        coords = zeros(Float64, 3, 12)
+        for i in 1:12
+            coords[1, i] = Float64(i)
+        end
+        p_a = BoundaryPatch(
+            "wall_a",
+            UInt8[7, 7, 7],
+            Int[1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6],
+            Int[1, 5, 9, 13]
+        )
+        p_b = BoundaryPatch(
+            "wall_b",
+            UInt8[7, 7, 7],
+            Int[2, 3, 4, 5, 3, 4, 5, 6, 4, 5, 6, 7],
+            Int[1, 5, 9, 13]
+        )
+        p_c = BoundaryPatch("wall_c", UInt8[7], Int[8, 9, 10, 11], Int[1, 5])
+        zone = UnstructuredZone(
+            "Z1", coords, UInt8[], Int[], Int[1],
+            Dict("wall_a" => p_a, "wall_b" => p_b, "wall_c" => p_c)
+        )
+        parts = partition_cgns_patches(zone; preserved = ["wall_c"])
+        @test sum(x -> x.n_faces, parts) == 5
+        by_name = Dict(x.name => x for x in parts)
+        @test haskey(by_name, "wall_c") && by_name["wall_c"].locked
+        @test by_name["wall_c"].n_faces == 1
+        @test any(x -> !x.locked && x.n_faces == 2 && length(x.atom.include_all) == 2, parts)
+        @test any(
+            x -> !x.locked && x.n_faces == 1 && x.atom.include_all == ["wall_a"] &&
+                 x.atom.exclude_any == ["wall_b"],
+            parts)
+        @test any(
+            x -> !x.locked && x.n_faces == 1 && x.atom.include_all == ["wall_b"] &&
+                 x.atom.exclude_any == ["wall_a"],
+            parts)
+
+        @test_throws ArgumentError partition_cgns_patches(
+            zone; preserved = ["wall_a", "wall_b"]
+        )
+        @test_throws ArgumentError partition_cgns_patches(zone; preserved = ["missing"])
+
+        # Exact Venn evaluation inside `_apply_patch_aliases`
+        zc = MeshZoneConfig(
+            "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
+            [
+                PatchConfig(
+                    "a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :fixed, ""
+                ),
+                PatchConfig(
+                    "ab_union",
+                    [
+                        PatchAtomSpec(["wall_a", "wall_b"], String[]),
+                        PatchAtomSpec(["wall_c"], String[])
+                    ],
+                    :moving, ""
+                )
+            ],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        aliased = MeshAmoeba._apply_patch_aliases(zone, zc)
+        @test sort(collect(keys(aliased.patches))) == ["a_only", "ab_union"]
+        @test n_faces(aliased.patches["a_only"]) == 1
+        @test n_faces(aliased.patches["ab_union"]) == 3
+
+        # Exclude-only raw patch stays preserved in passthrough
+        zc_excl = MeshZoneConfig(
+            "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
+            [PatchConfig("a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :fixed, "")],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        aliased_excl = MeshAmoeba._apply_patch_aliases(zone, zc_excl)
+        @test haskey(aliased_excl.patches, "wall_b")
+        @test haskey(aliased_excl.patches, "wall_c")
+        @test n_faces(aliased_excl.patches["a_only"]) == 1
+
+        # Mixing cgns_atoms and legacy cgns_patch on the same raw patch is rejected
+        zc_mix = MeshZoneConfig(
+            "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
+            [
+                PatchConfig("legacy_a", "wall_a", :fixed, ""),
+                PatchConfig("atom_a", [PatchAtomSpec(["wall_a"], ["wall_b"])], :moving, "")
+            ],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        @test_throws ConfigError MeshAmoeba.validate_component(zc_mix, "zone")
+        @test_throws ErrorException MeshAmoeba._apply_patch_aliases(zone, zc_mix)
+    end
+
+    @testset "Turbomachinery Hub/Shroud Tip Clearances Round-Trip" begin
+        tc_compat = TurbomachineryConfig(
+            0.002, Float64[], ["hub", "shroud"], zeros(Float64, 2, 0), String[]
+        )
+        @test isempty(tc_compat.hub_tip_patches)
+        @test tc_compat.hub_tip_clearance === nothing
+        @test isempty(tc_compat.shroud_tip_patches)
+        @test tc_compat.shroud_tip_clearance === nothing
+
+        mktempdir() do dir
+            p = joinpath(dir, "tips.yml")
+            write(
+                p,
+                """
+                mesh:
+                  coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches: { blade: { role: moving } }
+                ffd:
+                  blocks:
+                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2] }
+                turbomachinery:
+                  endwall_patches: [hub, shroud]
+                  mixing_plane_patches: [inlet, outlet]
+                  hub_tip_patches: ["Z2:vane"]
+                  hub_tip_clearance: 0.0015
+                  shroud_tip_patches: ["Z1:blade"]
+                  shroud_tip_clearance: 0.0025
+                """
+            )
+            cfg = load_config(p)
+            tc = cfg.ffd.turbomachinery
+            @test tc.hub_tip_patches == ["Z2:vane"]
+            @test tc.hub_tip_clearance == 0.0015
+            @test tc.shroud_tip_patches == ["Z1:blade"]
+            @test tc.shroud_tip_clearance == 0.0025
+            rt = joinpath(dir, "tips_rt.yml")
+            save_config(rt, cfg)
+            cfg2 = load_config(rt)
+            tc2 = cfg2.ffd.turbomachinery
+            @test tc2.hub_tip_patches == ["Z2:vane"]
+            @test tc2.hub_tip_clearance == 0.0015
+            @test tc2.shroud_tip_patches == ["Z1:blade"]
+            @test tc2.shroud_tip_clearance == 0.0025
+
+            p_neg = joinpath(dir, "tips_neg.yml")
+            write(
+                p_neg,
+                replace(read(p, String), "hub_tip_clearance: 0.0015" => "hub_tip_clearance: -0.001")
+            )
+            @test_throws ConfigError load_config(p_neg)
+        end
+    end
 end
