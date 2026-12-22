@@ -1,10 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Checkbox, Input, Select } from "@fluentui/react-components";
-import { Eye16Regular, EyeOff16Regular, Search16Regular } from "@fluentui/react-icons";
+import { Button, Checkbox, Input, Spinner, Tooltip } from "@fluentui/react-components";
+import {
+  Checkmark16Regular,
+  Dismiss16Regular,
+  Edit16Regular,
+  Eye16Regular,
+  EyeOff16Regular,
+  LockClosed16Regular,
+  Search16Regular,
+  SplitHorizontal16Regular,
+  Target16Regular
+} from "@fluentui/react-icons";
+import { api } from "../../api/client";
 import type {
   AppStatePayload,
   Mag2SurfaceBundle,
+  ProjectionMode,
+  RawPatchInfo,
   SelectedPatchRef,
+  SurfaceColorMode,
   SurfaceRenderMode,
   TabCameraState,
   ThemeMode,
@@ -12,18 +26,24 @@ import type {
   ViewportContextTarget,
   VisibilityMode
 } from "../../api/types";
-import { getPatchVisibility } from "../../state/store";
-import { PATCH_ROLE_META } from "../../theme/cadTheme";
-import { SceneView } from "../../viewport/SceneView";
+import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
+import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
+import { FloatingMicaCard, FloatingMicaRail } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface PatchRenameEditorProps {
   tabId: string;
+  nodeId?: string;
   theme: ThemeMode;
   app: AppStatePayload | null;
   surface: Mag2SurfaceBundle | null;
   liveCoords: Record<number, Float32Array>;
   renderMode: SurfaceRenderMode;
+  projectionMode: ProjectionMode;
+  showGrid: boolean;
+  showAxes: boolean;
+  surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   cameraFitKey: number;
   initialCamera?: TabCameraState;
@@ -35,17 +55,27 @@ export interface PatchRenameEditorProps {
   toastInfo: string | null;
   busy?: boolean;
   onToolMode: (m: ToolMode) => void;
-  onCycleRenderMode: () => void;
+  onRenderModeChange: (mode: SurfaceRenderMode) => void;
   onCameraChange: (cam: TabCameraState) => void;
   onFitView: () => void;
   onSelectPatch: (sel: { zoneIndex: number; patchName: string } | null) => void;
   onSetSurfaceMode: (key: string, mode: VisibilityMode) => void;
+  onIsolatePatch: (zoneIndex: number, name: string) => void;
   onShowAllSurfaces: () => void;
   onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
   onPatchAction: (body: {
     zone_index: number;
-    action: "set_role" | "rename_alias" | "batch_alias_prefix";
+    action:
+      | "set_role"
+      | "rename_alias"
+      | "batch_alias_prefix"
+      | "merge_patches"
+      | "split_patch"
+      | "set_preserve";
     patch_names: string[];
+    cgns_patches?: string[];
+    raw_patch?: string;
+    preserved?: boolean;
     role?: string;
     partner?: string;
     new_name?: string;
@@ -58,58 +88,134 @@ function nextVis(m: VisibilityMode): VisibilityMode {
 }
 
 export function PatchRenameEditor(props: PatchRenameEditorProps) {
-  const { app, surface, activePatchSelection, busy } = props;
+  const { app, surface, activePatchSelection, surfaceColorMode, theme, busy, nodeId } = props;
   const [search, setSearch] = useState("");
-  const [aliasDraft, setAliasDraft] = useState("");
-  const [roleDraft, setRoleDraft] = useState("free");
-  const [partnerDraft, setPartnerDraft] = useState("");
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
+  const [savingKey, setSavingKey] = useState<string | null>(null);
   const [batchSelected, setBatchSelected] = useState<SelectedPatchRef[]>([]);
-  const [batchRole, setBatchRole] = useState("moving");
-  const [batchPrefix, setBatchPrefix] = useState("patch_");
+  const [toolbarInput, setToolbarInput] = useState("");
+  const [toolbarMode, setToolbarMode] = useState<"merge" | "prefix">("merge");
+  const [rawPatchesByZone, setRawPatchesByZone] = useState<Record<number, RawPatchInfo[]>>({});
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const editingCommittedRef = useRef<string | null>(null);
 
-  const activeZone = useMemo(() => {
-    if (!app || !activePatchSelection) return null;
-    return app.zones.find((z) => z.zone_index === activePatchSelection.zoneIndex) ?? null;
-  }, [app, activePatchSelection]);
-
-  const activePatch = useMemo(() => {
-    if (!activeZone || !activePatchSelection) return null;
-    return activeZone.patches.find((p) => p.name === activePatchSelection.patchName) ?? null;
-  }, [activeZone, activePatchSelection]);
+  const hasZones = Boolean(app && app.zones.length > 0);
 
   useEffect(() => {
-    if (!activePatch) return;
-    setAliasDraft(activePatch.name);
-    setRoleDraft(activePatch.role);
-    setPartnerDraft(activePatch.partner ?? "");
-  }, [activePatch]);
+    if (!hasZones || !app) {
+      setRawPatchesByZone({});
+      return;
+    }
+    const inlineMap: Record<number, RawPatchInfo[]> = {};
+    let hasInline = false;
+    for (const z of app.zones) {
+      if (z.raw_patches && z.raw_patches.length > 0) {
+        inlineMap[z.zone_index] = z.raw_patches;
+        hasInline = true;
+      }
+    }
+    if (hasInline) {
+      setRawPatchesByZone(inlineMap);
+      return;
+    }
+    let alive = true;
+    api
+      .fetchRawPatches(nodeId)
+      .then((res) => {
+        if (!alive) return;
+        const map: Record<number, RawPatchInfo[]> = {};
+        for (const z of res.zones) {
+          map[z.zone_index] = z.raw_patches;
+        }
+        setRawPatchesByZone(map);
+      })
+      .catch(() => {
+        if (alive) setRawPatchesByZone({});
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hasZones, app, nodeId]);
 
-  // Auto-scroll highlighted patch row into view on 3D pick or selection change
+  useEffect(() => {
+    setBatchSelected((prev) =>
+      prev.filter((sel) =>
+        Boolean(
+          app?.zones.some(
+            (z) =>
+              z.zone_index === sel.zoneIndex && z.patches.some((p) => p.name === sel.name)
+          )
+        )
+      )
+    );
+  }, [app]);
+
   useEffect(() => {
     if (!activePatchSelection) return;
     const key = `patch:${activePatchSelection.zoneIndex}:${activePatchSelection.patchName}`;
-    const el = rowRefs.current[key];
-    el?.scrollIntoView?.({ block: "nearest" });
+    rowRefs.current[key]?.scrollIntoView?.({ block: "nearest" });
   }, [activePatchSelection]);
 
-  // Prune stale patch names from batchSelected after rename or mesh reload
+  // F2 keyboard shortcut to inline-rename the selected unlocked patch
   useEffect(() => {
-    if (!app) {
-      setBatchSelected((prev) => (prev.length === 0 ? prev : []));
-      return;
-    }
-    const validKeys = new Set<string>();
-    for (const z of app.zones) {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "F2" || !activePatchSelection) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA") return;
+      const zone = app?.zones.find((z) => z.zone_index === activePatchSelection.zoneIndex);
+      const patch = zone?.patches.find((p) => p.name === activePatchSelection.patchName);
+      if (patch?.locked) return;
+      e.preventDefault();
+      const key = `patch:${activePatchSelection.zoneIndex}:${activePatchSelection.patchName}`;
+      editingCommittedRef.current = null;
+      setEditingKey(key);
+      setEditingDraft(activePatchSelection.patchName);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activePatchSelection, app?.zones]);
+
+  const flatPatchIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    let idx = 0;
+    for (const z of app?.zones ?? []) {
       for (const p of z.patches) {
-        validKeys.add(`${z.zone_index}:${p.name}`);
+        map.set(`${z.zone_index}:${p.name}`, idx);
+        idx += 1;
       }
     }
-    setBatchSelected((prev) => {
-      const next = prev.filter((item) => validKeys.has(`${item.zoneIndex}:${item.name}`));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [app]);
+    return map;
+  }, [app?.zones]);
+
+  const commitInlineRename = async (zoneIndex: number, oldName: string) => {
+    const key = `patch:${zoneIndex}:${oldName}`;
+    if (editingCommittedRef.current === key) return;
+    editingCommittedRef.current = key;
+    const nextName = editingDraft.trim();
+    setEditingKey(null);
+    if (!nextName || nextName === oldName) {
+      editingCommittedRef.current = null;
+      return;
+    }
+    setSavingKey(key);
+    try {
+      await props.onPatchAction({
+        zone_index: zoneIndex,
+        action: "rename_alias",
+        patch_names: [oldName],
+        new_name: nextName
+      });
+    } finally {
+      editingCommittedRef.current = null;
+      setSavingKey(null);
+    }
+  };
+
+  const cancelInlineRename = () => {
+    editingCommittedRef.current = editingKey;
+    setEditingKey(null);
+  };
 
   const toggleBatchPatch = (ref: SelectedPatchRef, checked: boolean) => {
     setBatchSelected((prev) => {
@@ -119,301 +225,274 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
     });
   };
 
-  const query = search.trim().toLowerCase();
+  const selectedPatchInfos = useMemo(() => {
+    if (!app) return [];
+    return batchSelected
+      .map((sel) => {
+        const z = app.zones.find((zi) => zi.zone_index === sel.zoneIndex);
+        const p = z?.patches.find((pi) => pi.name === sel.name);
+        return z && p ? { zone: z, patch: p } : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [app, batchSelected]);
+
   const batchSameZone =
     batchSelected.length > 0 &&
     batchSelected.every((p) => p.zoneIndex === batchSelected[0].zoneIndex);
+  const anySelectedLocked = selectedPatchInfos.some((x) => Boolean(x.patch.locked));
+  const canMerge = batchSameZone && batchSelected.length >= 2 && !anySelectedLocked && !busy;
+  const splittableTarget =
+    selectedPatchInfos.length === 1 &&
+    !selectedPatchInfos[0].patch.locked &&
+    (selectedPatchInfos[0].patch.cgns_patches?.length ?? 0) > 1
+      ? selectedPatchInfos[0]
+      : null;
+  const canSplit = Boolean(splittableTarget) && !busy;
+  const canPrefix =
+    batchSameZone &&
+    batchSelected.length >= 1 &&
+    !anySelectedLocked &&
+    Boolean(toolbarInput.trim()) &&
+    !busy;
+
+  const handleMergeSelected = async () => {
+    if (!canMerge || !app) return;
+    const zoneIndex = batchSelected[0].zoneIndex;
+    const zone = app.zones.find((z) => z.zone_index === zoneIndex);
+    if (!zone) return;
+    const cgnsSet: string[] = [];
+    for (const sel of batchSelected) {
+      const info = zone.patches.find((p) => p.name === sel.name);
+      const srcs =
+        info?.cgns_patches && info.cgns_patches.length > 0
+          ? info.cgns_patches
+          : [info?.cgns_patch || sel.name];
+      for (const s of srcs) {
+        if (!cgnsSet.includes(s)) cgnsSet.push(s);
+      }
+    }
+    const newName = toolbarInput.trim() || batchSelected[0].name;
+    const ok = await props.onPatchAction({
+      zone_index: zoneIndex,
+      action: "merge_patches",
+      patch_names: batchSelected.map((p) => p.name),
+      cgns_patches: cgnsSet,
+      new_name: newName
+    });
+    if (ok) {
+      setBatchSelected([]);
+      setToolbarInput("");
+    }
+  };
+
+  const handleSplitSelected = async () => {
+    if (!splittableTarget) return;
+    const ok = await props.onPatchAction({
+      zone_index: splittableTarget.zone.zone_index,
+      action: "split_patch",
+      patch_names: [splittableTarget.patch.name]
+    });
+    if (ok) setBatchSelected([]);
+  };
+
+  const handleApplyPrefix = async () => {
+    if (!canPrefix) return;
+    const ok = await props.onPatchAction({
+      zone_index: batchSelected[0].zoneIndex,
+      action: "batch_alias_prefix",
+      patch_names: batchSelected.map((p) => p.name),
+      prefix: toolbarInput.trim()
+    });
+    if (ok) {
+      setBatchSelected([]);
+      setToolbarInput("");
+    }
+  };
+
+  const highlightedPatches = useMemo<SelectedPatchRef[]>(() => {
+    if (batchSelected.length > 0) return batchSelected;
+    if (activePatchSelection) {
+      return [{ zoneIndex: activePatchSelection.zoneIndex, name: activePatchSelection.patchName }];
+    }
+    return [];
+  }, [batchSelected, activePatchSelection]);
+
+  const query = search.trim().toLowerCase();
 
   return (
     <div className="editor-workspace">
-      <div className="editor-viewport-col">
-        <ViewportCommandBar
-          toolMode={props.toolMode}
+      <ViewportCommandBar
+        toolMode={props.toolMode}
+        renderMode={props.renderMode}
+        showMeasureTool={false}
+        onToolMode={props.onToolMode}
+        onRenderModeChange={props.onRenderModeChange}
+        onFitView={props.onFitView}
+        rightSlot={
+          <Button size="small" appearance="secondary" onClick={props.onShowAllSurfaces}>
+            Show All
+          </Button>
+        }
+      />
+
+      <div className="editor-viewport-stage">
+        <SceneView
+          tabKey={props.tabId}
+          theme={theme}
+          surface={surface}
+          liveCoords={props.liveCoords}
+          obstacles={{}}
+          refGeom={[]}
+          ffd={null}
+          cpCoords={[]}
+          sliceData={null}
+          sliceEnabled={false}
           renderMode={props.renderMode}
-          showMeasureTool={false}
-          onToolMode={props.onToolMode}
-          onCycleRenderMode={props.onCycleRenderMode}
-          onFitView={props.onFitView}
-          rightSlot={
-            <Button size="small" appearance="subtle" onClick={props.onShowAllSurfaces}>
-              Show All
-            </Button>
+          projectionMode={props.projectionMode}
+          showGrid={props.showGrid}
+          showAxes={props.showAxes}
+          surfaceColorMode={surfaceColorMode}
+          cameraFitKey={props.cameraFitKey}
+          ffdEditMode="deform"
+          showFfd={false}
+          showObstacles={false}
+          globalSurfaceMode={props.globalSurfaceMode}
+          surfaceModes={props.surfaceModes}
+          hiddenKeys={props.hiddenKeys}
+          selectedPatches={highlightedPatches}
+          xrayUnselectedOnSelect={true}
+          brushSelect={true}
+          activePatchSelection={activePatchSelection}
+          onSelectPatch={(sel) => {
+            setBatchSelected([]);
+            props.onSelectPatch(sel);
+          }}
+          onSelectPatches={(patches, additive) => {
+            setBatchSelected((prev) => {
+              if (!additive) return patches;
+              const next = [...prev];
+              for (const p of patches) {
+                if (!next.some((x) => x.zoneIndex === p.zoneIndex && x.name === p.name)) {
+                  next.push(p);
+                }
+              }
+              return next;
+            });
+            if (patches.length > 0) {
+              props.onSelectPatch({
+                zoneIndex: patches[0].zoneIndex,
+                patchName: patches[0].name
+              });
+            } else if (!additive) {
+              props.onSelectPatch(null);
+            }
+          }}
+          onTogglePatchSelection={(patch) => {
+            setBatchSelected((prev) => {
+              const exists = prev.some(
+                (x) => x.zoneIndex === patch.zoneIndex && x.name === patch.name
+              );
+              return exists
+                ? prev.filter((x) => !(x.zoneIndex === patch.zoneIndex && x.name === patch.name))
+                : [...prev, patch];
+            });
+          }}
+          toolMode={props.toolMode}
+          selection={
+            activePatchSelection
+              ? {
+                  kind: "patch",
+                  zoneIndex: activePatchSelection.zoneIndex,
+                  name: activePatchSelection.patchName
+                }
+              : { kind: "none" }
           }
+          constraints={[]}
+          anyViolated={false}
+          showFfdControls={false}
+          initialCamera={props.initialCamera}
+          onCameraChange={props.onCameraChange}
+          onToolMode={props.onToolMode}
+          onViewportContextMenu={props.onViewportContextMenu}
+          lastPick={null}
+          evalMs={props.evalMs}
+          toastInfo={props.toastInfo}
         />
 
-        <div className="editor-viewport-stage">
-          <SceneView
-            tabKey={props.tabId}
-            theme={props.theme}
-            surface={surface}
-            liveCoords={props.liveCoords}
-            obstacles={{}}
-            refGeom={[]}
-            ffd={null}
-            cpCoords={[]}
-            sliceData={null}
-            sliceEnabled={false}
-            renderMode={props.renderMode}
-            cameraFitKey={props.cameraFitKey}
-            ffdEditMode="deform"
-            showFfd={false}
-            showObstacles={false}
-            globalSurfaceMode={props.globalSurfaceMode}
-            surfaceModes={props.surfaceModes}
-            hiddenKeys={props.hiddenKeys}
-            selectedPatches={
-              activePatchSelection
-                ? [{ zoneIndex: activePatchSelection.zoneIndex, name: activePatchSelection.patchName }]
-                : []
-            }
-            activePatchSelection={activePatchSelection}
-            onSelectPatch={props.onSelectPatch}
-            toolMode={props.toolMode}
-            selection={
-              activePatchSelection
-                ? {
-                    kind: "patch",
-                    zoneIndex: activePatchSelection.zoneIndex,
-                    name: activePatchSelection.patchName
-                  }
-                : { kind: "none" }
-            }
-            constraints={[]}
-            anyViolated={false}
-            showFfdControls={false}
-            initialCamera={props.initialCamera}
-            onCameraChange={props.onCameraChange}
-            onToolMode={props.onToolMode}
-            onCycleRenderMode={props.onCycleRenderMode}
-            onViewportContextMenu={props.onViewportContextMenu}
-            lastPick={null}
-            evalMs={props.evalMs}
-            toastInfo={props.toastInfo}
-          />
-        </div>
-      </div>
-
-      {/* Right Side STAR-CCM+ Patch Inspector */}
-      <aside className="side-panel right-panel" style={{ width: 344, minWidth: 344 }}>
-        <div className="panel-header">
-          <span>Patch Rename &amp; Roles</span>
-        </div>
-
-        <div className="panel-scroll">
-          {!app || app.zones.length === 0 ? (
-            <div className="hint-text" style={{ padding: 8 }}>
-              Import a mesh first to inspect and label boundary patches.
-            </div>
-          ) : (
-            <>
-              {activePatch && activeZone ? (
-                <div className="insp-card highlighted">
-                  <div className="insp-header">
-                    <span>Selected Patch</span>
-                    <span className="role-pill">
-                      {(PATCH_ROLE_META[activePatch.role] ?? PATCH_ROLE_META.free).label}
-                    </span>
-                  </div>
-                  <div className="kv-grid" style={{ marginBottom: 8 }}>
-                    <span className="kv-k">Zone</span>
-                    <span className="kv-v">{activeZone.name}</span>
-                    <span className="kv-k">CGNS Source Name</span>
-                    <span className="kv-v">{activePatch.cgns_patch || activePatch.name}</span>
-                  </div>
-
-                  <div className="field-stack">
-                    <span className="field-label">Display Alias</span>
-                    <div className="path-row">
-                      <Input
-                        size="small"
-                        style={{ flex: 1 }}
-                        value={aliasDraft}
-                        onChange={(_, d) => setAliasDraft(d.value)}
-                        onKeyDown={(e) => {
-                          if (
-                            e.key === "Enter" &&
-                            aliasDraft.trim() &&
-                            aliasDraft.trim() !== activePatch.name
-                          ) {
-                            props.onPatchAction({
-                              zone_index: activeZone.zone_index,
-                              action: "rename_alias",
-                              patch_names: [activePatch.name],
-                              new_name: aliasDraft.trim()
-                            });
-                          }
-                        }}
-                      />
-                      <Button
-                        size="small"
-                        appearance="secondary"
-                        disabled={busy || !aliasDraft.trim() || aliasDraft.trim() === activePatch.name}
-                        onClick={() =>
-                          props.onPatchAction({
-                            zone_index: activeZone.zone_index,
-                            action: "rename_alias",
-                            patch_names: [activePatch.name],
-                            new_name: aliasDraft.trim()
-                          })
+        <FloatingMicaRail railLabel="Patch Manager Panels" width={346}>
+          <FloatingMicaCard title="Manage Patches" defaultOpen={true} highlighted>
+            {!hasZones || !app ? (
+              <div className="hint-text">Connect an upstream mesh to manage boundary patches.</div>
+            ) : (
+              <>
+                {/* Stationary Top Toolbar — never shifts or jumps */}
+                <div className="patch-mgr-toolbar">
+                  <div className="patch-mgr-toolbar-row">
+                    <Button
+                      size="small"
+                      appearance={toolbarMode === "merge" ? "primary" : "secondary"}
+                      className={toolbarMode === "merge" ? "fluent-cta-btn" : undefined}
+                      style={{ flex: 1 }}
+                      disabled={!canMerge}
+                      onClick={() => {
+                        setToolbarMode("merge");
+                        void handleMergeSelected();
+                      }}
+                    >
+                      Merge
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance="secondary"
+                      icon={<SplitHorizontal16Regular />}
+                      disabled={!canSplit}
+                      onClick={() => void handleSplitSelected()}
+                    >
+                      Split
+                    </Button>
+                    <Button
+                      size="small"
+                      appearance={toolbarMode === "prefix" ? "primary" : "secondary"}
+                      disabled={!batchSameZone || batchSelected.length === 0 || anySelectedLocked}
+                      onClick={() => {
+                        if (toolbarMode === "prefix" && toolbarInput.trim()) {
+                          void handleApplyPrefix();
+                        } else {
+                          setToolbarMode("prefix");
                         }
-                      >
-                        Rename
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="insp-subtitle">Semantic Role</div>
-                  <div className="role-card-list">
-                    {Object.entries(PATCH_ROLE_META).map(([roleId, meta]) => {
-                      const active = roleDraft === roleId;
-                      return (
-                        <button
-                          key={roleId}
-                          type="button"
-                          className={`role-option-card ${active ? "selected" : ""}`}
-                          onClick={() => setRoleDraft(roleId)}
-                        >
-                          <span className="role-swatch" style={{ background: meta.color, height: 18 }} />
-                          <span className="role-option-text">
-                            <span className="role-option-title">{meta.label}</span>
-                            <span className="role-option-desc">{meta.description}</span>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {roleDraft === "periodic" && (
-                    <div className="field-row" style={{ marginTop: 6 }}>
-                      <span className="field-label">Periodic Partner</span>
-                      <Select
-                        size="small"
-                        style={{ width: 155 }}
-                        value={partnerDraft}
-                        onChange={(_, d) => setPartnerDraft(d.value)}
-                      >
-                        <option value="">(select partner)</option>
-                        {activeZone.patches
-                          .filter((other) => other.name !== activePatch.name)
-                          .map((other) => (
-                            <option key={other.name} value={other.name}>
-                              {other.name}
-                            </option>
-                          ))}
-                      </Select>
-                    </div>
-                  )}
-
-                  <Button
-                    size="small"
-                    appearance="primary"
-                    style={{ width: "100%", marginTop: 8 }}
-                    disabled={busy}
-                    onClick={() =>
-                      props.onPatchAction({
-                        zone_index: activeZone.zone_index,
-                        action: "set_role",
-                        patch_names: [activePatch.name],
-                        role: roleDraft,
-                        partner: roleDraft === "periodic" ? partnerDraft : ""
-                      })
-                    }
-                  >
-                    Apply Role ({(PATCH_ROLE_META[roleDraft] ?? PATCH_ROLE_META.free).label})
-                  </Button>
-                </div>
-              ) : (
-                <div className="insp-card">
-                  <div className="hint-text">
-                    Left-click any surface face in the 3D viewport or choose a patch below to edit its alias and deformation role.
-                  </div>
-                </div>
-              )}
-
-              {/* Batch operations */}
-              {batchSelected.length > 0 && (
-                <div className="insp-card">
-                  <div className="insp-header">
-                    <span>Batch Edit ({batchSelected.length} checked)</span>
-                    <Button size="small" appearance="subtle" onClick={() => setBatchSelected([])}>
-                      Clear
+                      }}
+                    >
+                      Prefix
                     </Button>
                   </div>
-                  {batchSameZone ? (
-                    <>
-                      <div className="field-row">
-                        <span className="field-label">Batch Role</span>
-                        <div style={{ display: "flex", gap: 4 }}>
-                          <Select
-                            size="small"
-                            style={{ width: 130 }}
-                            value={batchRole}
-                            onChange={(_, d) => setBatchRole(d.value)}
-                          >
-                            {Object.entries(PATCH_ROLE_META).map(([id, meta]) => (
-                              <option key={id} value={id}>
-                                {meta.label}
-                              </option>
-                            ))}
-                          </Select>
-                          <Button
-                            size="small"
-                            appearance="primary"
-                            disabled={busy}
-                            onClick={async () => {
-                              const ok = await props.onPatchAction({
-                                zone_index: batchSelected[0].zoneIndex,
-                                action: "set_role",
-                                patch_names: batchSelected.map((p) => p.name),
-                                role: batchRole
-                              });
-                              if (ok) setBatchSelected([]);
-                            }}
-                          >
-                            Apply
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="field-row" style={{ marginBottom: 0 }}>
-                        <span className="field-label">Alias Prefix</span>
-                        <div style={{ display: "flex", gap: 4 }}>
-                          <Input
-                            size="small"
-                            style={{ width: 130 }}
-                            value={batchPrefix}
-                            onChange={(_, d) => setBatchPrefix(d.value)}
-                          />
-                          <Button
-                            size="small"
-                            appearance="secondary"
-                            disabled={busy || !batchPrefix.trim()}
-                            onClick={async () => {
-                              const ok = await props.onPatchAction({
-                                zone_index: batchSelected[0].zoneIndex,
-                                action: "batch_alias_prefix",
-                                patch_names: batchSelected.map((p) => p.name),
-                                prefix: batchPrefix.trim()
-                              });
-                              if (ok) setBatchSelected([]);
-                            }}
-                          >
-                            Rename
-                          </Button>
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="hint-text">Select patches within a single zone for batch editing.</div>
-                  )}
-                </div>
-              )}
-
-              {/* Searchable Patch List */}
-              <div className="insp-card">
-                <div className="insp-header">
-                  <span>All Boundary Patches</span>
-                </div>
-                <div style={{ marginBottom: 6 }}>
+                  <div className="path-row">
+                    <Input
+                      size="small"
+                      style={{ flex: 1 }}
+                      disabled={batchSelected.length === 0 || anySelectedLocked}
+                      placeholder={
+                        toolbarMode === "merge"
+                          ? "Merged patch name..."
+                          : "Prefix (e.g. blade_)..."
+                      }
+                      value={toolbarInput}
+                      onChange={(_, d) => setToolbarInput(d.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          if (toolbarMode === "merge") void handleMergeSelected();
+                          else void handleApplyPrefix();
+                        }
+                      }}
+                    />
+                    <Button
+                      size="small"
+                      appearance="subtle"
+                      icon={<Dismiss16Regular />}
+                      disabled={batchSelected.length === 0}
+                      aria-label="Clear selection"
+                      onClick={() => setBatchSelected([])}
+                    />
+                  </div>
                   <Input
                     size="small"
                     style={{ width: "100%" }}
@@ -423,83 +502,304 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                     onChange={(_, d) => setSearch(d.value)}
                   />
                 </div>
-                {app.zones.map((z) => {
-                  const filtered = z.patches.filter(
-                    (p) =>
-                      !query ||
-                      p.name.toLowerCase().includes(query) ||
-                      (p.cgns_patch ?? "").toLowerCase().includes(query) ||
-                      (PATCH_ROLE_META[p.role]?.label ?? p.role).toLowerCase().includes(query)
-                  );
-                  if (filtered.length === 0) return null;
-                  return (
-                    <div key={z.zone_index} style={{ marginBottom: 6 }}>
-                      <div className="insp-subtitle" style={{ marginTop: 4 }}>
-                        {z.name}
+
+                <div className="mica-patch-list mica-scroll-fade">
+                  {app.zones.map((z) => {
+                    const filtered = z.patches.filter(
+                      (p) =>
+                        !query ||
+                        p.name.toLowerCase().includes(query) ||
+                        (p.cgns_patch ?? "").toLowerCase().includes(query) ||
+                        (p.cgns_patches ?? []).some((s) => s.toLowerCase().includes(query))
+                    );
+                    if (filtered.length === 0) return null;
+                    return (
+                      <div key={z.zone_index} style={{ marginBottom: 6 }}>
+                        {app.zones.length > 1 && (
+                          <div className="insp-subtitle" style={{ marginTop: 2 }}>
+                            {z.name}
+                          </div>
+                        )}
+                        {filtered.map((p) => {
+                          const key = `patch:${z.zone_index}:${p.name}`;
+                          const isSel =
+                            activePatchSelection?.zoneIndex === z.zone_index &&
+                            activePatchSelection?.patchName === p.name;
+                          const isEditing = editingKey === key;
+                          const isSaving = savingKey === key;
+                          const isLocked = Boolean(p.locked);
+                          const isChecked = batchSelected.some(
+                            (b) => b.zoneIndex === z.zone_index && b.name === p.name
+                          );
+                          const isMerged = (p.cgns_patches?.length ?? 0) > 1;
+                          const flatIdx = flatPatchIndexMap.get(`${z.zone_index}:${p.name}`) ?? 0;
+                          const swatchColor =
+                            surfaceColorMode === "patch"
+                              ? getPatchColorCss(flatIdx, theme)
+                              : getRoleSwatchColor(p.role, theme);
+                          const disp = formatPatchDisplayName(z.name, p.name, app.zones);
+                          const vis = getPatchVisibility(
+                            props.globalSurfaceMode,
+                            props.surfaceModes,
+                            z.zone_index,
+                            p.name,
+                            props.hiddenKeys
+                          );
+                          return (
+                            <div
+                              key={key}
+                              ref={(el) => {
+                                rowRefs.current[key] = el;
+                              }}
+                              className={`tree-row ${isSel ? "selected" : ""}`}
+                              style={{ paddingLeft: 2 }}
+                              onClick={() =>
+                                props.onSelectPatch({ zoneIndex: z.zone_index, patchName: p.name })
+                              }
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                if (isLocked) return;
+                                editingCommittedRef.current = null;
+                                setEditingKey(key);
+                                setEditingDraft(p.name);
+                              }}
+                            >
+                              <span className="tree-label">
+                                <Checkbox
+                                  size="medium"
+                                  disabled={isLocked}
+                                  checked={isChecked}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(_, d) =>
+                                    toggleBatchPatch(
+                                      { zoneIndex: z.zone_index, name: p.name },
+                                      Boolean(d.checked)
+                                    )
+                                  }
+                                />
+                                <span className="role-swatch" style={{ background: swatchColor }} />
+                                {isEditing ? (
+                                  <input
+                                    className="tree-inline-input"
+                                    autoFocus
+                                    value={editingDraft}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => setEditingDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      e.stopPropagation();
+                                      if (e.key === "Enter") {
+                                        void commitInlineRename(z.zone_index, p.name);
+                                      } else if (e.key === "Escape") {
+                                        cancelInlineRename();
+                                      }
+                                    }}
+                                    onBlur={() => void commitInlineRename(z.zone_index, p.name)}
+                                  />
+                                ) : (
+                                  <>
+                                    <span
+                                      className="tree-label-text"
+                                      title={
+                                        isMerged
+                                          ? `${p.name} (${p.cgns_patches?.join(" + ")})`
+                                          : p.cgns_patch && p.cgns_patch !== p.name
+                                            ? `${p.name} (CGNS: ${p.cgns_patch})`
+                                            : p.name
+                                      }
+                                    >
+                                      {disp.name}
+                                    </span>
+                                    {disp.zoneTag && (
+                                      <span className="zone-tag-muted">{disp.zoneTag}</span>
+                                    )}
+                                    {typeof p.n_faces === "number" && (
+                                      <span
+                                        className="hint-text tabular-num"
+                                        style={{ marginLeft: 4 }}
+                                        title={`${p.n_faces.toLocaleString()} faces`}
+                                      >
+                                        {p.n_faces.toLocaleString()} f
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </span>
+
+                              <span className="tree-actions">
+                                {isSaving ? (
+                                  <Spinner size="tiny" />
+                                ) : isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="vis-btn"
+                                      title="Save Alias"
+                                      onMouseDown={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        void commitInlineRename(z.zone_index, p.name);
+                                      }}
+                                    >
+                                      <Checkmark16Regular />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="vis-btn"
+                                      title="Cancel"
+                                      onMouseDown={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        cancelInlineRename();
+                                      }}
+                                    >
+                                      <Dismiss16Regular />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    {isLocked && (
+                                      <Tooltip content="Preserved raw patch (locked)" relationship="label">
+                                        <span className="vis-btn" style={{ cursor: "default" }}>
+                                          <LockClosed16Regular />
+                                        </span>
+                                      </Tooltip>
+                                    )}
+                                    <Tooltip content="Isolate patch" relationship="label">
+                                      <button
+                                        type="button"
+                                        className="vis-btn"
+                                        aria-label={`Isolate ${p.name}`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          props.onSelectPatch({
+                                            zoneIndex: z.zone_index,
+                                            patchName: p.name
+                                          });
+                                          props.onIsolatePatch(z.zone_index, p.name);
+                                        }}
+                                      >
+                                        <Target16Regular />
+                                      </button>
+                                    </Tooltip>
+                                    {!isLocked && (
+                                      <Tooltip content="Rename" relationship="label">
+                                        <button
+                                          type="button"
+                                          className="vis-btn"
+                                          aria-label={`Rename ${p.name}`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setEditingKey(key);
+                                            setEditingDraft(p.name);
+                                          }}
+                                        >
+                                          <Edit16Regular />
+                                        </button>
+                                      </Tooltip>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className={`vis-btn mode-${vis}`}
+                                      title={`Visibility: ${vis}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        props.onSetSurfaceMode(key, nextVis(vis));
+                                      }}
+                                    >
+                                      {vis === "solid" ? (
+                                        <Eye16Regular />
+                                      ) : vis === "ghost" ? (
+                                        <span>◐</span>
+                                      ) : (
+                                        <EyeOff16Regular />
+                                      )}
+                                    </button>
+                                  </>
+                                )}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
-                      {filtered.map((p) => {
-                        const isSel =
-                          activePatchSelection?.zoneIndex === z.zone_index &&
-                          activePatchSelection?.patchName === p.name;
-                        const isChecked = batchSelected.some(
-                          (b) => b.zoneIndex === z.zone_index && b.name === p.name
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </FloatingMicaCard>
+
+          <FloatingMicaCard title="Raw Patches" defaultOpen={false}>
+            {!hasZones || !app ? (
+              <div className="hint-text">Connect a CGNS mesh to inspect raw boundary patches.</div>
+            ) : (
+              <div className="mica-scroll-list mica-scroll-fade">
+                {app.zones.map((z) => {
+                  const raws = rawPatchesByZone[z.zone_index] ?? [];
+                  if (raws.length === 0) return null;
+                  return (
+                    <div key={`raw-z-${z.zone_index}`} style={{ marginBottom: 6 }}>
+                      {app.zones.length > 1 && (
+                        <div className="insp-subtitle" style={{ marginTop: 2 }}>
+                          {z.name}
+                        </div>
+                      )}
+                      {raws.map((raw) => {
+                        const isPreserved = Boolean(
+                          z.patches.some((p) => p.name === raw.name && p.locked)
                         );
-                        const meta = PATCH_ROLE_META[p.role] ?? PATCH_ROLE_META.free;
-                        const key = `patch:${z.zone_index}:${p.name}`;
-                        const vis = getPatchVisibility(
-                          props.globalSurfaceMode,
-                          props.surfaceModes,
-                          z.zone_index,
-                          p.name,
-                          props.hiddenKeys
+                        const totalShared = raw.overlaps.reduce(
+                          (acc, ov) => acc + ov.shared_faces,
+                          0
                         );
                         return (
-                          <div
-                            key={key}
-                            ref={(el) => {
-                              rowRefs.current[key] = el;
-                            }}
-                            className={`tree-row ${isSel ? "selected" : ""}`}
-                            style={{ paddingLeft: 2 }}
-                            onClick={() =>
-                              props.onSelectPatch({ zoneIndex: z.zone_index, patchName: p.name })
-                            }
-                          >
-                            <span className="tree-label">
+                          <div key={`raw-${z.zone_index}-${raw.name}`} className="raw-section-row">
+                            <div className="raw-section-top">
+                              <span
+                                className="tree-label-text"
+                                style={{ flex: 1 }}
+                                title={raw.name}
+                              >
+                                {raw.name}
+                              </span>
+                              <span className="hint-text tabular-num" style={{ marginRight: 6 }}>
+                                {raw.n_faces.toLocaleString()} f
+                              </span>
                               <Checkbox
                                 size="medium"
-                                checked={isChecked}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(_, d) =>
-                                  toggleBatchPatch(
-                                    { zoneIndex: z.zone_index, name: p.name },
-                                    Boolean(d.checked)
-                                  )
-                                }
-                              />
-                              <span className="role-swatch" style={{ background: meta.color }} />
-                              <span className="tree-label-text">{p.name}</span>
-                            </span>
-                            <span className="tree-actions">
-                              <span className="role-pill">{meta.label}</span>
-                              <button
-                                type="button"
-                                className={`vis-btn mode-${vis}`}
-                                title={`Visibility: ${vis}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  props.onSetSurfaceMode(key, nextVis(vis));
+                                label="Preserve"
+                                disabled={busy}
+                                checked={isPreserved}
+                                onChange={(_, d) => {
+                                  const checked = Boolean(d.checked);
+                                  const currentPreserved = z.patches
+                                    .filter((p) => p.locked)
+                                    .map((p) => p.name);
+                                  const nextPreserved = checked
+                                    ? Array.from(new Set([...currentPreserved, raw.name]))
+                                    : currentPreserved.filter((n) => n !== raw.name);
+                                  void props.onPatchAction({
+                                    zone_index: z.zone_index,
+                                    action: "set_preserve",
+                                    patch_names: [raw.name],
+                                    cgns_patches: nextPreserved,
+                                    raw_patch: raw.name,
+                                    preserved: checked
+                                  });
                                 }}
-                              >
-                                {vis === "solid" ? (
-                                  <Eye16Regular />
-                                ) : vis === "ghost" ? (
-                                  <span>◐</span>
-                                ) : (
-                                  <EyeOff16Regular />
-                                )}
-                              </button>
-                            </span>
+                              />
+                            </div>
+                            {totalShared > 0 && (
+                              <div className="raw-section-meta" style={{ paddingLeft: 0 }}>
+                                <Tooltip
+                                  content={raw.overlaps
+                                    .map((ov) => `${ov.patch} (${ov.shared_faces} shared faces)`)
+                                    .join(", ")}
+                                  relationship="label"
+                                >
+                                  <span className="status-badge warn">Overlap: {totalShared}</span>
+                                </Tooltip>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -507,10 +807,10 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                   );
                 })}
               </div>
-            </>
-          )}
-        </div>
-      </aside>
+            )}
+          </FloatingMicaCard>
+        </FloatingMicaRail>
+      </div>
     </div>
   );
 }

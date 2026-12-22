@@ -7,6 +7,17 @@ import {
   MenuPopover,
   MenuTrigger
 } from "@fluentui/react-components";
+import {
+  Add16Regular,
+  ArrowResetRegular,
+  Cube16Regular,
+  Delete16Regular,
+  Edit16Regular,
+  Eye16Regular,
+  EyeOff16Regular,
+  FullScreenMaximize16Regular,
+  Target16Regular
+} from "@fluentui/react-icons";
 import type {
   SelectedPatchRef,
   ToolMode,
@@ -109,7 +120,7 @@ export function ContextMenu(props: ContextMenuProps) {
       <MenuTrigger disableButtonEnhancement>
         <MenuItem>Set Role</MenuItem>
       </MenuTrigger>
-      <MenuPopover>
+      <MenuPopover className="acrylic-popover">
         <MenuList>
           {ROLES.map((r) => (
             <MenuItem
@@ -134,13 +145,22 @@ export function ContextMenu(props: ContextMenuProps) {
         Boolean(props.onOpenZoneTransform || props.onSelectPeriodicity || props.onSelectSymmetry);
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "solid"))}>
-            Show Zone Solid
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "solid"))}
+          >
+            Show Zone Surface
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "ghost"))}>
-            Ghost Zone (X-Ray)
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "ghost"))}
+          >
+            Ghost Zone
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "hidden"))}>
+          <MenuItem
+            icon={<EyeOff16Regular />}
+            onClick={() => act(() => props.onSetZoneVisibility(d.zoneIndex, "hidden"))}
+          >
             Hide Zone
           </MenuItem>
           {hasZoneActions && <MenuDivider />}
@@ -169,16 +189,28 @@ export function ContextMenu(props: ContextMenuProps) {
       const countLabel = d.patches.length > 1 ? ` (${d.patches.length})` : "";
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onSetPatchVisibility(d.patches, "solid"))}>
-            Show Solid{countLabel}
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onSetPatchVisibility(d.patches, "solid"))}
+          >
+            Show Surface{countLabel}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSetPatchVisibility(d.patches, "ghost"))}>
-            Ghost (X-Ray){countLabel}
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onSetPatchVisibility(d.patches, "ghost"))}
+          >
+            Ghost{countLabel}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSetPatchVisibility(d.patches, "hidden"))}>
+          <MenuItem
+            icon={<EyeOff16Regular />}
+            onClick={() => act(() => props.onSetPatchVisibility(d.patches, "hidden"))}
+          >
             Hide{countLabel}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onIsolatePatch(d.primary.zoneIndex, d.primary.name))}>
+          <MenuItem
+            icon={<Target16Regular />}
+            onClick={() => act(() => props.onIsolatePatch(d.primary.zoneIndex, d.primary.name))}
+          >
             Isolate {d.primary.name}
           </MenuItem>
           {!isReadOnly && (
@@ -187,6 +219,7 @@ export function ContextMenu(props: ContextMenuProps) {
               {sameZone && renderRoleSubmenu(d.primary.zoneIndex, names)}
               {d.patches.length === 1 && props.onStartRenamePatch && (
                 <MenuItem
+                  icon={<Edit16Regular />}
                   onClick={() =>
                     act(() => props.onStartRenamePatch?.(d.primary.zoneIndex, d.primary.name))
                   }
@@ -196,6 +229,7 @@ export function ContextMenu(props: ContextMenuProps) {
               )}
               {sameZone && props.onOpenBatchAlias && (
                 <MenuItem
+                  icon={<Edit16Regular />}
                   onClick={() => act(() => props.onOpenBatchAlias?.(d.primary.zoneIndex, names))}
                 >
                   Batch Alias Prefix...
@@ -288,37 +322,62 @@ export function ContextMenu(props: ContextMenuProps) {
       const ref: SelectedPatchRef = { zoneIndex: t.zoneIndex, name: t.patchName };
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onSetPatchVisibility([ref], "hidden"))}>
+          <MenuItem
+            icon={<EyeOff16Regular />}
+            onClick={() => act(() => props.onSetPatchVisibility([ref], "hidden"))}
+          >
             Hide Patch ({t.patchName})
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onSetPatchVisibility([ref], "ghost"))}>
-            Ghost Patch (X-Ray)
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onSetPatchVisibility([ref], "ghost"))}
+          >
+            Ghost Patch
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onIsolatePatch(t.zoneIndex, t.patchName))}>
+          <MenuItem
+            icon={<Target16Regular />}
+            onClick={() => act(() => props.onIsolatePatch(t.zoneIndex, t.patchName))}
+          >
             Isolate Patch
           </MenuItem>
           <MenuDivider />
-          <MenuItem onClick={() => act(() => props.onShowAllSurfaces("solid"))}>
-            Show All Surfaces (Solid)
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onShowAllSurfaces("solid"))}
+          >
+            Show All Surfaces
           </MenuItem>
           {props.onFitView && (
-            <MenuItem onClick={() => act(() => props.onFitView?.())}>Fit View</MenuItem>
+            <MenuItem
+              icon={<FullScreenMaximize16Regular />}
+              onClick={() => act(() => props.onFitView?.())}
+            >
+              Fit View
+            </MenuItem>
           )}
           {!isReadOnly && (
             <>
               <MenuDivider />
               {renderRoleSubmenu(t.zoneIndex, [t.patchName])}
               <MenuDivider />
-              <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("point", t.point, t.normal))}>
+              <MenuItem
+                icon={<Add16Regular />}
+                onClick={() => act(() => props.onCreateRefAtPoint("point", t.point, t.normal))}
+              >
                 Create Reference Point Here
               </MenuItem>
-              <MenuItem onClick={() => act(() => props.onCreateRefAtPoint("plane", t.point, t.normal))}>
-                Create Reference Plane (Normal)
+              <MenuItem
+                icon={<Add16Regular />}
+                onClick={() => act(() => props.onCreateRefAtPoint("plane", t.point, t.normal))}
+              >
+                Create Reference Plane
               </MenuItem>
               {props.hasLastPick && (
                 <>
                   <MenuDivider />
-                  <MenuItem onClick={() => act(props.onClearPick)}>Clear Picked Point</MenuItem>
+                  <MenuItem icon={<Delete16Regular />} onClick={() => act(props.onClearPick)}>
+                    Clear Picked Point
+                  </MenuItem>
                 </>
               )}
             </>
@@ -330,17 +389,23 @@ export function ContextMenu(props: ContextMenuProps) {
     if (t.kind === "cp") {
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onFocusCp(t.index))}>
+          <MenuItem icon={<Target16Regular />} onClick={() => act(() => props.onFocusCp(t.index))}>
             Inspect Control Point #{t.index}
           </MenuItem>
           {!isReadOnly && (
             <>
-              <MenuItem onClick={() => act(() => props.onResetCp(t.index))}>
+              <MenuItem
+                icon={<ArrowResetRegular fontSize={16} />}
+                onClick={() => act(() => props.onResetCp(t.index))}
+              >
                 Reset Control Point #{t.index}
               </MenuItem>
               <MenuDivider />
-              <MenuItem onClick={() => act(() => props.onCreateDvOnCp(t.index))}>
-                Create Design Variable on Control Point #{t.index}
+              <MenuItem
+                icon={<Add16Regular />}
+                onClick={() => act(() => props.onCreateDvOnCp(t.index))}
+              >
+                Create Design Variable on CP #{t.index}
               </MenuItem>
             </>
           )}
@@ -351,16 +416,25 @@ export function ContextMenu(props: ContextMenuProps) {
     if (t.kind === "ref_geom") {
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onFocusRefGeom(t.name))}>
+          <MenuItem
+            icon={<Target16Regular />}
+            onClick={() => act(() => props.onFocusRefGeom(t.name))}
+          >
             Inspect {t.name}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onToggleVisibilityKey(`ref:${t.name}`))}>
-            Hide / Show {t.name}
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onToggleVisibilityKey(`ref:${t.name}`))}
+          >
+            Toggle Visibility
           </MenuItem>
           {!isReadOnly && (
             <>
               <MenuDivider />
-              <MenuItem onClick={() => act(() => props.onDeleteRefGeom(t.name))}>
+              <MenuItem
+                icon={<Delete16Regular />}
+                onClick={() => act(() => props.onDeleteRefGeom(t.name))}
+              >
                 Delete {t.name}
               </MenuItem>
             </>
@@ -372,11 +446,17 @@ export function ContextMenu(props: ContextMenuProps) {
     if (t.kind === "obstacle") {
       return (
         <>
-          <MenuItem onClick={() => act(() => props.onFocusObstacle(t.index))}>
+          <MenuItem
+            icon={<Target16Regular />}
+            onClick={() => act(() => props.onFocusObstacle(t.index))}
+          >
             Inspect Obstacle #{t.index}
           </MenuItem>
-          <MenuItem onClick={() => act(() => props.onToggleVisibilityKey(`obstacle:${t.index}`))}>
-            Hide / Show Obstacle
+          <MenuItem
+            icon={<Eye16Regular />}
+            onClick={() => act(() => props.onToggleVisibilityKey(`obstacle:${t.index}`))}
+          >
+            Toggle Visibility
           </MenuItem>
         </>
       );
@@ -385,33 +465,52 @@ export function ContextMenu(props: ContextMenuProps) {
     // Empty viewport space
     return (
       <>
-        <MenuItem onClick={() => act(() => props.onShowAllSurfaces("solid"))}>
-          Show All Surfaces (Solid)
+        <MenuItem
+          icon={<Eye16Regular />}
+          onClick={() => act(() => props.onShowAllSurfaces("solid"))}
+        >
+          Show All Surfaces
         </MenuItem>
-        <MenuItem onClick={() => act(() => props.onShowAllSurfaces("ghost"))}>
+        <MenuItem
+          icon={<Eye16Regular />}
+          onClick={() => act(() => props.onShowAllSurfaces("ghost"))}
+        >
           Ghost All Surfaces
         </MenuItem>
         {props.onFitView && (
-          <MenuItem onClick={() => act(() => props.onFitView?.())}>Fit View</MenuItem>
+          <MenuItem
+            icon={<FullScreenMaximize16Regular />}
+            onClick={() => act(() => props.onFitView?.())}
+          >
+            Fit View
+          </MenuItem>
         )}
         <MenuDivider />
         {!isReadOnly && (
           <>
-            <MenuItem onClick={() => act(() => props.onSetToolMode("pick_point"))}>
-              Pick Point Mode
+            <MenuItem
+              icon={<Target16Regular />}
+              onClick={() => act(() => props.onSetToolMode("pick_point"))}
+            >
+              Pick Point
             </MenuItem>
-            <MenuItem onClick={() => act(() => props.onSetToolMode("pick_face"))}>
-              Pick Face Mode
+            <MenuItem
+              icon={<Target16Regular />}
+              onClick={() => act(() => props.onSetToolMode("pick_face"))}
+            >
+              Pick Face
             </MenuItem>
           </>
         )}
-        <MenuItem onClick={() => act(() => props.onSetToolMode("orbit"))}>
+        <MenuItem icon={<Cube16Regular />} onClick={() => act(() => props.onSetToolMode("orbit"))}>
           Orbit Mode
         </MenuItem>
         {!isReadOnly && props.hasLastPick && (
           <>
             <MenuDivider />
-            <MenuItem onClick={() => act(props.onClearPick)}>Clear Picked Point</MenuItem>
+            <MenuItem icon={<Delete16Regular />} onClick={() => act(props.onClearPick)}>
+              Clear Picked Point
+            </MenuItem>
           </>
         )}
       </>
@@ -431,7 +530,7 @@ export function ContextMenu(props: ContextMenuProps) {
         fallbackPositions: ["above-start", "below-end", "above-end"]
       }}
     >
-      <MenuPopover>
+      <MenuPopover className="acrylic-popover">
         <MenuList>{renderItems()}</MenuList>
       </MenuPopover>
     </Menu>

@@ -1,16 +1,18 @@
 import type { ReactNode } from "react";
 import { Button, ToggleButton, Tooltip } from "@fluentui/react-components";
 import {
-  BorderAll16Regular,
-  Cursor16Regular,
+  ArrowMoveRegular,
   Cube16Regular,
+  Cursor16Regular,
   FullScreenMaximize16Regular,
+  Grid16Regular,
   LayerRegular,
   Ruler16Regular,
   SplitHorizontal16Regular,
   Target16Regular
 } from "@fluentui/react-icons";
 import type { SurfaceRenderMode, ToolMode } from "../../api/types";
+import { FluentDropdown } from "../FloatingMicaCard";
 
 export interface ViewportCommandBarProps {
   toolMode: ToolMode;
@@ -23,18 +25,19 @@ export interface ViewportCommandBarProps {
   showSliceToggle?: boolean;
   sliceEnabled?: boolean;
   onToolMode: (mode: ToolMode) => void;
-  onCycleRenderMode: () => void;
+  onRenderModeChange?: (mode: SurfaceRenderMode) => void;
+  onCycleRenderMode?: () => void;
   onToggleFfd?: () => void;
   onToggleSlice?: () => void;
   onFitView: () => void;
   rightSlot?: ReactNode;
 }
 
-const RENDER_LABELS: Record<SurfaceRenderMode, string> = {
-  surface: "Surface",
-  surface_edges: "Surface with Edges",
-  wireframe: "Wireframe"
-};
+const RENDER_OPTIONS = [
+  { value: "surface", label: "Surface" },
+  { value: "surface_edges", label: "Surface with Edges" },
+  { value: "wireframe", label: "Wireframe" }
+];
 
 export function ViewportCommandBar(props: ViewportCommandBarProps) {
   const {
@@ -50,9 +53,9 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
   } = props;
 
   return (
-    <div className="editor-cmdbar mica-surface">
+    <div className="editor-cmdbar">
       <div className="editor-cmdbar-group">
-        <Tooltip content="Orbit and pan camera (Left drag: rotate, Right drag: pan)" relationship="label">
+        <Tooltip content="Orbit camera" relationship="label" positioning="below">
           <ToggleButton
             size="small"
             appearance="subtle"
@@ -64,7 +67,7 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           </ToggleButton>
         </Tooltip>
 
-        <Tooltip content="Select surface patches in 3D" relationship="label">
+        <Tooltip content="Select or box-select" relationship="label" positioning="below">
           <ToggleButton
             size="small"
             appearance="subtle"
@@ -100,7 +103,7 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
         )}
 
         {showMeasureTool && (
-          <Tooltip content="Click two surface points to measure distance" relationship="label">
+          <Tooltip content="Measure distance" relationship="label" positioning="below">
             <ToggleButton
               size="small"
               appearance="subtle"
@@ -118,29 +121,44 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
             size="small"
             appearance="subtle"
             checked={toolMode === "gizmo"}
+            icon={<ArrowMoveRegular fontSize={16} />}
             onClick={() => props.onToolMode("gizmo")}
           >
-            Control Points
+            Move Control Points
           </ToggleButton>
         )}
 
         <span className="menubar-divider" />
 
-        <Tooltip content="Cycle shading: Surface → Surface with Edges → Wireframe" relationship="label">
-          <Button
-            size="small"
-            appearance={renderMode === "surface_edges" ? "secondary" : "subtle"}
-            icon={<BorderAll16Regular />}
-            onClick={props.onCycleRenderMode}
-          >
-            {RENDER_LABELS[renderMode]}
-          </Button>
-        </Tooltip>
+        <FluentDropdown
+          ariaLabel="Surface Shading Mode"
+          className="cmdbar-render-select"
+          value={renderMode}
+          options={RENDER_OPTIONS}
+          onChange={(val) => {
+            const nextMode = val as SurfaceRenderMode;
+            if (props.onRenderModeChange) {
+              props.onRenderModeChange(nextMode);
+            } else {
+              props.onCycleRenderMode?.();
+            }
+          }}
+        />
+
+        <Button
+          size="small"
+          appearance="subtle"
+          icon={<FullScreenMaximize16Regular />}
+          onClick={props.onFitView}
+        >
+          Fit View
+        </Button>
 
         {showFfdToggle && props.onToggleFfd && (
           <ToggleButton
             size="small"
             appearance="subtle"
+            icon={<Grid16Regular />}
             checked={showFfd}
             onClick={props.onToggleFfd}
           >
@@ -149,7 +167,7 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
         )}
 
         {showSliceToggle && props.onToggleSlice && (
-          <Tooltip content="Toggle volume slice heatmap overlay" relationship="label">
+          <Tooltip content="Volume slice overlay" relationship="label" positioning="below">
             <ToggleButton
               size="small"
               appearance="subtle"
@@ -161,15 +179,6 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
             </ToggleButton>
           </Tooltip>
         )}
-
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<FullScreenMaximize16Regular />}
-          onClick={props.onFitView}
-        >
-          Fit View
-        </Button>
       </div>
 
       {props.rightSlot && <div className="editor-cmdbar-group">{props.rightSlot}</div>}

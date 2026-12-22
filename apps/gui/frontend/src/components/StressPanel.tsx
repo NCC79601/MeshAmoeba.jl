@@ -7,11 +7,16 @@ import {
   DialogBody,
   DialogContent,
   DialogSurface,
-  DialogTitle,
-  Select
+  DialogTitle
 } from "@fluentui/react-components";
 import { Play16Filled } from "@fluentui/react-icons";
 import type { StressSample } from "../api/types";
+import { FluentDropdown } from "./FloatingMicaCard";
+
+const METHOD_OPTIONS = [
+  { value: "lhs", label: "LHS" },
+  { value: "random", label: "Random" }
+];
 
 export interface StressPanelProps {
   open: boolean;
@@ -68,7 +73,7 @@ export function StressPanel(props: StressPanelProps) {
         if (!data.open) props.onClose();
       }}
     >
-      <DialogSurface style={{ maxWidth: 780, width: "92vw" }}>
+      <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 780, width: "92vw" }}>
         <DialogBody>
           <DialogTitle>Perturbation Stress Test</DialogTitle>
           <DialogContent>
@@ -101,18 +106,16 @@ export function StressPanel(props: StressPanelProps) {
                 />
               </label>
 
-              <label className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                Method
-                <Select
-                  size="small"
-                  style={{ width: 96 }}
+              <div className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <span>Method</span>
+                <FluentDropdown
+                  ariaLabel="Sampling Method"
+                  style={{ width: 102 }}
                   value={method}
-                  onChange={(_, d) => setMethod(d.value as "lhs" | "random")}
-                >
-                  <option value="lhs">LHS</option>
-                  <option value="random">Random</option>
-                </Select>
-              </label>
+                  options={METHOD_OPTIONS}
+                  onChange={(v) => setMethod(v as "lhs" | "random")}
+                />
+              </div>
 
               <label className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 Scale
@@ -230,7 +233,7 @@ export function StressPanel(props: StressPanelProps) {
                   fill="var(--cad-text-muted)"
                   fontSize="10"
                   textAnchor="middle"
-                  fontFamily="var(--cad-font-mono)"
+                  fontFamily="var(--cad-font-sans)"
                 >
                   min scaled Jacobian
                 </text>
@@ -240,7 +243,7 @@ export function StressPanel(props: StressPanelProps) {
                   fill="var(--cad-text-muted)"
                   fontSize="10"
                   textAnchor="middle"
-                  fontFamily="var(--cad-font-mono)"
+                  fontFamily="var(--cad-font-sans)"
                   transform={`rotate(-90 11 ${H / 2})`}
                 >
                   max constraint

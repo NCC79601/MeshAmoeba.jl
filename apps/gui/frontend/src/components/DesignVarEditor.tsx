@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Select } from "@fluentui/react-components";
+import { Button, ToggleButton } from "@fluentui/react-components";
 import {
   Add16Regular,
   ArrowDown16Regular,
@@ -8,6 +8,7 @@ import {
   Edit16Regular
 } from "@fluentui/react-icons";
 import type { AppStatePayload, DesignVarItem, SelectionItem, Vec3 } from "../api/types";
+import { FluentDropdown } from "./FloatingMicaCard";
 
 export interface DesignVarEditorProps {
   app: AppStatePayload;
@@ -15,6 +16,9 @@ export interface DesignVarEditorProps {
   unitMode: "dimensionless" | "dimensional";
   selection: SelectionItem;
   busy?: boolean;
+  embedded?: boolean;
+  selectedCpIndices?: number[];
+  onActiveDvChange?: (name: string | null) => void;
   onUnitMode: (m: "dimensionless" | "dimensional") => void;
   onAlphaChange: (nextAlpha: number[]) => void;
   onAlphaCommit: (nextAlpha: number[]) => void;
@@ -23,6 +27,18 @@ export interface DesignVarEditorProps {
 }
 
 type DvKind = "bare_cp" | "local_shift" | "section_twist" | "section_scale" | "rigid_axis_rotation";
+
+const DV_KIND_OPTIONS: Array<{ value: DvKind; label: string }> = [
+  { value: "bare_cp", label: "Control Point" },
+  { value: "local_shift", label: "Local Shift" },
+  { value: "section_twist", label: "Section Twist" },
+  { value: "section_scale", label: "Section Scale" },
+  { value: "rigid_axis_rotation", label: "Rigid Axis Rotation" }
+];
+
+function formatDvKind(k: string): string {
+  return DV_KIND_OPTIONS.find((o) => o.value === k)?.label ?? k;
+}
 
 const COMP_PRESETS: Array<{ id: string; label: string; comps: number[] }> = [
   { id: "xyz", label: "XYZ", comps: [1, 2, 3] },
@@ -61,7 +77,16 @@ function formatEngineering(v: number): string {
 }
 
 export function DesignVarEditor(props: DesignVarEditorProps) {
-  const { app, alpha, unitMode, selection, busy } = props;
+  const {
+    app,
+    alpha,
+    unitMode,
+    selection,
+    busy,
+    embedded = false,
+    selectedCpIndices = [],
+    onActiveDvChange
+  } = props;
   const [formOpen, setFormOpen] = useState(false);
   const [editingName, setEditingName] = useState<string | null>(null);
 
@@ -82,6 +107,7 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
 
   const loadDvIntoForm = (dv: DesignVarItem) => {
     setEditingName(dv.name);
+    onActiveDvChange?.(dv.name);
     setName(dv.name);
     setKind((dv.kind as DvKind) || "local_shift");
     setTargets((dv.target_indices ?? [1]).join(", "));
@@ -102,9 +128,10 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
 
   const openCreateForm = () => {
     setEditingName(null);
+    onActiveDvChange?.(null);
     setName("");
     setKind("local_shift");
-    setTargets("1");
+    setTargets(selectedCpIndices.length > 0 ? selectedCpIndices.join(", ") : "1");
     setCompPreset("xyz");
     setRefAxis("");
     setOrigin(["0", "0", "0"]);
@@ -174,56 +201,67 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
     cursor += dv.n_params;
   }
 
-  return (
-    <div className={`insp-card ${selection.kind === "dv" ? "highlighted" : ""}`}>
-      <div className="insp-header">
-        <span>Design Variables</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          {app.design_variables.length > 0 && (
-            <div
-              className="cad-segmented"
-              role="group"
-              aria-label="Design Variable Units"
-              title="Display DV sliders in normalized optimizer units (α) vs physical scaled units (α × scale)"
-            >
-              <button
-                type="button"
-                className={`cad-segmented-btn ${unitMode === "dimensionless" ? "active" : ""}`}
-                onClick={() => props.onUnitMode("dimensionless")}
-              >
-                Normalized (α)
-              </button>
-              <button
-                type="button"
-                className={`cad-segmented-btn ${unitMode === "dimensional" ? "active" : ""}`}
-                onClick={() => props.onUnitMode("dimensional")}
-              >
-                Physical
-              </button>
-            </div>
-          )}
-          <Button
+  const headerControls = (
+    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      {app.design_variables.length > 0 && (
+        <div
+          style={{ display: "inline-flex", gap: 2 }}
+          role="group"
+          aria-label="Design Variable Units"
+          title="Display DV sliders in normalized optimizer units (α) vs physical scaled units (α × scale)"
+        >
+          <ToggleButton
             size="small"
             appearance="subtle"
-            icon={<Add16Regular />}
-            disabled={!app.ffd && (app.ffd_blocks?.length ?? 0) === 0}
-            onClick={openCreateForm}
-            title="Add Design Variable"
-          />
-          <span className="tree-count">{alpha.length}</span>
+            checked={unitMode === "dimensionless"}
+            onClick={() => props.onUnitMode("dimensionless")}
+          >
+            Normalized (α)
+          </ToggleButton>
+          <ToggleButton
+            size="small"
+            appearance="subtle"
+            checked={unitMode === "dimensional"}
+            onClick={() => props.onUnitMode("dimensional")}
+          >
+            Physical
+          </ToggleButton>
         </div>
-      </div>
+      )}
+      <Button
+        size="small"
+        appearance={embedded ? "secondary" : "subtle"}
+        icon={<Add16Regular />}
+        disabled={!app.ffd && (app.ffd_blocks?.length ?? 0) === 0}
+        onClick={openCreateForm}
+        title="Add Design Variable"
+      >
+        {embedded ? "Add" : undefined}
+      </Button>
+    </div>
+  );
+
+  const compOptions = COMP_PRESETS.map((p) => ({ value: p.id, label: p.label }));
+  const refAxisOptions = [
+    { value: "", label: "Custom Axis" },
+    ...axisRefs.map((r) => ({ value: r.name, label: r.name }))
+  ];
+
+  const bodyContent = (
+    <>
+      {embedded ? (
+        <div className="field-row" style={{ justifyContent: "flex-end", marginBottom: 6 }}>
+          {headerControls}
+        </div>
+      ) : (
+        <div className="insp-header">
+          <span>Design Variables</span>
+          {headerControls}
+        </div>
+      )}
 
       {formOpen && (
-        <div
-          style={{
-            padding: 7,
-            marginBottom: 8,
-            border: "1px solid var(--cad-accent-border)",
-            borderRadius: 4,
-            background: "var(--cad-bg-panel)"
-          }}
-        >
+        <div className="mica-subform">
           <div className="insp-subtitle" style={{ marginTop: 0 }}>
             {editingName ? `Edit DV: ${editingName}` : "New Design Variable"}
           </div>
@@ -232,7 +270,7 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
               <span className="field-label">Name</span>
               <input
                 className="cad-input"
-                style={{ width: 145 }}
+                style={{ width: 152 }}
                 placeholder="Auto (e.g. dv_1)"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -241,62 +279,58 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
           )}
           <div className="field-row">
             <span className="field-label">Type</span>
-            <Select
-              size="small"
-              style={{ width: 145 }}
+            <FluentDropdown
+              ariaLabel="Design Variable Type"
+              style={{ width: 152 }}
               value={kind}
-              onChange={(_, d) => setKind(d.value as DvKind)}
-            >
-              <option value="bare_cp">bare_cp</option>
-              <option value="local_shift">local_shift</option>
-              <option value="section_twist">section_twist</option>
-              <option value="section_scale">section_scale</option>
-              <option value="rigid_axis_rotation">rigid_axis_rotation</option>
-            </Select>
+              options={DV_KIND_OPTIONS}
+              onChange={(v) => setKind(v as DvKind)}
+            />
           </div>
           <div className="field-row">
             <span className="field-label">Target CPs</span>
-            <input
-              className="cad-input"
-              style={{ width: 145 }}
-              placeholder="1, 2, 3, 4"
-              value={targets}
-              onChange={(e) => setTargets(e.target.value)}
-            />
+            <div style={{ display: "flex", gap: 4, width: 152 }}>
+              <input
+                className="cad-input"
+                placeholder="1, 2, 3, 4"
+                value={targets}
+                onChange={(e) => setTargets(e.target.value)}
+              />
+              {selectedCpIndices.length > 0 && (
+                <Button
+                  size="small"
+                  appearance="secondary"
+                  style={{ flexShrink: 0 }}
+                  title="Fill from selected control points"
+                  onClick={() => setTargets(selectedCpIndices.join(", "))}
+                >
+                  Use ({selectedCpIndices.length})
+                </Button>
+              )}
+            </div>
           </div>
           {kind === "bare_cp" && (
             <div className="field-row">
               <span className="field-label">Components</span>
-              <Select
-                size="small"
-                style={{ width: 145 }}
+              <FluentDropdown
+                ariaLabel="Components"
+                style={{ width: 152 }}
                 value={compPreset}
-                onChange={(_, d) => setCompPreset(d.value)}
-              >
-                {COMP_PRESETS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </Select>
+                options={compOptions}
+                onChange={setCompPreset}
+              />
             </div>
           )}
           {kind === "rigid_axis_rotation" && (
             <div className="field-row">
-              <span className="field-label">Ref Axis</span>
-              <Select
-                size="small"
-                style={{ width: 145 }}
+              <span className="field-label">Reference Axis</span>
+              <FluentDropdown
+                ariaLabel="Reference Axis"
+                style={{ width: 152 }}
                 value={refAxis}
-                onChange={(_, d) => setRefAxis(d.value)}
-              >
-                <option value="">(custom axis)</option>
-                {axisRefs.map((r) => (
-                  <option key={r.name} value={r.name}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
+                options={refAxisOptions}
+                onChange={setRefAxis}
+              />
             </div>
           )}
           {(kind === "section_twist" ||
@@ -437,12 +471,17 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
               <div className="field-row" style={{ marginBottom: 2 }}>
                 <span
                   style={{ fontWeight: 600, cursor: "pointer" }}
-                  onClick={() => props.onSelectDv(dv.name)}
+                  onClick={() => {
+                    onActiveDvChange?.(dv.name);
+                    props.onSelectDv(dv.name);
+                  }}
                 >
                   {dv.name}
                 </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                  <span className="role-pill">{dv.kind}</span>
+                  <span className="hint-text" style={{ marginRight: 2 }}>
+                    {formatDvKind(dv.kind)}
+                  </span>
                   <button
                     type="button"
                     className="vis-btn"
@@ -525,6 +564,13 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
           );
         })
       )}
+    </>
+  );
+
+  if (embedded) return bodyContent;
+  return (
+    <div className={`insp-card ${selection.kind === "dv" ? "highlighted" : ""}`}>
+      {bodyContent}
     </div>
   );
 }

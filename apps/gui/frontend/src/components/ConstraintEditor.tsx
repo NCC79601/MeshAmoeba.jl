@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Checkbox, Select, Switch } from "@fluentui/react-components";
+import { Button, Checkbox, Switch, ToggleButton } from "@fluentui/react-components";
 import {
   Add16Regular,
   Delete16Regular,
@@ -16,6 +16,7 @@ import type {
   SelectionItem,
   Vec3
 } from "../api/types";
+import { FluentDropdown } from "./FloatingMicaCard";
 
 export interface ConstraintEditorProps {
   app: AppStatePayload;
@@ -25,6 +26,7 @@ export interface ConstraintEditorProps {
   liveConstraintsEnabled: boolean;
   constraintsStale: boolean;
   busy?: boolean;
+  embedded?: boolean;
   onToggleLiveConstraints: (enabled: boolean) => void;
   onEvaluateConstraints: () => void;
   onConstraintAction: (body: Record<string, unknown>) => Promise<boolean>;
@@ -40,6 +42,39 @@ type ConType =
   | "surface_area"
   | "menger_curvature_sq"
   | "obstacle_containment";
+
+const CON_TYPE_OPTIONS: Array<{ value: ConType; label: string }> = [
+  { value: "gauss_volume", label: "Volume (Gauss)" },
+  { value: "surface_area", label: "Surface Area" },
+  { value: "thickness_0d", label: "Thickness (0D)" },
+  { value: "thickness_1d", label: "Thickness (1D)" },
+  { value: "thickness_2d", label: "Thickness (2D)" },
+  { value: "hexa_partial_volume", label: "Partial Volume" },
+  { value: "menger_curvature_sq", label: "Curvature² (Menger)" },
+  { value: "obstacle_containment", label: "Obstacle Containment" }
+];
+
+const AGG_OPTIONS = [
+  { value: "raw", label: "Raw" },
+  { value: "ks", label: "KS Smooth" }
+];
+
+const SENSE_OPTIONS = [
+  { value: "min", label: "Min" },
+  { value: "max", label: "Max" }
+];
+
+const OBS_MODE_OPTIONS = [
+  { value: "contain_inside", label: "Contain Inside" },
+  { value: "keep_out", label: "Keep Out" }
+];
+
+const OBS_UNIT_OPTIONS = [
+  { value: "m", label: "Meters (m)" },
+  { value: "cm", label: "Centimeters (cm)" },
+  { value: "mm", label: "Millimeters (mm)" },
+  { value: "in", label: "Inches (in)" }
+];
 
 function num(raw: string, fallback: number): number {
   const n = parseFloat(raw);
@@ -61,7 +96,8 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
     lastPick,
     liveConstraintsEnabled,
     constraintsStale,
-    busy
+    busy,
+    embedded = false
   } = props;
 
   const [formOpen, setFormOpen] = useState(false);
@@ -302,29 +338,52 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
   const needsGrid =
     conType === "thickness_1d" || conType === "thickness_2d" || conType === "hexa_partial_volume";
 
-  return (
-    <div className={`insp-card ${selection.kind === "constraint" ? "highlighted" : ""}`}>
-      <div className="insp-header">
-        <span>Geometric Constraints</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          {constraintsStale && <span className="status-badge warn">STALE</span>}
-          <Button
-            size="small"
-            appearance="subtle"
-            icon={<Add16Regular />}
-            onClick={openCreateForm}
-            title="Add Geometric Constraint"
-          />
-          <span className="tree-count">{app.constraints.length}</span>
+  const curveRefOptions = [
+    { value: "", label: "Use Points Below" },
+    ...curveRefs.map((r) => ({ value: r.name, label: r.name }))
+  ];
+  const planeRefOptions = [
+    { value: "", label: "None" },
+    ...planeRefs.map((r) => ({ value: r.name, label: r.name }))
+  ];
+
+  const bodyContent = (
+    <>
+      {!embedded && (
+        <div className="insp-header">
+          <span>Geometric Constraints</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            {constraintsStale && <span className="status-badge warn">Stale</span>}
+            <Button
+              size="small"
+              appearance="subtle"
+              icon={<Add16Regular />}
+              onClick={openCreateForm}
+              title="Add Geometric Constraint"
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="field-row">
-        <span className="field-label">Live Constraints</span>
-        <Switch
-          checked={liveConstraintsEnabled}
-          onChange={(_, d) => props.onToggleLiveConstraints(d.checked)}
-        />
+        <span className="field-label">Live Evaluation</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          <Switch
+            checked={liveConstraintsEnabled}
+            onChange={(_, d) => props.onToggleLiveConstraints(d.checked)}
+          />
+          {embedded && (
+            <Button
+              size="small"
+              appearance="secondary"
+              icon={<Add16Regular />}
+              onClick={openCreateForm}
+              title="Add Geometric Constraint"
+            >
+              Add
+            </Button>
+          )}
+        </div>
       </div>
       <Button
         size="small"
@@ -337,15 +396,7 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
       </Button>
 
       {formOpen && (
-        <div
-          style={{
-            padding: 7,
-            marginBottom: 8,
-            border: "1px solid var(--cad-accent-border)",
-            borderRadius: 4,
-            background: "var(--cad-bg-panel)"
-          }}
-        >
+        <div className="mica-subform">
           <div className="insp-subtitle" style={{ marginTop: 0 }}>
             {editingName ? `Edit Constraint: ${editingName}` : "New Geometric Constraint"}
           </div>
@@ -354,7 +405,7 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               <span className="field-label">Name</span>
               <input
                 className="cad-input"
-                style={{ width: 145 }}
+                style={{ width: 152 }}
                 placeholder="Auto (e.g. con_1)"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -363,21 +414,13 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
           )}
           <div className="field-row">
             <span className="field-label">Type</span>
-            <Select
-              size="small"
-              style={{ width: 145 }}
+            <FluentDropdown
+              ariaLabel="Constraint Type"
+              style={{ width: 152 }}
               value={conType}
-              onChange={(_, d) => setConType(d.value as ConType)}
-            >
-              <option value="gauss_volume">gauss_volume</option>
-              <option value="surface_area">surface_area</option>
-              <option value="thickness_0d">thickness_0d</option>
-              <option value="thickness_1d">thickness_1d</option>
-              <option value="thickness_2d">thickness_2d</option>
-              <option value="hexa_partial_volume">hexa_partial_volume</option>
-              <option value="menger_curvature_sq">menger_curvature_sq</option>
-              <option value="obstacle_containment">obstacle_containment</option>
-            </Select>
+              options={CON_TYPE_OPTIONS}
+              onChange={(v) => setConType(v as ConType)}
+            />
           </div>
 
           <div className="field-stack">
@@ -399,20 +442,18 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
             <>
               <div className="field-row">
                 <span className="field-label">Aggregation</span>
-                <Select
-                  size="small"
-                  style={{ width: 145 }}
+                <FluentDropdown
+                  ariaLabel="Aggregation"
+                  style={{ width: 152 }}
                   value={aggregation}
-                  onChange={(_, d) => setAggregation(d.value as "raw" | "ks")}
-                >
-                  <option value="raw">raw</option>
-                  <option value="ks">ks</option>
-                </Select>
+                  options={AGG_OPTIONS}
+                  onChange={(v) => setAggregation(v as "raw" | "ks")}
+                />
               </div>
               {aggregation === "ks" && (
                 <div className="field-row">
-                  <span className="field-label">ks_rho / sense</span>
-                  <div style={{ display: "flex", gap: 4, width: 145 }}>
+                  <span className="field-label">KS Rho / Sense</span>
+                  <div style={{ display: "flex", gap: 4, width: 152 }}>
                     <input
                       className="cad-input"
                       type="number"
@@ -420,15 +461,13 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                       value={ksRho}
                       onChange={(e) => setKsRho(e.target.value)}
                     />
-                    <Select
-                      size="small"
-                      style={{ width: 70 }}
+                    <FluentDropdown
+                      ariaLabel="KS Sense"
+                      style={{ width: 74 }}
                       value={sense}
-                      onChange={(_, d) => setSense(d.value as "min" | "max")}
-                    >
-                      <option value="min">min</option>
-                      <option value="max">max</option>
-                    </Select>
+                      options={SENSE_OPTIONS}
+                      onChange={(v) => setSense(v as "min" | "max")}
+                    />
                   </div>
                 </div>
               )}
@@ -493,56 +532,52 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               </div>
               <div className="field-row">
                 <span className="field-label">Mode</span>
-                <Select
-                  size="small"
-                  style={{ width: 145 }}
+                <FluentDropdown
+                  ariaLabel="Obstacle Mode"
+                  style={{ width: 152 }}
                   value={obsMode}
-                  onChange={(_, d) => setObsMode(d.value as "contain_inside" | "keep_out")}
-                >
-                  <option value="contain_inside">contain_inside</option>
-                  <option value="keep_out">keep_out</option>
-                </Select>
+                  options={OBS_MODE_OPTIONS}
+                  onChange={(v) => setObsMode(v as "contain_inside" | "keep_out")}
+                />
               </div>
               <div className="field-row">
                 <span className="field-label">Sizing</span>
-                <div className="cad-segmented">
-                  <button
-                    type="button"
-                    className={`cad-segmented-btn ${obsScaleMode === "unit" ? "active" : ""}`}
+                <div style={{ display: "inline-flex", gap: 2 }}>
+                  <ToggleButton
+                    size="small"
+                    appearance="subtle"
+                    checked={obsScaleMode === "unit"}
                     onClick={() => setObsScaleMode("unit")}
                   >
                     Unit
-                  </button>
-                  <button
-                    type="button"
-                    className={`cad-segmented-btn ${obsScaleMode === "scale" ? "active" : ""}`}
+                  </ToggleButton>
+                  <ToggleButton
+                    size="small"
+                    appearance="subtle"
+                    checked={obsScaleMode === "scale"}
                     onClick={() => setObsScaleMode("scale")}
                   >
                     Scale
-                  </button>
+                  </ToggleButton>
                 </div>
               </div>
               {obsScaleMode === "unit" ? (
                 <div className="field-row">
                   <span className="field-label">Obstacle Unit</span>
-                  <Select
-                    size="small"
-                    style={{ width: 145 }}
+                  <FluentDropdown
+                    ariaLabel="Obstacle Unit"
+                    style={{ width: 152 }}
                     value={obsUnit}
-                    onChange={(_, d) => setObsUnit(d.value)}
-                  >
-                    <option value="m">m</option>
-                    <option value="cm">cm</option>
-                    <option value="mm">mm</option>
-                    <option value="in">in</option>
-                  </Select>
+                    options={OBS_UNIT_OPTIONS}
+                    onChange={setObsUnit}
+                  />
                 </div>
               ) : (
                 <div className="field-row">
                   <span className="field-label">Obstacle Scale</span>
                   <input
                     className="cad-input"
-                    style={{ width: 145 }}
+                    style={{ width: 152 }}
                     type="number"
                     step="0.01"
                     value={obsScale}
@@ -551,8 +586,8 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                 </div>
               )}
               <div className="field-row">
-                <span className="field-label">min_clearance / ks_rho</span>
-                <div style={{ display: "flex", gap: 4, width: 145 }}>
+                <span className="field-label">Min Clearance / KS Rho</span>
+                <div style={{ display: "flex", gap: 4, width: 152 }}>
                   <input
                     className="cad-input"
                     type="number"
@@ -579,7 +614,7 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
 
           {conType === "surface_area" && (
             <Checkbox
-              label="Projected area (projection_dir)"
+              label="Projected area"
               checked={useAreaProj}
               onChange={(_, d) => setUseAreaProj(Boolean(d.checked))}
             />
@@ -587,7 +622,24 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
 
           {(needsProj || (conType === "surface_area" && useAreaProj)) && (
             <div className="field-stack">
-              <span className="field-label">Projection Dir</span>
+              <div className="field-row" style={{ marginBottom: 2 }}>
+                <span className="field-label">Projection Direction</span>
+                {lastPick && (
+                  <Button
+                    size="small"
+                    appearance="secondary"
+                    onClick={() =>
+                      setProjDir([
+                        lastPick.normal[0].toFixed(4),
+                        lastPick.normal[1].toFixed(4),
+                        lastPick.normal[2].toFixed(4)
+                      ])
+                    }
+                  >
+                    Use Picked Normal
+                  </Button>
+                )}
+              </div>
               <div className="vec3-grid">
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
@@ -614,7 +666,7 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               <span className="field-label">Grid Samples</span>
               <input
                 className="cad-input"
-                style={{ width: 145 }}
+                style={{ width: 152 }}
                 placeholder="e.g. 5 or 4, 4"
                 value={gridSamples}
                 onChange={(e) => setGridSamples(e.target.value)}
@@ -624,39 +676,27 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
 
           {conType === "menger_curvature_sq" && (
             <div className="field-row">
-              <span className="field-label">Curve Ref</span>
-              <Select
-                size="small"
-                style={{ width: 145 }}
+              <span className="field-label">Reference Curve</span>
+              <FluentDropdown
+                ariaLabel="Reference Curve"
+                style={{ width: 152 }}
                 value={curveRef}
-                onChange={(_, d) => setCurveRef(d.value)}
-              >
-                <option value="">(use points below)</option>
-                {curveRefs.map((r) => (
-                  <option key={r.name} value={r.name}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
+                options={curveRefOptions}
+                onChange={setCurveRef}
+              />
             </div>
           )}
 
           {(conType === "thickness_2d" || conType === "hexa_partial_volume") && (
             <div className="field-row">
-              <span className="field-label">Plane Ref</span>
-              <Select
-                size="small"
-                style={{ width: 145 }}
+              <span className="field-label">Reference Plane</span>
+              <FluentDropdown
+                ariaLabel="Reference Plane"
+                style={{ width: 152 }}
                 value={planeRef}
-                onChange={(_, d) => setPlaneRef(d.value)}
-              >
-                <option value="">(none)</option>
-                {planeRefs.map((r) => (
-                  <option key={r.name} value={r.name}>
-                    {r.name}
-                  </option>
-                ))}
-              </Select>
+                options={planeRefOptions}
+                onChange={setPlaneRef}
+              />
             </div>
           )}
 
@@ -831,6 +871,13 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
           );
         })
       )}
+    </>
+  );
+
+  if (embedded) return bodyContent;
+  return (
+    <div className={`insp-card ${selection.kind === "constraint" ? "highlighted" : ""}`}>
+      {bodyContent}
     </div>
   );
 }

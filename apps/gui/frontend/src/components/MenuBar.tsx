@@ -9,59 +9,52 @@ import {
   Tooltip
 } from "@fluentui/react-components";
 import {
-  Add16Regular,
   ArrowExport16Regular,
-  BranchFork16Regular,
-  CheckmarkCircle16Regular,
+  ArrowRedo16Regular,
+  ArrowUndo16Regular,
+  Checkmark16Regular,
   Document16Regular,
-  DocumentAdd16Regular,
   FolderOpen16Regular,
-  OrganizationHorizontal16Regular,
+  Play16Regular,
+  Record16Regular,
+  RecordStop16Regular,
   Save16Regular,
   WeatherMoon16Regular,
   WeatherSunny16Regular
 } from "@fluentui/react-icons";
-import type { ThemeMode, WorkflowEdgeStyle, WsStatus } from "../api/types";
+import type { ProjectionMode, SurfaceColorMode, ThemeMode } from "../api/types";
 
 export interface MenuBarProps {
-  wsStatus: WsStatus;
-  evalMs: number;
-  anyViolated: boolean;
-  constraintsStale: boolean;
   hasConfig: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
   theme: ThemeMode;
-  edgeStyle: WorkflowEdgeStyle;
+  projectionMode: ProjectionMode;
+  showGrid: boolean;
+  showAxes: boolean;
+  surfaceColorMode: SurfaceColorMode;
+  isRecording?: boolean;
+  recordedStepsCount?: number;
   onNewBlankWorkflow: () => void;
-  onImportMesh: () => void;
   onOpenConfig: () => void;
   onSaveConfig: () => void;
   onSaveConfigAs: () => void;
   onExport: () => void;
-  onAddComponent: () => void;
-  onAutoLayout: () => void;
-  onSetEdgeStyle: (style: WorkflowEdgeStyle) => void;
-  onValidateGraph: () => void;
-  onSyncFromYaml: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onSetProjectionMode: (mode: ProjectionMode) => void;
+  onToggleShowGrid: () => void;
+  onToggleShowAxes: () => void;
+  onSetSurfaceColorMode: (mode: SurfaceColorMode) => void;
+  onStartRecording?: () => void;
+  onStopAndSaveScript?: () => void;
+  onLoadReplayScript?: () => void;
   onToggleTheme: () => void;
 }
 
+const CHECK_PLACEHOLDER = <span style={{ display: "inline-block", width: 16 }} />;
+
 export function MenuBar(props: MenuBarProps) {
-  const wsDotClass =
-    props.wsStatus === "connected" ? "ok" : props.wsStatus === "connecting" ? "warn" : "err";
-
-  const wsLabel =
-    props.wsStatus === "connected"
-      ? "Connected"
-      : props.wsStatus === "connecting"
-        ? "Connecting"
-        : "Disconnected";
-
-  const constraintBadge = props.constraintsStale
-    ? { cls: "warn", label: "Stale" }
-    : props.anyViolated
-      ? { cls: "err", label: "Violated" }
-      : { cls: "ok", label: "Feasible" };
-
   return (
     <header className="menubar">
       <div className="menu-left">
@@ -77,13 +70,10 @@ export function MenuBar(props: MenuBarProps) {
               File
             </Button>
           </MenuTrigger>
-          <MenuPopover>
+          <MenuPopover className="acrylic-popover">
             <MenuList>
               <MenuItem icon={<Document16Regular />} onClick={props.onNewBlankWorkflow}>
                 New Blank Workflow
-              </MenuItem>
-              <MenuItem icon={<DocumentAdd16Regular />} onClick={props.onImportMesh}>
-                Import CGNS Mesh...
               </MenuItem>
               <MenuItem icon={<FolderOpen16Regular />} onClick={props.onOpenConfig}>
                 Open YAML...
@@ -115,99 +105,177 @@ export function MenuBar(props: MenuBarProps) {
           </MenuPopover>
         </Menu>
 
-        {/* Workflow Menu */}
+        {/* Edit Menu */}
         <Menu>
           <MenuTrigger disableButtonEnhancement>
             <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              Workflow
+              Edit
             </Button>
           </MenuTrigger>
-          <MenuPopover>
+          <MenuPopover className="acrylic-popover">
             <MenuList>
-              <MenuItem icon={<Add16Regular />} onClick={props.onAddComponent}>
-                Add Component...
-              </MenuItem>
-              <MenuItem icon={<OrganizationHorizontal16Regular />} onClick={props.onAutoLayout}>
-                Auto-Layout
-              </MenuItem>
-              <MenuDivider />
               <MenuItem
-                icon={<BranchFork16Regular />}
-                onClick={() => props.onSetEdgeStyle("bezier")}
+                icon={<ArrowUndo16Regular />}
+                disabled={!props.canUndo}
+                secondaryContent="Ctrl+Z"
+                onClick={props.onUndo}
               >
-                Edge Style: Bezier {props.edgeStyle === "bezier" ? "✓" : ""}
+                Undo
               </MenuItem>
               <MenuItem
-                icon={<BranchFork16Regular />}
-                onClick={() => props.onSetEdgeStyle("smoothstep")}
+                icon={<ArrowRedo16Regular />}
+                disabled={!props.canRedo}
+                secondaryContent="Ctrl+Shift+Z"
+                onClick={props.onRedo}
               >
-                Edge Style: SmoothStep {props.edgeStyle === "smoothstep" ? "✓" : ""}
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem icon={<CheckmarkCircle16Regular />} onClick={props.onValidateGraph}>
-                Validate Graph
-              </MenuItem>
-              <MenuItem disabled={!props.hasConfig} onClick={props.onSyncFromYaml}>
-                Regenerate Graph from YAML
+                Redo
               </MenuItem>
             </MenuList>
           </MenuPopover>
         </Menu>
 
-        {/* Theme Menu */}
+        {/* View Menu */}
         <Menu>
           <MenuTrigger disableButtonEnhancement>
             <Button appearance="subtle" size="small" className="menu-trigger-btn">
-              Theme
+              View
             </Button>
           </MenuTrigger>
-          <MenuPopover>
+          <MenuPopover className="acrylic-popover">
             <MenuList>
               <MenuItem
-                icon={<WeatherSunny16Regular />}
-                onClick={() => {
-                  if (props.theme !== "light") props.onToggleTheme();
-                }}
+                icon={
+                  props.projectionMode === "perspective" ? <Checkmark16Regular /> : CHECK_PLACEHOLDER
+                }
+                onClick={() => props.onSetProjectionMode("perspective")}
               >
-                Light {props.theme === "light" ? "✓" : ""}
+                Perspective Projection
               </MenuItem>
               <MenuItem
-                icon={<WeatherMoon16Regular />}
-                onClick={() => {
-                  if (props.theme !== "dark") props.onToggleTheme();
-                }}
+                icon={
+                  props.projectionMode === "orthographic" ? <Checkmark16Regular /> : CHECK_PLACEHOLDER
+                }
+                onClick={() => props.onSetProjectionMode("orthographic")}
               >
-                Dark {props.theme === "dark" ? "✓" : ""}
+                Orthographic Projection
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem
+                icon={props.showGrid ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
+                onClick={props.onToggleShowGrid}
+              >
+                Show Reference Grid
+              </MenuItem>
+              <MenuItem
+                icon={props.showAxes ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
+                onClick={props.onToggleShowAxes}
+              >
+                Show Coordinate Axes
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem
+                icon={
+                  props.surfaceColorMode === "role" ? <Checkmark16Regular /> : CHECK_PLACEHOLDER
+                }
+                onClick={() => props.onSetSurfaceColorMode("role")}
+              >
+                Color by Boundary Role
+              </MenuItem>
+              <MenuItem
+                icon={
+                  props.surfaceColorMode === "patch" ? <Checkmark16Regular /> : CHECK_PLACEHOLDER
+                }
+                onClick={() => props.onSetSurfaceColorMode("patch")}
+              >
+                Color by Patch
               </MenuItem>
             </MenuList>
           </MenuPopover>
         </Menu>
+
+        {/* Script Menu */}
+        <Menu>
+          <MenuTrigger disableButtonEnhancement>
+            <Button appearance="subtle" size="small" className="menu-trigger-btn">
+              Script
+            </Button>
+          </MenuTrigger>
+          <MenuPopover className="acrylic-popover">
+            <MenuList>
+              <MenuItem
+                icon={<Record16Regular />}
+                disabled={Boolean(props.isRecording)}
+                onClick={() => props.onStartRecording?.()}
+              >
+                Start Recording
+              </MenuItem>
+              <MenuItem
+                icon={<RecordStop16Regular />}
+                disabled={!props.isRecording}
+                onClick={() => props.onStopAndSaveScript?.()}
+              >
+                Stop &amp; Save Script (.js)...
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem
+                icon={<Play16Regular />}
+                onClick={() => props.onLoadReplayScript?.()}
+              >
+                Load &amp; Replay Script (.js)...
+              </MenuItem>
+            </MenuList>
+          </MenuPopover>
+        </Menu>
+
+        <span className="menubar-divider" />
+
+        <Tooltip content="Undo" relationship="label" positioning="below">
+          <Button
+            size="small"
+            appearance="subtle"
+            className="menu-icon-btn"
+            aria-label="Undo"
+            disabled={!props.canUndo}
+            icon={<ArrowUndo16Regular />}
+            onClick={props.onUndo}
+          />
+        </Tooltip>
+
+        <Tooltip content="Redo" relationship="label" positioning="below">
+          <Button
+            size="small"
+            appearance="subtle"
+            className="menu-icon-btn"
+            aria-label="Redo"
+            disabled={!props.canRedo}
+            icon={<ArrowRedo16Regular />}
+            onClick={props.onRedo}
+          />
+        </Tooltip>
       </div>
 
       <div className="menu-right">
-        <div className="status-strip" title={`Backend WebSocket: ${wsLabel}`}>
-          <span className="status-item">
-            <span className={`status-dot ${wsDotClass}`} />
-            <span>{wsLabel}</span>
-          </span>
-          {props.hasConfig && (
-            <>
-              <span className="menubar-divider" style={{ height: 12 }} />
-              <span>{props.evalMs.toFixed(1)} ms</span>
-              <span className={`status-badge ${constraintBadge.cls}`}>
-                {constraintBadge.label}
-              </span>
-            </>
-          )}
-        </div>
-
+        {props.isRecording && (
+          <Tooltip content="Stop and save recorded journal script" relationship="label" positioning="below">
+            <button
+              type="button"
+              className="recording-indicator"
+              onClick={() => props.onStopAndSaveScript?.()}
+            >
+              <span className="recording-dot" />
+              <span>REC ({props.recordedStepsCount ?? 0})</span>
+            </button>
+          </Tooltip>
+        )}
         <Tooltip
-          content={props.theme === "light" ? "Switch to Dark Theme" : "Switch to Light Theme"}
+          content={props.theme === "light" ? "Dark Theme" : "Light Theme"}
           relationship="label"
+          positioning="below"
         >
           <Button
             size="small"
             appearance="subtle"
+            className="menu-icon-btn"
             aria-label="Toggle Light or Dark Theme"
             icon={props.theme === "light" ? <WeatherMoon16Regular /> : <WeatherSunny16Regular />}
             onClick={props.onToggleTheme}

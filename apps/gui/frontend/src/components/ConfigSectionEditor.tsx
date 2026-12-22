@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Checkbox, Select, Switch } from "@fluentui/react-components";
+import { Button, Checkbox, Switch } from "@fluentui/react-components";
 import { Add16Regular, Delete16Regular, FolderOpen16Regular } from "@fluentui/react-icons";
 import { api } from "../api/client";
 import type {
@@ -9,11 +9,13 @@ import type {
   SelectionItem,
   SymmetryPlaneInfo
 } from "../api/types";
+import { FluentDropdown } from "./FloatingMicaCard";
 
 export interface ConfigSectionEditorProps {
   app: AppStatePayload;
   selection: SelectionItem;
   busy?: boolean;
+  embedded?: boolean;
   onUpdateConfigSection: (body: {
     section:
       | "metadata"
@@ -26,6 +28,33 @@ export interface ConfigSectionEditorProps {
     data: Record<string, unknown>;
   }) => void;
 }
+
+const CS_TYPE_OPTIONS = [
+  { value: "cartesian", label: "Cartesian" },
+  { value: "cylindrical", label: "Cylindrical" }
+];
+
+const PER_TYPE_OPTIONS = [
+  { value: "none", label: "None" },
+  { value: "rotational", label: "Rotational" },
+  { value: "translational", label: "Translational" }
+];
+
+const ROTATION_EXTRACTOR_OPTIONS = [
+  { value: "procrustes", label: "Procrustes SVD" },
+  { value: "rodrigues", label: "Rodrigues" }
+];
+
+const PUSHUP_MODE_OPTIONS = [
+  { value: "area_weighted", label: "Area-Weighted" },
+  { value: "unweighted", label: "Unweighted" }
+];
+
+const ENDWALL_METRIC_OPTIONS = [
+  { value: "auto", label: "Auto" },
+  { value: "conformal", label: "Conformal" },
+  { value: "arc_length", label: "Arc-Length" }
+];
 
 function num(raw: string, fallback: number): number {
   const n = parseFloat(raw);
@@ -51,7 +80,8 @@ const DEFAULT_IDWARP: IDWarpInfo = {
 };
 
 export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
-  const { app, selection, busy } = props;
+  const { app, selection, busy, embedded = false } = props;
+  const zoneOptions = app.zones.map((z) => ({ value: String(z.zone_index), label: z.name }));
 
   const [metaName, setMetaName] = useState("");
   const [metaDesc, setMetaDesc] = useState("");
@@ -184,15 +214,13 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         </div>
         <div className="field-row">
           <span className="field-label">Type</span>
-          <Select
-            size="small"
+          <FluentDropdown
+            ariaLabel="Coordinate System Type"
             style={{ width: 145 }}
             value={csType}
-            onChange={(_, d) => setCsType(d.value as "cartesian" | "cylindrical")}
-          >
-            <option value="cartesian">Cartesian</option>
-            <option value="cylindrical">Cylindrical</option>
-          </Select>
+            options={CS_TYPE_OPTIONS}
+            onChange={(v) => setCsType(v as "cartesian" | "cylindrical")}
+          />
         </div>
         {csType === "cylindrical" && (
           <>
@@ -270,31 +298,23 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         </div>
         <div className="field-row">
           <span className="field-label">Zone</span>
-          <Select
-            size="small"
+          <FluentDropdown
+            ariaLabel="Periodicity Zone"
             style={{ width: 155 }}
             value={String(activePerZone)}
-            onChange={(_, d) => setPerZoneIdx(parseInt(d.value, 10) || 1)}
-          >
-            {app.zones.map((z) => (
-              <option key={z.zone_index} value={String(z.zone_index)}>
-                {z.name}
-              </option>
-            ))}
-          </Select>
+            options={zoneOptions}
+            onChange={(v) => setPerZoneIdx(parseInt(v, 10) || 1)}
+          />
         </div>
         <div className="field-row">
           <span className="field-label">Mode</span>
-          <Select
-            size="small"
+          <FluentDropdown
+            ariaLabel="Periodicity Mode"
             style={{ width: 155 }}
             value={perType}
-            onChange={(_, d) => setPerType(d.value as "none" | "rotational" | "translational")}
-          >
-            <option value="none">None</option>
-            <option value="rotational">Rotational</option>
-            <option value="translational">Translational</option>
-          </Select>
+            options={PER_TYPE_OPTIONS}
+            onChange={(v) => setPerType(v as "none" | "rotational" | "translational")}
+          />
         </div>
         {perType === "rotational" && (
           <>
@@ -390,22 +410,16 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
       <div className="insp-card highlighted">
         <div className="insp-header">
           <span>Symmetry Planes</span>
-          <span className="tree-count">{symPlanes.length}</span>
         </div>
         <div className="field-row">
           <span className="field-label">Zone</span>
-          <Select
-            size="small"
+          <FluentDropdown
+            ariaLabel="Symmetry Zone"
             style={{ width: 155 }}
             value={String(activeSymZone)}
-            onChange={(_, d) => setSymZoneIdx(parseInt(d.value, 10) || 1)}
-          >
-            {app.zones.map((z) => (
-              <option key={z.zone_index} value={String(z.zone_index)}>
-                {z.name}
-              </option>
-            ))}
-          </Select>
+            options={zoneOptions}
+            onChange={(v) => setSymZoneIdx(parseInt(v, 10) || 1)}
+          />
         </div>
         {symPlanes.map((sp, i) => (
           <div
@@ -531,42 +545,40 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
 
   if (selection.kind === "idwarp") {
     const ew = iw.endwall_follow;
-    return (
-      <div className="insp-card highlighted">
-        <div className="insp-header">
-          <span>IDWarp Parameters</span>
-        </div>
+    const idwarpBody = (
+      <>
+        {!embedded && (
+          <div className="insp-header">
+            <span>IDWarp Parameters</span>
+          </div>
+        )}
         <div className="field-row">
           <span className="field-label">Rotation</span>
-          <Select
-            size="small"
-            style={{ width: 145 }}
+          <FluentDropdown
+            ariaLabel="Rotation Extractor"
+            style={{ width: 152 }}
             value={iw.rotation_extractor}
-            onChange={(_, d) =>
-              setIw({ ...iw, rotation_extractor: d.value as "procrustes" | "rodrigues" })
+            options={ROTATION_EXTRACTOR_OPTIONS}
+            onChange={(v) =>
+              setIw({ ...iw, rotation_extractor: v as "procrustes" | "rodrigues" })
             }
-          >
-            <option value="procrustes">procrustes</option>
-            <option value="rodrigues">rodrigues</option>
-          </Select>
+          />
         </div>
         <div className="field-row">
           <span className="field-label">Pushup Mode</span>
-          <Select
-            size="small"
-            style={{ width: 145 }}
+          <FluentDropdown
+            ariaLabel="Pushup Mode"
+            style={{ width: 152 }}
             value={iw.pushup_mode}
-            onChange={(_, d) =>
-              setIw({ ...iw, pushup_mode: d.value as "area_weighted" | "unweighted" })
+            options={PUSHUP_MODE_OPTIONS}
+            onChange={(v) =>
+              setIw({ ...iw, pushup_mode: v as "area_weighted" | "unweighted" })
             }
-          >
-            <option value="area_weighted">area_weighted</option>
-            <option value="unweighted">unweighted</option>
-          </Select>
+          />
         </div>
         <div className="field-row">
-          <span className="field-label">a_exp / b_exp</span>
-          <div style={{ display: "flex", gap: 4, width: 145 }}>
+          <span className="field-label">a / b Exponents</span>
+          <div style={{ display: "flex", gap: 4, width: 152 }}>
             <input
               className="cad-input"
               type="number"
@@ -584,8 +596,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           </div>
         </div>
         <div className="field-row">
-          <span className="field-label">alpha / L_def_factor</span>
-          <div style={{ display: "flex", gap: 4, width: 145 }}>
+          <span className="field-label">Alpha / Decay Factor</span>
+          <div style={{ display: "flex", gap: 4, width: 152 }}>
             <input
               className="cad-input"
               type="number"
@@ -603,8 +615,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           </div>
         </div>
         <div className="field-row">
-          <span className="field-label">leaf_size / n_chunks</span>
-          <div style={{ display: "flex", gap: 4, width: 145 }}>
+          <span className="field-label">Leaf Size / Chunks</span>
+          <div style={{ display: "flex", gap: 4, width: 152 }}>
             <input
               className="cad-input"
               type="number"
@@ -622,10 +634,10 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           </div>
         </div>
         <div className="field-row">
-          <span className="field-label">error_tol</span>
+          <span className="field-label">Error Tolerance</span>
           <input
             className="cad-input"
-            style={{ width: 145 }}
+            style={{ width: 152 }}
             type="number"
             step="0.01"
             value={iw.error_tol}
@@ -657,27 +669,24 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           <div style={{ paddingLeft: 8, borderLeft: "2px solid var(--cad-border)", marginBottom: 6 }}>
             <div className="field-row">
               <span className="field-label">Metric</span>
-              <Select
-                size="small"
-                style={{ width: 125 }}
+              <FluentDropdown
+                ariaLabel="Endwall Metric"
+                style={{ width: 132 }}
                 value={ew.metric}
-                onChange={(_, d) =>
+                options={ENDWALL_METRIC_OPTIONS}
+                onChange={(v) =>
                   setIw({
                     ...iw,
-                    endwall_follow: { ...ew, metric: d.value as "auto" | "conformal" | "arc_length" }
+                    endwall_follow: { ...ew, metric: v as "auto" | "conformal" | "arc_length" }
                   })
                 }
-              >
-                <option value="auto">auto</option>
-                <option value="conformal">conformal</option>
-                <option value="arc_length">arc_length</option>
-              </Select>
+              />
             </div>
             <div className="field-row">
-              <span className="field-label">alpha_2d</span>
+              <span className="field-label">2D Alpha</span>
               <input
                 className="cad-input"
-                style={{ width: 125 }}
+                style={{ width: 132 }}
                 type="number"
                 step="0.05"
                 value={ew.alpha_2d}
@@ -687,7 +696,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
               />
             </div>
             <Checkbox
-              label="local_rotation_2d"
+              label="2D Local Rotation"
               checked={ew.local_rotation_2d}
               onChange={(_, d) =>
                 setIw({ ...iw, endwall_follow: { ...ew, local_rotation_2d: Boolean(d.checked) } })
@@ -698,6 +707,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         <Button
           size="small"
           appearance="primary"
+          className="fluent-cta-btn"
           style={{ width: "100%", marginTop: 4 }}
           disabled={busy}
           onClick={() =>
@@ -720,8 +730,9 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         >
           Apply IDWarp Settings
         </Button>
-      </div>
+      </>
     );
+    return embedded ? idwarpBody : <div className="insp-card highlighted">{idwarpBody}</div>;
   }
 
   if (selection.kind === "output") {
