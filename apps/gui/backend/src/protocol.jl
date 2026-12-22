@@ -77,7 +77,8 @@ function pack_mag1_frame(
         any_violated::Bool,
         zone_verts::Vector{Matrix{Float64}};
         constraints_stale::Bool = false,
-        cp_block_coords = nothing
+        cp_block_coords = nothing,
+        volume_stale::Bool = false
 )::Vector{UInt8}
     io, _ = _build_aligned_header(MAGIC_MAG1,
         base_off -> begin
@@ -105,6 +106,7 @@ function pack_mag1_frame(
             if cp_block_coords !== nothing
                 hdr["cp_block_coords"] = cp_block_coords
             end
+            hdr["volume_stale"] = volume_stale
             hdr
         end)
     for vmat in zone_verts
@@ -126,7 +128,8 @@ function pack_mag2_surface(zones)::Vector{UInt8}
             zlist = Vector{Dict{String, Any}}(undef, length(zones))
             off = base_off
             for (iz, zc) in enumerate(zones)
-                nv = size(zc.verts, 2)
+                vmat = hasproperty(zc, :verts0) ? zc.verts0 : zc.verts
+                nv = size(vmat, 2)
                 nt = size(zc.tris, 2)
                 edges = hasproperty(zc, :edges) ? zc.edges : zeros(Int, 2, 0)
                 ne = size(edges, 2)
@@ -151,7 +154,8 @@ function pack_mag2_surface(zones)::Vector{UInt8}
             Dict{String, Any}("zones" => zlist)
         end)
     for zc in zones
-        _write_f32_le_vec!(io, zc.verts)
+        vmat = hasproperty(zc, :verts0) ? zc.verts0 : zc.verts
+        _write_f32_le_vec!(io, vmat)
         _write_u32_le_tris!(io, zc.tris)
         if hasproperty(zc, :edges)
             _write_u32_le_edges!(io, zc.edges)

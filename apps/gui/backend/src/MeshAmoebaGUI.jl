@@ -33,6 +33,15 @@ export GUIState,
        handle_surface_constraints!,
        synthesize_workflow_from_state,
        compile_workflow_graph,
+       push_undo_snapshot!,
+       sample_ffd_boundary_curves,
+       infer_periodicity,
+       compute_flowpath,
+       NodeRecord,
+       node_state_dict,
+       update_node!,
+       update_all_nodes!,
+       reset_node!,
        handle_http_request,
        launch_gui
 
@@ -43,7 +52,9 @@ include("ffd_ops.jl")
 include("diagnostics.jl")
 include("fs_picker.jl")
 include("mesh_ops.jl")
+include("geometry_ops.jl")
 include("workflow.jl")
+include("dag_engine.jl")
 include("server.jl")
 
 """

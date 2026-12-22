@@ -97,6 +97,406 @@ function _parse_cf(raw, dim::Int)::Vector{Tuple{Int, Int}}
     return out
 end
 
+function _compute_ffd_default_bounds_from_surfaces(
+        cfg::DeformationConfig, surfaces::Vector{SurfaceZoneCache}
+)
+    bmin = fill(Inf, 3)
+    bmax = fill(-Inf, 3)
+    for (iz, zc) in enumerate(cfg.mesh.zones)
+        iz <= length(surfaces) || continue
+        sc = surfaces[iz]
+        moving_names = Set{String}(p.name for p in zc.patches if p.role === :moving)
+        isempty(moving_names) && continue
+        for pm in sc.patches
+            String(get(pm, "name", "")) in moving_names || continue
+            t0 = Int(get(pm, "tri_start", 0))
+            tc = Int(get(pm, "tri_count", 0))
+            @inbounds for ti in (t0 + 1):(t0 + tc)
+                ti <= size(sc.tris, 2) || break
+                for corner in 1:3
+                    vi = sc.tris[corner, ti]
+                    for d in 1:3
+                        v = sc.verts0[d, vi]
+                        bmin[d] = min(bmin[d], v)
+                        bmax[d] = max(bmax[d], v)
+                    end
+                end
+            end
+        end
+    end
+    if !all(isfinite, bmin)
+        for sc in surfaces, k in axes(sc.verts0, 2)
+
+            @inbounds for d in 1:3
+                bmin[d] = min(bmin[d], sc.verts0[d, k])
+                bmax[d] = max(bmax[d], sc.verts0[d, k])
+            end
+        end
+    end
+    if !all(isfinite, bmin)
+        return [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+    end
+    for d in 1:3
+        span = max(bmax[d] - bmin[d], 1.0e-3)
+        bmin[d] -= 0.1 * span
+        bmax[d] += 0.1 * span
+    end
+    return bmin, bmax
+end
+
+function _compute_2d_default_bounds_from_surfaces(
+        cfg::DeformationConfig, surfaces::Vector{SurfaceZoneCache}
+)
+    if cfg.mesh.coordinate_system isa CylindricalCoordSystem
+        cs = cfg.mesh.coordinate_system
+        zmin, zmax = Inf, -Inf
+        rmin, rmax = Inf, -Inf
+        for (iz, zc) in enumerate(cfg.mesh.zones)
+            iz <= length(surfaces) || continue
+            sc = surfaces[iz]
+            moving_names = Set{String}(p.name for p in zc.patches if p.role === :moving)
+            isempty(moving_names) && continue
+            for pm in sc.patches
+                String(get(pm, "name", "")) in moving_names || continue
+                t0 = Int(get(pm, "tri_start", 0))
+                tc = Int(get(pm, "tri_count", 0))
+                @inbounds for ti in (t0 + 1):(t0 + tc)
+                    ti <= size(sc.tris, 2) || break
+                    for corner in 1:3
+                        vi = sc.tris[corner, ti]
+                        pt = SVector{3, Float64}(
+                            sc.verts0[1, vi], sc.verts0[2, vi], sc.verts0[3, vi]
+                        )
+                        d = pt - cs.origin
+                        z = dot(d, cs.axis)
+                        r = norm(d - z * cs.axis)
+                        zmin = min(zmin, z)
+                        zmax = max(zmax, z)
+                        rmin = min(rmin, r)
+                        rmax = max(rmax, r)
+                    end
+                end
+            end
+        end
+        if !isfinite(zmin)
+            for sc in surfaces, k in axes(sc.verts0, 2)
+
+                pt = SVector{3, Float64}(sc.verts0[1, k], sc.verts0[2, k], sc.verts0[3, k])
+                d = pt - cs.origin
+                z = dot(d, cs.axis)
+                r = norm(d - z * cs.axis)
+                zmin = min(zmin, z)
+                zmax = max(zmax, z)
+                rmin = min(rmin, r)
+                rmax = max(rmax, r)
+            end
+        end
+        if isfinite(zmin)
+            dz = max(zmax - zmin, 1.0e-3)
+            dr = max(rmax - rmin, 1.0e-3)
+            return [zmin - 0.1 * dz, max(0.0, rmin - 0.1 * dr)],
+            [zmax + 0.1 * dz, rmax + 0.1 * dr]
+        end
+    end
+    bmin3, bmax3 = _compute_ffd_default_bounds_from_surfaces(cfg, surfaces)
+    return [bmin3[1], bmin3[2]], [bmax3[1], bmax3[2]]
+end
+
+"""
+    _mutate_ffd_config(cfg, surfaces, body, action) -> Union{Nothing, FFDConfig}
+
+Apply an FFD authoring mutation purely in memory using cached stage `surfaces`, avoiding
+CGNS disk reads and full `DeformationSession` / k-d tree rebuilds on every drag commit.
+"""
+function _mutate_ffd_config(
+        cfg::DeformationConfig,
+        surfaces::Vector{SurfaceZoneCache},
+        body,
+        action::String
+)::Union{Nothing, FFDConfig}
+    if action == "create_default" || action == "update"
+        ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : [2, 2, 2]
+        (length(ncp_raw) == 3 && all(>=(2), ncp_raw)) ||
+            throw(ArgumentError("`n_cp` must have 3 entries all >= 2."))
+        degs = Int[min(n - 1, 3) for n in ncp_raw]
+        bmin, bmax = _compute_ffd_default_bounds_from_surfaces(cfg, surfaces)
+        existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
+        bname = _opt_name(body, "ffd", existing)
+        blk = FFDBlockConfig(
+            bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing
+        )
+        ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)], nothing)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "create_block"
+        kind = Symbol(lowercase(strip(String(get(body, "kind", "box")))))
+        kind in (:box, :control_points, :meridional_2d) ||
+            throw(ArgumentError("Unsupported FFD block kind `:$kind`."))
+        dim = kind === :meridional_2d ? 2 : Int(get(body, "dim", 3))
+        dim in (2, 3) || throw(ArgumentError("FFD block `dim` must be 2 or 3."))
+        existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
+        bname = _opt_name(body, "ffd", existing)
+        any(==(bname), existing) &&
+            throw(ArgumentError("Duplicate FFD block name `$bname`."))
+        ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : fill(2, dim)
+        (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
+            throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
+        degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
+               Int[min(n - 1, 3) for n in ncp_raw]
+        length(degs) == dim ||
+            throw(ArgumentError("`degrees` must have $dim entries."))
+        cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
+             fill((0, 0), dim)
+        bmin, bmax = if haskey(body, "bmin") && haskey(body, "bmax")
+            (Float64[Float64(x) for x in body["bmin"]],
+                Float64[Float64(x) for x in body["bmax"]])
+        else
+            dim == 3 ? _compute_ffd_default_bounds_from_surfaces(cfg, surfaces) :
+            _compute_2d_default_bounds_from_surfaces(cfg, surfaces)
+        end
+        (length(bmin) == dim && length(bmax) == dim &&
+         all(isfinite, bmin) && all(isfinite, bmax) &&
+         all(d -> bmin[d] < bmax[d], 1:dim)) ||
+            throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
+        parent_name = String(strip(String(get(body, "parent", ""))))
+        mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
+            isempty(parent_name) ? "root" : "param_space")))))
+        mode in (:root, :param_space, :physical_additive) ||
+            throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
+        cp_arr = if kind === :control_points
+            tmp_blk = FFDBlockConfig(
+                bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing
+            )
+            flat = _block_base_cp_flat(tmp_blk)
+            reshape(copy(flat), dim, ncp_raw...)
+        else
+            nothing
+        end
+        new_blk = FFDBlockConfig(
+            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+        )
+        blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
+        cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
+        turbo = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+        push!(blks, new_blk)
+        push!(cpls, NestedCouplingConfig(bname, parent_name, mode))
+        ffd_cfg = FFDConfig(blks, cpls, turbo)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "update_box" || action == "update_block"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to update."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        blks = copy(cfg.ffd.blocks)
+        cpls = copy(cfg.ffd.couplings)
+        blk = blks[bidx]
+        dim = blk.dim
+        old_name = blk.name
+        new_name = _opt_name(body, "ffd", String[b.name
+                                                 for (i, b) in enumerate(blks)
+                                                 if i != bidx])
+        if !haskey(body, "name") || isempty(strip(string(body["name"])))
+            new_name = old_name
+        end
+        (new_name != old_name && any(b -> b.name == new_name, blks)) &&
+            throw(ArgumentError("Duplicate FFD block name `$new_name`."))
+        bmin = haskey(body, "bmin") ? Float64[Float64(x) for x in body["bmin"]] :
+               copy(blk.bmin)
+        bmax = haskey(body, "bmax") ? Float64[Float64(x) for x in body["bmax"]] :
+               copy(blk.bmax)
+        (length(bmin) == dim && length(bmax) == dim &&
+         all(isfinite, bmin) && all(isfinite, bmax) &&
+         all(d -> bmin[d] < bmax[d], 1:dim)) ||
+            throw(ArgumentError("Invalid `bmin`/`bmax` bounds for block `$old_name`."))
+        ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] :
+                  copy(blk.n_cp)
+        (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
+            throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
+        degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
+               Int[min(n - 1, 3) for n in ncp_raw]
+        length(degs) == dim ||
+            throw(ArgumentError("`degrees` must have $dim entries."))
+        cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
+             copy(blk.clamped_faces)
+        bounds_changed = any(
+            d -> !isapprox(bmin[d], blk.bmin[d]; rtol = 1.0e-9, atol = 1.0e-12), 1:dim) ||
+                         any(
+            d -> !isapprox(bmax[d], blk.bmax[d]; rtol = 1.0e-9, atol = 1.0e-12), 1:dim)
+        same_ncp = ncp_raw == blk.n_cp
+        reset_box = Bool(get(body, "reset_box", action == "update_box"))
+        reset_to_parametric = reset_box ||
+                              (blk.kind === :control_points &&
+                               (!same_ncp || bounds_changed))
+        new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
+        cp_arr = reset_to_parametric ? nothing : blk.control_points
+        blks[bidx] = FFDBlockConfig(
+            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+        )
+        c_idx = findfirst(c -> c.block_name == old_name, cpls)
+        old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
+                  cpls[c_idx]
+        parent_in = haskey(body, "parent") ? String(strip(String(body["parent"]))) :
+                    old_cpl.parent_name
+        mode_in = haskey(body, "nesting_mode") ?
+                  Symbol(lowercase(strip(String(body["nesting_mode"])))) :
+                  old_cpl.mode
+        updated_cpl = NestedCouplingConfig(new_name, parent_in, mode_in)
+        if c_idx === nothing
+            push!(cpls, updated_cpl)
+        else
+            cpls[c_idx] = updated_cpl
+        end
+        if new_name != old_name
+            for i in eachindex(cpls)
+                cpls[i].parent_name == old_name &&
+                    (cpls[i] = NestedCouplingConfig(
+                        cpls[i].block_name, new_name, cpls[i].mode
+                    ))
+            end
+        end
+        ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            same_ncp ? cfg.design_variables : DesignVarConfig[],
+            same_ncp ? cfg.surface_constraints : SurfaceConstraintConfig[],
+            cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "set_baseline_cp"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to edit."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        blks = copy(cfg.ffd.blocks)
+        blk = blks[bidx]
+        dim = blk.dim
+        cp_index = Int(body["cp_index"])
+        pos = Float64[Float64(x) for x in body["position"]]
+        (length(pos) == dim && all(isfinite, pos)) ||
+            throw(ArgumentError("`position` must have $dim finite entries."))
+        flat0 = copy(_block_base_cp_flat(blk))
+        n_cp = size(flat0, 2)
+        (1 <= cp_index <= n_cp) ||
+            throw(ArgumentError("`cp_index` ($cp_index) outside 1:$n_cp."))
+        @inbounds for d in 1:dim
+            flat0[d, cp_index] = pos[d]
+        end
+        new_bmin = Float64[minimum(@view flat0[d, :]) for d in 1:dim]
+        new_bmax = Float64[maximum(@view flat0[d, :]) for d in 1:dim]
+        cp_arr = reshape(flat0, dim, blk.n_cp...)
+        blks[bidx] = FFDBlockConfig(
+            blk.name, :control_points, dim, new_bmin, new_bmax,
+            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+        )
+        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "set_baseline_cps"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to edit."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        updates = get(body, "updates", Any[])
+        isempty(updates) && throw(ArgumentError("`updates` must be non-empty."))
+        blks = copy(cfg.ffd.blocks)
+        blk = blks[bidx]
+        dim = blk.dim
+        flat0 = copy(_block_base_cp_flat(blk))
+        n_cp = size(flat0, 2)
+        for u in updates
+            u isa AbstractDict ||
+                throw(ArgumentError("Each update entry must be a mapping."))
+            cp_index = Int(u["cp_index"])
+            (1 <= cp_index <= n_cp) ||
+                throw(ArgumentError("`cp_index` ($cp_index) outside 1:$n_cp."))
+            pos = Float64[Float64(x) for x in u["position"]]
+            (length(pos) == dim && all(isfinite, pos)) ||
+                throw(ArgumentError("`position` must have $dim finite entries."))
+            @inbounds for d in 1:dim
+                flat0[d, cp_index] = pos[d]
+            end
+        end
+        new_bmin = Float64[minimum(@view flat0[d, :]) for d in 1:dim]
+        new_bmax = Float64[maximum(@view flat0[d, :]) for d in 1:dim]
+        cp_arr = reshape(flat0, dim, blk.n_cp...)
+        blks[bidx] = FFDBlockConfig(
+            blk.name, :control_points, dim, new_bmin, new_bmax,
+            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+        )
+        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "delete_block"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to delete."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        cascade = Bool(get(body, "cascade", false))
+        bname = cfg.ffd.blocks[bidx].name
+        children = [c.block_name for c in cfg.ffd.couplings if c.parent_name == bname]
+        if !isempty(children) && !cascade
+            throw(ArgumentError("Cannot delete parent block `$bname` while children exist: $(children)."))
+        end
+        to_remove = Set{String}([bname])
+        if cascade
+            queue = copy(children)
+            while !isempty(queue)
+                cname = popfirst!(queue)
+                if !(cname in to_remove)
+                    push!(to_remove, cname)
+                    for c in cfg.ffd.couplings
+                        c.parent_name == cname && !(c.block_name in to_remove) &&
+                            push!(queue, c.block_name)
+                    end
+                end
+            end
+        end
+        blks = filter(b -> !(b.name in to_remove), cfg.ffd.blocks)
+        cpls = filter(
+            c -> !(c.block_name in to_remove) && !(c.parent_name in to_remove),
+            cfg.ffd.couplings
+        )
+        turbo_next = isempty(blks) ? nothing : cfg.ffd.turbomachinery
+        ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls, turbo_next)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
+            DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_next
+    else
+        throw(ArgumentError("Unsupported FFD action `$action`."))
+    end
+end
+
 function handle_ffd!(st::GUIState, body)::Dict{String, Any}
     return lock(st.lock) do
         (st.config === nothing || st.session === nothing) &&
@@ -105,6 +505,7 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
         action = string(get(body, "action", ""))
         if action == "reset_cps"
             fill!(st.cp_deltas, 0.0)
+            fill!(st.cp_deltas_2d, 0.0)
             eval_surface_and_constraints!(st)
             return state_dict(st)
         elseif action == "create_default" || action == "update"
@@ -219,9 +620,15 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 throw(ArgumentError("`degrees` must have $dim entries."))
             cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
                  copy(blk.clamped_faces)
-            bounds_changed = (bmin != blk.bmin) || (bmax != blk.bmax)
+            bounds_changed = any(
+                d -> !isapprox(bmin[d], blk.bmin[d];
+                    rtol = 1.0e-9, atol = 1.0e-12), 1:dim) ||
+                             any(
+                d -> !isapprox(bmax[d], blk.bmax[d];
+                    rtol = 1.0e-9, atol = 1.0e-12), 1:dim)
             same_ncp = ncp_raw == blk.n_cp
-            reset_to_parametric = (action == "update_box") ||
+            reset_box = Bool(get(body, "reset_box", action == "update_box"))
+            reset_to_parametric = reset_box ||
                                   (blk.kind === :control_points &&
                                    (!same_ncp || bounds_changed))
             new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
@@ -292,20 +699,77 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
             )
             return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
+        elseif action == "set_baseline_cps"
+            (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+                throw(ArgumentError("No active FFD block to edit."))
+            bidx = Int(get(body, "block_index", 1))
+            (1 <= bidx <= length(cfg.ffd.blocks)) ||
+                throw(ArgumentError("`block_index` ($bidx) out of range."))
+            updates = get(body, "updates", Any[])
+            isempty(updates) && throw(ArgumentError("`updates` must be non-empty."))
+            blks = copy(cfg.ffd.blocks)
+            blk = blks[bidx]
+            dim = blk.dim
+            flat0 = copy(_block_base_cp_flat(blk))
+            n_cp = size(flat0, 2)
+            for u in updates
+                u isa AbstractDict ||
+                    throw(ArgumentError("Each update entry must be a mapping."))
+                cp_index = Int(u["cp_index"])
+                (1 <= cp_index <= n_cp) ||
+                    throw(ArgumentError("`cp_index` ($cp_index) outside 1:$n_cp."))
+                pos = Float64[Float64(x) for x in u["position"]]
+                (length(pos) == dim && all(isfinite, pos)) ||
+                    throw(ArgumentError("`position` must have $dim finite entries."))
+                @inbounds for d in 1:dim
+                    flat0[d, cp_index] = pos[d]
+                end
+            end
+            new_bmin = Float64[minimum(@view flat0[d, :]) for d in 1:dim]
+            new_bmax = Float64[maximum(@view flat0[d, :]) for d in 1:dim]
+            cp_arr = reshape(flat0, dim, blk.n_cp...)
+            blks[bidx] = FFDBlockConfig(
+                blk.name, :control_points, dim, new_bmin, new_bmax,
+                copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+            )
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            new_cfg = DeformationConfig(
+                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+                cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+            )
+            return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
         elseif action == "delete_block"
             (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
                 throw(ArgumentError("No active FFD block to delete."))
             bidx = Int(get(body, "block_index", 1))
             (1 <= bidx <= length(cfg.ffd.blocks)) ||
                 throw(ArgumentError("`block_index` ($bidx) out of range."))
+            cascade = Bool(get(body, "cascade", false))
             bname = cfg.ffd.blocks[bidx].name
             children = [c.block_name for c in cfg.ffd.couplings if c.parent_name == bname]
-            !isempty(children) &&
+            if !isempty(children) && !cascade
                 throw(ArgumentError("Cannot delete parent block `$bname` while children exist: $(children)."))
-            blks = deleteat!(copy(cfg.ffd.blocks), bidx)
-            cpls = filter(c -> c.block_name != bname, cfg.ffd.couplings)
-            has_2d = any(b -> b.dim == 2, blks)
-            turbo_next = has_2d ? cfg.ffd.turbomachinery : nothing
+            end
+            to_remove = Set{String}([bname])
+            if cascade
+                queue = copy(children)
+                while !isempty(queue)
+                    cname = popfirst!(queue)
+                    if !(cname in to_remove)
+                        push!(to_remove, cname)
+                        for c in cfg.ffd.couplings
+                            c.parent_name == cname && !(c.block_name in to_remove) &&
+                                push!(queue, c.block_name)
+                        end
+                    end
+                end
+            end
+            blks = filter(b -> !(b.name in to_remove), cfg.ffd.blocks)
+            cpls = filter(
+                c -> !(c.block_name in to_remove) && !(c.parent_name in to_remove),
+                cfg.ffd.couplings
+            )
+            turbo_next = isempty(blks) ? nothing : cfg.ffd.turbomachinery
             ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls, turbo_next)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
@@ -345,7 +809,37 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                         throw(ArgumentError("`mixing_plane_uv` entries must be finite and in [0, 1]."))
                     uv_mat[1, j], uv_mat[2, j] = u, v
                 end
-                TurbomachineryConfig(tc_val, tc_prof, ew_p, uv_mat, mp_p)
+                ht_p = haskey(body, "hub_tip_patches") ?
+                       String[String(x) for x in body["hub_tip_patches"]] : String[]
+                ht_c = haskey(body, "hub_tip_clearance") &&
+                       body["hub_tip_clearance"] !== nothing ?
+                       Float64(body["hub_tip_clearance"]) : nothing
+                if ht_c !== nothing
+                    (isfinite(ht_c) && ht_c >= 0.0) ||
+                        throw(ArgumentError("`hub_tip_clearance` must be finite and >= 0."))
+                end
+                st_p = haskey(body, "shroud_tip_patches") ?
+                       String[String(x) for x in body["shroud_tip_patches"]] : String[]
+                st_c = haskey(body, "shroud_tip_clearance") &&
+                       body["shroud_tip_clearance"] !== nothing ?
+                       Float64(body["shroud_tip_clearance"]) : nothing
+                if st_c !== nothing
+                    (isfinite(st_c) && st_c >= 0.0) ||
+                        throw(ArgumentError("`shroud_tip_clearance` must be finite and >= 0."))
+                end
+                if hasmethod(
+                    TurbomachineryConfig,
+                    Tuple{Union{Nothing, Float64}, Vector{Float64}, Vector{String},
+                        Matrix{Float64}, Vector{String}, Vector{String},
+                        Union{Nothing, Float64}, Vector{String}, Union{Nothing, Float64}}
+                )
+                    TurbomachineryConfig(
+                        tc_val, tc_prof, ew_p, uv_mat, mp_p,
+                        ht_p, ht_c, st_p, st_c
+                    )
+                else
+                    TurbomachineryConfig(tc_val, tc_prof, ew_p, uv_mat, mp_p)
+                end
             end
             ffd_cfg = FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), turbo)
             new_cfg = DeformationConfig(
@@ -418,6 +912,11 @@ function handle_surface_constraints!(st::GUIState, body)::Dict{String, Any}
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, cfg.ffd,
             cfg.design_variables, scs, cfg.idwarp, cfg.constraints
         )
-        _commit_validated_config!(st, new_cfg; preserve_alpha = true)
+        _commit_validated_config!(
+            st, new_cfg;
+            preserve_alpha = true,
+            preserve_cp_deltas = true,
+            invalidate_volume = true
+        )
     end
 end

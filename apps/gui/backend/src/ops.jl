@@ -80,6 +80,22 @@ function _global_3d_cp_offset(cfg::DeformationConfig, block_index::Int)::Int
     return off
 end
 
+function _global_2d_cp_offset(cfg::DeformationConfig, block_index::Int)::Int
+    (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+        throw(ArgumentError("No active FFD block loaded."))
+    (1 <= block_index <= length(cfg.ffd.blocks)) ||
+        throw(ArgumentError("`block_index` ($block_index) out of range."))
+    b = cfg.ffd.blocks[block_index]
+    b.dim == 2 ||
+        throw(ArgumentError("Block `$(b.name)` is $(b.dim)D; expected a 2D block."))
+    off = 0
+    for i in 1:(block_index - 1)
+        bi = cfg.ffd.blocks[i]
+        bi.dim == 2 && (off += prod(bi.n_cp))
+    end
+    return off
+end
+
 function _compute_deformed_surfaces(st::GUIState)
     sess = st.session
     cfg = st.config
@@ -87,10 +103,11 @@ function _compute_deformed_surfaces(st::GUIState)
     cp_pts = Vector{Float64}[]
     block_pts = Vector{Vector{Float64}}[]
     sm = sess.pipeline.surf_map!
-    if sm.ffd_tree !== nothing || (sm.has_ffd && sm.ffd_2d !== nothing)
+    has_2d_delta = sm.ffd_2d !== nothing && size(st.cp_deltas_2d, 2) > 0
+    if sm.ffd_tree !== nothing || sm.ffd_2d !== nothing
         eval_sm, P0 = if sm.has_ffd
             sm, sm.P0
-        else
+        elseif sm.ffd_tree !== nothing
             # Build a temporary surf-map view with concatenated 3D CP metadata so direct
             # GUI CP dragging reuses the exact core kernel even with zero design variables.
             nodes = sm.ffd_tree.nodes
@@ -116,40 +133,114 @@ function _compute_deformed_surfaces(st::GUIState)
             tmp_sm = MeshAmoeba._SessionSurfMap(
                 true, P0_all, cp_offsets, n_cps, clamped, sm.dvs, sm.surf_constraints,
                 sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.ffd_2d,
-                sm.zone_embs_2d, sm.coord_sys, sm.mov_locals
+                sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
+                sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
+                sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
+                sm.endwall_slides, sm.axisym_boundaries
             )
             tmp_sm, P0_all
+        else
+            sm, zeros(Float64, 2, 0)
         end
-        P_def = similar(P0)
-        apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
-        dP = eval_sm.ffd_tree !== nothing ? (P_def .- P0) .+ st.cp_deltas : (P_def .- P0)
-        MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
-        if cfg !== nothing && cfg.ffd !== nothing
-            if eval_sm.ffd_tree !== nothing
-                k3 = 0
-                for b in cfg.ffd.blocks
-                    if b.dim == 3
-                        k3 += 1
-                        off = eval_sm.cp_offsets[k3]
-                        nt = prod(b.n_cp)
-                        pts = _mat_to_pts(
-                            P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+        dP = if eval_sm.ffd_tree !== nothing
+            P_def = similar(P0)
+            apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
+            (P_def .- P0) .+ st.cp_deltas
+        elseif eval_sm.has_ffd && size(P0, 1) >= 2
+            P_def = similar(P0)
+            apply_design_variables!(P_def, P0, sess.design_vars, st.alpha)
+            dP_full = P_def .- P0
+            if size(dP_full, 2) == size(st.cp_deltas_2d, 2)
+                dP_full[1:2, :] .+= st.cp_deltas_2d
+            end
+            dP_full
+        else
+            zeros(Float64, 3, size(st.cp_deltas_2d, 2))
+        end
+        dP_2d = if eval_sm.ffd_tree !== nothing && has_2d_delta
+            copy(st.cp_deltas_2d)
+        elseif eval_sm.ffd_tree === nothing && has_2d_delta
+            eval_sm.has_ffd && size(dP, 1) >= 2 && size(dP, 2) == size(st.cp_deltas_2d, 2) ?
+            Matrix{Float64}(@view dP[1:2, :]) : copy(st.cp_deltas_2d)
+        else
+            nothing
+        end
+        if eval_sm.has_ffd || eval_sm.ffd_tree !== nothing
+            if dP_2d !== nothing &&
+               hasmethod(
+                MeshAmoeba._apply_session_cp_and_surface!,
+                Tuple{Vector{Matrix{Float64}}, typeof(eval_sm), Matrix{Float64},
+                    Matrix{Float64}}
+            )
+                MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP, dP_2d)
+            elseif eval_sm.ffd_tree !== nothing || eval_sm.has_ffd
+                MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
+            end
+        elseif eval_sm.ffd_2d !== nothing && dP_2d !== nothing
+            # Standalone 2D FFD with zero design variables: clamp and evaluate via core.
+            node2 = eval_sm.ffd_2d.nodes[1]
+            nt2 = size(node2.base_cp_flat, 2)
+            if size(dP_2d, 2) >= nt2
+                d2_cl = copy(@view dP_2d[:, 1:nt2])
+                apply_face_clamping_flat!(d2_cl, node2.n_cp, node2.clamped_faces)
+                dP_2d[:, 1:nt2] .= d2_cl
+                if any(!iszero, d2_cl)
+                    for iz in eachindex(X_surfs)
+                        emb2 = eval_sm.zone_embs_2d[iz]
+                        emb2 === nothing && continue
+                        d2_pts = zeros(Float64, 2, size(X_surfs[iz], 2))
+                        eval_ffd_displacement!(d2_pts, d2_cl, emb2)
+                        MeshAmoeba._apply_2d_displacement_to_surface!(
+                            X_surfs[iz], d2_pts, eval_sm.mov_locals[iz], eval_sm.coord_sys
                         )
-                        k3 == 1 && (cp_pts = pts)
-                        push!(block_pts, pts)
-                    else
-                        push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
                     end
                 end
-            elseif eval_sm.ffd_2d !== nothing
-                k2 = 0
-                for b in cfg.ffd.blocks
-                    if b.dim == 2 && k2 == 0
-                        k2 += 1
-                        push!(block_pts, _mat_to_pts((P0 .+ dP)[1:2, :]))
-                    else
-                        push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
+            end
+        end
+        if cfg !== nothing && cfg.ffd !== nothing
+            dP2_vis = if dP_2d !== nothing
+                m = copy(dP_2d)
+                if eval_sm.ffd_2d !== nothing
+                    off_cl = 0
+                    for node2 in eval_sm.ffd_2d.nodes
+                        nt2 = size(node2.base_cp_flat, 2)
+                        if off_cl + nt2 <= size(m, 2)
+                            apply_face_clamping_flat!(
+                                @view(m[:, (off_cl + 1):(off_cl + nt2)]),
+                                node2.n_cp, node2.clamped_faces
+                            )
+                        end
+                        off_cl += nt2
                     end
+                end
+                m
+            else
+                nothing
+            end
+            k3 = 0
+            off2 = 0
+            for b in cfg.ffd.blocks
+                if b.dim == 3 && eval_sm.ffd_tree !== nothing
+                    k3 += 1
+                    off = eval_sm.cp_offsets[k3]
+                    nt = prod(b.n_cp)
+                    pts = _mat_to_pts(
+                        P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+                    )
+                    k3 == 1 && (cp_pts = pts)
+                    push!(block_pts, pts)
+                elseif b.dim == 2 && dP2_vis !== nothing
+                    nt2 = prod(b.n_cp)
+                    base2 = _block_base_cp_flat(b)
+                    if off2 + nt2 <= size(dP2_vis, 2)
+                        push!(block_pts, _mat_to_pts(base2 .+
+                                                     dP2_vis[:, (off2 + 1):(off2 + nt2)]))
+                    else
+                        push!(block_pts, _mat_to_pts(base2))
+                    end
+                    off2 += nt2
+                else
+                    push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
                 end
             end
         elseif eval_sm.ffd_tree !== nothing
@@ -165,7 +256,7 @@ function _compute_deformed_surfaces(st::GUIState)
     return X_surfs, cp_pts, block_pts
 end
 
-function _eval_surface_fast_unlocked!(st::GUIState)
+function _eval_surface_fast_unlocked!(st::GUIState; run_preview::Bool = true)
     t0 = time_ns()
     sess = st.session
     X_surfs, cp_pts, block_pts = _compute_deformed_surfaces(st)
@@ -173,9 +264,23 @@ function _eval_surface_fast_unlocked!(st::GUIState)
         st.cp_coords = cp_pts
     end
     st.cp_block_coords = block_pts
+    all_zero = all(iszero, st.alpha) && all(iszero, st.cp_deltas) &&
+               all(iszero, st.cp_deltas_2d)
     for iz in eachindex(st.surfaces)
         sc = st.surfaces[iz]
-        copyto!(sc.verts, sc.verts0)
+        if all_zero || !st.preview_idwarp
+            if all_zero
+                copyto!(sc.verts, sc.verts0)
+            else
+                @inbounds for k in eachindex(sc.surf_map_indices)
+                    if sc.surf_map_indices[k] == 0
+                        sc.verts[1, k] = sc.verts0[1, k]
+                        sc.verts[2, k] = sc.verts0[2, k]
+                        sc.verts[3, k] = sc.verts0[3, k]
+                    end
+                end
+            end
+        end
         Xs = X_surfs[iz]
         @inbounds for k in eachindex(sc.surf_map_indices)
             si = sc.surf_map_indices[k]
@@ -186,32 +291,39 @@ function _eval_surface_fast_unlocked!(st::GUIState)
             end
         end
     end
+    if run_preview && st.preview_idwarp && st.session !== nothing && !all_zero
+        _eval_surface_idwarp_preview!(st, X_surfs)
+    end
     st.constraints_stale = true
+    st.last_quality !== nothing && (st.volume_stale = true)
     return (time_ns() - t0) / 1.0e6, X_surfs
 end
 
 """
-    eval_surface_fast!(st::GUIState) -> Float64
+    eval_surface_fast!(st::GUIState; run_preview = false) -> Float64
 
 Fast surface-only evaluation skipping geometric constraints and marking
-`st.constraints_stale = true`. Caller must hold `st.lock`.
+`st.constraints_stale = true`. Preserves existing `:free` vertex positions when
+`run_preview == false` so continuous dragging stays at 60 FPS without snapping back.
+Caller must hold `st.lock`.
 """
-function eval_surface_fast!(st::GUIState)::Float64
+function eval_surface_fast!(st::GUIState; run_preview::Bool = false)::Float64
     (st.session === nothing || st.config === nothing) && return 0.0
-    ms, _ = _eval_surface_fast_unlocked!(st)
+    ms, _ = _eval_surface_fast_unlocked!(st; run_preview = run_preview)
     return ms
 end
 
 """
-    eval_surface_and_constraints!(st::GUIState) -> Float64
+    eval_surface_and_constraints!(st::GUIState; run_preview = true) -> Float64
 
-Evaluate FFD displacements, update cached surface coordinates, and refresh constraint
+Evaluate FFD displacements, update cached surface coordinates (plus lightweight `:free`
+surface IDWarp preview when `run_preview && st.preview_idwarp`), and refresh constraint
 violation telemetry. Returns elapsed wall time in milliseconds. Caller must hold `st.lock`.
 """
-function eval_surface_and_constraints!(st::GUIState)::Float64
+function eval_surface_and_constraints!(st::GUIState; run_preview::Bool = true)::Float64
     (st.session === nothing || st.config === nothing) && return 0.0
     t0 = time_ns()
-    _, X_surfs = _eval_surface_fast_unlocked!(st)
+    _, X_surfs = _eval_surface_fast_unlocked!(st; run_preview = run_preview)
     reps, any_viol = _eval_constraints_report(st.config, st.session, X_surfs)
     st.last_constraints = reps
     st.any_violated = any_viol
@@ -236,32 +348,141 @@ function eval_constraints_only!(st::GUIState)::Float64
     return (time_ns() - t0) / 1.0e6
 end
 
-function _apply_cp_delta_unlocked!(
+function _set_single_cp_delta!(
         st::GUIState, cp_index::Int, delta;
-        eval_constraints::Bool = true, block_index::Int = 1
-)::Float64
+        block_index::Int = 1,
+        p0_3d::Union{Nothing, Matrix{Float64}} = nothing,
+        pdef_3d::Union{Nothing, Matrix{Float64}} = nothing,
+        pdef_2d::Union{Nothing, Matrix{Float64}} = nothing
+)
     sess = st.session
-    (sess !== nothing && sess.ffd_tree !== nothing) ||
-        throw(ArgumentError("No active 3D FFD block loaded."))
-    length(delta) == 3 || throw(ArgumentError("`delta` must have 3 components."))
-    d1, d2, d3 = Float64(delta[1]), Float64(delta[2]), Float64(delta[3])
-    (isfinite(d1) && isfinite(d2) && isfinite(d3)) ||
-        throw(ArgumentError("`delta` components must be finite."))
-    off = _global_3d_cp_offset(st.config, block_index)
-    blk_ncp = prod(st.config.ffd.blocks[block_index].n_cp)
+    cfg = st.config
+    (cfg !== nothing && cfg.ffd !== nothing && !isempty(cfg.ffd.blocks)) ||
+        throw(ArgumentError("No active FFD block loaded."))
+    (1 <= block_index <= length(cfg.ffd.blocks)) ||
+        throw(ArgumentError("`block_index` ($block_index) out of range."))
+    blk = cfg.ffd.blocks[block_index]
+    blk_ncp = prod(blk.n_cp)
     (1 <= cp_index <= blk_ncp) ||
         throw(ArgumentError("`cp_index` ($cp_index) outside 1:$blk_ncp for block $block_index."))
-    gidx = off + cp_index
-    n_cp = size(st.cp_deltas, 2)
-    (1 <= gidx <= n_cp) ||
-        throw(ArgumentError("Global CP index ($gidx) outside 1:$n_cp."))
-    P0_all = reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
-    P_def = similar(P0_all)
-    apply_design_variables!(P_def, P0_all, sess.design_vars, st.alpha)
-    st.cp_deltas[1, gidx] = d1 - (P_def[1, gidx] - P0_all[1, gidx])
-    st.cp_deltas[2, gidx] = d2 - (P_def[2, gidx] - P0_all[2, gidx])
-    st.cp_deltas[3, gidx] = d3 - (P_def[3, gidx] - P0_all[3, gidx])
-    return eval_constraints ? eval_surface_and_constraints!(st) : eval_surface_fast!(st)
+    if blk.dim == 2
+        (sess !== nothing && sess.ffd_2d !== nothing) ||
+            throw(ArgumentError("No active 2D FFD block loaded."))
+        length(delta) == 2 || throw(ArgumentError("2D `delta` must have 2 components."))
+        d1, d2 = Float64(delta[1]), Float64(delta[2])
+        (isfinite(d1) && isfinite(d2)) ||
+            throw(ArgumentError("`delta` components must be finite."))
+        off2 = _global_2d_cp_offset(cfg, block_index)
+        gidx = off2 + cp_index
+        n_cp2 = size(st.cp_deltas_2d, 2)
+        (1 <= gidx <= n_cp2) ||
+            throw(ArgumentError("Global 2D CP index ($gidx) outside 1:$n_cp2."))
+        dv_d1 = 0.0
+        dv_d2 = 0.0
+        sm = sess.pipeline.surf_map!
+        if sm.ffd_tree === nothing && sm.has_ffd && size(sm.P0, 1) >= 2 &&
+           size(sm.P0, 2) == n_cp2
+            P_def = if pdef_2d !== nothing
+                pdef_2d
+            else
+                buf = similar(sm.P0)
+                apply_design_variables!(buf, sm.P0, sess.design_vars, st.alpha)
+                buf
+            end
+            dv_d1 = P_def[1, gidx] - sm.P0[1, gidx]
+            dv_d2 = P_def[2, gidx] - sm.P0[2, gidx]
+        end
+        st.cp_deltas_2d[1, gidx] = d1 - dv_d1
+        st.cp_deltas_2d[2, gidx] = d2 - dv_d2
+    else
+        (sess !== nothing && sess.ffd_tree !== nothing) ||
+            throw(ArgumentError("No active 3D FFD block loaded."))
+        length(delta) == 3 || throw(ArgumentError("`delta` must have 3 components."))
+        d1, d2, d3 = Float64(delta[1]), Float64(delta[2]), Float64(delta[3])
+        (isfinite(d1) && isfinite(d2) && isfinite(d3)) ||
+            throw(ArgumentError("`delta` components must be finite."))
+        off = _global_3d_cp_offset(cfg, block_index)
+        gidx = off + cp_index
+        n_cp = size(st.cp_deltas, 2)
+        (1 <= gidx <= n_cp) ||
+            throw(ArgumentError("Global CP index ($gidx) outside 1:$n_cp."))
+        P0_all = p0_3d !== nothing ? p0_3d :
+                 reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
+        P_def = if pdef_3d !== nothing
+            pdef_3d
+        else
+            buf = similar(P0_all)
+            apply_design_variables!(buf, P0_all, sess.design_vars, st.alpha)
+            buf
+        end
+        st.cp_deltas[1, gidx] = d1 - (P_def[1, gidx] - P0_all[1, gidx])
+        st.cp_deltas[2, gidx] = d2 - (P_def[2, gidx] - P0_all[2, gidx])
+        st.cp_deltas[3, gidx] = d3 - (P_def[3, gidx] - P0_all[3, gidx])
+    end
+    return nothing
+end
+
+function _apply_cp_delta_unlocked!(
+        st::GUIState, cp_index::Int, delta;
+        eval_constraints::Bool = true, block_index::Int = 1,
+        run_preview::Bool = eval_constraints
+)::Float64
+    _set_single_cp_delta!(st, cp_index, delta; block_index = block_index)
+    return eval_constraints ?
+           eval_surface_and_constraints!(st; run_preview = run_preview) :
+           eval_surface_fast!(st; run_preview = run_preview)
+end
+
+function _apply_cp_deltas_batch_unlocked!(
+        st::GUIState, updates;
+        eval_constraints::Bool = true, block_index::Int = 1,
+        run_preview::Bool = eval_constraints
+)::Float64
+    isempty(updates) && return 0.0
+    sess = st.session
+    cfg = st.config
+    (cfg !== nothing && cfg.ffd !== nothing && !isempty(cfg.ffd.blocks)) ||
+        throw(ArgumentError("No active FFD block loaded."))
+    (1 <= block_index <= length(cfg.ffd.blocks)) ||
+        throw(ArgumentError("`block_index` ($block_index) out of range."))
+    # Hoist DV evaluation once for the entire batch.
+    p0_3d = nothing
+    pdef_3d = nothing
+    pdef_2d = nothing
+    if sess !== nothing
+        if sess.ffd_tree !== nothing
+            p0_3d = reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
+            pdef_3d = similar(p0_3d)
+            apply_design_variables!(pdef_3d, p0_3d, sess.design_vars, st.alpha)
+        elseif sess.pipeline.surf_map!.has_ffd &&
+               size(sess.pipeline.surf_map!.P0, 1) >= 2 &&
+               size(sess.pipeline.surf_map!.P0, 2) == size(st.cp_deltas_2d, 2)
+            pdef_2d = similar(sess.pipeline.surf_map!.P0)
+            apply_design_variables!(
+                pdef_2d, sess.pipeline.surf_map!.P0, sess.design_vars, st.alpha
+            )
+        end
+    end
+    saved_3d = copy(st.cp_deltas)
+    saved_2d = copy(st.cp_deltas_2d)
+    try
+        for u in updates
+            u isa AbstractDict ||
+                throw(ArgumentError("Each update entry must be a mapping."))
+            _set_single_cp_delta!(
+                st, Int(u["cp_index"]), u["delta"];
+                block_index = block_index,
+                p0_3d = p0_3d, pdef_3d = pdef_3d, pdef_2d = pdef_2d
+            )
+        end
+    catch
+        copyto!(st.cp_deltas, saved_3d)
+        copyto!(st.cp_deltas_2d, saved_2d)
+        rethrow()
+    end
+    return eval_constraints ?
+           eval_surface_and_constraints!(st; run_preview = run_preview) :
+           eval_surface_fast!(st; run_preview = run_preview)
 end
 
 """
@@ -288,9 +509,19 @@ function _commit_validated_config!(
         st::GUIState,
         new_cfg::DeformationConfig;
         preserve_alpha::Bool = false,
-        preserve_baselines::Bool = true
+        preserve_baselines::Bool = true,
+        preserve_cp_deltas::Bool = false,
+        invalidate_volume::Bool = false
 )
     validate_config(new_cfg)
+    snap = st.config === nothing ? nothing : _capture_history_snapshot(st)
+    saved_cp_deltas = preserve_cp_deltas ? copy(st.cp_deltas) : nothing
+    saved_cp_deltas_2d = preserve_cp_deltas ? copy(st.cp_deltas_2d) : nothing
+    saved_last_quality = preserve_cp_deltas ? st.last_quality : nothing
+    saved_vol_stale = preserve_cp_deltas ?
+                      (invalidate_volume ? (st.last_quality !== nothing) :
+                       st.volume_stale) :
+                      false
     has_tx = preserve_baselines && st.session !== nothing &&
              length(st.zone_transformed) == length(new_cfg.mesh.zones) &&
              any(st.zone_transformed)
@@ -301,6 +532,21 @@ function _commit_validated_config!(
         preserve_baselines = preserve_baselines
     )
     saved_vol0 !== nothing && _rebuild_session_with_coords!(st, saved_vol0)
+    restored_cp = false
+    if saved_cp_deltas !== nothing && size(st.cp_deltas) == size(saved_cp_deltas)
+        copyto!(st.cp_deltas, saved_cp_deltas)
+        restored_cp = true
+    end
+    if saved_cp_deltas_2d !== nothing && size(st.cp_deltas_2d) == size(saved_cp_deltas_2d)
+        copyto!(st.cp_deltas_2d, saved_cp_deltas_2d)
+        restored_cp = true
+    end
+    if restored_cp
+        eval_surface_and_constraints!(st)
+        st.last_quality = saved_last_quality
+        st.volume_stale = saved_vol_stale
+    end
+    snap !== nothing && _commit_undo_snapshot!(st, snap)
     return state_dict(st)
 end
 
@@ -547,6 +793,8 @@ function handle_constraints!(st::GUIState, body)::Dict{String, Any}
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, cfg.ffd,
             cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cs
         )
-        _commit_validated_config!(st, new_cfg; preserve_alpha = true)
+        _commit_validated_config!(
+            st, new_cfg; preserve_alpha = true, preserve_cp_deltas = true
+        )
     end
 end

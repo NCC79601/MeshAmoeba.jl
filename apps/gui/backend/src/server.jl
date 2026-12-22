@@ -78,7 +78,8 @@ function _route_api(
         method::AbstractString,
         path::AbstractString,
         body,
-        origin::AbstractString
+        origin::AbstractString;
+        query::AbstractDict{String, String} = Dict{String, String}()
 )::HTTP.Response
     if method == "GET" && path == "/api/health"
         return _json_resp(200, Dict("ok" => true, "status" => "ready"), origin)
@@ -87,6 +88,18 @@ function _route_api(
     elseif method == "GET" && path == "/api/mesh/surface"
         bytes = lock(st.lock) do
             pack_mag2_surface(st.surfaces)
+        end
+        return _bin_resp(bytes, origin)
+    elseif method == "GET" && path == "/api/mesh/deformed"
+        bytes = lock(st.lock) do
+            zverts = [sc.verts for sc in st.surfaces]
+            pack_mag1_frame(
+                0, 0.0, copy(st.alpha), deepcopy(st.cp_coords),
+                deepcopy(st.last_constraints), st.any_violated, zverts;
+                constraints_stale = st.constraints_stale,
+                cp_block_coords = deepcopy(st.cp_block_coords),
+                volume_stale = st.volume_stale
+            )
         end
         return _bin_resp(bytes, origin)
     elseif method == "GET" && startswith(path, "/api/mesh/obstacle/")
@@ -108,12 +121,93 @@ function _route_api(
         # Run native system file dialog OUTSIDE st.lock so live WS frames never block.
         return _json_resp(200, pick_system_path(body), origin)
     elseif method == "POST" && path == "/api/mesh/import"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(200, handle_node_action!(st, String(body["node_id"]), body), origin)
+        end
         return _json_resp(200, handle_mesh_import!(st, body), origin)
     elseif method == "POST" && path == "/api/mesh/transform"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(200, handle_node_action!(st, String(body["node_id"]), body), origin)
+        end
         return _json_resp(200, handle_mesh_transform!(st, body), origin)
-    elseif method == "POST" && path == "/api/mesh/patches"
+    elseif method == "GET" && path == "/api/mesh/raw-patches"
+        nid_q = strip(get(query, "node_id", ""))
+        payload = lock(st.lock) do
+            if !isempty(nid_q)
+                sync_node_records!(st)
+                if haskey(st.node_records, nid_q) &&
+                   st.node_records[nid_q].stage_config !== nothing
+                    ns = node_state_dict(st, nid_q)
+                    Dict{String, Any}(
+                        "ok" => true,
+                        "zones" => [Dict{String, Any}(
+                             "zone_index" => z["zone_index"],
+                             "name" => z["name"],
+                             "raw_patches" => z["raw_patches"]
+                         ) for z in ns["zones"]]
+                    )
+                else
+                    Dict{String, Any}("ok" => true, "zones" => Dict{String, Any}[])
+                end
+            elseif st.config === nothing
+                Dict{String, Any}("ok" => true, "zones" => Dict{String, Any}[])
+            else
+                Dict{String, Any}(
+                    "ok" => true,
+                    "zones" => [Dict{String, Any}(
+                         "zone_index" => iz,
+                         "name" => st.config.mesh.zones[iz].name,
+                         "raw_patches" => _annotate_raw_patches(st, iz)
+                     ) for iz in eachindex(st.config.mesh.zones)]
+                )
+            end
+        end
+        return _json_resp(200, payload, origin)
+    elseif method == "POST" && (path == "/api/mesh/patches" || path == "/api/patches")
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body;
+                    domain = "patches"),
+                origin
+            )
+        end
         return _json_resp(200, handle_mesh_patches!(st, body), origin)
-    elseif method == "POST" && path == "/api/config/sections"
+    elseif method == "POST" && path == "/api/mesh/periodic/infer"
+        return _json_resp(200, infer_periodicity(st, body), origin)
+    elseif (method == "POST" || method == "GET") && path == "/api/mesh/flowpath"
+        return _json_resp(200, compute_flowpath(st, body), origin)
+    elseif method == "POST" && path == "/api/history/undo"
+        snap_res = lock(st.lock) do
+            if !isempty(st.undo_stack)
+                cur = _capture_history_snapshot(st)
+                prev = pop!(st.undo_stack)
+                push!(st.redo_stack, cur)
+                _restore_history_snapshot!(st, prev)
+            end
+            state_dict(st)
+        end
+        return _json_resp(200, snap_res, origin)
+    elseif method == "POST" && path == "/api/history/redo"
+        snap_res = lock(st.lock) do
+            if !isempty(st.redo_stack)
+                cur = _capture_history_snapshot(st)
+                nxt = pop!(st.redo_stack)
+                push!(st.undo_stack, cur)
+                _restore_history_snapshot!(st, nxt)
+            end
+            state_dict(st)
+        end
+        return _json_resp(200, snap_res, origin)
+    elseif method == "POST" &&
+           (path == "/api/config/sections" || path == "/api/config/section")
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(200, handle_node_action!(st, String(body["node_id"]), body), origin)
+        end
         return _json_resp(200, handle_config_sections!(st, body), origin)
     elseif method == "POST" && path == "/api/config/load"
         load_case!(st, String(body["path"]))
@@ -148,18 +242,54 @@ function _route_api(
             origin
         )
     elseif method == "POST" && path == "/api/workflow/state"
-        wf = lock(st.lock) do
+        wf, statuses = lock(st.lock) do
             st.workflow = normalize_workflow(get(body, "workflow", nothing))
-            st.workflow === nothing ? nothing : deepcopy(st.workflow)
+            sync_node_records!(st)
+            (
+                st.workflow === nothing ? nothing : deepcopy(st.workflow),
+                _node_statuses_dict(st)
+            )
         end
-        return _json_resp(200, Dict("ok" => true, "workflow" => wf), origin)
+        return _json_resp(
+            200, Dict("ok" => true, "workflow" => wf, "node_statuses" => statuses), origin
+        )
+    elseif method == "POST" && path == "/api/workflow/update-all"
+        return _json_resp(200, update_all_nodes!(st), origin)
+    elseif startswith(path, "/api/node/")
+        rest = path[(length("/api/node/") + 1):end]
+        parts = split(rest, '/')
+        length(parts) == 2 ||
+            return _json_resp(
+                400, Dict("ok" => false, "error" => "Invalid node route: $path"), origin
+            )
+        nid = HTTP.URIs.unescapeuri(String(parts[1]))
+        sub = String(parts[2])
+        if method == "GET" && sub == "state"
+            return _json_resp(200, node_state_dict(st, nid), origin)
+        elseif method == "GET" && sub == "surface"
+            return _bin_resp(pack_node_mag2_surface(st, nid), origin)
+        elseif method == "POST" && sub == "update"
+            return _json_resp(200, update_node!(st, nid), origin)
+        elseif method == "POST" && sub == "reset"
+            return _json_resp(200, reset_node!(st, nid), origin)
+        elseif method == "POST" && sub == "action"
+            return _json_resp(200, handle_node_action!(st, nid, body), origin)
+        end
+        return _json_resp(
+            404, Dict("ok" => false, "error" => "Unknown node endpoint: $method $path"),
+            origin
+        )
     elseif method == "POST" && path == "/api/workflow/from-yaml"
         wf = lock(st.lock) do
             synthesized = synthesize_workflow_from_state(st)
             if Bool(get(body, "persist", true))
                 st.workflow = deepcopy(synthesized)
+                empty!(st.node_records)
+                _seed_node_specs_from_config!(st)
+                st.workflow === nothing ? synthesized : deepcopy(st.workflow)
+            else
+                synthesized
             end
-            synthesized
         end
         return _json_resp(200, Dict("ok" => true, "workflow" => wf), origin)
     elseif method == "POST" && path == "/api/workflow/compile"
@@ -179,19 +309,81 @@ function _route_api(
         end
         return _json_resp(200, Dict("ok" => true, "files" => written), origin)
     elseif method == "POST" && path == "/api/ref-geom"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body;
+                    domain = "ref_geom"),
+                origin
+            )
+        end
         return _json_resp(200, handle_ref_geom!(st, body), origin)
     elseif method == "POST" && path == "/api/ffd"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body; domain = "ffd"),
+                origin
+            )
+        end
         return _json_resp(200, handle_ffd!(st, body), origin)
     elseif method == "POST" && path == "/api/dv"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body; domain = "dv"),
+                origin
+            )
+        end
         return _json_resp(200, handle_dv!(st, body), origin)
     elseif method == "POST" && path == "/api/surface-constraints"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body;
+                    domain = "surface_constraints"),
+                origin
+            )
+        end
         return _json_resp(200, handle_surface_constraints!(st, body), origin)
     elseif method == "POST" && path == "/api/constraints"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(st, String(body["node_id"]), body;
+                    domain = "constraints"),
+                origin
+            )
+        end
         return _json_resp(200, handle_constraints!(st, body), origin)
+    elseif method == "POST" && path == "/api/session/reset"
+        return _json_resp(200, reset_session!(st), origin)
+    elseif method == "POST" && path == "/api/idwarp/preview"
+        enabled = Bool(get(body, "enabled", true))
+        res = lock(st.lock) do
+            st.preview_idwarp = enabled
+            if st.session !== nothing && st.config !== nothing
+                eval_surface_fast!(st; run_preview = enabled)
+            end
+            state_dict(st)
+        end
+        return _json_resp(200, res, origin)
     elseif method == "POST" && path == "/api/volume/run"
+        max_neg = Int(get(body, "max_negative_cells", 200))
+        qlist = run_volume_quality!(st)
+        neg = extract_negative_cells(st; max_cells = max_neg)
         return _json_resp(
-            200, Dict("ok" => true, "quality" => run_volume_quality!(st)), origin
+            200, Dict("ok" => true, "quality" => qlist, "negative_cells" => neg), origin
         )
+    elseif method == "POST" && path == "/api/volume/negative-cells"
+        max_cells = Int(get(body, "max_cells", 200))
+        neg = extract_negative_cells(st; max_cells = max_cells)
+        return _json_resp(200, merge(Dict{String, Any}("ok" => true), neg), origin)
     elseif method == "POST" && path == "/api/volume/slice"
         zidx = Int(get(body, "zone_index", 1))
         ax = String(get(body, "axis", "x"))
@@ -233,12 +425,14 @@ function handle_http_request(
         )
     end
     method = uppercase(String(req.method))
-    path = HTTP.URI(req.target).path
+    uri = HTTP.URI(req.target)
+    path = uri.path
+    query = Dict{String, String}(String(k) => String(v) for (k, v) in HTTP.queryparams(uri))
     method == "OPTIONS" && return HTTP.Response(204, _cors_headers(origin))
     if startswith(path, "/api/")
         try
             body = method == "POST" ? _parse_json_body(req) : Dict{String, Any}()
-            return _route_api(st, method, path, body, origin)
+            return _route_api(st, method, path, body, origin; query = query)
         catch err
             return _json_resp(
                 400, Dict("ok" => false, "error" => sprint(showerror, err)), origin
@@ -262,6 +456,7 @@ function _handle_ws_deform(st::GUIState, ws)
         mtype = String(get(data, "type", ""))
         seq = Int(get(data, "seq", 0))
         eval_c = Bool(get(data, "eval_constraints", true))
+        run_prev = Bool(get(data, "run_preview", eval_c))
         frame = try
             lock(st.lock) do
                 eval_ms = if mtype == "set_alpha"
@@ -271,18 +466,30 @@ function _handle_ws_deform(st::GUIState, ws)
                     all(isfinite, vals) ||
                         throw(ArgumentError("`alpha` values must be finite."))
                     copyto!(st.alpha, vals)
-                    eval_c ? eval_surface_and_constraints!(st) : eval_surface_fast!(st)
+                    eval_c ? eval_surface_and_constraints!(st; run_preview = run_prev) :
+                    eval_surface_fast!(st; run_preview = run_prev)
                 elseif mtype == "set_cp"
                     _apply_cp_delta_unlocked!(
                         st, Int(data["cp_index"]), data["delta"];
                         eval_constraints = eval_c,
-                        block_index = Int(get(data, "block_index", 1))
+                        block_index = Int(get(data, "block_index", 1)),
+                        run_preview = run_prev
+                    )
+                elseif mtype == "set_cps"
+                    _apply_cp_deltas_batch_unlocked!(
+                        st, get(data, "updates", Any[]);
+                        eval_constraints = eval_c,
+                        block_index = Int(get(data, "block_index", 1)),
+                        run_preview = run_prev
                     )
                 elseif mtype == "eval_constraints"
                     eval_constraints_only!(st)
+                elseif mtype == "eval_preview"
+                    eval_surface_and_constraints!(st; run_preview = true)
                 elseif mtype == "reset"
                     fill!(st.alpha, 0.0)
                     fill!(st.cp_deltas, 0.0)
+                    fill!(st.cp_deltas_2d, 0.0)
                     eval_surface_and_constraints!(st)
                 else
                     throw(ArgumentError("Unsupported WebSocket message type: `$mtype`."))
@@ -292,7 +499,8 @@ function _handle_ws_deform(st::GUIState, ws)
                     seq, eval_ms, copy(st.alpha), deepcopy(st.cp_coords),
                     deepcopy(st.last_constraints), st.any_violated, zverts;
                     constraints_stale = st.constraints_stale,
-                    cp_block_coords = deepcopy(st.cp_block_coords)
+                    cp_block_coords = deepcopy(st.cp_block_coords),
+                    volume_stale = st.volume_stale
                 )
             end
         catch err

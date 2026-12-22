@@ -17,6 +17,59 @@ struct ObstacleCache
     tris::Matrix{Int}
 end
 
+struct HistorySnapshot
+    config::DeformationConfig
+    baseline_coords::Vector{Matrix{Float64}}
+    vol0_coords::Vector{Matrix{Float64}}
+    zone_transformed::Vector{Bool}
+    workflow::Union{Nothing, Dict{String, Any}}
+end
+
+const _MAX_HISTORY_DEPTH = 30
+
+"""
+    NodeRecord
+
+Per-node DAG execution record holding user-authored `spec`, lazy propagation status, and
+isolated stage snapshots (`stage_config`, `stage_surfaces`, `stage_raw_patches`,
+`stage_ffd_blocks`, `stage_cp_coords`, `stage_ref_geom`).
+"""
+mutable struct NodeRecord
+    id::String
+    kind::String
+    label::String
+    spec::Dict{String, Any}
+    status::String
+    status_message::String
+    stage_config::Union{Nothing, DeformationConfig}
+    stage_surfaces::Vector{SurfaceZoneCache}
+    stage_raw_patches::Vector{Vector{Dict{String, Any}}}
+    stage_ffd_blocks::Vector{Dict{String, Any}}
+    stage_cp_coords::Vector{Vector{Float64}}
+    stage_ref_geom::Vector{Dict{String, Any}}
+    stage_zone_transformed::Vector{Bool}
+    stage_baseline_coords::Vector{Matrix{Float64}}
+    stage_obstacles::Vector{ObstacleCache}
+    stage_session::Union{Nothing, DeformationSession}
+    last_edge_sig::Vector{Tuple{String, String}}
+end
+
+function NodeRecord(
+        id::AbstractString,
+        kind::AbstractString,
+        label::AbstractString = kind,
+        spec::Dict{String, Any} = Dict{String, Any}()
+)
+    return NodeRecord(
+        String(id), String(kind), String(label), deepcopy(spec),
+        "unconnected", "", nothing, SurfaceZoneCache[],
+        Vector{Dict{String, Any}}[], Dict{String, Any}[],
+        Vector{Float64}[], Dict{String, Any}[], Bool[],
+        Matrix{Float64}[], ObstacleCache[], nothing,
+        Tuple{String, String}[]
+    )
+end
+
 """
     GUIState
 
@@ -30,6 +83,7 @@ mutable struct GUIState
     session::Union{Nothing, DeformationSession}
     alpha::Vector{Float64}
     cp_deltas::Matrix{Float64}
+    cp_deltas_2d::Matrix{Float64}
     cp_coords::Vector{Vector{Float64}}
     cp_block_coords::Vector{Vector{Vector{Float64}}}
     surfaces::Vector{SurfaceZoneCache}
@@ -40,16 +94,93 @@ mutable struct GUIState
     last_quality::Union{Nothing, Vector{Dict{String, Any}}}
     any_violated::Bool
     constraints_stale::Bool
+    volume_stale::Bool
+    preview_idwarp::Bool
+    raw_patches::Vector{Vector{Dict{String, Any}}}
     workflow::Union{Nothing, Dict{String, Any}}
+    node_records::Dict{String, NodeRecord}
+    undo_stack::Vector{HistorySnapshot}
+    redo_stack::Vector{HistorySnapshot}
 end
 
 function GUIState()
     return GUIState(
         ReentrantLock(), "", nothing, nothing, Float64[], zeros(Float64, 3, 0),
-        Vector{Float64}[], Vector{Vector{Float64}}[], SurfaceZoneCache[],
-        ObstacleCache[], Matrix{Float64}[], Bool[], Dict{String, Any}[],
-        nothing, false, false, nothing
+        zeros(Float64, 2, 0), Vector{Float64}[], Vector{Vector{Float64}}[],
+        SurfaceZoneCache[], ObstacleCache[], Matrix{Float64}[], Bool[],
+        Dict{String, Any}[], nothing, false, false, false, true,
+        Vector{Dict{String, Any}}[], nothing, Dict{String, NodeRecord}(),
+        HistorySnapshot[], HistorySnapshot[]
     )
+end
+
+function _capture_history_snapshot(st::GUIState)::HistorySnapshot
+    has_tx = any(st.zone_transformed)
+    b_coords = has_tx ? [copy(m) for m in st.baseline_coords] : Matrix{Float64}[]
+    vol0 = if !has_tx
+        Matrix{Float64}[]
+    elseif st.session !== nothing
+        [copy(s.X_vol0) for s in st.session.pipeline.zones]
+    else
+        [copy(m) for m in st.baseline_coords]
+    end
+    wf_copy = st.workflow === nothing ? nothing : deepcopy(st.workflow)
+    return HistorySnapshot(
+        deepcopy(st.config),
+        b_coords,
+        vol0,
+        copy(st.zone_transformed),
+        wf_copy
+    )
+end
+
+function _clear_history!(st::GUIState)
+    empty!(st.undo_stack)
+    empty!(st.redo_stack)
+    return nothing
+end
+
+function _commit_undo_snapshot!(st::GUIState, snap::HistorySnapshot)
+    push!(st.undo_stack, snap)
+    while length(st.undo_stack) > _MAX_HISTORY_DEPTH
+        popfirst!(st.undo_stack)
+    end
+    empty!(st.redo_stack)
+    return nothing
+end
+
+"""
+    push_undo_snapshot!(st::GUIState)
+
+Capture the current configuration, baseline/transformed coordinates, and workflow graph
+onto `st.undo_stack` (trimmed to `$_MAX_HISTORY_DEPTH` entries) and clear `st.redo_stack`.
+Caller must hold `st.lock`.
+"""
+function push_undo_snapshot!(st::GUIState)
+    st.config === nothing && return nothing
+    _commit_undo_snapshot!(st, _capture_history_snapshot(st))
+    return nothing
+end
+
+function _restore_history_snapshot!(st::GUIState, snap::HistorySnapshot)
+    has_tx = any(snap.zone_transformed) &&
+             length(snap.baseline_coords) == length(snap.config.mesh.zones) &&
+             length(snap.vol0_coords) == length(snap.config.mesh.zones)
+    st.workflow = snap.workflow === nothing ? nothing : deepcopy(snap.workflow)
+    empty!(st.node_records)
+    if has_tx
+        st.baseline_coords = [copy(m) for m in snap.baseline_coords]
+        st.zone_transformed = copy(snap.zone_transformed)
+        _install_session!(
+            st, snap.config, ""; preserve_alpha = false, preserve_baselines = true
+        )
+        _rebuild_session_with_coords!(st, [copy(m) for m in snap.vol0_coords])
+    else
+        _install_session!(
+            st, snap.config, ""; preserve_alpha = false, preserve_baselines = false
+        )
+    end
+    return nothing
 end
 
 function _deep_str_keys(x)
@@ -126,6 +257,7 @@ function _extract_all_zone_surface(
             Dict{String, Any}(
                 "name" => pname,
                 "role" => get(role_map, pname, "free"),
+                "n_faces" => n_faces(patch),
                 "tri_start" => t_start,
                 "tri_count" => length(tris_list) - t_start,
                 "edge_start" => e_start,
@@ -237,6 +369,85 @@ function _total_3d_cps(session::DeformationSession)::Int
     return sum(size(n.base_cp_flat, 2) for n in session.ffd_tree.nodes; init = 0)
 end
 
+function _total_2d_cps(session::DeformationSession)::Int
+    session.ffd_2d === nothing && return 0
+    return sum(size(n.base_cp_flat, 2) for n in session.ffd_2d.nodes; init = 0)
+end
+
+function _refresh_raw_patches!(st::GUIState)
+    cfg = st.config
+    if cfg === nothing
+        st.raw_patches = Vector{Dict{String, Any}}[]
+        return nothing
+    end
+    n_z = length(cfg.mesh.zones)
+    out = Vector{Vector{Dict{String, Any}}}(undef, n_z)
+    mesh_cache = Dict{Tuple{String, Float64}, DeformableMesh{Float64}}()
+    for iz in 1:n_z
+        zc = cfg.mesh.zones[iz]
+        p_abs = abspath(zc.mesh_file)
+        if !isfile(p_abs)
+            out[iz] = Dict{String, Any}[]
+            continue
+        end
+        mkey = (p_abs, zc.unit_scale)
+        raw_mesh = get!(mesh_cache, mkey) do
+            read_mesh(CGNSReader(), p_abs; unit_scale = zc.unit_scale,
+                check_conformal = false)
+        end
+        raw_zone = nothing
+        if !isempty(zc.cgns_zone)
+            for z in raw_mesh.zones
+                if z.name == zc.cgns_zone
+                    raw_zone = z
+                    break
+                end
+            end
+        end
+        raw_zone === nothing && (raw_zone = raw_mesh.zones[1])
+        ov = detect_cgns_patch_overlaps(raw_zone)
+        pnames = sort!(collect(keys(raw_zone.patches)))
+        entries = Vector{Dict{String, Any}}(undef, length(pnames))
+        for (k, pn) in enumerate(pnames)
+            ovs = [Dict{String, Any}("patch" => other, "shared_faces" => cnt)
+                   for (other, cnt) in get(ov, pn, Tuple{String, Int}[])]
+            entries[k] = Dict{String, Any}(
+                "name" => pn,
+                "n_faces" => n_faces(raw_zone.patches[pn]),
+                "overlaps" => ovs
+            )
+        end
+        out[iz] = entries
+    end
+    st.raw_patches = out
+    return nothing
+end
+
+function _annotate_raw_patches(st::GUIState, iz::Int)::Vector{Dict{String, Any}}
+    (st.config === nothing || iz < 1 || iz > length(st.config.mesh.zones)) &&
+        return Dict{String, Any}[]
+    iz <= length(st.raw_patches) || return Dict{String, Any}[]
+    owner_map = Dict{String, String}()
+    for p in st.config.mesh.zones[iz].patches
+        if !isempty(p.cgns_atoms)
+            for a in p.cgns_atoms, rn in a.include_all
+
+                owner_map[rn] = p.name
+            end
+        else
+            for rn in source_patch_names(p)
+                owner_map[rn] = p.name
+            end
+        end
+    end
+    return [Dict{String, Any}(
+                "name" => e["name"],
+                "n_faces" => e["n_faces"],
+                "overlaps" => e["overlaps"],
+                "owned_by" => get(owner_map, e["name"], "")
+            ) for e in st.raw_patches[iz]]
+end
+
 function _install_session!(
         st::GUIState,
         cfg::DeformationConfig,
@@ -261,6 +472,8 @@ function _install_session!(
         st.cp_deltas = zeros(Float64, 3, 0)
         st.cp_coords = Vector{Float64}[]
     end
+    tot_cp2 = _total_2d_cps(session)
+    st.cp_deltas_2d = zeros(Float64, 2, tot_cp2)
     if cfg.ffd !== nothing && !isempty(cfg.ffd.blocks)
         st.cp_block_coords = [_mat_to_pts(_block_base_cp_flat(b)) for b in cfg.ffd.blocks]
     else
@@ -276,6 +489,10 @@ function _install_session!(
                    for iz in 1:n_z]
     st.obstacles = _collect_obstacles(session)
     st.last_quality = nothing
+    st.volume_stale = false
+    if !preserve_baselines || length(st.raw_patches) != n_z
+        _refresh_raw_patches!(st)
+    end
     eval_surface_and_constraints!(st)
     return st
 end
@@ -293,8 +510,11 @@ function load_case!(st::GUIState, cfg_path::AbstractString)::GUIState
         st.workflow = (raw isa AbstractDict && haskey(raw, "workflow") &&
                        raw["workflow"] isa AbstractDict) ?
                       _deep_str_keys(raw["workflow"]) : nothing
+        _clear_history!(st)
+        empty!(st.node_records)
         _install_session!(st, cfg, cfg_path; preserve_alpha = false,
             preserve_baselines = false)
+        _seed_node_specs_from_config!(st)
     end
     return st
 end
@@ -309,7 +529,42 @@ function reset_state!(st::GUIState)::Float64
     return lock(st.lock) do
         fill!(st.alpha, 0.0)
         fill!(st.cp_deltas, 0.0)
+        fill!(st.cp_deltas_2d, 0.0)
         eval_surface_and_constraints!(st)
+    end
+end
+
+"""
+    reset_session!(st::GUIState) -> Dict{String, Any}
+
+Reset the entire GUI backend session back to an empty blank workspace, clearing loaded
+config, meshes, workflows, and undo/redo history stacks.
+"""
+function reset_session!(st::GUIState)::Dict{String, Any}
+    return lock(st.lock) do
+        st.config_path = ""
+        st.config = nothing
+        st.session = nothing
+        st.alpha = Float64[]
+        st.cp_deltas = zeros(Float64, 3, 0)
+        st.cp_deltas_2d = zeros(Float64, 2, 0)
+        st.cp_coords = Vector{Float64}[]
+        st.cp_block_coords = Vector{Vector{Float64}}[]
+        st.surfaces = SurfaceZoneCache[]
+        st.obstacles = ObstacleCache[]
+        st.baseline_coords = Matrix{Float64}[]
+        st.zone_transformed = Bool[]
+        st.last_constraints = Dict{String, Any}[]
+        st.last_quality = nothing
+        st.any_violated = false
+        st.constraints_stale = false
+        st.volume_stale = false
+        st.preview_idwarp = true
+        st.raw_patches = Vector{Dict{String, Any}}[]
+        st.workflow = nothing
+        empty!(st.node_records)
+        _clear_history!(st)
+        _empty_state_dict()
     end
 end
 
@@ -362,12 +617,20 @@ function _turbomachinery_dict(cfg::DeformationConfig)
     tc = cfg.ffd.turbomachinery
     uv_rows = [Float64[tc.mixing_plane_uv[1, j], tc.mixing_plane_uv[2, j]]
                for j in axes(tc.mixing_plane_uv, 2)]
+    ht_p = hasproperty(tc, :hub_tip_patches) ? copy(tc.hub_tip_patches) : String[]
+    ht_c = hasproperty(tc, :hub_tip_clearance) ? tc.hub_tip_clearance : nothing
+    st_p = hasproperty(tc, :shroud_tip_patches) ? copy(tc.shroud_tip_patches) : String[]
+    st_c = hasproperty(tc, :shroud_tip_clearance) ? tc.shroud_tip_clearance : nothing
     return Dict{String, Any}(
         "tip_clearance" => tc.tip_clearance,
         "tip_clearance_profile" => copy(tc.tip_clearance_profile),
         "endwall_patches" => copy(tc.endwall_patches),
         "mixing_plane_patches" => copy(tc.mixing_plane_patches),
-        "mixing_plane_uv" => uv_rows
+        "mixing_plane_uv" => uv_rows,
+        "hub_tip_patches" => ht_p,
+        "hub_tip_clearance" => ht_c,
+        "shroud_tip_patches" => st_p,
+        "shroud_tip_clearance" => st_c
     )
 end
 
@@ -416,6 +679,17 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 _ffd_edges_2d_0based((b.n_cp[1], b.n_cp[2]))
         cp_off = b.dim == 3 ? off3 : -1
         b.dim == 3 && (off3 += size(p0_flat, 2))
+        cp_eval_flat = if length(cpd) == size(p0_flat, 2)
+            m = Matrix{Float64}(undef, b.dim, length(cpd))
+            @inbounds for j in eachindex(cpd), d in 1:b.dim
+
+                m[d, j] = cpd[j][d]
+            end
+            m
+        else
+            p0_flat
+        end
+        bcurves = sample_ffd_boundary_curves(b, cp_eval_flat)
         push!(
             out,
             Dict{String, Any}(
@@ -425,7 +699,7 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
-                "cp_offset" => cp_off
+                "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
         )
     end
@@ -442,8 +716,10 @@ function _empty_state_dict()::Dict{String, Any}
         "surface_constraints" => [], "constraints" => [], "obstacles" => [],
         "idwarp" => nothing, "output" => nothing, "last_quality" => nothing,
         "any_violated" => false, "constraints_stale" => false,
+        "volume_stale" => false, "preview_idwarp" => true,
         "has_moving_patches" => false, "alpha" => Float64[],
-        "workflow" => nothing
+        "workflow" => nothing, "node_statuses" => Dict{String, Any}(),
+        "can_undo" => false, "can_redo" => false
     )
 end
 
@@ -463,14 +739,28 @@ function state_dict(st::GUIState)::Dict{String, Any}
                          iz <= length(st.zone_transformed) ? st.zone_transformed[iz] :
                          false,
                      "periodicity" => _periodicity_dict(cfg.mesh.zones[iz].periodicity),
+                     "periodicity_applied" =>
+                         !(cfg.mesh.zones[iz].periodicity isa NoPeriodicity) &&
+                         any(p -> p.role === :periodic && !isempty(p.partner),
+                             cfg.mesh.zones[iz].patches),
                      "symmetry_planes" => [Dict{String, Any}(
                           "name" => sp.name, "origin" => collect(sp.origin),
                           "normal" => collect(sp.normal), "patches" => copy(sp.patches)
                       ) for sp in cfg.mesh.zones[iz].symmetry_planes],
                      "patches" => [Dict{String, Any}(
                           "name" => p.name, "cgns_patch" => p.cgns_patch,
-                          "role" => string(p.role), "partner" => p.partner
-                      ) for p in cfg.mesh.zones[iz].patches]
+                          "cgns_patches" => source_patch_names(p),
+                          "cgns_atoms" => [Dict{String, Any}(
+                               "include" => copy(a.include_all),
+                               "exclude" => copy(a.exclude_any)
+                           ) for a in p.cgns_atoms],
+                          "role" => string(p.role), "partner" => p.partner,
+                          "locked" => false,
+                          "n_faces" =>
+                              haskey(z.patches, p.name) ?
+                              n_faces(z.patches[p.name]) : 0
+                      ) for p in cfg.mesh.zones[iz].patches],
+                     "raw_patches" => _annotate_raw_patches(st, iz)
                  ) for (iz, z) in enumerate(sess.mesh.zones)]
         ref_geom = [Dict{String, Any}(
                         "name" => r.name, "kind" => string(r.kind),
@@ -554,11 +844,20 @@ function state_dict(st::GUIState)::Dict{String, Any}
             "idwarp" => _idwarp_dict(cfg.idwarp), "output" => _output_dict(cfg.output),
             "last_quality" => st.last_quality, "any_violated" => st.any_violated,
             "constraints_stale" => st.constraints_stale,
+            "volume_stale" => st.volume_stale,
+            "preview_idwarp" => st.preview_idwarp,
             "has_moving_patches" => any(
                 any(p -> p.role == :moving, z.patches) for z in cfg.mesh.zones
             ),
             "alpha" => copy(st.alpha),
-            "workflow" => st.workflow === nothing ? nothing : deepcopy(st.workflow)
+            "workflow" => st.workflow === nothing ? nothing : deepcopy(st.workflow),
+            "node_statuses" => Dict{String, Any}(
+                nid => Dict{String, Any}(
+                    "status" => r.status, "message" => r.status_message
+                ) for (nid, r) in st.node_records
+            ),
+            "can_undo" => !isempty(st.undo_stack),
+            "can_redo" => !isempty(st.redo_stack)
         )
     end
 end

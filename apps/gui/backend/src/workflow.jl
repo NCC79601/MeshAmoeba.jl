@@ -2,6 +2,8 @@ const _WORKFLOW_NODE_TYPES = Set{String}([
     "import_mesh",
     "patch_rename",
     "mesh_assembly",
+    "coordinate_system",
+    "mesh_transform",
     "coordinate_transform",
     "periodic_interfaces",
     "define_2d_ffd",
@@ -29,7 +31,7 @@ const _WORKFLOW_STATUSES = Set{String}(["ready", "warning", "error"])
 function _default_node_phase(node_type::AbstractString)::String
     if node_type in (
         "import_mesh", "patch_rename", "mesh_assembly",
-        "coordinate_transform", "deform_mesh"
+        "coordinate_system", "mesh_transform", "coordinate_transform", "deform_mesh"
     )
         return "3A"
     elseif node_type in (
@@ -143,6 +145,9 @@ function normalize_workflow(raw)::Union{Nothing, Dict{String, Any}}
         if haskey(rdata, "configRef") && rdata["configRef"] !== nothing
             nd["configRef"] = String(rdata["configRef"])
         end
+        if haskey(rdata, "spec") && rdata["spec"] isa AbstractDict
+            nd["spec"] = _deep_str_keys(rdata["spec"])
+        end
         push!(
             nodes,
             Dict{String, Any}(
@@ -182,12 +187,47 @@ function normalize_workflow(raw)::Union{Nothing, Dict{String, Any}}
         push!(edges, ed)
     end
 
-    return Dict{String, Any}(
+    out = Dict{String, Any}(
         "version" => version,
         "edge_style" => edge_style,
         "nodes" => nodes,
         "edges" => edges
     )
+    if haskey(d, "patch_groups") && d["patch_groups"] !== nothing
+        raw_pgs = d["patch_groups"]
+        raw_pgs isa AbstractVector ||
+            throw(ArgumentError("`workflow.patch_groups` must be a list."))
+        pgs = Dict{String, Any}[]
+        for rg in raw_pgs
+            rg isa AbstractDict ||
+                throw(ArgumentError("Each patch group must be a mapping."))
+            gname = strip(String(get(rg, "name", "")))
+            isempty(gname) &&
+                throw(ArgumentError("Patch group `name` must be non-empty."))
+            zidx = Int(get(rg, "zone_index", 1))
+            raw_ps = get(rg, "patches", Any[])
+            raw_ps isa AbstractVector ||
+                throw(ArgumentError("Patch group `$gname` `patches` must be a list."))
+            push!(
+                pgs,
+                Dict{String, Any}(
+                    "name" => gname,
+                    "zone_index" => zidx,
+                    "patches" => String[String(p) for p in raw_ps]
+                )
+            )
+        end
+        out["patch_groups"] = pgs
+    end
+    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
+        if haskey(d, key) && d[key] !== nothing
+            raw_list = d[key]
+            raw_list isa AbstractVector ||
+                throw(ArgumentError("`workflow.$key` must be a list of patch names."))
+            out[key] = String[String(p) for p in raw_list]
+        end
+    end
+    return out
 end
 
 function _saved_node_lookup(wf::Union{Nothing, Dict{String, Any}})
@@ -259,6 +299,12 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
             "statusMessage" => msg
         )
         config_ref !== nothing && (nd["configRef"] = config_ref)
+        if haskey(saved, id)
+            sd = get(saved[id], "data", nothing)
+            if sd isa AbstractDict && haskey(sd, "spec") && sd["spec"] isa AbstractDict
+                nd["spec"] = deepcopy(sd["spec"])
+            end
+        end
         push!(
             nodes,
             Dict{String, Any}(
@@ -434,12 +480,23 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
     con_id !== nothing &&
         add_edge!(con_id, "con-out", def_id, "con-in", "constraints")
 
-    return Dict{String, Any}(
+    out = Dict{String, Any}(
         "version" => 1,
         "edge_style" => edge_style,
         "nodes" => nodes,
         "edges" => edges
     )
+    if st.workflow !== nothing && haskey(st.workflow, "patch_groups")
+        out["patch_groups"] = deepcopy(st.workflow["patch_groups"])
+    end
+    if st.workflow !== nothing
+        for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
+            if haskey(st.workflow, key)
+                out[key] = deepcopy(st.workflow[key])
+            end
+        end
+    end
+    return out
 end
 
 """
