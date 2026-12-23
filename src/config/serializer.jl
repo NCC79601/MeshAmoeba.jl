@@ -192,6 +192,13 @@ function _turbo_to_dict(tc::TurbomachineryConfig)::Dict{String, Any}
         (d["shroud_tip_patches"] = copy(tc.shroud_tip_patches))
     tc.shroud_tip_clearance !== nothing &&
         (d["shroud_tip_clearance"] = tc.shroud_tip_clearance)
+    if !isempty(tc.tip_clearances)
+        d["tip_clearances"] = [Dict{String, Any}(
+                                   "endwall" => string(e.endwall),
+                                   "clearance" => e.clearance,
+                                   "patches" => copy(e.patches)
+                               ) for e in tc.tip_clearances]
+    end
     return d
 end
 

@@ -104,6 +104,27 @@ struct NestedCouplingConfig
 end
 
 """
+    TipClearanceConfig
+
+Immutable configuration entry specifying an endwall clearance (`:hub` or `:shroud`),
+physical clearance value (`>= 0`), and the target blade patch names (supporting
+`"Patch"` or `"Zone:Patch"`).
+"""
+struct TipClearanceConfig
+    endwall::Symbol
+    clearance::Float64
+    patches::Vector{String}
+end
+
+function Base.:(==)(a::TipClearanceConfig, b::TipClearanceConfig)
+    return a.endwall === b.endwall && a.clearance == b.clearance && a.patches == b.patches
+end
+
+function Base.hash(a::TipClearanceConfig, h::UInt)
+    return hash(a.patches, hash(a.clearance, hash(a.endwall, hash(:TipClearanceConfig, h))))
+end
+
+"""
     TurbomachineryConfig
 
 Immutable optional configuration for constant physical tip-clearance offset, axisymmetric
@@ -119,6 +140,7 @@ struct TurbomachineryConfig
     hub_tip_clearance::Union{Nothing, Float64}
     shroud_tip_patches::Vector{String}
     shroud_tip_clearance::Union{Nothing, Float64}
+    tip_clearances::Vector{TipClearanceConfig}
 end
 
 # Backward-compatible 5-argument constructor.
@@ -131,7 +153,27 @@ function TurbomachineryConfig(
 )
     return TurbomachineryConfig(
         tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
-        mixing_plane_patches, String[], nothing, String[], nothing
+        mixing_plane_patches, String[], nothing, String[], nothing,
+        TipClearanceConfig[]
+    )
+end
+
+# Backward-compatible 9-argument constructor.
+function TurbomachineryConfig(
+        tip_clearance::Union{Nothing, Float64},
+        tip_clearance_profile::Vector{Float64},
+        endwall_patches::Vector{String},
+        mixing_plane_uv::Matrix{Float64},
+        mixing_plane_patches::Vector{String},
+        hub_tip_patches::Vector{String},
+        hub_tip_clearance::Union{Nothing, Float64},
+        shroud_tip_patches::Vector{String},
+        shroud_tip_clearance::Union{Nothing, Float64}
+)
+    return TurbomachineryConfig(
+        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
+        mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
+        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[]
     )
 end
 
@@ -258,7 +300,8 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
         "tip_clearance", "tip_clearance_profile", "endwall_patches",
         "mixing_plane_uv", "mixing_plane_patches",
         "hub_tip_patches", "hub_tip_clearance",
-        "shroud_tip_patches", "shroud_tip_clearance"
+        "shroud_tip_patches", "shroud_tip_clearance",
+        "tip_clearances"
     ])
     raw isa AbstractDict || throw(ConfigError("Expected mapping for `turbomachinery`."))
     _reject_unknown_keys(raw, allowed, "turbomachinery")
@@ -305,7 +348,44 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
     ) : nothing
     st_c !== nothing && st_c < 0.0 &&
         throw(ConfigError("`turbomachinery.shroud_tip_clearance` must be >= 0."))
-    return TurbomachineryConfig(tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c)
+    tc_entries = TipClearanceConfig[]
+    if haskey(raw, "tip_clearances") && raw["tip_clearances"] !== nothing
+        raw_tcs = raw["tip_clearances"]
+        raw_tcs isa AbstractVector ||
+            throw(ConfigError("Expected sequence for `turbomachinery.tip_clearances`."))
+        for (i, item) in enumerate(raw_tcs)
+            item isa AbstractDict || throw(
+                ConfigError("Expected mapping for `turbomachinery.tip_clearances[$i]`.")
+            )
+            _reject_unknown_keys(
+                item, Set(["endwall", "clearance", "patches"]),
+                "turbomachinery.tip_clearances[$i]"
+            )
+            ew_sym = Symbol(lowercase(_optional_string(item, "endwall", "shroud")))
+            ew_sym in (:hub, :shroud) || throw(
+                ConfigError(
+                "`turbomachinery.tip_clearances[$i].endwall` must be `hub` or `shroud`."
+            )
+            )
+            cl_val = _parse_float(
+                get(item, "clearance", 0.0),
+                "turbomachinery.tip_clearances[$i].clearance"
+            )
+            cl_val >= 0.0 || throw(
+                ConfigError(
+                "`turbomachinery.tip_clearances[$i].clearance` must be >= 0."
+            )
+            )
+            p_list = haskey(item, "patches") && item["patches"] !== nothing ?
+                     _parse_string_vec(
+                item["patches"], "turbomachinery.tip_clearances[$i].patches"
+            ) : String[]
+            push!(tc_entries, TipClearanceConfig(ew_sym, cl_val, p_list))
+        end
+    end
+    return TurbomachineryConfig(
+        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
+    )
 end
 
 function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)

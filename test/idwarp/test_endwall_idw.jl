@@ -192,6 +192,15 @@ end
 
             @test abs(fwd - rev) < 1e-13
             @test abs(fwd - fd) < 1e-9
+
+            # Defensive dimension check against undersized output/driver buffers
+            @test_throws DimensionMismatch eval_endwall_idw!(
+                zeros(length(u0) - 1), similar(th0), du, dt, st, EndwallIDWWorkspace(st)
+            )
+            @test_throws DimensionMismatch eval_endwall_idw!(
+                similar(u0), similar(th0), zeros(max(0, length(du) - 1)), dt, st,
+                EndwallIDWWorkspace(st)
+            )
         end
     end
 end

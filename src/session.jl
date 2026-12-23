@@ -394,13 +394,14 @@ function _apply_auto_endwall_slide!(
     knots = slide.curve0.knots
     nb = length(slide.blade_pos_in_ew)
     ew_idx = slide.endwall_local_indices
+    drv_idx = slide.driver_local_indices
     du_blade = zeros(Te, nb)
     dt_blade = zeros(Te, nb)
     tol = Te(1.0e-12)
     tol2 = tol * tol
     @inbounds for k in 1:nb
         pos = slide.blade_pos_in_ew[k]
-        si = ew_idx[pos]
+        si = drv_idx[k]
         x = SVector{3, Te}(Xs[1, si], Xs[2, si], Xs[3, si])
         d = x - origin
         qz = dot(d, e3)
@@ -420,8 +421,9 @@ function _apply_auto_endwall_slide!(
         end
     end
     n_ew = length(ew_idx)
-    u_out = zeros(Te, n_ew)
-    t_out = zeros(Te, n_ew)
+    n_state = length(slide.u_init)
+    u_out = zeros(Te, n_state)
+    t_out = zeros(Te, n_state)
     ws = EndwallIDWWorkspace(slide.state)
     eval_endwall_idw!(u_out, t_out, du_blade, dt_blade, slide.state, ws)
     @inbounds for i in 1:n_ew

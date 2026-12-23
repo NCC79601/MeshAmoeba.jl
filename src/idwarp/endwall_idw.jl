@@ -307,6 +307,11 @@ function eval_endwall_idw!(
         st::EndwallIDWState{T}, ws::EndwallIDWWorkspace{T}
 ) where {T <: AbstractFloat}
     nb = length(st.blade_src_indices)
+    n_tot = length(st.u0)
+    (length(u_out) == n_tot && length(theta_out) == n_tot) ||
+        throw(DimensionMismatch("`u_out`/`theta_out` length must equal `length(st.u0)` ($n_tot)."))
+    (length(du_blade) == nb && length(dtheta_blade) == nb) ||
+        throw(DimensionMismatch("`du_blade`/`dtheta_blade` length must equal `length(st.blade_src_indices)` ($nb)."))
     id2 = SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
     @inbounds for k in 1:nb
         idx = st.blade_src_indices[k]

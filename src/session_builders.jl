@@ -319,6 +319,28 @@ struct _AutoEndwallSlide{T <: AbstractFloat}
     u_init::Vector{T}
     theta_init::Vector{T}
     block_idx_2d::Int
+    driver_local_indices::Vector{Int}
+end
+
+# Backward-compatible 11-argument constructor (shared blade-junction drivers).
+function _AutoEndwallSlide{T}(
+        cs::CylindricalCoordSystem,
+        curve0::MeridionalCurve{T},
+        curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        endwall_local_indices::Vector{Int},
+        is_blade_junction::Vector{Bool},
+        is_fixed::Vector{Bool},
+        blade_pos_in_ew::Vector{Int},
+        state::EndwallIDWState{T},
+        u_init::Vector{T},
+        theta_init::Vector{T},
+        block_idx_2d::Int
+) where {T <: AbstractFloat}
+    drv = Int[endwall_local_indices[p] for p in blade_pos_in_ew]
+    return _AutoEndwallSlide{T}(
+        cs, curve0, curve_cp_emb, endwall_local_indices, is_blade_junction,
+        is_fixed, blade_pos_in_ew, state, u_init, theta_init, block_idx_2d, drv
+    )
 end
 
 struct _AutoAxisymmetricBoundary{T <: AbstractFloat}
@@ -480,6 +502,47 @@ function _build_zone_endwall_maps(
                   (2.0 * pi / zc.periodicity.n_blades) : 0.0
     ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[block_idx_2d].block
 
+    # Pre-resolve per-zone hub/shroud clearance entries (new `tip_clearances` + legacy fields).
+    shroud_tip_specs = String[]
+    hub_tip_specs = String[]
+    shroud_tip_cl_val = nothing
+    hub_tip_cl_val = nothing
+    for e in tc.tip_clearances
+        matched = isempty(e.patches) ? String[] : _resolve_zone_patch_names(zone, e.patches)
+        if isempty(e.patches) || !isempty(matched)
+            if e.endwall === :shroud
+                append!(shroud_tip_specs, matched)
+                shroud_tip_cl_val === nothing && (shroud_tip_cl_val = e.clearance)
+            elseif e.endwall === :hub
+                append!(hub_tip_specs, matched)
+                hub_tip_cl_val === nothing && (hub_tip_cl_val = e.clearance)
+            end
+        end
+    end
+    shroud_tip_legacy = _resolve_zone_patch_names(zone, tc.shroud_tip_patches)
+    hub_tip_legacy = _resolve_zone_patch_names(zone, tc.hub_tip_patches)
+    shroud_tip_here = unique(vcat(shroud_tip_specs, shroud_tip_legacy))
+    hub_tip_here = unique(vcat(hub_tip_specs, hub_tip_legacy))
+    has_shroud_tip_match = !isempty(shroud_tip_here) || shroud_tip_cl_val !== nothing
+    has_hub_tip_match = !isempty(hub_tip_here) || hub_tip_cl_val !== nothing
+    δ_tip_zone = if shroud_tip_cl_val !== nothing
+        shroud_tip_cl_val
+    elseif has_shroud_tip_match
+        tc.shroud_tip_clearance !== nothing ? tc.shroud_tip_clearance :
+        (tc.tip_clearance !== nothing ? tc.tip_clearance : 0.0)
+    elseif isempty(tc.shroud_tip_patches) && tc.tip_clearance !== nothing
+        tc.tip_clearance
+    else
+        0.0
+    end
+    δ_hub_zone = if hub_tip_cl_val !== nothing
+        hub_tip_cl_val
+    elseif has_hub_tip_match
+        tc.hub_tip_clearance !== nothing ? tc.hub_tip_clearance : 0.0
+    else
+        0.0
+    end
+
     has_hub = false
     has_shroud = false
     hub_curve = nothing
@@ -584,33 +647,109 @@ function _build_zone_endwall_maps(
                     blade_pos, ew_state, u0, t0, block_idx_2d
                 )
             )
+        elseif has_free_ew && isempty(blade_pos) && !isempty(mov_local) &&
+               length(fixed_pos) < length(ew_local) &&
+               ((label == "shroud" && (has_shroud_tip_match || δ_tip_zone > 0.0)) ||
+                (label == "hub" && (has_hub_tip_match || δ_hub_zone > 0.0)))
+            # Projected-Tip Periodic 2D-IDW endwall sliding: project near-tip moving blade
+            # contour vertices onto this clearance endwall curve as virtual drivers so the
+            # endwall absorbs tangential/axial tip motion while remaining strictly axisymmetric
+            # and periodic regardless of 3D FFD box placement.
+            tip_patches_here = label == "shroud" ? shroud_tip_here : hub_tip_here
+            δ_here = label == "shroud" ? δ_tip_zone : δ_hub_zone
+            cand_vol = Set{Int}()
+            if !isempty(tip_patches_here)
+                for pn in tip_patches_here
+                    haskey(zone.patches, pn) &&
+                        union!(cand_vol, zone.patches[pn].face_nodes)
+                end
+            end
+            cand_loc = Int[]
+            min_gap = Inf
+            r_all_min = Inf
+            r_all_max = -Inf
+            gaps = Float64[]
+            for si in mov_local
+                vi = s2v[si]
+                (!isempty(cand_vol) && !(vi in cand_vol)) && continue
+                x = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si])
+                d = x - origin
+                qz = dot(d, e3)
+                qr = hypot(dot(d, e1), dot(d, e2))
+                qr < r_all_min && (r_all_min = qr)
+                qr > r_all_max && (r_all_max = qr)
+                u_p = solve_meridional_param_at_z(
+                    curve.cps, curve.degree, curve.knots, qz, qr)
+                r_ew = eval_meridional_curve(curve, u_p)[2]
+                g = abs(r_ew - qr)
+                g < min_gap && (min_gap = g)
+                push!(cand_loc, si)
+                push!(gaps, g)
+            end
+            if !isempty(cand_loc) && isfinite(min_gap)
+                r_span = max(r_all_max - r_all_min, 1.0e-6)
+                band = min_gap + max(0.35 * max(δ_here, min_gap), 0.003 * r_span)
+                tip_drv = Int[cand_loc[i] for i in eachindex(cand_loc) if gaps[i] <= band]
+                if length(tip_drv) > 384
+                    step = max(1, cld(length(tip_drv), 384))
+                    tip_drv = tip_drv[1:step:end]
+                end
+                if !isempty(tip_drv)
+                    n_ew = length(ew_local)
+                    n_drv = length(tip_drv)
+                    u_all = Vector{Float64}(undef, n_ew + n_drv)
+                    t_all = Vector{Float64}(undef, n_ew + n_drv)
+                    u_all[1:n_ew] .= u0
+                    t_all[1:n_ew] .= t0
+                    drv_pos = collect((n_ew + 1):(n_ew + n_drv))
+                    for (k, si) in enumerate(tip_drv)
+                        x = SVector{3, Float64}(
+                            X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
+                        )
+                        d = x - origin
+                        qz = dot(d, e3)
+                        c1 = dot(d, e1)
+                        c2 = dot(d, e2)
+                        qr = hypot(c1, c2)
+                        u_all[n_ew + k] = project_meridional_param(
+                            curve.cps, curve.degree, curve.knots, qz, qr
+                        )
+                        t_all[n_ew + k] = atan(c2, c1)
+                    end
+                    t_ref = t_all[drv_pos[1]]
+                    for k in eachindex(t_all)
+                        t_all[k] = t_ref +
+                                   atan(sin(t_all[k] - t_ref), cos(t_all[k] - t_ref))
+                    end
+                    ew_state = EndwallIDWState(
+                        curve, u_all, t_all, drv_pos, fixed_pos;
+                        pitch_theta = pitch_theta,
+                        window_periods = 2,
+                        local_rotation_2d = false,
+                        closed_blade_loop = false
+                    )
+                    c_emb = ffd2_blk === nothing ? nothing :
+                            embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
+                    push!(
+                        slides,
+                        _AutoEndwallSlide{Float64}(
+                            cs, curve, c_emb, ew_local, collect(is_bj), collect(is_fx),
+                            drv_pos, ew_state, u_all, t_all, block_idx_2d, tip_drv
+                        )
+                    )
+                end
+            end
         end
     end
 
     if (has_hub || has_shroud) && !isempty(mov_local)
         hc = has_hub ? hub_curve : shroud_curve
         sc = has_shroud ? shroud_curve : hub_curve
-        shroud_tip_here = _resolve_zone_patch_names(zone, tc.shroud_tip_patches)
-        hub_tip_here = _resolve_zone_patch_names(zone, tc.hub_tip_patches)
-        has_shroud_tip_match = !isempty(shroud_tip_here)
-        has_hub_tip_match = !isempty(hub_tip_here)
         if has_shroud_tip_match
             blade_touches_shroud = false
         end
-        δ_tip = if has_shroud && !blade_touches_shroud
-            if has_shroud_tip_match
-                tc.shroud_tip_clearance !== nothing ? tc.shroud_tip_clearance :
-                (tc.tip_clearance !== nothing ? tc.tip_clearance : 0.0)
-            elseif isempty(tc.shroud_tip_patches) && tc.tip_clearance !== nothing
-                tc.tip_clearance
-            else
-                0.0
-            end
-        else
-            0.0
-        end
-        δ_hub = (has_hub && has_hub_tip_match) ?
-                (tc.hub_tip_clearance !== nothing ? tc.hub_tip_clearance : 0.0) : 0.0
+        δ_tip = (has_shroud && !blade_touches_shroud) ? δ_tip_zone : 0.0
+        δ_hub = has_hub ? δ_hub_zone : 0.0
         s_norm = Vector{Float64}(undef, length(mov_local))
         for (j, si) in enumerate(mov_local)
             vi = s2v[si]

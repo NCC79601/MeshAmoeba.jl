@@ -226,4 +226,31 @@ using MeshAmoeba
         @test fcfg.blocks[2].target_zones == ["R1"]
         @test fcfg.blocks[2].target_patches == ["R1:Blade", "R1:BladeTip"]
     end
+
+    @testset "Multi-Stage TipClearanceConfig Round-Trip" begin
+        yml_tc = """
+        tip_clearances:
+          - endwall: shroud
+            clearance: 0.0005
+            patches: ["R1:Blade"]
+          - endwall: hub
+            clearance: 0.0003
+            patches: ["S1:Blade"]
+        endwall_patches: ["R1:Hub", "R1:Shroud", "S1:Hub", "S1:Shroud"]
+        """
+        fcfg = parse_ffd_config(YAML.load("blocks: []"), YAML.load(yml_tc))
+        @test fcfg.turbomachinery !== nothing
+        tcs = fcfg.turbomachinery.tip_clearances
+        @test length(tcs) == 2
+        @test tcs[1] == TipClearanceConfig(:shroud, 0.0005, ["R1:Blade"])
+        @test tcs[2] == TipClearanceConfig(:hub, 0.0003, ["S1:Blade"])
+        # Legacy compatibility when tip_clearances is absent
+        yml_leg = """
+        shroud_tip_clearance: 0.0004
+        shroud_tip_patches: ["Blade"]
+        """
+        fcfg_leg = parse_ffd_config(YAML.load("blocks: []"), YAML.load(yml_leg))
+        @test fcfg_leg.turbomachinery.shroud_tip_clearance == 0.0004
+        @test fcfg_leg.turbomachinery.shroud_tip_patches == ["Blade"]
+    end
 end
