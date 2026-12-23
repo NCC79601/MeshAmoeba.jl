@@ -338,16 +338,16 @@ export const api = {
       body: JSON.stringify(params)
     }),
 
-  undo: () =>
+  undo: (nodeId?: string) =>
     jsonRequest<AppStatePayload>("/api/history/undo", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(nodeId ? { node_id: nodeId } : {})
     }),
 
-  redo: () =>
+  redo: (nodeId?: string) =>
     jsonRequest<AppStatePayload>("/api/history/redo", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(nodeId ? { node_id: nodeId } : {})
     }),
 
   inferPeriodicity: (body: {
@@ -444,7 +444,8 @@ export class DeformSocketClient {
     delta: Vec3 | [number, number],
     evalConstraints = true,
     blockIndex = 1,
-    runPreview = evalConstraints
+    runPreview = evalConstraints,
+    opts?: { space?: "local" | "world"; commit?: boolean }
   ): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
@@ -454,9 +455,11 @@ export class DeformSocketClient {
       delta,
       block_index: blockIndex,
       eval_constraints: evalConstraints,
-      run_preview: runPreview
+      run_preview: runPreview,
+      ...(opts?.space ? { space: opts.space } : {}),
+      ...(opts?.commit !== undefined ? { commit: opts.commit } : {})
     };
-    if (evalConstraints || runPreview) {
+    if (evalConstraints || runPreview || opts?.commit) {
       this.cancelPending();
       this.sendNow(msg);
     } else {
@@ -469,7 +472,8 @@ export class DeformSocketClient {
     updates: Array<{ cp_index: number; delta: number[] }>,
     evalConstraints = true,
     blockIndex = 1,
-    runPreview = evalConstraints
+    runPreview = evalConstraints,
+    opts?: { space?: "local" | "world"; commit?: boolean }
   ): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
@@ -478,9 +482,11 @@ export class DeformSocketClient {
       block_index: blockIndex,
       updates,
       eval_constraints: evalConstraints,
-      run_preview: runPreview
+      run_preview: runPreview,
+      ...(opts?.space ? { space: opts.space } : {}),
+      ...(opts?.commit !== undefined ? { commit: opts.commit } : {})
     };
-    if (evalConstraints || runPreview) {
+    if (evalConstraints || runPreview || opts?.commit) {
       this.cancelPending();
       this.sendNow(msg);
     } else {

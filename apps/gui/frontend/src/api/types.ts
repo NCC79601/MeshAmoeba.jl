@@ -157,6 +157,7 @@ export interface FFDBlockInfo {
   cp_offset: number;
   target_zones?: string[];
   target_patches?: string[];
+  curve_type?: "bspline" | "bezier_hermite";
 }
 
 export interface TipClearanceEntry {
@@ -593,6 +594,8 @@ export type WsClientMessage =
       block_index?: number;
       eval_constraints?: boolean;
       run_preview?: boolean;
+      space?: "local" | "world";
+      commit?: boolean;
     }
   | {
       type: "set_cps";
@@ -601,6 +604,8 @@ export type WsClientMessage =
       updates: Array<{ cp_index: number; delta: number[] }>;
       eval_constraints?: boolean;
       run_preview?: boolean;
+      space?: "local" | "world";
+      commit?: boolean;
     }
   | { type: "eval_constraints"; seq: number }
   | { type: "eval_preview"; seq: number }

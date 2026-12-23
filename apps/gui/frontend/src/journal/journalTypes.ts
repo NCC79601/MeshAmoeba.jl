@@ -68,7 +68,7 @@ export interface JournalRuntimeApi {
   setCpDelta: (blockIndex: number, cpIndex: number, delta: Vec3) => Promise<void>;
   setCpsBatchDelta: (
     blockIndex: number,
-    updates: Array<{ cp_index: number; delta: Vec3 }>
+    updates: Array<{ cp_index: number; delta: Vec3 | [number, number] }>
   ) => Promise<void>;
   setCp2dDelta: (blockIndex: number, cpIndex: number, delta: [number, number]) => Promise<void>;
   setCpBaseline: (blockIndex: number, cpIndex: number, position: Vec3) => Promise<void>;

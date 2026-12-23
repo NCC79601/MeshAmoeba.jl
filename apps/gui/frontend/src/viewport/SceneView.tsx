@@ -915,8 +915,45 @@ export function SceneView(props: SceneViewProps) {
       }
     };
 
+    let lastHoverPatch: PatchEntry | null = null;
     const onWindowPointerMove = (ev: PointerEvent) => {
-      if (!leftDownValid || toolModeRef.current !== "select") return;
+      if (!leftDownValid) {
+        const m = toolModeRef.current;
+        if (
+          renderer.domElement.dataset.ffdHoverCursor !== "1" &&
+          (m === "select" || m === "pick_point" || m === "pick_face")
+        ) {
+          const entries = patchEntriesRef.current.filter((e) => e.mesh.visible && e.pickable);
+          if (entries.length > 0) {
+            toPointerNdc(ev);
+            const hits = raycaster.intersectObjects(
+              entries.map((e) => e.mesh),
+              false
+            );
+            const hitEntry =
+              hits.length > 0 ? entries.find((e) => e.mesh === hits[0].object) ?? null : null;
+            if (hitEntry !== lastHoverPatch) {
+              if (lastHoverPatch) {
+                const mat = lastHoverPatch.mesh.material as THREE.MeshStandardMaterial;
+                mat.emissiveIntensity = Math.max(0, mat.emissiveIntensity - 0.14);
+              }
+              lastHoverPatch = hitEntry;
+              if (hitEntry) {
+                const mat = hitEntry.mesh.material as THREE.MeshStandardMaterial;
+                if (mat.emissive.getHex() === 0) mat.emissive.setHex(0xffffff);
+                mat.emissiveIntensity = Math.min(0.42, mat.emissiveIntensity + 0.14);
+              }
+            }
+            renderer.domElement.style.cursor = hitEntry
+              ? m === "pick_point" || m === "pick_face"
+                ? "crosshair"
+                : "pointer"
+              : "";
+          }
+        }
+        return;
+      }
+      if (toolModeRef.current !== "select") return;
       if (Math.hypot(ev.clientX - leftDownX, ev.clientY - leftDownY) < 5) return;
       if (brushSelectRef.current) {
         if (!brushActive) {
@@ -1492,7 +1529,7 @@ export function SceneView(props: SceneViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
 
-  // Build crisp patch-boundary Feature Edges (edges shared by >= 2 patches in a zone).
+  // Build crisp Feature Edges: inter-patch boundaries union intra-patch sharp creases (dihedral > 30 deg).
   useEffect(() => {
     const group = featureEdgesGroupRef.current;
     if (!group || !threeCtx) return;
@@ -1501,21 +1538,27 @@ export function SceneView(props: SceneViewProps) {
     const feMat = new THREE.LineBasicMaterial({
       color: theme === "light" ? 0x0f172a : 0xf1f5f9,
       transparent: true,
-      opacity: theme === "light" ? 0.72 : 0.78,
+      opacity: theme === "light" ? 0.78 : 0.84,
       depthWrite: false
     });
+    const creaseCosThreshold = Math.cos((30 * Math.PI) / 180);
     for (const zone of surface.zones) {
       const nVerts = zone.meta.n_verts || zone.positions.length / 3;
+      const srcCoords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+      const posArr =
+        srcCoords.length === nVerts * 3 ? srcCoords.slice() : zone.positions.slice();
       const edgePatchMap = new Map<string, number>();
       const sharedPairs: number[] = [];
       const seenShared = new Set<string>();
+      const unsplitEdges = new Set<string>();
       const hasEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
       for (let pi = 0; pi < zone.meta.patches.length; pi += 1) {
         const patch = zone.meta.patches[pi];
-        const addEdge = (a: number, b: number) => {
+        const addEdge = (a: number, b: number, fromUnsplit: boolean) => {
           const lo = a < b ? a : b;
           const hi = a < b ? b : a;
           const k = `${lo}:${hi}`;
+          if (fromUnsplit) unsplitEdges.add(k);
           const prev = edgePatchMap.get(k);
           if (prev === undefined) {
             edgePatchMap.set(k, pi);
@@ -1535,7 +1578,7 @@ export function SceneView(props: SceneViewProps) {
           const start = patch.edge_start * 2;
           const end = start + patch.edge_count * 2;
           for (let i = start; i < end; i += 2) {
-            addEdge(zone.edgeIndices[i], zone.edgeIndices[i + 1]);
+            addEdge(zone.edgeIndices[i], zone.edgeIndices[i + 1], true);
           }
         } else {
           const start = patch.tri_start * 3;
@@ -1544,17 +1587,52 @@ export function SceneView(props: SceneViewProps) {
             const a = zone.indices[i];
             const b = zone.indices[i + 1];
             const c = zone.indices[i + 2];
-            addEdge(a, b);
-            addEdge(b, c);
-            addEdge(c, a);
+            addEdge(a, b, false);
+            addEdge(b, c, false);
+            addEdge(c, a, false);
+          }
+        }
+      }
+      // Intra-patch sharp geometric creases (dihedral > 30 deg) on true unsplit mesh edges.
+      const edgeNormalMap = new Map<string, [number, number, number]>();
+      for (const patch of zone.meta.patches) {
+        const start = patch.tri_start * 3;
+        const end = start + patch.tri_count * 3;
+        for (let i = start; i < end; i += 3) {
+          const a = zone.indices[i];
+          const b = zone.indices[i + 1];
+          const c = zone.indices[i + 2];
+          const ax = posArr[a * 3], ay = posArr[a * 3 + 1], az = posArr[a * 3 + 2];
+          const abx = posArr[b * 3] - ax, aby = posArr[b * 3 + 1] - ay, abz = posArr[b * 3 + 2] - az;
+          const acx = posArr[c * 3] - ax, acy = posArr[c * 3 + 1] - ay, acz = posArr[c * 3 + 2] - az;
+          const nx = aby * acz - abz * acy;
+          const ny = abz * acx - abx * acz;
+          const nz = abx * acy - aby * acx;
+          const nLen = Math.hypot(nx, ny, nz);
+          if (nLen <= 1e-18) continue;
+          const ux = nx / nLen, uy = ny / nLen, uz = nz / nLen;
+          const triPairs: Array<[number, number]> = [[a, b], [b, c], [c, a]];
+          for (const [u, v] of triPairs) {
+            const lo = u < v ? u : v;
+            const hi = u < v ? v : u;
+            const k = `${lo}:${hi}`;
+            if (seenShared.has(k)) continue;
+            if (hasEdges && !unsplitEdges.has(k)) continue;
+            const prevN = edgeNormalMap.get(k);
+            if (!prevN) {
+              edgeNormalMap.set(k, [ux, uy, uz]);
+            } else {
+              const d = prevN[0] * ux + prevN[1] * uy + prevN[2] * uz;
+              if (d < creaseCosThreshold) {
+                seenShared.add(k);
+                sharedPairs.push(lo, hi);
+              }
+            }
           }
         }
       }
       if (sharedPairs.length === 0) continue;
-      const srcCoords = liveCoords[zone.meta.zone_index] ?? zone.positions;
       const geo = new THREE.BufferGeometry();
-      const posArr =
-        srcCoords.length === nVerts * 3 ? srcCoords.slice() : zone.positions.slice();
       geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
       geo.setIndex(new THREE.BufferAttribute(new Uint32Array(sharedPairs), 1));
       const lines = new THREE.LineSegments(geo, feMat);

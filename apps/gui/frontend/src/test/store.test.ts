@@ -17,7 +17,11 @@ import {
 } from "../state/store";
 import { getRoleSwatchColor } from "../theme/cadTheme";
 import { validateConnection } from "../workflow/dagValidation";
-import { applyGroupTransform, pruneReverseTranslateHandles } from "../viewport/FFDGizmo";
+import {
+  applyGroupTransform,
+  pruneReverseTranslateHandles,
+  upgradeRotateRingsToFullCircles
+} from "../viewport/FFDGizmo";
 import {
   classifyWheelGesture,
   getPatchColorCss,
@@ -26,6 +30,7 @@ import {
 } from "../viewport/SceneView";
 import {
   evalClampedUniformBSplineCurve,
+  piecewiseCubicBezierKnots,
   sample2DBlockBoundaryCurves,
   sample3DBlockBoundaryCurves
 } from "../viewport/bsplineEval";
@@ -956,5 +961,62 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
         targetHandle: "mesh_in"
       }).valid
     ).toBe(false);
+  });
+});
+
+describe("Round 05 bezier_hermite knots and full-circle rotate gizmo", () => {
+  it("builds piecewise cubic Bezier knot vectors and evaluates C^1 boundary curves", () => {
+    expect(piecewiseCubicBezierKnots(4)).toEqual([0, 0, 0, 0, 1, 1, 1, 1]);
+    expect(piecewiseCubicBezierKnots(7)).toEqual([0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 1, 1, 1]);
+    expect(() => piecewiseCubicBezierKnots(5)).toThrow();
+    const cps: number[][] = [];
+    for (let j = 0; j < 2; j += 1) {
+      for (let i = 0; i < 7; i += 1) {
+        const y = i === 3 ? 0.5 : 0.0;
+        cps.push([i / 6, j + y]);
+      }
+    }
+    const curves = sample2DBlockBoundaryCurves(cps, [7, 2], [3, 1], 17, "bezier_hermite");
+    expect(curves).toHaveLength(4);
+    // Exact midpoint interpolation at anchor #4 (u = 0.5).
+    expect(curves[0][8][1]).toBeCloseTo(0.5, 6);
+  });
+
+  it("upgrades X/Y/Z rotate rings to full 2*PI while preserving the outer E ring", () => {
+    const rGroup = new THREE.Group();
+    for (const name of ["X", "Y", "Z"]) {
+      const m = new THREE.Mesh(
+        new THREE.TorusGeometry(0.5, 0.0075, 3, 32, Math.PI),
+        new THREE.MeshBasicMaterial()
+      );
+      m.name = name;
+      rGroup.add(m);
+    }
+    const eRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.75, 0.0075, 3, 32, Math.PI * 2),
+      new THREE.MeshBasicMaterial()
+    );
+    eRing.name = "E";
+    rGroup.add(eRing);
+    const fakeGizmo = Object.assign(new THREE.Object3D(), {
+      isTransformControlsGizmo: true,
+      gizmo: { rotate: rGroup }
+    });
+    expect(upgradeRotateRingsToFullCircles(fakeGizmo)).toBe(3);
+    const eAfter = rGroup.children.find((c) => c.name === "E");
+    expect(eAfter).toBeDefined();
+    const expectedNormalAxis: Record<string, "x" | "y" | "z"> = { X: "x", Y: "y", Z: "z" };
+    for (const name of ["X", "Y", "Z"]) {
+      const m = rGroup.children.find((c) => c.name === name) as THREE.Mesh;
+      const box = new THREE.Box3().setFromObject(m);
+      const size = box.getSize(new THREE.Vector3());
+      const normAxis = expectedNormalAxis[name];
+      expect(size[normAxis]).toBeLessThan(0.05);
+      for (const ax of ["x", "y", "z"] as const) {
+        if (ax !== normAxis) {
+          expect(size[ax]).toBeGreaterThan(0.95);
+        }
+      }
+    }
   });
 });

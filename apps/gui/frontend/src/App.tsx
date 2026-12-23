@@ -513,8 +513,13 @@ export function App() {
   );
 
   const isWorkflowTab = activeTab.kind === "workflow";
-  const canUndo = isWorkflowTab ? state.workflowPast.length > 0 : Boolean(state.app?.can_undo);
-  const canRedo = isWorkflowTab ? state.workflowFuture.length > 0 : Boolean(state.app?.can_redo);
+  const activeTabStage = state.stageStateByTab[activeTab.id];
+  const canUndo = isWorkflowTab
+    ? state.workflowPast.length > 0
+    : Boolean(activeTabStage?.can_undo ?? state.app?.can_undo);
+  const canRedo = isWorkflowTab
+    ? state.workflowFuture.length > 0
+    : Boolean(activeTabStage?.can_redo ?? state.app?.can_redo);
 
   const handleUndo = useCallback(async () => {
     if (isWorkflowTab) {
@@ -524,14 +529,28 @@ export function App() {
       scheduleWorkflowPersist(target);
       return;
     }
-    if (!state.app?.can_undo || busy) return;
+    if (!canUndo || busy) return;
     await flushPendingWorkflowSave();
     setBusy(true);
     try {
-      const next = await api.undo();
-      dispatch({ type: "SET_APP_STATE", payload: next });
-      if (next.zones.length > 0) {
-        await refreshBinaryAssets(next.obstacles.map((o) => o.index), false);
+      const targetNodeId = activeTab.nodeId;
+      const next = await api.undo(targetNodeId);
+      if (targetNodeId && next.node_id) {
+        dispatch({ type: "SET_TAB_STAGE_STATE", tabId: activeTab.id, payload: next });
+        if (next.zones.length > 0 && activeTab.kind !== "deform_mesh") {
+          const mag2 = await api.fetchNodeSurface(targetNodeId);
+          dispatch({
+            type: "SET_TAB_STAGE_SURFACE",
+            tabId: activeTab.id,
+            surface: mag2,
+            fitCamera: false
+          });
+        }
+      } else {
+        dispatch({ type: "SET_APP_STATE", payload: next });
+        if (next.zones.length > 0) {
+          await refreshBinaryAssets(next.obstacles.map((o) => o.index), false);
+        }
       }
       flashInfo("Undid last action.");
     } catch (err) {
@@ -541,8 +560,11 @@ export function App() {
     }
   }, [
     isWorkflowTab,
+    activeTab.id,
+    activeTab.nodeId,
+    activeTab.kind,
     state.workflowPast,
-    state.app?.can_undo,
+    canUndo,
     busy,
     scheduleWorkflowPersist,
     flushPendingWorkflowSave,
@@ -559,14 +581,28 @@ export function App() {
       scheduleWorkflowPersist(target);
       return;
     }
-    if (!state.app?.can_redo || busy) return;
+    if (!canRedo || busy) return;
     await flushPendingWorkflowSave();
     setBusy(true);
     try {
-      const next = await api.redo();
-      dispatch({ type: "SET_APP_STATE", payload: next });
-      if (next.zones.length > 0) {
-        await refreshBinaryAssets(next.obstacles.map((o) => o.index), false);
+      const targetNodeId = activeTab.nodeId;
+      const next = await api.redo(targetNodeId);
+      if (targetNodeId && next.node_id) {
+        dispatch({ type: "SET_TAB_STAGE_STATE", tabId: activeTab.id, payload: next });
+        if (next.zones.length > 0 && activeTab.kind !== "deform_mesh") {
+          const mag2 = await api.fetchNodeSurface(targetNodeId);
+          dispatch({
+            type: "SET_TAB_STAGE_SURFACE",
+            tabId: activeTab.id,
+            surface: mag2,
+            fitCamera: false
+          });
+        }
+      } else {
+        dispatch({ type: "SET_APP_STATE", payload: next });
+        if (next.zones.length > 0) {
+          await refreshBinaryAssets(next.obstacles.map((o) => o.index), false);
+        }
       }
       flashInfo("Redid action.");
     } catch (err) {
@@ -576,8 +612,11 @@ export function App() {
     }
   }, [
     isWorkflowTab,
+    activeTab.id,
+    activeTab.nodeId,
+    activeTab.kind,
     state.workflowFuture,
-    state.app?.can_redo,
+    canRedo,
     busy,
     scheduleWorkflowPersist,
     flushPendingWorkflowSave,
@@ -860,7 +899,10 @@ export function App() {
           ]
         });
       }
-      wsRef.current?.sendCpDelta(idx1Based, delta, false, state.activeFfdBlockIndex, false);
+      wsRef.current?.sendCpDelta(idx1Based, delta, false, state.activeFfdBlockIndex, false, {
+        space: "world",
+        commit: true
+      });
       scheduleDeferredPreview();
       recordStep(
         `Deform CP #${idx1Based}`,
@@ -919,7 +961,10 @@ export function App() {
           });
         }
       }
-      wsRef.current?.sendCpsBatch(updates, false, state.activeFfdBlockIndex, false);
+      wsRef.current?.sendCpsBatch(updates, false, state.activeFfdBlockIndex, false, {
+        space: "world",
+        commit: true
+      });
       scheduleDeferredPreview();
       recordStep(
         `Deform ${updates.length} CPs`,
@@ -969,7 +1014,7 @@ export function App() {
           })
         });
       }
-      wsRef.current?.sendCpsBatch(updates, false, blockIndex, false);
+      wsRef.current?.sendCpsBatch(updates, false, blockIndex, false, { commit: true });
       scheduleDeferredPreview();
     },
     [cancelDeferredPreview, scheduleDeferredPreview, state.app?.ffd_blocks]
@@ -992,7 +1037,7 @@ export function App() {
           ]
         });
       }
-      wsRef.current?.sendCpDelta(cpIndex1Based, delta, false, blockIndex, false);
+      wsRef.current?.sendCpDelta(cpIndex1Based, delta, false, blockIndex, false, { commit: true });
       scheduleDeferredPreview();
       recordStep(
         `Deform 2D CP #${cpIndex1Based}`,
@@ -1975,11 +2020,11 @@ export function App() {
                 ]
               });
             }
-            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false);
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false, { commit: true });
           },
           setCpsBatchDelta: async (
             blockIndex: number,
-            updates: Array<{ cp_index: number; delta: Vec3 }>
+            updates: Array<{ cp_index: number; delta: Vec3 | [number, number] }>
           ) => {
             const blk = blocksRef.current.find((b) => b.index === blockIndex);
             if (blk) {
@@ -1987,13 +2032,16 @@ export function App() {
                 .map((u) => {
                   const base = blk.cp_coords0[u.cp_index - 1];
                   if (!base) return null;
+                  const is2d = blk.dim === 2 || u.delta.length === 2;
                   return {
                     cp_index: u.cp_index,
-                    position: [
-                      (base[0] ?? 0) + u.delta[0],
-                      (base[1] ?? 0) + u.delta[1],
-                      (base[2] ?? 0) + u.delta[2]
-                    ]
+                    position: is2d
+                      ? [(base[0] ?? 0) + u.delta[0], (base[1] ?? 0) + u.delta[1]]
+                      : [
+                          (base[0] ?? 0) + u.delta[0],
+                          (base[1] ?? 0) + u.delta[1],
+                          (base[2] ?? 0) + (u.delta[2] ?? 0)
+                        ]
                   };
                 })
                 .filter((x): x is { cp_index: number; position: number[] } => x !== null);
@@ -2005,7 +2053,7 @@ export function App() {
                 });
               }
             }
-            wsRef.current?.sendCpsBatch(updates, false, blockIndex, false);
+            wsRef.current?.sendCpsBatch(updates, false, blockIndex, false, { commit: true });
           },
           setCp2dDelta: async (blockIndex: number, cpIndex: number, delta: [number, number]) => {
             const blk = blocksRef.current.find((b) => b.index === blockIndex);
@@ -2022,7 +2070,7 @@ export function App() {
                 ]
               });
             }
-            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false);
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false, { commit: true });
           },
           setCpBaseline: async (
             blockIndex: number,

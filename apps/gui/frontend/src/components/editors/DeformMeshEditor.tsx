@@ -266,7 +266,8 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         cpFlat,
         [b.n_cp[0] ?? 2, b.n_cp[1] ?? 2],
         [b.degrees[0] ?? 1, b.degrees[1] ?? 1],
-        20
+        20,
+        b.curve_type ?? "bspline"
       ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
       return {
         blockName: b.name,
