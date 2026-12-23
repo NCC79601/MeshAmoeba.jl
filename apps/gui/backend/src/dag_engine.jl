@@ -206,6 +206,7 @@ function _mark_descendants_outdated!(st::GUIState, root_id::AbstractString)
         if rec.status != "unconnected"
             rec.status = "outdated"
             rec.status_message = "Upstream changed — update required."
+            _sync_node_spec_to_workflow!(st, rec)
         end
         for nxt in _downstream_ids(st, nid)
             nxt in seen || push!(queue, nxt)
@@ -1667,6 +1668,9 @@ function update_node!(st::GUIState, nid::AbstractString)::Dict{String, Any}
                 _evaluate_node!(st, uid)
             end
         end
+        if st.node_records[nid].kind != "deform_mesh"
+            _mark_descendants_outdated!(st, nid)
+        end
         node_state_dict(st, nid)
     end
 end
@@ -1940,8 +1944,24 @@ function _parse_turbo_spec_dict(td::AbstractDict)::TurbomachineryConfig
         (isfinite(st_c) && st_c >= 0.0) ||
             throw(ArgumentError("`shroud_tip_clearance` must be finite and >= 0."))
     end
+    tc_entries = TipClearanceConfig[]
+    if haskey(td, "tip_clearances") && td["tip_clearances"] !== nothing
+        for raw_e in td["tip_clearances"]
+            raw_e isa AbstractDict || continue
+            ew_s = Symbol(lowercase(strip(String(get(raw_e, "endwall", "shroud")))))
+            ew_s in (:hub, :shroud) ||
+                throw(ArgumentError("`tip_clearances[].endwall` must be `hub` or `shroud`."))
+            cl_v = Float64(get(raw_e, "clearance", 0.0))
+            (isfinite(cl_v) && cl_v >= 0.0) ||
+                throw(ArgumentError("`tip_clearances[].clearance` must be finite and >= 0."))
+            p_l = String[String(x)
+                         for x in get(raw_e, "patches", String[])
+                         if !isempty(strip(String(x)))]
+            push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
+        end
+    end
     return TurbomachineryConfig(
-        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c
+        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
     )
 end
 

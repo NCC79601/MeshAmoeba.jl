@@ -2814,6 +2814,47 @@ end
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("path" => st_yml)))
                 @test r_stl.status == 200
+
+                # D. Round 03: tip_clearances round-trip, cylindrical-sector 3D init,
+                # and upstream mutation -> downstream outdated propagation
+                j_tc = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f3_a",
+                        "action" => "set_turbomachinery",
+                        "enabled" => true,
+                        "tip_clearances" => [
+                            Dict("endwall" => "shroud", "clearance" => 0.0005,
+                            "patches" => ["BladeAlias"])
+                        ],
+                        "endwall_patches" => String[],
+                        "mixing_plane_patches" => String[]
+                    ))).body))
+                @test j_tc["turbomachinery"] !== nothing
+                @test length(j_tc["turbomachinery"]["tip_clearances"]) == 1
+                @test j_tc["turbomachinery"]["tip_clearances"][1]["endwall"] == "shroud"
+                @test j_tc["turbomachinery"]["tip_clearances"][1]["clearance"] ≈ 0.0005
+
+                # Cylindrical-sector 3D FFD init when parented to a 2D meridional block
+                j_c3_cyl = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f3_a", "action" => "create_block",
+                        "name" => "cyl_child_3d", "dim" => 3,
+                        "n_cp" => [2, 2, 2], "degrees" => [1, 1, 1],
+                        "parent" => "m_fast", "nesting_mode" => "param_space"
+                    ))).body))
+                cyl_blk = only([b
+                                for b in j_c3_cyl["ffd_blocks"]
+                                if b["name"] == "cyl_child_3d"])
+                @test length(cyl_blk["cp_coords0"]) == 8
+
+                # Upstream update marks downstream deform node outdated
+                r_u2 = HTTP.post("$base/api/node/f3_a/update",
+                    ["Content-Type" => "application/json"], "{}")
+                j_u2 = JSON3.read(String(r_u2.body))
+                @test j_u2["node_status"] == "ready"
+                @test j_u2["node_statuses"]["dm_a"]["status"] == "outdated"
             finally
                 close(server)
             end

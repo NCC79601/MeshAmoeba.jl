@@ -97,6 +97,119 @@ function _parse_cf(raw, dim::Int)::Vector{Tuple{Int, Int}}
     return out
 end
 
+function _init_cylindrical_sector_cp(
+        cfg::DeformationConfig,
+        surfaces::Vector{SurfaceZoneCache},
+        ncp::Vector{Int},
+        target_zones::Vector{String},
+        target_patches::Vector{String};
+        bmin_fb::Vector{Float64} = zeros(3),
+        bmax_fb::Vector{Float64} = ones(3)
+)
+    isempty(surfaces) && return nothing
+    cs = cfg.mesh.coordinate_system
+    origin, axis = cs isa CylindricalCoordSystem ?
+                   (SVector{3, Float64}(cs.origin), SVector{3, Float64}(cs.axis)) :
+                   (SVector{3, Float64}(0.0, 0.0, 0.0), SVector{3, Float64}(0.0, 0.0, 1.0))
+    e1, e2, e3 = MeshAmoeba.orthonormal_frame(axis)
+    tz_set = Set{String}(target_zones)
+    tp_set = Set{String}(target_patches)
+    zs = Float64[]
+    rs = Float64[]
+    ts = Float64[]
+    for (iz, zc) in enumerate(cfg.mesh.zones)
+        iz <= length(surfaces) || continue
+        (!isempty(tz_set) && !(zc.name in tz_set)) && continue
+        sc = surfaces[iz]
+        for pm in sc.patches
+            pname = String(pm["name"])
+            role = String(pm["role"])
+            role == "internal" && continue
+            if !isempty(tp_set)
+                ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
+            elseif role != "moving"
+                continue
+            end
+            ts_i = Int(pm["tri_start"])
+            tc_i = Int(pm["tri_count"])
+            for f in (ts_i + 1):(ts_i + tc_i), k in 1:3
+
+                vid = sc.tris[k, f]
+                d = SVector{3, Float64}(
+                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                ) - origin
+                z = dot(d, e3)
+                c1 = dot(d, e1)
+                c2 = dot(d, e2)
+                push!(zs, z)
+                push!(rs, hypot(c1, c2))
+                push!(ts, atan(c2, c1))
+            end
+        end
+    end
+    # Fallback to all non-internal surface vertices in matching zones.
+    if isempty(zs)
+        for (iz, zc) in enumerate(cfg.mesh.zones)
+            iz <= length(surfaces) || continue
+            (!isempty(tz_set) && !(zc.name in tz_set)) && continue
+            sc = surfaces[iz]
+            for vid in axes(sc.verts0, 2)
+                d = SVector{3, Float64}(
+                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                ) - origin
+                z = dot(d, e3)
+                c1 = dot(d, e1)
+                c2 = dot(d, e2)
+                push!(zs, z)
+                push!(rs, hypot(c1, c2))
+                push!(ts, atan(c2, c1))
+            end
+        end
+    end
+    isempty(zs) && return nothing
+    t_mean = atan(sum(sin.(ts)) / length(ts), sum(cos.(ts)) / length(ts))
+    t_uw = Float64[t_mean + atan(sin(t - t_mean), cos(t - t_mean)) for t in ts]
+    z0, z1 = minimum(zs), maximum(zs)
+    r0, r1 = minimum(rs), maximum(rs)
+    t0, t1 = minimum(t_uw), maximum(t_uw)
+    # Full-360° clouds cannot be represented as a single injective cylindrical sector.
+    (r1 > 1.0e-5 && (t1 - t0) < 1.8 * π) || return nothing
+    dz = max(z1 - z0, 1.0e-4)
+    dr = max(r1 - r0, 1.0e-4)
+    dt = max(t1 - t0, 1.0e-3)
+    z0 -= 0.05 * dz
+    z1 += 0.05 * dz
+    r0 = max(1.0e-4 * r1, r0 - 0.05 * dr)
+    r1 += 0.05 * dr
+    t0 -= 0.05 * dt
+    t1 += 0.05 * dt
+    ni, nj, nk = ncp[1], ncp[2], ncp[3]
+    cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
+    x_min = fill(Inf, 3)
+    x_max = fill(-Inf, 3)
+    for k in 1:nk, j in 1:nj, i in 1:ni
+        tz_f = (i - 1) / max(1, ni - 1)
+        tr_f = (j - 1) / max(1, nj - 1)
+        tt_f = (k - 1) / max(1, nk - 1)
+        zv = z0 + tz_f * (z1 - z0)
+        rv = r0 + tr_f * (r1 - r0)
+        tv = t0 + tt_f * (t1 - t0)
+        p = origin + zv * e3 + rv * (cos(tv) * e1 + sin(tv) * e2)
+        for d in 1:3
+            cp[d, i, j, k] = p[d]
+            p[d] < x_min[d] && (x_min[d] = p[d])
+            p[d] > x_max[d] && (x_max[d] = p[d])
+        end
+    end
+    for d in 1:3
+        if !(x_max[d] > x_min[d])
+            x_min[d] = bmin_fb[d]
+            x_max[d] = bmax_fb[d]
+        end
+    end
+    return (cp, x_min, x_max)
+end
+
 function _compute_ffd_default_bounds_from_surfaces(
         cfg::DeformationConfig, surfaces::Vector{SurfaceZoneCache}
 )
@@ -283,6 +396,21 @@ function _mutate_ffd_config(
         tp = haskey(body, "target_patches") ?
              String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
              String[]
+        has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
+                        any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
+        has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
+        if dim == 3 && !haskey(body, "control_points") &&
+           (!has_explicit_box || has_2d_parent) &&
+           (cfg.mesh.coordinate_system isa CylindricalCoordSystem || has_2d_parent)
+            cyl_cp = _init_cylindrical_sector_cp(
+                cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
+            )
+            if cyl_cp !== nothing
+                kind = :control_points
+                cp_arr = cyl_cp[1]
+                bmin, bmax = cyl_cp[2], cyl_cp[3]
+            end
+        end
         new_blk = FFDBlockConfig(
             bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
         )
@@ -584,6 +712,21 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                  String[String(x)
                         for x in body["target_patches"] if !isempty(strip(String(x)))] :
                  String[]
+            has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
+                            any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
+            has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
+            if dim == 3 && !haskey(body, "control_points") &&
+               (!has_explicit_box || has_2d_parent) &&
+               (cfg.mesh.coordinate_system isa CylindricalCoordSystem || has_2d_parent)
+                cyl_cp = _init_cylindrical_sector_cp(
+                    cfg, st.surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
+                )
+                if cyl_cp !== nothing
+                    kind = :control_points
+                    cp_arr = cyl_cp[1]
+                    bmin, bmax = cyl_cp[2], cyl_cp[3]
+                end
+            end
             new_blk = FFDBlockConfig(
                 bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
             )
@@ -843,19 +986,26 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                     (isfinite(st_c) && st_c >= 0.0) ||
                         throw(ArgumentError("`shroud_tip_clearance` must be finite and >= 0."))
                 end
-                if hasmethod(
-                    TurbomachineryConfig,
-                    Tuple{Union{Nothing, Float64}, Vector{Float64}, Vector{String},
-                        Matrix{Float64}, Vector{String}, Vector{String},
-                        Union{Nothing, Float64}, Vector{String}, Union{Nothing, Float64}}
-                )
-                    TurbomachineryConfig(
-                        tc_val, tc_prof, ew_p, uv_mat, mp_p,
-                        ht_p, ht_c, st_p, st_c
-                    )
-                else
-                    TurbomachineryConfig(tc_val, tc_prof, ew_p, uv_mat, mp_p)
+                tc_entries = TipClearanceConfig[]
+                if haskey(body, "tip_clearances") && body["tip_clearances"] !== nothing
+                    for raw_e in body["tip_clearances"]
+                        raw_e isa AbstractDict || continue
+                        ew_s = Symbol(lowercase(strip(String(get(raw_e, "endwall", "shroud")))))
+                        ew_s in (:hub, :shroud) ||
+                            throw(ArgumentError("`tip_clearances[].endwall` must be `hub` or `shroud`."))
+                        cl_v = Float64(get(raw_e, "clearance", 0.0))
+                        (isfinite(cl_v) && cl_v >= 0.0) ||
+                            throw(ArgumentError("`tip_clearances[].clearance` must be finite and >= 0."))
+                        p_l = String[String(x)
+                                     for x in get(raw_e, "patches", String[])
+                                     if !isempty(strip(String(x)))]
+                        push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
+                    end
                 end
+                TurbomachineryConfig(
+                    tc_val, tc_prof, ew_p, uv_mat, mp_p,
+                    ht_p, ht_c, st_p, st_c, tc_entries
+                )
             end
             ffd_cfg = FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), turbo)
             new_cfg = DeformationConfig(

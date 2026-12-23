@@ -621,6 +621,12 @@ function _turbomachinery_dict(cfg::DeformationConfig)
     ht_c = hasproperty(tc, :hub_tip_clearance) ? tc.hub_tip_clearance : nothing
     st_p = hasproperty(tc, :shroud_tip_patches) ? copy(tc.shroud_tip_patches) : String[]
     st_c = hasproperty(tc, :shroud_tip_clearance) ? tc.shroud_tip_clearance : nothing
+    tc_list = hasproperty(tc, :tip_clearances) ?
+              [Dict{String, Any}(
+                   "endwall" => string(e.endwall),
+                   "clearance" => e.clearance,
+                   "patches" => copy(e.patches)
+               ) for e in tc.tip_clearances] : Dict{String, Any}[]
     return Dict{String, Any}(
         "tip_clearance" => tc.tip_clearance,
         "tip_clearance_profile" => copy(tc.tip_clearance_profile),
@@ -630,7 +636,8 @@ function _turbomachinery_dict(cfg::DeformationConfig)
         "hub_tip_patches" => ht_p,
         "hub_tip_clearance" => ht_c,
         "shroud_tip_patches" => st_p,
-        "shroud_tip_clearance" => st_c
+        "shroud_tip_clearance" => st_c,
+        "tip_clearances" => tc_list
     )
 end
 
