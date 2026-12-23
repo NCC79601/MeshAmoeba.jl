@@ -212,6 +212,53 @@ function _route_api(
     elseif method == "POST" && path == "/api/config/load"
         load_case!(st, String(body["path"]))
         return _json_resp(200, state_dict(st), origin)
+    elseif method == "POST" && path == "/api/state/save"
+        dst = abspath(String(body["path"]))
+        out_path = lock(st.lock) do
+            st.session === nothing && throw(ArgumentError("No active session loaded."))
+            save_deformation_state(
+                dst, st.session;
+                alpha = st.alpha,
+                cp_deltas_3d = st.cp_deltas,
+                cp_deltas_2d = st.cp_deltas_2d
+            )
+        end
+        return _json_resp(200, Dict("ok" => true, "path" => out_path), origin)
+    elseif method == "POST" && path == "/api/state/load"
+        src = abspath(String(body["path"]))
+        res = lock(st.lock) do
+            st.session === nothing && throw(ArgumentError("No active session loaded."))
+            alpha_l, cp3_l, cp2_l = load_deformation_state(src, st.session)
+            if length(alpha_l) == length(st.alpha)
+                copyto!(st.alpha, alpha_l)
+            end
+            if size(cp3_l) == size(st.cp_deltas)
+                copyto!(st.cp_deltas, cp3_l)
+            end
+            if size(cp2_l) == size(st.cp_deltas_2d)
+                copyto!(st.cp_deltas_2d, cp2_l)
+            end
+            eval_surface_and_constraints!(st)
+            st.volume_stale = st.last_quality !== nothing
+            state_dict(st)
+        end
+        return _json_resp(200, res, origin)
+    elseif method == "POST" && path == "/api/script/save"
+        dst = abspath(String(body["path"]))
+        content = String(get(body, "content", ""))
+        mkpath(dirname(dst))
+        write(dst, content)
+        return _json_resp(200, Dict("ok" => true, "path" => dst), origin)
+    elseif method == "POST" && path == "/api/script/load"
+        src = abspath(String(body["path"]))
+        isfile(src) || throw(ArgumentError("Script file not found: `$src`."))
+        content = read(src, String)
+        return _json_resp(
+            200,
+            Dict("ok" => true, "path" => src, "name" => basename(src), "content" =>
+                content),
+            origin
+        )
     elseif method == "POST" && path == "/api/config/save"
         dst = String(body["path"])
         rel = Bool(get(body, "relativize", true))

@@ -334,6 +334,8 @@ function _serialize_node_ffd_blocks(
                 "degrees" => copy(b.degrees),
                 "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
+                "target_zones" => copy(b.target_zones),
+                "target_patches" => copy(b.target_patches),
                 "cp_coords0" => cp0, "cp_coords" => deepcopy(cp0), "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
@@ -382,7 +384,9 @@ function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
         "bmax" => copy(b.bmax),
         "n_cp" => copy(b.n_cp),
         "degrees" => copy(b.degrees),
-        "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces]
+        "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
+        "target_zones" => copy(b.target_zones),
+        "target_patches" => copy(b.target_patches)
     )
     if b.control_points !== nothing
         d["control_points_flat"] = vec(b.control_points)
@@ -404,7 +408,12 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
     else
         nothing
     end
-    return FFDBlockConfig(String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr)
+    tz = String[String(x)
+                for x in get(d, "target_zones", String[]) if !isempty(strip(String(x)))]
+    tp = String[String(x)
+                for x in get(d, "target_patches", String[]) if !isempty(strip(String(x)))]
+    return FFDBlockConfig(
+        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp)
 end
 
 function _copy_surface_cache(sc::SurfaceZoneCache)::SurfaceZoneCache
@@ -467,7 +476,7 @@ function _apply_patch_ops_to_zone!(
             end
             pnames = Set{String}(pnames_vec)
             role = Symbol(lowercase(strip(String(op["role"]))))
-            role in (:moving, :fixed, :free, :periodic, :symmetry) ||
+            role in (:moving, :fixed, :free, :periodic, :symmetry, :internal) ||
                 throw(ArgumentError("Invalid patch role `:$role`."))
             partner = String(get(op, "partner", ""))
             auto_pair = role === :periodic && length(pnames_vec) == 2 && isempty(partner)
@@ -933,7 +942,7 @@ function _record_patch_role_override!(rec::NodeRecord, body)
     end
     isempty(pnames) && throw(ArgumentError("`patch_names` must be non-empty."))
     role = Symbol(lowercase(strip(String(body["role"]))))
-    role in (:moving, :fixed, :free, :periodic, :symmetry) ||
+    role in (:moving, :fixed, :free, :periodic, :symmetry, :internal) ||
         throw(ArgumentError("Invalid patch role `:$role`."))
     partner_in = String(get(body, "partner", ""))
     auto_pair = role === :periodic && length(pnames) == 2 && isempty(partner_in)
@@ -1443,20 +1452,39 @@ function _evaluate_node!(st::GUIState, nid::String)
                 (rec.status = "unconnected"; return nothing)
             _copy_upstream_mesh!(rec, base_rec)
             cfg = rec.stage_config
-            ffd_src = (!isempty(f_ups) &&
-                       st.node_records[f_ups[1]].stage_config !== nothing) ?
-                      st.node_records[f_ups[1]].stage_config.ffd : cfg.ffd
+            blks = FFDBlockConfig[]
+            cpls = NestedCouplingConfig[]
+            turbo = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
+            if !isempty(f_ups)
+                empty!(blks)
+                empty!(cpls)
+                turbo = nothing
+                for fid in f_ups
+                    frec = st.node_records[fid]
+                    if frec.stage_config !== nothing && frec.stage_config.ffd !== nothing
+                        for b in frec.stage_config.ffd.blocks
+                            any(x -> x.name == b.name, blks) || push!(blks, b)
+                        end
+                        for c in frec.stage_config.ffd.couplings
+                            any(x -> x.block_name == c.block_name, cpls) || push!(cpls, c)
+                        end
+                        frec.stage_config.ffd.turbomachinery !== nothing &&
+                            (turbo = frec.stage_config.ffd.turbomachinery)
+                    end
+                end
+            elseif cfg.ffd !== nothing
+                append!(blks, cfg.ffd.blocks)
+                append!(cpls, cfg.ffd.couplings)
+            end
             refs = (!isempty(r_ups) && st.node_records[r_ups[1]].stage_config !== nothing) ?
                    st.node_records[r_ups[1]].stage_config.ref_geom : cfg.ref_geom
-            turbo = ffd_src === nothing ? nothing : ffd_src.turbomachinery
             if haskey(rec.spec, "turbomachinery") &&
                rec.spec["turbomachinery"] isa AbstractDict
                 td = rec.spec["turbomachinery"]
                 turbo = Bool(get(td, "enabled", true)) ?
                         _parse_turbo_spec_dict(td) : nothing
             end
-            ffd_next = ffd_src === nothing ? nothing :
-                       FFDConfig(copy(ffd_src.blocks), copy(ffd_src.couplings), turbo)
+            ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls, turbo)
             scs = SurfaceConstraintConfig[_parse_sc_entry(sd, String[])
                                           for sd in get(rec.spec, "surface_constraints", Any[])
                                           if sd isa AbstractDict]
@@ -1528,12 +1556,46 @@ function _evaluate_node!(st::GUIState, nid::String)
             end
             mrec = st.node_records[m_ups[1]]
             mcfg = mrec.stage_config
-            ffd_cfg = (!isempty(f_ups) &&
-                       st.node_records[f_ups[1]].stage_config !== nothing) ?
-                      st.node_records[f_ups[1]].stage_config.ffd : mcfg.ffd
-            scs = (!isempty(f_ups) && st.node_records[f_ups[1]].stage_config !== nothing) ?
-                  st.node_records[f_ups[1]].stage_config.surface_constraints :
-                  mcfg.surface_constraints
+            # Merge FFD blocks, couplings, turbomachinery, and surface constraints across
+            # ALL upstream FFD nodes so parallel branches (e.g. R1 & S1 3D FFDs) are kept.
+            ffd_cfg = if isempty(f_ups)
+                mcfg.ffd
+            else
+                merged_blks = FFDBlockConfig[]
+                merged_cpls = NestedCouplingConfig[]
+                merged_turbo = nothing
+                for fid in f_ups
+                    frec = st.node_records[fid]
+                    (frec.stage_config === nothing || frec.stage_config.ffd === nothing) &&
+                        continue
+                    ff = frec.stage_config.ffd
+                    for b in ff.blocks
+                        idx = findfirst(x -> x.name == b.name, merged_blks)
+                        idx === nothing ? push!(merged_blks, b) : (merged_blks[idx] = b)
+                    end
+                    for c in ff.couplings
+                        idx = findfirst(x -> x.block_name == c.block_name, merged_cpls)
+                        idx === nothing ? push!(merged_cpls, c) : (merged_cpls[idx] = c)
+                    end
+                    ff.turbomachinery !== nothing && (merged_turbo = ff.turbomachinery)
+                end
+                isempty(merged_blks) ? nothing :
+                FFDConfig(merged_blks, merged_cpls, merged_turbo)
+            end
+            scs = if isempty(f_ups)
+                mcfg.surface_constraints
+            else
+                merged_scs = SurfaceConstraintConfig[]
+                for fid in f_ups
+                    frec = st.node_records[fid]
+                    frec.stage_config === nothing && continue
+                    for sc in frec.stage_config.surface_constraints
+                        idx = findfirst(x -> x.name == sc.name, merged_scs)
+                        idx === nothing ? push!(merged_scs, sc) : (merged_scs[idx] = sc)
+                    end
+                end
+                merged_scs
+            end
             dvs = (!isempty(dv_ups) &&
                    st.node_records[dv_ups[1]].stage_config !== nothing) ?
                   st.node_records[dv_ups[1]].stage_config.design_variables :

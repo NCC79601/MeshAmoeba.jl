@@ -136,7 +136,7 @@ function _compute_deformed_surfaces(st::GUIState)
                 sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
                 sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
                 sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
-                sm.endwall_slides, sm.axisym_boundaries
+                sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx
             )
             tmp_sm, P0_all
         else
@@ -177,21 +177,55 @@ function _compute_deformed_surfaces(st::GUIState)
                 MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
             end
         elseif eval_sm.ffd_2d !== nothing && dP_2d !== nothing
-            # Standalone 2D FFD with zero design variables: clamp and evaluate via core.
-            node2 = eval_sm.ffd_2d.nodes[1]
-            nt2 = size(node2.base_cp_flat, 2)
-            if size(dP_2d, 2) >= nt2
-                d2_cl = copy(@view dP_2d[:, 1:nt2])
-                apply_face_clamping_flat!(d2_cl, node2.n_cp, node2.clamped_faces)
-                dP_2d[:, 1:nt2] .= d2_cl
-                if any(!iszero, d2_cl)
-                    for iz in eachindex(X_surfs)
-                        emb2 = eval_sm.zone_embs_2d[iz]
-                        emb2 === nothing && continue
-                        d2_pts = zeros(Float64, 2, size(X_surfs[iz], 2))
-                        eval_ffd_displacement!(d2_pts, d2_cl, emb2)
-                        MeshAmoeba._apply_2d_displacement_to_surface!(
-                            X_surfs[iz], d2_pts, eval_sm.mov_locals[iz], eval_sm.coord_sys
+            # Standalone 2D FFD (single or multi-block) with zero design variables.
+            off2_c = 0
+            any_nz2 = false
+            for node2 in eval_sm.ffd_2d.nodes
+                nt2 = size(node2.base_cp_flat, 2)
+                if off2_c + nt2 <= size(dP_2d, 2)
+                    sl = @view dP_2d[:, (off2_c + 1):(off2_c + nt2)]
+                    apply_face_clamping_flat!(sl, node2.n_cp, node2.clamped_faces)
+                    any(!iszero, sl) && (any_nz2 = true)
+                end
+                off2_c += nt2
+            end
+            if any_nz2
+                for iz in eachindex(X_surfs)
+                    emb2 = eval_sm.zone_embs_2d[iz]
+                    emb2 === nothing && continue
+                    b2i = iz <= length(eval_sm.zone_2d_block_idx) ?
+                          eval_sm.zone_2d_block_idx[iz] : 1
+                    d2_pts = zeros(Float64, 2, size(X_surfs[iz], 2))
+                    eval_ffd_displacement!(
+                        d2_pts,
+                        MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, b2i),
+                        emb2
+                    )
+                    MeshAmoeba._apply_2d_displacement_to_surface!(
+                        X_surfs[iz], d2_pts, eval_sm.mov_locals[iz], eval_sm.coord_sys
+                    )
+                end
+                for iz in eachindex(eval_sm.spanwise_maps)
+                    smap = eval_sm.spanwise_maps[iz]
+                    smap === nothing && continue
+                    MeshAmoeba._apply_spanwise_endwall_map!(
+                        X_surfs[iz], smap,
+                        MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, smap.block_idx_2d)
+                    )
+                end
+                for iz in eachindex(eval_sm.endwall_slides)
+                    for slide in eval_sm.endwall_slides[iz]
+                        MeshAmoeba._apply_auto_endwall_slide!(
+                            X_surfs[iz], slide,
+                            MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, slide.block_idx_2d)
+                        )
+                    end
+                end
+                for iz in eachindex(eval_sm.axisym_boundaries)
+                    for bnd in eval_sm.axisym_boundaries[iz]
+                        MeshAmoeba._apply_axisym_boundary!(
+                            X_surfs[iz], bnd,
+                            MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, bnd.block_idx_2d)
                         )
                     end
                 end

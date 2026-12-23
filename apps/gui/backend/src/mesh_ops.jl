@@ -82,6 +82,9 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                  String[p
                         for p in cfg.ffd.turbomachinery.mixing_plane_patches
                         if !(p in explicit_mp)] : String[]
+    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
+    zone_2d_block_idx = fill(1, n_z)
+    mov_locals = Vector{Vector{Int}}(undef, n_z)
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = sess.mesh.zones[iz]
@@ -94,7 +97,8 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         mov_locals[iz] = mov_local
         if sess.ffd_tree !== nothing
             pt_e, par_e = MeshAmoeba._build_zone_3d_embeddings(
-                sess.ffd_tree, stage.X_surf0, mov_local
+                sess.ffd_tree, stage.X_surf0, mov_local;
+                ffd_cfg = cfg.ffd, zone = zone, s2v = s2v
             )
             zone_pt_embs[iz] = pt_e
             zone_par_embs[iz] = par_e
@@ -102,12 +106,16 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
             zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
             zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
         end
+        b2_idx = MeshAmoeba._select_zone_2d_block_idx(
+            cfg.ffd, sess.ffd_2d, zone, cfg.mesh.coordinate_system, mov_local, stage.X_surf0
+        )
+        zone_2d_block_idx[iz] = b2_idx
         if sess.ffd_2d !== nothing && !isempty(mov_local)
             pts2 = MeshAmoeba._coords_to_2d(
                 cfg.mesh.coordinate_system, stage.X_surf0, mov_local
             )
             zone_embs_2d[iz] = embed_points(
-                sess.ffd_2d.nodes[1].block, pts2;
+                sess.ffd_2d.nodes[b2_idx].block, pts2;
                 point_indices = mov_local, check_residual = false
             )
         else
@@ -123,15 +131,19 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         undef, n_z
     )
     for iz in 1:n_z
+        b2_idx = zone_2d_block_idx[iz]
         sm_iz, sl_iz = MeshAmoeba._build_zone_endwall_maps(
             cfg, cfg.mesh.zones[iz], sess.mesh.zones[iz], stages[iz].X_surf0,
-            zone_s2v[iz], zone_v2s[iz], mov_locals[iz], old_sm.ffd_2d
+            zone_s2v[iz], zone_v2s[iz], mov_locals[iz], old_sm.ffd_2d;
+            block_idx_2d = b2_idx
         )
         spanwise_maps[iz] = sm_iz
         endwall_slides[iz] = sl_iz
         axisym_boundaries[iz] = MeshAmoeba._build_zone_axisym_boundaries(
             cfg, sess.mesh.zones[iz], stages[iz].X_surf0, zone_v2s[iz],
-            old_sm.ffd_2d, mp_patches
+            old_sm.ffd_2d, mp_patches;
+            zc = cfg.mesh.zones[iz], mov_local = mov_locals[iz], slides = sl_iz,
+            block_idx_2d = b2_idx
         )
     end
     has_auto_ew = any(!isnothing, spanwise_maps) || any(!isempty, endwall_slides)
@@ -146,7 +158,7 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         old_sm.coord_sys, mov_locals,
         old_sm.P0_2d, old_sm.n_cp_2d, old_sm.clamped_2d, old_sm.meridional_parents_3d,
         old_sm.child3d_par_embs_2d, old_sm.has_2d_parent, spanwise_maps,
-        endwall_slides, axisym_boundaries
+        endwall_slides, axisym_boundaries, zone_2d_block_idx
     )
     pipe = DeformationPipeline(
         new_sm, Tuple(stages);
@@ -467,7 +479,7 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
 
         if action == "set_role"
             role = Symbol(lowercase(strip(String(body["role"]))))
-            role in (:moving, :fixed, :free, :periodic, :symmetry) ||
+            role in (:moving, :fixed, :free, :periodic, :symmetry, :internal) ||
                 throw(ArgumentError("Invalid patch role `:$role`."))
             per = haskey(body, "periodicity") && body["periodicity"] !== nothing ?
                   _parse_periodicity_payload(body["periodicity"]) : z.periodicity
@@ -564,7 +576,7 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                                 !isempty(strip(String(body["role"])))
             if has_explicit_role
                 role_sym = Symbol(lowercase(strip(String(body["role"]))))
-                role_sym in (:moving, :fixed, :free, :periodic, :symmetry) ||
+                role_sym in (:moving, :fixed, :free, :periodic, :symmetry, :internal) ||
                     throw(ArgumentError("Invalid patch role `:$role_sym`."))
             else
                 role_sym = :free

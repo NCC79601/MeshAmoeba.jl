@@ -2760,6 +2760,60 @@ end
                 @test j_b3["node_status"] == "ready"
                 @test j_b3["ffd_blocks"][blk3_idx]["cp_coords0"][1][1] ≈ p0_3d[1] - 0.01 atol = 1.0e-12
                 @test st.session === sess_before
+
+                # C. Sprint 09: :internal role, update_block CP preservation, state & script I/O
+                j_upd_p = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "f3_a", "action" => "update_block",
+                        "block_index" => blk3_idx, "name" => "box_fast",
+                        "n_cp" => [2, 2, 2], "degrees" => [1, 1, 1],
+                        "target_zones" => ["Z1"], "target_patches" => ["BladeAlias"],
+                        "reset_box" => false))).body))
+                @test j_upd_p["ffd_blocks"][blk3_idx]["cp_coords0"][1][1] ≈ p0_3d[1] - 0.01 atol = 1.0e-12
+                @test j_upd_p["ffd_blocks"][blk3_idx]["target_zones"] == ["Z1"]
+                @test j_upd_p["ffd_blocks"][blk3_idx]["target_patches"] == ["BladeAlias"]
+
+                j_int = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "dm_a", "zone_index" => 1,
+                        "action" => "set_role", "patch_names" => ["FARFIELD_2D"],
+                        "role" => "internal"))).body))
+                @test j_int["node_status"] == "ready"
+                @test any(p -> p["name"] == "FARFIELD_2D" && p["role"] == "internal",
+                    j_int["zones"][1]["patches"])
+
+                # Flowpath returns zones array with configured zone alias name
+                j_fp = JSON3.read(String(HTTP.post("$base/api/mesh/flowpath",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 0, "node_id" => "f2_a"))).body))
+                @test haskey(j_fp, "zones")
+                @test length(j_fp["zones"]) == 1
+                @test j_fp["zones"][1]["name"] == st.config.mesh.zones[1].name
+
+                # Script save/load endpoints
+                sc_path = joinpath(tmp, "test_replay.js")
+                r_ss = HTTP.post("$base/api/script/save",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => sc_path, "content" => "// replay test\n")))
+                @test r_ss.status == 200
+                r_sl = HTTP.post("$base/api/script/load",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => sc_path)))
+                @test r_sl.status == 200
+                @test JSON3.read(String(r_sl.body))["content"] == "// replay test\n"
+
+                # State save/load endpoints
+                HTTP.post("$base/api/workflow/update-all", [], "{}")
+                st_yml = joinpath(tmp, "gui_state_sidecar.yml")
+                r_sts = HTTP.post("$base/api/state/save",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => st_yml)))
+                @test r_sts.status == 200
+                @test isfile(st_yml)
+                r_stl = HTTP.post("$base/api/state/load",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => st_yml)))
+                @test r_stl.status == 200
             finally
                 close(server)
             end

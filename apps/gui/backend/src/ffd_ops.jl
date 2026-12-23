@@ -277,8 +277,14 @@ function _mutate_ffd_config(
         else
             nothing
         end
+        tz = haskey(body, "target_zones") ?
+             String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
+             String[]
+        tp = haskey(body, "target_patches") ?
+             String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
+             String[]
         new_blk = FFDBlockConfig(
-            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
         )
         blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
         cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
@@ -330,19 +336,19 @@ function _mutate_ffd_config(
             throw(ArgumentError("`degrees` must have $dim entries."))
         cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
              copy(blk.clamped_faces)
-        bounds_changed = any(
-            d -> !isapprox(bmin[d], blk.bmin[d]; rtol = 1.0e-9, atol = 1.0e-12), 1:dim) ||
-                         any(
-            d -> !isapprox(bmax[d], blk.bmax[d]; rtol = 1.0e-9, atol = 1.0e-12), 1:dim)
         same_ncp = ncp_raw == blk.n_cp
         reset_box = Bool(get(body, "reset_box", action == "update_box"))
-        reset_to_parametric = reset_box ||
-                              (blk.kind === :control_points &&
-                               (!same_ncp || bounds_changed))
+        reset_to_parametric = reset_box || (blk.kind === :control_points && !same_ncp)
         new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
         cp_arr = reset_to_parametric ? nothing : blk.control_points
+        tz = haskey(body, "target_zones") ?
+             String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
+             copy(blk.target_zones)
+        tp = haskey(body, "target_patches") ?
+             String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
+             copy(blk.target_patches)
         blks[bidx] = FFDBlockConfig(
-            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
         )
         c_idx = findfirst(c -> c.block_name == old_name, cpls)
         old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -401,7 +407,8 @@ function _mutate_ffd_config(
         cp_arr = reshape(flat0, dim, blk.n_cp...)
         blks[bidx] = FFDBlockConfig(
             blk.name, :control_points, dim, new_bmin, new_bmax,
-            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
+            copy(blk.target_zones), copy(blk.target_patches)
         )
         ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
         validate_config(
@@ -569,8 +576,16 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             else
                 nothing
             end
+            tz = haskey(body, "target_zones") ?
+                 String[String(x)
+                        for x in body["target_zones"] if !isempty(strip(String(x)))] :
+                 String[]
+            tp = haskey(body, "target_patches") ?
+                 String[String(x)
+                        for x in body["target_patches"] if !isempty(strip(String(x)))] :
+                 String[]
             new_blk = FFDBlockConfig(
-                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
             )
             blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
             cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
@@ -620,21 +635,21 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 throw(ArgumentError("`degrees` must have $dim entries."))
             cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
                  copy(blk.clamped_faces)
-            bounds_changed = any(
-                d -> !isapprox(bmin[d], blk.bmin[d];
-                    rtol = 1.0e-9, atol = 1.0e-12), 1:dim) ||
-                             any(
-                d -> !isapprox(bmax[d], blk.bmax[d];
-                    rtol = 1.0e-9, atol = 1.0e-12), 1:dim)
             same_ncp = ncp_raw == blk.n_cp
             reset_box = Bool(get(body, "reset_box", action == "update_box"))
-            reset_to_parametric = reset_box ||
-                                  (blk.kind === :control_points &&
-                                   (!same_ncp || bounds_changed))
+            reset_to_parametric = reset_box || (blk.kind === :control_points && !same_ncp)
             new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
             cp_arr = reset_to_parametric ? nothing : blk.control_points
+            tz = haskey(body, "target_zones") ?
+                 String[String(x)
+                        for x in body["target_zones"] if !isempty(strip(String(x)))] :
+                 copy(blk.target_zones)
+            tp = haskey(body, "target_patches") ?
+                 String[String(x)
+                        for x in body["target_patches"] if !isempty(strip(String(x)))] :
+                 copy(blk.target_patches)
             blks[bidx] = FFDBlockConfig(
-                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr
+                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
             )
             c_idx = findfirst(c -> c.block_name == old_name, cpls)
             old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -691,7 +706,8 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             cp_arr = reshape(flat0, dim, blk.n_cp...)
             blks[bidx] = FFDBlockConfig(
                 blk.name, :control_points, dim, new_bmin, new_bmax,
-                copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+                copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
+                copy(blk.target_zones), copy(blk.target_patches)
             )
             ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
             new_cfg = DeformationConfig(

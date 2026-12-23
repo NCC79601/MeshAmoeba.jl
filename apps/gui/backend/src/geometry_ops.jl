@@ -387,6 +387,7 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
         auto_hub_zr = Tuple{Float64, Float64}[]
         auto_shroud_zr = Tuple{Float64, Float64}[]
         patches_out = Dict{String, Any}[]
+        zones_out = Dict{String, Any}[]
 
         # Pre-compute global (z, r) span so edge deduplication quantization is scale-aware.
         zone_zs = Vector{Vector{Float64}}(undef, length(z_indices))
@@ -420,11 +421,28 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
         q_step = max(1.0e-4 * span_zr, 1.0e-12)
         inv_q = 1.0 / q_step
 
+        function matches_patch_spec(pset, iz, zname, pname)
+            (pname in pset) ||
+                ("$(zname):$(pname)" in pset) ||
+                ("$(iz):$(pname)" in pset)
+        end
+
         for (zi, iz) in enumerate(z_indices)
             sc = surfs[iz]
+            zname = iz <= length(cfg.mesh.zones) ? cfg.mesh.zones[iz].name : sc.name
             zs = zone_zs[zi]
             rs = zone_rs[zi]
             ne_tot = size(sc.edges, 2)
+            z_all_zr = Tuple{Float64, Float64}[(zs[i], rs[i]) for i in eachindex(zs)]
+            z_hub_zr = Tuple{Float64, Float64}[]
+            z_shroud_zr = Tuple{Float64, Float64}[]
+            z_auto_hub_zr = Tuple{Float64, Float64}[]
+            z_auto_shroud_zr = Tuple{Float64, Float64}[]
+            z_patches_out = Dict{String, Any}[]
+            zz_min = isempty(zs) ? 0.0 : minimum(zs)
+            zz_max = isempty(zs) ? 0.0 : maximum(zs)
+            zr_min = isempty(rs) ? 0.0 : minimum(rs)
+            zr_max = isempty(rs) ? 0.0 : maximum(rs)
             for pm in sc.patches
                 pname = String(pm["name"])
                 role = String(pm["role"])
@@ -432,8 +450,8 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
                 e_count = Int(get(pm, "edge_count", 0))
                 segs = Vector{Float64}[]
                 seen_segs = Set{NTuple{4, Int}}()
-                is_hub = pname in hub_set
-                is_shroud = pname in shroud_set
+                is_hub = matches_patch_spec(hub_set, iz, zname, pname)
+                is_shroud = matches_patch_spec(shroud_set, iz, zname, pname)
                 auto_cls = _classify_flowpath_patch(pname)
                 if e_start >= 0 && e_count > 0 && e_start + e_count <= ne_tot
                     seen_v = (is_hub || is_shroud || auto_cls !== :other) ? Set{Int}() :
@@ -460,25 +478,62 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
                                 if !(vid in seen_v)
                                     push!(seen_v, vid)
                                     zr = (zs[vid], rs[vid])
-                                    is_hub && push!(hub_zr, zr)
-                                    is_shroud && push!(shroud_zr, zr)
-                                    auto_cls === :hub && push!(auto_hub_zr, zr)
-                                    auto_cls === :shroud && push!(auto_shroud_zr, zr)
+                                    if is_hub
+                                        push!(hub_zr, zr)
+                                        push!(z_hub_zr, zr)
+                                    end
+                                    if is_shroud
+                                        push!(shroud_zr, zr)
+                                        push!(z_shroud_zr, zr)
+                                    end
+                                    if auto_cls === :hub
+                                        push!(auto_hub_zr, zr)
+                                        push!(z_auto_hub_zr, zr)
+                                    end
+                                    if auto_cls === :shroud
+                                        push!(auto_shroud_zr, zr)
+                                        push!(z_auto_shroud_zr, zr)
+                                    end
                                 end
                             end
                         end
                     end
                 end
-                push!(
-                    patches_out,
-                    Dict{String, Any}(
-                        "zone_index" => iz,
-                        "name" => pname,
-                        "role" => role,
-                        "segments" => segs
+                pd = Dict{String, Any}(
+                    "zone_index" => iz,
+                    "name" => pname,
+                    "role" => role,
+                    "segments" => segs
+                )
+                push!(patches_out, pd)
+                push!(z_patches_out, pd)
+            end
+            z_use_hub = !isempty(z_hub_zr) ? z_hub_zr :
+                        (!isempty(z_auto_hub_zr) ? z_auto_hub_zr : z_all_zr)
+            z_use_shroud = !isempty(z_shroud_zr) ? z_shroud_zr :
+                           (!isempty(z_auto_shroud_zr) ? z_auto_shroud_zr : z_all_zr)
+            z_hq = isempty(z_hub_zr) && isempty(z_auto_hub_zr)
+            z_sq = isempty(z_shroud_zr) && isempty(z_auto_shroud_zr)
+            push!(
+                zones_out,
+                Dict{String, Any}(
+                    "zone_index" => iz,
+                    "name" => zname,
+                    "bounds" => Dict{String, Any}(
+                        "z_min" => zz_min,
+                        "z_max" => zz_max,
+                        "r_min" => zr_min,
+                        "r_max" => zr_max
+                    ),
+                    "patches" => z_patches_out,
+                    "hub_curve" => _envelope_curve(
+                        z_use_hub, false; n_bins = 64, quantile_mode = z_hq
+                    ),
+                    "shroud_curve" => _envelope_curve(
+                        z_use_shroud, true; n_bins = 64, quantile_mode = z_sq
                     )
                 )
-            end
+            )
         end
 
         use_hub = !isempty(hub_zr) ? hub_zr :
@@ -503,7 +558,8 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
             ),
             "patches" => patches_out,
             "hub_curve" => hub_curve,
-            "shroud_curve" => shroud_curve
+            "shroud_curve" => shroud_curve,
+            "zones" => zones_out
         )
     end
 end

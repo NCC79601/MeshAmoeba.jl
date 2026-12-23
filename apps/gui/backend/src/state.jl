@@ -698,6 +698,8 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "degrees" => copy(b.degrees),
                 "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
+                "target_zones" => copy(b.target_zones),
+                "target_patches" => copy(b.target_patches),
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
@@ -718,6 +720,7 @@ function _empty_state_dict()::Dict{String, Any}
         "any_violated" => false, "constraints_stale" => false,
         "volume_stale" => false, "preview_idwarp" => true,
         "has_moving_patches" => false, "alpha" => Float64[],
+        "n_threads" => Threads.nthreads(),
         "workflow" => nothing, "node_statuses" => Dict{String, Any}(),
         "can_undo" => false, "can_redo" => false
     )
@@ -850,6 +853,7 @@ function state_dict(st::GUIState)::Dict{String, Any}
                 any(p -> p.role == :moving, z.patches) for z in cfg.mesh.zones
             ),
             "alpha" => copy(st.alpha),
+            "n_threads" => Threads.nthreads(),
             "workflow" => st.workflow === nothing ? nothing : deepcopy(st.workflow),
             "node_statuses" => Dict{String, Any}(
                 nid => Dict{String, Any}(
