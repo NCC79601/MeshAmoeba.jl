@@ -29,6 +29,7 @@ include("config/idwarp.jl")
 include("config/constraints.jl")
 include("config/loader.jl")
 include("config/serializer.jl")
+include("config/state_io.jl")
 
 # 3. Spatial tree, B-spline kernel, and differentiable meridional curves
 include("geometry/spatial_tree.jl")
@@ -120,7 +121,9 @@ export ConfigError,
        load_config,
        validate_config,
        config_to_dict,
-       save_config
+       save_config,
+       save_deformation_state,
+       load_deformation_state
 
 # Mesh types, I/O, and quality diagnostics
 export CGNS_TRI_3,
@@ -188,6 +191,7 @@ export FlatAABBTree,
        eval_meridional_curve_ders,
        project_meridional_param,
        project_meridional_curve,
+       solve_meridional_param_at_z,
        orthonormal_frame,
        coord_forward,
        coord_inverse,

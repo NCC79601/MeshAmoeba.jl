@@ -131,6 +131,66 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}}
     endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}}
     axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
+    zone_2d_block_idx::Vector{Int}
+end
+
+# Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1).
+function _SessionSurfMap(
+        has_ffd::Bool,
+        P0::Matrix{T},
+        cp_offsets::Vector{Int},
+        n_cps::Vector{NTuple{3, Int}},
+        clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}},
+        dvs::D,
+        surf_constraints::S,
+        ffd_tree::F3,
+        zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        ffd_2d::F2,
+        zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        coord_sys::CS,
+        mov_locals::Vector{Vector{Int}},
+        P0_2d::Matrix{T},
+        n_cp_2d::NTuple{2, Int},
+        clamped_2d::NTuple{2, Tuple{Int, Int}},
+        meridional_parents_3d::Vector{Int},
+        child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        has_2d_parent::Bool,
+        spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}},
+        endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}},
+        axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
+) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    z2_idx = fill(1, length(mov_locals))
+    return _SessionSurfMap{T, D, S, F3, F2, CS}(
+        has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
+        ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
+        mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
+        child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
+        axisym_boundaries, z2_idx
+    )
+end
+
+@inline function _slice_dP2(dP2::Nothing, ::Any, ::Int)
+    return nothing
+end
+
+@inline function _slice_dP2(
+        dP2::AbstractMatrix, ffd_2d::Nothing, ::Int
+)
+    return dP2
+end
+
+@inline function _slice_dP2(
+        dP2::AbstractMatrix, ffd_2d::NestedFFDTree{2, T}, bidx::Int
+) where {T <: AbstractFloat}
+    nodes = ffd_2d.nodes
+    length(nodes) == 1 && return dP2
+    off = 0
+    @inbounds for k in 1:(bidx - 1)
+        off += size(nodes[k].base_cp_flat, 2)
+    end
+    nt = size(nodes[bidx].base_cp_flat, 2)
+    return @view dP2[:, (off + 1):(off + nt)]
 end
 
 function _deform_curve_cps(
@@ -208,37 +268,69 @@ function _apply_spanwise_endwall_map!(
         r2 = c1 * c1 + c2 * c2
         r_cur = r2 > zero(Te) ? sqrt(r2) : zero(Te)
         r_cur <= tol && continue
+        sn = Te(smap.s_norm[j])
+        # Exact junction snapping onto the deformed meridional curve eliminates root/shroud gap.
+        if smap.has_hub && δ_hub == zero(Te) && sn == zero(Te)
+            uh = solve_meridional_param_at_z(
+                h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
+            )
+            pt_h = _eval_bspline_curve(
+                Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
+            )
+            r_new = max(zero(Te), pt_h[2])
+            inv_r = one(Te) / r_cur
+            xn = origin + pt_h[1] * e3 + (r_new * inv_r) * (c1 * e1 + c2 * e2)
+            Xs[1, si] = xn[1]
+            Xs[2, si] = xn[2]
+            Xs[3, si] = xn[3]
+            continue
+        elseif smap.has_shroud && smap.blade_touches_shroud && δ_tip == zero(Te) &&
+               ((smap.has_hub && sn == one(Te)) || (!smap.has_hub && sn == zero(Te)))
+            us = solve_meridional_param_at_z(
+                s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
+            )
+            pt_s = _eval_bspline_curve(
+                Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
+            )
+            r_new = max(zero(Te), pt_s[2])
+            inv_r = one(Te) / r_cur
+            xn = origin + pt_s[1] * e3 + (r_new * inv_r) * (c1 * e1 + c2 * e2)
+            Xs[1, si] = xn[1]
+            Xs[2, si] = xn[2]
+            Xs[3, si] = xn[3]
+            continue
+        end
         r_new = if smap.has_hub && smap.has_shroud
-            uh = project_meridional_param(
+            uh = solve_meridional_param_at_z(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
             )
             rh = _eval_bspline_curve(
                 Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
             )[2] + δ_hub
-            us = project_meridional_param(
+            us = solve_meridional_param_at_z(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
             )
             rs = _eval_bspline_curve(
                 Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
             )[2]
             rt = rs - δ_tip
-            rh + Te(smap.s_norm[j]) * (rt - rh)
+            rh + sn * (rt - rh)
         elseif smap.has_hub
-            uh = project_meridional_param(
+            uh = solve_meridional_param_at_z(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
             )
             rh = _eval_bspline_curve(
                 Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
             )[2] + δ_hub
-            rh + Te(smap.s_norm[j])
+            rh + sn
         else
-            us = project_meridional_param(
+            us = solve_meridional_param_at_z(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
             )
             rs = _eval_bspline_curve(
                 Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
             )[2] - δ_tip
-            rs + Te(smap.s_norm[j])
+            rs + sn
         end
         r_new = max(zero(Te), r_new)
         dr = r_new - r_cur
@@ -333,11 +425,23 @@ function _apply_auto_endwall_slide!(
     ws = EndwallIDWWorkspace(slide.state)
     eval_endwall_idw!(u_out, t_out, du_blade, dt_blade, slide.state, ws)
     @inbounds for i in 1:n_ew
-        (slide.is_blade_junction[i] || slide.is_fixed[i]) && continue
+        slide.is_blade_junction[i] && continue
         si = ew_idx[i]
+        # Keep boundary-ring vertices (e.g. Hub/Inlet or Hub/Outlet) on the deformed
+        # meridional curve at their fixed initial (u, theta) instead of stranding them.
+        if slide.is_fixed[i]
+            dP2 === nothing && continue
+            pt_zr = _eval_bspline_curve(Val(2), cps, Te(slide.u_init[i]), deg, knots)
+            ct, st = cos(Te(slide.theta_init[i])), sin(Te(slide.theta_init[i]))
+            xn = origin + pt_zr[1] * e3 + max(zero(Te), pt_zr[2]) * (ct * e1 + st * e2)
+            Xs[1, si] = xn[1]
+            Xs[2, si] = xn[2]
+            Xs[3, si] = xn[3]
+            continue
+        end
         pt_zr = _eval_bspline_curve(Val(2), cps, u_out[i], deg, knots)
         ct, st = cos(t_out[i]), sin(t_out[i])
-        xn = origin + pt_zr[1] * e3 + pt_zr[2] * (ct * e1 + st * e2)
+        xn = origin + pt_zr[1] * e3 + max(zero(Te), pt_zr[2]) * (ct * e1 + st * e2)
         Xs[1, si] = xn[1]
         Xs[2, si] = xn[2]
         Xs[3, si] = xn[3]
@@ -399,7 +503,17 @@ function _apply_session_cp_and_surface!(
                     sm.ffd_2d.nodes[1].block.control_points
     if dP_2d_in !== nothing && sm.ffd_2d !== nothing
         dP2_cl = Matrix{Te}(dP_2d_in)
-        apply_face_clamping_flat!(dP2_cl, sm.n_cp_2d, sm.clamped_2d)
+        off2_cl = 0
+        @inbounds for node2 in sm.ffd_2d.nodes
+            nt2 = size(node2.base_cp_flat, 2)
+            if off2_cl + nt2 <= size(dP2_cl, 2)
+                apply_face_clamping_flat!(
+                    @view(dP2_cl[:, (off2_cl + 1):(off2_cl + nt2)]),
+                    node2.n_cp, node2.clamped_faces
+                )
+            end
+            off2_cl += nt2
+        end
         base_cp2 = sm.ffd_2d.nodes[1].block.control_points
         n2_1, n2_2 = sm.n_cp_2d
         ffd2d_cp_arr = Array{Te, 3}(undef, 2, n2_1, n2_2)
@@ -426,14 +540,15 @@ function _apply_session_cp_and_surface!(
         end
         if dP2_cl !== nothing && sm.has_2d_parent && sm.coord_sys isa CylindricalCoordSystem
             @inbounds for nid in 1:nb
-                sm.meridional_parents_3d[nid] > 0 || continue
+                p2 = sm.meridional_parents_3d[nid]
+                p2 > 0 || continue
                 emb2 = sm.child3d_par_embs_2d[nid]
                 emb2 === nothing && continue
                 off = sm.cp_offsets[nid]
                 n_cp = sm.n_cps[nid]
                 nt = n_cp[1] * n_cp[2] * n_cp[3]
                 d_zr = zeros(Te, 2, nt)
-                eval_ffd_displacement!(d_zr, dP2_cl, emb2)
+                eval_ffd_displacement!(d_zr, _slice_dP2(dP2_cl, sm.ffd_2d, p2), emb2)
                 _apply_2d_to_3d_child_cps!(
                     @view(dP[:, (off + 1):(off + nt)]),
                     sm.ffd_tree.nodes[nid].base_cp_flat,
@@ -478,16 +593,22 @@ function _apply_session_cp_and_surface!(
         @inbounds for iz in eachindex(sm.spanwise_maps)
             smap = sm.spanwise_maps[iz]
             smap === nothing && continue
-            _apply_spanwise_endwall_map!(X_surfs[iz], smap, dP2_cl)
+            _apply_spanwise_endwall_map!(
+                X_surfs[iz], smap, _slice_dP2(dP2_cl, sm.ffd_2d, smap.block_idx_2d)
+            )
         end
         @inbounds for iz in eachindex(sm.endwall_slides)
             for slide in sm.endwall_slides[iz]
-                _apply_auto_endwall_slide!(X_surfs[iz], slide, dP2_cl)
+                _apply_auto_endwall_slide!(
+                    X_surfs[iz], slide, _slice_dP2(dP2_cl, sm.ffd_2d, slide.block_idx_2d)
+                )
             end
         end
         @inbounds for iz in eachindex(sm.axisym_boundaries)
             for bnd in sm.axisym_boundaries[iz]
-                _apply_axisym_boundary!(X_surfs[iz], bnd, dP2_cl)
+                _apply_axisym_boundary!(
+                    X_surfs[iz], bnd, _slice_dP2(dP2_cl, sm.ffd_2d, bnd.block_idx_2d)
+                )
             end
         end
         _apply_surf_constraints_tuple!(X_surfs[1], sm.surf_constraints, ffd2d_cp_live)
@@ -501,8 +622,9 @@ function _apply_session_cp_and_surface!(
         @inbounds for iz in eachindex(sm.zone_embs_2d)
             emb2 = sm.zone_embs_2d[iz]
             emb2 === nothing && continue
+            b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
             d2d = zeros(Te, 2, size(X_surfs[iz], 2))
-            eval_ffd_displacement!(d2d, dP_2d, emb2)
+            eval_ffd_displacement!(d2d, _slice_dP2(dP_2d, sm.ffd_2d, b2i), emb2)
             _apply_2d_displacement_to_surface!(
                 X_surfs[iz], d2d, sm.mov_locals[iz], sm.coord_sys
             )
@@ -510,16 +632,22 @@ function _apply_session_cp_and_surface!(
         @inbounds for iz in eachindex(sm.spanwise_maps)
             smap = sm.spanwise_maps[iz]
             smap === nothing && continue
-            _apply_spanwise_endwall_map!(X_surfs[iz], smap, dP_2d)
+            _apply_spanwise_endwall_map!(
+                X_surfs[iz], smap, _slice_dP2(dP_2d, sm.ffd_2d, smap.block_idx_2d)
+            )
         end
         @inbounds for iz in eachindex(sm.endwall_slides)
             for slide in sm.endwall_slides[iz]
-                _apply_auto_endwall_slide!(X_surfs[iz], slide, dP_2d)
+                _apply_auto_endwall_slide!(
+                    X_surfs[iz], slide, _slice_dP2(dP_2d, sm.ffd_2d, slide.block_idx_2d)
+                )
             end
         end
         @inbounds for iz in eachindex(sm.axisym_boundaries)
             for bnd in sm.axisym_boundaries[iz]
-                _apply_axisym_boundary!(X_surfs[iz], bnd, dP_2d)
+                _apply_axisym_boundary!(
+                    X_surfs[iz], bnd, _slice_dP2(dP_2d, sm.ffd_2d, bnd.block_idx_2d)
+                )
             end
         end
         base_cp2 = sm.ffd_2d.nodes[1].block.control_points
@@ -597,6 +725,7 @@ function build_session(
     zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
+    zone_2d_block_idx = fill(1, n_z)
     mov_locals = Vector{Vector{Int}}(undef, n_z)
     spanwise_maps = Vector{Union{Nothing, _SpanwiseEndwallMap{Float64}}}(nothing, n_z)
     endwall_slides = Vector{Vector{_AutoEndwallSlide{Float64}}}(undef, n_z)
@@ -627,29 +756,38 @@ function build_session(
         zone_v2s[iz] = v2s
         mov_locals[iz] = mov_local
         if ffd_tree !== nothing
-            pt_e, par_e = _build_zone_3d_embeddings(ffd_tree, stage.X_surf0, mov_local)
+            pt_e, par_e = _build_zone_3d_embeddings(
+                ffd_tree, stage.X_surf0, mov_local;
+                ffd_cfg = cfg.ffd, zone = zone, s2v = s2v
+            )
             zone_pt_embs[iz] = pt_e
             zone_par_embs[iz] = par_e
         else
             zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
             zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
         end
+        b2_idx = _select_zone_2d_block_idx(
+            cfg.ffd, ffd_2d, zone, cfg.mesh.coordinate_system, mov_local, stage.X_surf0
+        )
+        zone_2d_block_idx[iz] = b2_idx
         if ffd_2d !== nothing && !isempty(mov_local)
             pts2 = _coords_to_2d(cfg.mesh.coordinate_system, stage.X_surf0, mov_local)
             zone_embs_2d[iz] = embed_points(
-                ffd_2d.nodes[1].block, pts2; point_indices = mov_local, check_residual = false
+                ffd_2d.nodes[b2_idx].block, pts2;
+                point_indices = mov_local, check_residual = false
             )
         else
             zone_embs_2d[iz] = nothing
         end
         smap, slides = _build_zone_endwall_maps(
-            cfg, zc, zone, stage.X_surf0, s2v, v2s, mov_local, ffd_2d
+            cfg, zc, zone, stage.X_surf0, s2v, v2s, mov_local, ffd_2d;
+            block_idx_2d = b2_idx
         )
         spanwise_maps[iz] = smap
         endwall_slides[iz] = slides
         axisym_boundaries[iz] = _build_zone_axisym_boundaries(
             cfg, zone, stage.X_surf0, v2s, ffd_2d, mp_patches;
-            zc = zc, mov_local = mov_local, slides = slides
+            zc = zc, mov_local = mov_local, slides = slides, block_idx_2d = b2_idx
         )
     end
 
@@ -661,13 +799,6 @@ function build_session(
         for nid in eachindex(ffd_tree.nodes)
             p2 = merid_parents_3d[nid]
             p2 > 0 || continue
-            if p2 > 1 && length(ffd_2d.nodes) > 1
-                throw(
-                    ConfigError(
-                    "Cross-dimension 2D -> 3D coupling currently supports only the primary 2D meridional block (index 1); block `$(ffd_tree.nodes[nid].block.name)` references 2D block index $p2."
-                )
-                )
-            end
             cp3 = ffd_tree.nodes[nid].base_cp_flat
             pts2 = _coords_to_2d(cs_cyl, cp3, collect(1:size(cp3, 2)))
             child3d_par_embs_2d[nid] = embed_points(
@@ -761,7 +892,7 @@ function build_session(
             ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
         )
     elseif ffd_2d !== nothing
         node2 = ffd_2d.nodes[1]
@@ -776,7 +907,7 @@ function build_session(
             dvs_tup, scs_tup, nothing, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
         )
     else
         _SessionSurfMap(
@@ -785,7 +916,7 @@ function build_session(
             zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
         )
     end
 

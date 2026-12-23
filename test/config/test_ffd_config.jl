@@ -198,4 +198,32 @@ using MeshAmoeba
         )
         )
     end
+
+    @testset "Target Zones/Patches YAML Round-Trip" begin
+        yml_t = """
+        blocks:
+          - name: merid_shared
+            type: meridional_2d
+            dim: 2
+            min: [0.0, 0.1]
+            max: [1.0, 0.5]
+            n_cp: [3, 2]
+            target_zones: [R1, S1]
+          - name: r1_box
+            type: box
+            dim: 3
+            min: [0.0, -0.2, 0.1]
+            max: [0.5, 0.2, 0.5]
+            n_cp: [2, 2, 2]
+            parent: merid_shared
+            nesting_mode: param_space
+            target_zones: [R1]
+            target_patches: ["R1:Blade", "R1:BladeTip"]
+        """
+        fcfg = parse_ffd_config(YAML.load(yml_t), nothing)
+        @test fcfg.blocks[1].target_zones == ["R1", "S1"]
+        @test isempty(fcfg.blocks[1].target_patches)
+        @test fcfg.blocks[2].target_zones == ["R1"]
+        @test fcfg.blocks[2].target_patches == ["R1:Blade", "R1:BladeTip"]
+    end
 end

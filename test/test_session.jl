@@ -1574,5 +1574,68 @@ end
         sqex = build_session(cfg_qex; method = :tree, threaded = false)
         @test sqex.pipeline.surf_map!.spanwise_maps[1].has_hub
         @test !sqex.pipeline.surf_map!.spanwise_maps[1].has_shroud
+
+        # Sprint 09: :internal role excluded from surface map, state sidecar round-trip
+        cfg_int = joinpath(tmp, "internal_role.yml")
+        write(
+            cfg_int,
+            """
+            metadata: { name: int_role, schema_version: 1 }
+            mesh:
+              name: R1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { role: internal }
+                shroud: { role: fixed }
+                blade: { role: moving }
+            ffd:
+              blocks:
+                - name: merid_i
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+                - name: b3_i
+                  type: box
+                  dim: 3
+                  min: [-0.05, -0.3, 0.15]
+                  max: [0.3, 0.3, 0.45]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+                  target_zones: [R1]
+                  target_patches: ["R1:blade"]
+            design_variables:
+              - name: r_shift
+                type: local_shift
+                target_indices: [1, 2, 3, 4]
+                axis: [0.0, 1.0, 0.0]
+                scale: 0.01
+            """
+        )
+        sint = build_session(cfg_int; method = :tree, threaded = false)
+        hub_only = setdiff(
+            unique(sint.mesh.zones[1].patches["hub"].face_nodes),
+            unique(sint.mesh.zones[1].patches["blade"].face_nodes),
+            unique(sint.mesh.zones[1].patches["shroud"].face_nodes)
+        )
+        @test !any(v -> v in sint.zone_s2v[1], hub_only)
+        st_path = joinpath(tmp, "def_state.yml")
+        d3 = zeros(Float64, 3, 8)
+        d3[:, 2] .= (0.005, -0.003, 0.002)
+        d2 = zeros(Float64, 2, 4)
+        d2[:, 3] .= (0.0, 0.01)
+        save_deformation_state(
+            st_path, sint; alpha = [0.4], cp_deltas_3d = d3, cp_deltas_2d = d2)
+        al_l, d3_l, d2_l = load_deformation_state(st_path, sint)
+        @test al_l ≈ [0.4]
+        @test d3_l ≈ d3
+        @test d2_l ≈ d2
     end
 end

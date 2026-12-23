@@ -29,6 +29,65 @@ struct FFDBlockConfig
     degrees::Vector{Int}
     clamped_faces::Vector{Tuple{Int, Int}}
     control_points::Union{Nothing, Array{Float64}}
+    target_zones::Vector{String}
+    target_patches::Vector{String}
+end
+
+# Backward-compatible 9-argument constructor (defaults empty target filters).
+function FFDBlockConfig(
+        name::String,
+        kind::Symbol,
+        dim::Int,
+        bmin::Vector{Float64},
+        bmax::Vector{Float64},
+        n_cp::Vector{Int},
+        degrees::Vector{Int},
+        clamped_faces::Vector{Tuple{Int, Int}},
+        control_points::Union{Nothing, Array{Float64}}
+)
+    return FFDBlockConfig(
+        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
+        String[], String[]
+    )
+end
+
+function Base.:(==)(a::FFDBlockConfig, b::FFDBlockConfig)
+    return a.name == b.name && a.kind == b.kind && a.dim == b.dim &&
+           a.bmin == b.bmin && a.bmax == b.bmax && a.n_cp == b.n_cp &&
+           a.degrees == b.degrees && a.clamped_faces == b.clamped_faces &&
+           a.control_points == b.control_points &&
+           a.target_zones == b.target_zones && a.target_patches == b.target_patches
+end
+
+function Base.hash(a::FFDBlockConfig, h::UInt)
+    return hash(
+        a.target_patches,
+        hash(
+            a.target_zones,
+            hash(
+                a.control_points,
+                hash(
+                    a.clamped_faces,
+                    hash(
+                        a.degrees,
+                        hash(
+                            a.n_cp,
+                            hash(
+                                a.bmax,
+                                hash(
+                                    a.bmin,
+                                    hash(
+                                        a.dim,
+                                        hash(a.kind, hash(a.name, hash(:FFDBlockConfig, h)))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 end
 
 """
@@ -90,7 +149,7 @@ end
 const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
-    "control_points", "parent", "nesting_mode"
+    "control_points", "parent", "nesting_mode", "target_zones", "target_patches"
 ])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
@@ -325,7 +384,15 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
         )
         cp_arr = reshape(mat, dim, n_cp...)
     end
-    blk = FFDBlockConfig(name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr)
+    target_zones = haskey(item, "target_zones") && item["target_zones"] !== nothing ?
+                   _parse_string_vec(item["target_zones"], "$ctx.target_zones") : String[]
+    target_patches = haskey(item, "target_patches") && item["target_patches"] !== nothing ?
+                     _parse_string_vec(item["target_patches"], "$ctx.target_patches") :
+                     String[]
+    blk = FFDBlockConfig(
+        name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr,
+        target_zones, target_patches
+    )
     cpl = NestedCouplingConfig(name, parent_name, mode)
     return blk, cpl
 end

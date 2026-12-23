@@ -120,7 +120,7 @@ function validate_component(p::TranslationalPeriodicityConfig, ctx::AbstractStri
     return nothing
 end
 
-const _VALID_PATCH_ROLES = (:moving, :fixed, :free, :periodic, :symmetry)
+const _VALID_PATCH_ROLES = (:moving, :fixed, :free, :periodic, :symmetry, :internal)
 
 """
     PatchAtomSpec(include_all::Vector{String}, exclude_any::Vector{String})

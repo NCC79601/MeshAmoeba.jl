@@ -316,3 +316,225 @@ both forward and reverse mode with `Enzyme.jl` via implicit differentiation of
     pt = eval_meridional_curve(curve, s)
     return (s, pt)
 end
+
+"""
+    solve_meridional_param_at_z(cps, degree, knots, z_target, r_hint; tol = 1e-12, max_iter = 30) -> T
+
+Solve for the parameter `s ∈ [s_min, s_max]` along the meridional B-spline curve such that
+`C_z(s) = z_target`. Uses multi-span seeding (breaking ties by `|C_r(s) - r_hint|`)
+followed by safeguarded damped Newton iterations when `|C_z'(s)| > 1e-8`, falling back to
+orthogonal projection [`project_meridional_param`](@ref) only on near-vertical segments or
+when `z_target` lies outside the curve's axial range. Equipped with implicit-function
+`EnzymeRules` matching [`project_meridional_param`](@ref).
+"""
+function solve_meridional_param_at_z(
+        cps::Matrix{T},
+        degree::Int,
+        knots::Vector{T},
+        z_target::T,
+        r_hint::T;
+        tol::Real = 1.0e-12,
+        max_iter::Int = 30
+)::T where {T <: AbstractFloat}
+    n_cp = size(cps, 2)
+    s_min = @inbounds knots[degree + 1]
+    s_max = @inbounds knots[n_cp + 1]
+    samples_per_span = 8
+    z_lo = T(Inf)
+    z_hi = T(-Inf)
+    best_s = s_min
+    best_dz = T(Inf)
+    best_dr = T(Inf)
+    prev_s = s_min
+    best_lo = s_min
+    best_hi = s_max
+    found_hi = false
+    c0 = _eval_curve_in(Val(2), cps, s_min, degree, knots)
+    z_lo = min(z_lo, c0[1])
+    z_hi = max(z_hi, c0[1])
+    best_dz = abs(c0[1] - z_target)
+    best_dr = abs(c0[2] - r_hint)
+    @inbounds for span in (degree + 1):n_cp
+        a, b = knots[span], knots[span + 1]
+        b <= a && continue
+        inv_n = one(T) / T(samples_per_span)
+        for j in 1:samples_per_span
+            s = j == samples_per_span ? b : a + (b - a) * T(j) * inv_n
+            cs = _eval_curve_in(Val(2), cps, s, degree, knots)
+            z_lo = min(z_lo, cs[1])
+            z_hi = max(z_hi, cs[1])
+            dz = abs(cs[1] - z_target)
+            dr = abs(cs[2] - r_hint)
+            if found_hi
+                best_hi = s
+                found_hi = false
+            end
+            if dz < best_dz - T(1e-12) || (abs(dz - best_dz) <= T(1e-12) && dr < best_dr)
+                best_dz = dz
+                best_dr = dr
+                best_lo = prev_s
+                best_s = s
+                best_hi = s_max
+                found_hi = true
+            end
+            prev_s = s
+        end
+    end
+    z_span = max(z_hi - z_lo, T(1e-12))
+    # Outside the curve's axial span or purely vertical profile: fall back to closest point.
+    if z_target < z_lo - T(1e-10) * z_span || z_target > z_hi + T(1e-10) * z_span ||
+       (z_hi - z_lo) <= T(1e-8)
+        return project_meridional_param(cps, degree, knots, z_target, r_hint)
+    end
+    s = clamp(best_s, s_min, s_max)
+    t_tol = T(tol) * max(one(T), z_span)
+    lo, hi = best_lo, best_hi
+    c_s, dc_s, _ = _eval_curve_ders_in(Val(2), cps, s, degree, knots)
+    f_cur = c_s[1] - z_target
+    abs(f_cur) <= t_tol && return s
+    for _ in 1:max_iter
+        dz_ds = dc_s[1]
+        if abs(dz_ds) <= T(1e-8) * max(one(T), norm(dc_s))
+            return project_meridional_param(cps, degree, knots, z_target, r_hint)
+        end
+        step = f_cur / dz_ds
+        s_try = clamp(s - step, s_min, s_max)
+        alpha = one(T)
+        accepted = false
+        c_best = c_s
+        dc_best = dc_s
+        f_best = f_cur
+        s_best = s
+        for _ in 1:12
+            sc = clamp(s - alpha * step, s_min, s_max)
+            cc, dcc, _ = _eval_curve_ders_in(Val(2), cps, sc, degree, knots)
+            fc = cc[1] - z_target
+            if abs(fc) < abs(f_cur)
+                s_best, c_best, dc_best, f_best, accepted = sc, cc, dcc, fc, true
+                break
+            end
+            alpha *= T(0.5)
+        end
+        if !accepted
+            # Bracketed bisection fallback when Newton stalls on a mild inflection.
+            s_mid = T(0.5) * (lo + hi)
+            cm, dcm, _ = _eval_curve_ders_in(Val(2), cps, s_mid, degree, knots)
+            fm = cm[1] - z_target
+            if abs(fm) < abs(f_cur)
+                s_best, c_best, dc_best, f_best = s_mid, cm, dcm, fm
+            else
+                break
+            end
+        end
+        if f_best * dc_best[1] > zero(T)
+            hi = min(hi, s_best)
+        else
+            lo = max(lo, s_best)
+        end
+        ds = abs(s_best - s)
+        s, c_s, dc_s, f_cur = s_best, c_best, dc_best, f_best
+        (abs(f_cur) <= t_tol || ds <= T(16) * eps(T) * max(one(T), abs(s))) && break
+    end
+    if abs(f_cur) > T(1e-6) * z_span
+        return project_meridional_param(cps, degree, knots, z_target, r_hint)
+    end
+    return s
+end
+
+@inline function _solve_z_ift_state(
+        cps::Matrix{T}, degree::Int, knots::Vector{T}, z_target::T, s::T
+) where {T <: AbstractFloat}
+    n_cp = size(cps, 2)
+    s_min = @inbounds knots[degree + 1]
+    s_max = @inbounds knots[n_cp + 1]
+    c, dc, _ = _eval_curve_ders_in(Val(2), cps, s, degree, knots)
+    f = c[1] - z_target
+    active_bound = (s <= s_min && abs(f) > T(1e-9)) || (s >= s_max && abs(f) > T(1e-9))
+    singular = abs(dc[1]) <= T(1e-10) * max(one(T), norm(dc))
+    return (active_bound || singular, dc[1])
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfigWidth{1},
+        ::Const{typeof(solve_meridional_param_at_z)},
+        ::Type{RT},
+        cps::Annotation{Matrix{T}},
+        degree::Const{Int},
+        knots::Const{Vector{T}},
+        z_target::Annotation{T},
+        r_hint::Annotation{T}
+) where {RT, T <: AbstractFloat}
+    s = solve_meridional_param_at_z(
+        cps.val, degree.val, knots.val, z_target.val, r_hint.val)
+    if !EnzymeRules.needs_shadow(config)
+        return EnzymeRules.needs_primal(config) ? s : nothing
+    end
+    inactive, dz_ds = _solve_z_ift_state(cps.val, degree.val, knots.val, z_target.val, s)
+    ds = zero(T)
+    if !inactive
+        dz = z_target isa Const ? zero(T) : z_target.dval
+        num = dz
+        if !(cps isa Const)
+            span = find_span(size(cps.val, 2), degree.val, s, knots.val)
+            ders = MMatrix{1, _MAX_BSPLINE_DEGREE + 1, T}(undef)
+            ders_basis_funs!(ders, span, s, degree.val, 0, knots.val)
+            base = span - degree.val
+            @inbounds for j in 0:degree.val
+                num -= ders[1, j + 1] * cps.dval[1, base + j]
+            end
+        end
+        ds = num / dz_ds
+    end
+    return EnzymeRules.needs_primal(config) ? Duplicated(s, ds) : ds
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(solve_meridional_param_at_z)},
+        ::Type{RT},
+        cps::Annotation{Matrix{T}},
+        degree::Const{Int},
+        knots::Const{Vector{T}},
+        z_target::Annotation{T},
+        r_hint::Annotation{T}
+) where {RT, T <: AbstractFloat}
+    s = solve_meridional_param_at_z(
+        cps.val, degree.val, knots.val, z_target.val, r_hint.val)
+    inactive, dz_ds = _solve_z_ift_state(cps.val, degree.val, knots.val, z_target.val, s)
+    primal = EnzymeRules.needs_primal(config) ? s : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, (inactive, s, dz_ds))
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(solve_meridional_param_at_z)},
+        dret::Active{T},
+        tape::Tuple{Bool, T, T},
+        cps::Annotation{Matrix{T}},
+        degree::Const{Int},
+        knots::Const{Vector{T}},
+        z_target::Annotation{T},
+        r_hint::Annotation{T}
+) where {T <: AbstractFloat}
+    inactive, s, dz_ds = tape
+    dz = zero(T)
+    if !inactive
+        scale = dret.val / dz_ds
+        dz = scale
+        if !(cps isa Const)
+            span = find_span(size(cps.dval, 2), degree.val, s, knots.val)
+            ders = MMatrix{1, _MAX_BSPLINE_DEGREE + 1, T}(undef)
+            ders_basis_funs!(ders, span, s, degree.val, 0, knots.val)
+            base = span - degree.val
+            neg_scale = -scale
+            @inbounds for j in 0:degree.val
+                cps.dval[1, base + j] += neg_scale * ders[1, j + 1]
+            end
+        end
+    end
+    return (
+        nothing, nothing, nothing,
+        z_target isa Active ? dz : nothing,
+        r_hint isa Active ? zero(T) : nothing
+    )
+end

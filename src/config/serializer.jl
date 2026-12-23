@@ -169,6 +169,8 @@ function _ffd_to_dict(ffd::FFDConfig)::Dict{String, Any}
             (!isempty(c.parent_name) || c.mode !== :root) &&
                 (d["nesting_mode"] = string(c.mode))
         end
+        !isempty(b.target_zones) && (d["target_zones"] = copy(b.target_zones))
+        !isempty(b.target_patches) && (d["target_patches"] = copy(b.target_patches))
         push!(blocks, d)
     end
     return Dict{String, Any}("blocks" => blocks)

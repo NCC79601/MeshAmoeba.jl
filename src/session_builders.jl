@@ -284,6 +284,7 @@ struct _SpanwiseEndwallMap{T <: AbstractFloat}
     s_norm::Vector{T}
     hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
     shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
+    block_idx_2d::Int
 end
 
 function _SpanwiseEndwallMap(
@@ -302,7 +303,7 @@ function _SpanwiseEndwallMap(
     return _SpanwiseEndwallMap{T}(
         cs, has_hub, has_shroud, hub_curve, shroud_curve,
         tip_clearance, zero(T), blade_touches_shroud,
-        mov_local, s_norm, hub_cp_emb, shroud_cp_emb
+        mov_local, s_norm, hub_cp_emb, shroud_cp_emb, 1
     )
 end
 
@@ -317,6 +318,7 @@ struct _AutoEndwallSlide{T <: AbstractFloat}
     state::EndwallIDWState{T}
     u_init::Vector{T}
     theta_init::Vector{T}
+    block_idx_2d::Int
 end
 
 struct _AutoAxisymmetricBoundary{T <: AbstractFloat}
@@ -328,6 +330,56 @@ struct _AutoAxisymmetricBoundary{T <: AbstractFloat}
     cos_theta::Vector{T}
     sin_theta::Vector{T}
     on_axis::Vector{Bool}
+    block_idx_2d::Int
+end
+
+function _select_zone_2d_block_idx(
+        ffd_cfg::Union{Nothing, FFDConfig},
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
+        zone::UnstructuredZone{Float64},
+        cs::AbstractCoordinateSystem,
+        mov_local::Vector{Int},
+        X_surf0::Matrix{Float64}
+)::Int
+    ffd_2d === nothing && return 1
+    nb2 = length(ffd_2d.nodes)
+    nb2 == 1 && return 1
+    # 1. Explicit `target_zones` match on 2D FFD blocks.
+    if ffd_cfg !== nothing
+        b2_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 2]
+        for (i, b) in enumerate(b2_cfgs)
+            if !isempty(b.target_zones) && (zone.name in b.target_zones)
+                return i
+            end
+        end
+    end
+    # 2. Best (z, r) bounding-box overlap with zone moving (or all surface) nodes.
+    sample_idx = !isempty(mov_local) ? mov_local : collect(1:size(X_surf0, 2))
+    if !isempty(sample_idx) && cs isa CylindricalCoordSystem
+        pts2 = _coords_to_2d(cs, X_surf0, sample_idx)
+        z0, z1 = extrema(@view pts2[1, :])
+        r0, r1 = extrema(@view pts2[2, :])
+        best_i = 1
+        best_area = -1.0
+        best_dist = Inf
+        cz, cr = 0.5 * (z0 + z1), 0.5 * (r0 + r1)
+        for i in 1:nb2
+            cp = ffd_2d.nodes[i].base_cp_flat
+            bz0, bz1 = extrema(@view cp[1, :])
+            br0, br1 = extrema(@view cp[2, :])
+            oz = max(0.0, min(z1, bz1) - max(z0, bz0))
+            or = max(0.0, min(r1, br1) - max(r0, br0))
+            area = oz * or
+            dist = hypot(cz - 0.5 * (bz0 + bz1), cr - 0.5 * (br0 + br1))
+            if area > best_area || (area == best_area && dist < best_dist)
+                best_area = area
+                best_dist = dist
+                best_i = i
+            end
+        end
+        return best_i
+    end
+    return 1
 end
 
 function _extract_endwall_groups(
@@ -386,7 +438,8 @@ function _build_zone_endwall_maps(
         s2v::Vector{Int},
         v2s::Dict{Int, Int},
         mov_local::Vector{Int},
-        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}}
+        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}};
+        block_idx_2d::Int = 1
 )
     span_map = nothing
     slides = _AutoEndwallSlide{Float64}[]
@@ -418,19 +471,22 @@ function _build_zone_endwall_maps(
     other_vol_set = Set{Int}()
     for p in zc.patches
         haskey(zone.patches, p.name) || continue
-        (p.name in ew_set_all || p.role === :moving || p.role === :periodic) && continue
+        (p.name in ew_set_all || p.role === :moving || p.role === :periodic ||
+         p.role === :internal) && continue
         union!(other_vol_set, zone.patches[p.name].face_nodes)
     end
 
     pitch_theta = zc.periodicity isa RotationalPeriodicityConfig ?
                   (2.0 * pi / zc.periodicity.n_blades) : 0.0
-    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[1].block
+    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[block_idx_2d].block
 
     has_hub = false
     has_shroud = false
     hub_curve = nothing
     shroud_curve = nothing
     blade_touches_shroud = false
+    hub_vol_set = Set{Int}()
+    shroud_vol_set = Set{Int}()
     seen_vol = Set{Int}()
 
     for (label, pnames) in groups
@@ -448,9 +504,11 @@ function _build_zone_endwall_maps(
         if label == "hub"
             has_hub = true
             hub_curve = curve
+            union!(hub_vol_set, vol_idx)
         else
             has_shroud = true
             shroud_curve = curve
+            union!(shroud_vol_set, vol_idx)
             if any(vi -> vi in mov_vol_set, vol_idx)
                 blade_touches_shroud = true
             end
@@ -523,7 +581,7 @@ function _build_zone_endwall_maps(
                 slides,
                 _AutoEndwallSlide{Float64}(
                     cs, curve, c_emb, ew_local, collect(is_bj), collect(is_fx),
-                    blade_pos, ew_state, u0, t0
+                    blade_pos, ew_state, u0, t0, block_idx_2d
                 )
             )
         end
@@ -555,23 +613,38 @@ function _build_zone_endwall_maps(
                 (tc.hub_tip_clearance !== nothing ? tc.hub_tip_clearance : 0.0) : 0.0
         s_norm = Vector{Float64}(undef, length(mov_local))
         for (j, si) in enumerate(mov_local)
+            vi = s2v[si]
             d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
             qz = dot(d, e3)
             qr = hypot(dot(d, e1), dot(d, e2))
             if has_hub && has_shroud
-                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
-                rh = eval_meridional_curve(hc, uh)[2] + δ_hub
-                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
-                rs = eval_meridional_curve(sc, us)[2]
-                rt = rs - δ_tip
-                denom = rt - rh
-                s_norm[j] = abs(denom) > 1.0e-12 ? (qr - rh) / denom : 0.5
+                if vi in hub_vol_set && δ_hub == 0.0
+                    s_norm[j] = 0.0
+                elseif vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
+                    s_norm[j] = 1.0
+                else
+                    uh = solve_meridional_param_at_z(hc.cps, hc.degree, hc.knots, qz, qr)
+                    rh = eval_meridional_curve(hc, uh)[2] + δ_hub
+                    us = solve_meridional_param_at_z(sc.cps, sc.degree, sc.knots, qz, qr)
+                    rs = eval_meridional_curve(sc, us)[2]
+                    rt = rs - δ_tip
+                    denom = rt - rh
+                    s_norm[j] = abs(denom) > 1.0e-12 ? (qr - rh) / denom : 0.5
+                end
             elseif has_hub
-                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
-                s_norm[j] = qr - (eval_meridional_curve(hc, uh)[2] + δ_hub)
+                if vi in hub_vol_set && δ_hub == 0.0
+                    s_norm[j] = 0.0
+                else
+                    uh = solve_meridional_param_at_z(hc.cps, hc.degree, hc.knots, qz, qr)
+                    s_norm[j] = qr - (eval_meridional_curve(hc, uh)[2] + δ_hub)
+                end
             else
-                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
-                s_norm[j] = qr - (eval_meridional_curve(sc, us)[2] - δ_tip)
+                if vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
+                    s_norm[j] = 0.0
+                else
+                    us = solve_meridional_param_at_z(sc.cps, sc.degree, sc.knots, qz, qr)
+                    s_norm[j] = qr - (eval_meridional_curve(sc, us)[2] - δ_tip)
+                end
             end
         end
         h_emb = (has_hub && ffd2_blk !== nothing) ?
@@ -580,7 +653,7 @@ function _build_zone_endwall_maps(
                 embed_points(ffd2_blk, copy(sc.cps); check_residual = false) : nothing
         span_map = _SpanwiseEndwallMap{Float64}(
             cs, has_hub, has_shroud, hc, sc, δ_tip, δ_hub, blade_touches_shroud,
-            copy(mov_local), s_norm, h_emb, s_emb
+            copy(mov_local), s_norm, h_emb, s_emb, block_idx_2d
         )
     end
     return (span_map, slides)
@@ -597,7 +670,8 @@ function _make_axisym_boundary(
         X_surf0::Matrix{Float64},
         vol_idx::Vector{Int},
         local_idx::Vector{Int},
-        label::String
+        label::String;
+        block_idx_2d::Int = 1
 )::Union{Nothing, _AutoAxisymmetricBoundary{Float64}}
     (length(vol_idx) >= 2 && !isempty(local_idx)) || return nothing
     curve = _fit_meridional_group_curve(coords, cs, vol_idx, label)
@@ -629,7 +703,7 @@ function _make_axisym_boundary(
     c_emb = ffd2_blk === nothing ? nothing :
             embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
     return _AutoAxisymmetricBoundary{Float64}(
-        cs, curve, c_emb, local_idx, u0, cos_t, sin_t, on_axis
+        cs, curve, c_emb, local_idx, u0, cos_t, sin_t, on_axis, block_idx_2d
     )
 end
 
@@ -642,7 +716,8 @@ function _build_zone_axisym_boundaries(
         mp_patches::Vector{String};
         zc::Union{Nothing, MeshZoneConfig} = nothing,
         mov_local::Vector{Int} = Int[],
-        slides::Vector{_AutoEndwallSlide{Float64}} = _AutoEndwallSlide{Float64}[]
+        slides::Vector{_AutoEndwallSlide{Float64}} = _AutoEndwallSlide{Float64}[],
+        block_idx_2d::Int = 1
 )::Vector{_AutoAxisymmetricBoundary{Float64}}
     bnds = _AutoAxisymmetricBoundary{Float64}[]
     cs = cfg.mesh.coordinate_system
@@ -650,7 +725,7 @@ function _build_zone_axisym_boundaries(
 
     origin = SVector{3, Float64}(cs.origin)
     e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
-    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[1].block
+    ffd2_blk = ffd_2d === nothing ? nothing : ffd_2d.nodes[block_idx_2d].block
     mp_here = _resolve_zone_patch_names(zone, mp_patches)
 
     # 1. Endwall 2D-FFD follow for disconnected endwalls (e.g. shrouded rotor tips,
@@ -693,7 +768,8 @@ function _build_zone_axisym_boundaries(
                         union!(mp_vol_set, zone.patches[p.name].face_nodes)
                         continue
                     end
-                    (p.name in ew_set_all || p.role === :moving || p.role === :periodic) &&
+                    (p.name in ew_set_all || p.role === :moving || p.role === :periodic ||
+                     p.role === :internal) &&
                         continue
                     union!(other_vol_set, zone.patches[p.name].face_nodes)
                 end
@@ -718,7 +794,8 @@ function _build_zone_axisym_boundaries(
                     isempty(follow_loc) && continue
                     bnd = _make_axisym_boundary(
                         cs, origin, e1, e2, e3, ffd2_blk, zone.coords, X_surf0,
-                        vol_idx, follow_loc, "$(zone.name)_ew_follow_$(label)"
+                        vol_idx, follow_loc, "$(zone.name)_ew_follow_$(label)";
+                        block_idx_2d = block_idx_2d
                     )
                     bnd !== nothing && push!(bnds, bnd)
                 end
@@ -732,7 +809,8 @@ function _build_zone_axisym_boundaries(
         local_idx = Int[v2s[vi] for vi in vol_idx if haskey(v2s, vi)]
         bnd = _make_axisym_boundary(
             cs, origin, e1, e2, e3, ffd2_blk, zone.coords, X_surf0,
-            vol_idx, local_idx, "$(zone.name)_$(pname)"
+            vol_idx, local_idx, "$(zone.name)_$(pname)";
+            block_idx_2d = block_idx_2d
         )
         bnd !== nothing && push!(bnds, bnd)
     end
@@ -875,13 +953,96 @@ end
 function _build_zone_3d_embeddings(
         ffd_tree::NestedFFDTree{3, Float64},
         X_surf0::Matrix{Float64},
-        mov_local::Vector{Int}
+        mov_local::Vector{Int};
+        ffd_cfg::Union{Nothing, FFDConfig} = nothing,
+        zone::Union{Nothing, UnstructuredZone{Float64}} = nothing,
+        s2v::Union{Nothing, Vector{Int}} = nothing
 )
     nodes = ffd_tree.nodes
     nb = length(nodes)
     pt_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     isempty(mov_local) && return (pt_embs, par_embs)
+
+    # Build optional per-block explicit target zone/patch filters.
+    b3_cfgs = ffd_cfg === nothing ? FFDBlockConfig[] :
+              FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
+    has_explicit_filter = length(b3_cfgs) == nb &&
+                          any(b -> !isempty(b.target_zones) || !isempty(b.target_patches),
+        b3_cfgs)
+    if has_explicit_filter && zone !== nothing && s2v !== nothing
+        # Restrict each vertex to blocks whose target_zones/target_patches match.
+        block_zone_ok = Bool[isempty(b.target_zones) || (zone.name in b.target_zones)
+                             for b in b3_cfgs]
+        block_patch_sets = Vector{Union{Nothing, Set{Int}}}(nothing, nb)
+        for nid in 1:nb
+            b = b3_cfgs[nid]
+            if !isempty(b.target_patches)
+                pnames = _resolve_zone_patch_names(zone, b.target_patches)
+                vset = Set{Int}()
+                for pn in pnames
+                    union!(vset, zone.patches[pn].face_nodes)
+                end
+                block_patch_sets[nid] = vset
+            end
+        end
+        depths = _nested_3d_depths(ffd_tree)
+        boxes = [_node_aabb_3d(n) for n in nodes]
+        assigned = [Int[] for _ in 1:nb]
+        for si in mov_local
+            vi = s2v[si]
+            x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
+            # Prefer explicitly targeted matching blocks; fall back to unfiltered AABB blocks.
+            best_nid = 0
+            best_depth = -1
+            best_vol = Inf
+            best_explicit = false
+            for nid in 1:nb
+                block_zone_ok[nid] || continue
+                pset = block_patch_sets[nid]
+                is_exp = !isempty(b3_cfgs[nid].target_zones) || pset !== nothing
+                if pset !== nothing && !(vi in pset)
+                    continue
+                end
+                if is_exp
+                    if !best_explicit || depths[nid] > best_depth ||
+                       (depths[nid] == best_depth && boxes[nid][3] < best_vol)
+                        best_nid = nid
+                        best_depth = depths[nid]
+                        best_vol = boxes[nid][3]
+                        best_explicit = true
+                    end
+                elseif !best_explicit
+                    bmin, bmax, vol = boxes[nid]
+                    inside = (bmin[1] <= x1 <= bmax[1]) &&
+                             (bmin[2] <= x2 <= bmax[2]) &&
+                             (bmin[3] <= x3 <= bmax[3])
+                    if inside && (depths[nid] > best_depth ||
+                        (depths[nid] == best_depth && vol < best_vol))
+                        best_nid = nid
+                        best_depth = depths[nid]
+                        best_vol = vol
+                    end
+                end
+            end
+            best_nid > 0 && push!(assigned[best_nid], si)
+        end
+        for nid in 1:nb
+            idxs = assigned[nid]
+            isempty(idxs) && continue
+            Xm = X_surf0[:, idxs]
+            pt_embs[nid] = embed_points(
+                nodes[nid].block, Xm; point_indices = idxs, check_residual = false
+            )
+            pid = nodes[nid].parent_idx
+            if pid > 0
+                par_embs[nid] = embed_points(
+                    nodes[pid].block, Xm; point_indices = idxs, check_residual = false
+                )
+            end
+        end
+        return (pt_embs, par_embs)
+    end
 
     if nb == 1
         Xm0 = X_surf0[:, mov_local]
@@ -1055,9 +1216,13 @@ function _extract_zone_idwarp_surface(
     mp_set = Set{String}(_resolve_zone_patch_names(zone, mp_patches))
     surf_patches = String[p.name
                           for p in zc.patches
-                          if (p.role in (:moving, :fixed) || p.name in ew_set ||
-                              p.name in mp_set) && haskey(zone.patches, p.name)]
-    isempty(surf_patches) && (surf_patches = sort!(collect(keys(zone.patches))))
+                          if p.role !== :internal &&
+                                 (p.role in (:moving, :fixed) || p.name in ew_set ||
+                                  p.name in mp_set) && haskey(zone.patches, p.name)]
+    if isempty(surf_patches)
+        internal_set = Set{String}(p.name for p in zc.patches if p.role === :internal)
+        surf_patches = sort!(String[k for k in keys(zone.patches) if !(k in internal_set)])
+    end
     node_set = Set{Int}()
     tris_list = NTuple{3, Int}[]
     quads_list = NTuple{4, Int}[]
