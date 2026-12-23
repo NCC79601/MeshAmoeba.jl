@@ -5,7 +5,7 @@ function _print_usage()
     println(
         """
 Usage:
-  julia --project=apps/gui/backend apps/gui/backend/bin/launch.jl [config.yml] [options]
+  julia -t auto --project=apps/gui/backend apps/gui/backend/bin/launch.jl [config.yml] [options]
 
 Options:
   -c, --config <path>   Path to YAML configuration file (positional path also supported)

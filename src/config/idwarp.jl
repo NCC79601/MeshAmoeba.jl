@@ -89,8 +89,8 @@ function parse_idwarp_config(raw_dict::AbstractDict)::Union{Nothing, IDWarpConfi
     b_exp = _optional_float(sec, "b_exp", 5.0, "idwarp.b_exp")
     alpha = _optional_float(sec, "alpha", 0.25, "idwarp.alpha")
     l_def_factor = _optional_float(sec, "l_def_factor", 1.0, "idwarp.l_def_factor")
-    leaf_size = _optional_int(sec, "leaf_size", 8, "idwarp.leaf_size")
-    error_tol = _optional_float(sec, "error_tol", 1.0e-3, "idwarp.error_tol")
+    leaf_size = _optional_int(sec, "leaf_size", 16, "idwarp.leaf_size")
+    error_tol = _optional_float(sec, "error_tol", 5.0e-2, "idwarp.error_tol")
     a_exp > 0.0 || throw(ConfigError("`idwarp.a_exp` must be > 0, got $a_exp."))
     b_exp >= a_exp ||
         throw(ConfigError("`idwarp.b_exp` ($b_exp) must be >= `idwarp.a_exp` ($a_exp)."))

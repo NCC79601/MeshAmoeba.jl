@@ -249,11 +249,25 @@ function build_idwarp_topology(
             tree_count[nid] = n_l + n_r
             tree_centroid[nid] = c
         end
-        tree_rcut_sq[nid] = _calibrate_rcut_sq(
-            pts, a_vec, tree.perm, sub_start[nid], sub_end[nid],
-            tree_centroid[nid], tree_area[nid],
-            L_def, alpha, a_exp, b_exp, error_tol, mode
-        )
+    end
+
+    # Calibrate node error-sphere cutoff radii in parallel (pure read-only geometry).
+    if Threads.nthreads() > 1 && n_nodes >= 64
+        Threads.@threads :dynamic for nid in 1:n_nodes
+            @inbounds tree_rcut_sq[nid] = _calibrate_rcut_sq(
+                pts, a_vec, tree.perm, sub_start[nid], sub_end[nid],
+                tree_centroid[nid], tree_area[nid],
+                L_def, alpha, a_exp, b_exp, error_tol, mode
+            )
+        end
+    else
+        @inbounds for nid in 1:n_nodes
+            tree_rcut_sq[nid] = _calibrate_rcut_sq(
+                pts, a_vec, tree.perm, sub_start[nid], sub_end[nid],
+                tree_centroid[nid], tree_area[nid],
+                L_def, alpha, a_exp, b_exp, error_tol, mode
+            )
+        end
     end
 
     return IDWarpTopology{dim, T, G}(

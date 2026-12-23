@@ -13,8 +13,8 @@ using MeshAmoeba
         @test cfg.b_exp == 5.0
         @test cfg.alpha == 0.25
         @test cfg.l_def_factor == 1.0
-        @test cfg.leaf_size == 8
-        @test cfg.error_tol == 1.0e-3
+        @test cfg.leaf_size == 16
+        @test cfg.error_tol == 5.0e-2
         @test cfg.pushup_mode === :area_weighted
         @test cfg.n_chunks == 0
         @test cfg.endwall_follow === nothing

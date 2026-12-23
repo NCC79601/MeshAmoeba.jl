@@ -50,7 +50,7 @@ julia --project=. -e 'using Pkg; Pkg.develop(path="../../.."); Pkg.instantiate()
 Serve the built frontend and API together from the backend launcher:
 
 ```bash
-julia --project=apps/gui/backend apps/gui/backend/bin/launch.jl examples/SimpleEllipsoid/config.yml --port 8080
+julia -t auto --project=apps/gui/backend apps/gui/backend/bin/launch.jl examples/SimpleEllipsoid/config.yml --port 8080
 ```
 
 Open `http://127.0.0.1:8080` in a browser. Additional flags include `--host 127.0.0.1`
@@ -62,7 +62,7 @@ Run the backend and the Vite dev server in separate terminals:
 
 ```bash
 # Terminal 1: Julia backend on 127.0.0.1:8080
-julia --project=apps/gui/backend apps/gui/backend/bin/launch.jl examples/SimpleEllipsoid/config.yml --port 8080
+julia -t auto --project=apps/gui/backend apps/gui/backend/bin/launch.jl examples/SimpleEllipsoid/config.yml --port 8080
 
 # Terminal 2: Vite dev server proxying /api and /ws to 127.0.0.1:8080
 cd apps/gui/frontend

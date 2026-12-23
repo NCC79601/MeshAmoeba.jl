@@ -70,8 +70,8 @@ function IDWarpOptions(;
         b_exp::Real = 5.0,
         alpha::Real = 0.25,
         l_def_factor::Real = 1.0,
-        leaf_size::Int = 8,
-        error_tol::Real = 1.0e-3,
+        leaf_size::Int = 16,
+        error_tol::Real = 5.0e-2,
         pushup_mode::Symbol = :area_weighted,
         rotation_extractor::Symbol = :procrustes,
         n_chunks::Int = 0
