@@ -47,6 +47,7 @@ export interface Define3DFfdEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   activeFfdBlockIndex: number;
@@ -514,6 +515,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="baseline"

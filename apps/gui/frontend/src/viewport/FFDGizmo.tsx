@@ -9,7 +9,12 @@ import type {
   GizmoTransformMode,
   Vec3
 } from "../api/types";
-import { sample3DBlockBoundaryCurves } from "./bsplineEval";
+import {
+  meridionalFrameFromAxis,
+  sample2DBlockBoundaryCurves,
+  sample3DBlockBoundaryCurves,
+  type MeridionalFrame
+} from "./bsplineEval";
 
 export interface TrackballLikeControls {
   enabled: boolean;
@@ -35,6 +40,7 @@ export interface FFDGizmoProps {
   gizmoTransformMode?: GizmoTransformMode;
   selectionBoxMode?: "aabb" | "local";
   cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;
+  meridionalSliceThetaDeg?: number;
   isCurvilinearParamSpace?: boolean;
   cpStatusMap?: Record<number, CpDofStatus>;
   selectedCpIndex: number | null;
@@ -47,13 +53,16 @@ export interface FFDGizmoProps {
   onCpsBatchDragEnd?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
   onBaselineCpsBatchChange?: (updates: { cp_index: number; position: Vec3 }[]) => void;
+  onCp2dDragEnd?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCps2dBatchDragEnd?: (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => void;
+  onBaselineCp2dChange?: (blockIndex: number, cpIndex: number, pos: [number, number]) => void;
+  onBaselineCp2dBatchChange?: (blockIndex: number, updates: Array<{ cp_index: number; position: [number, number] }>) => void;
 }
 
 const CP_RADIUS_PX = 7.0;
 const CP_SELECTED_RADIUS_PX = 9.0;
 const HANDLE_RADIUS_PX = 5.5;
 const OUTLINE_SAMPLES_3D = 17;
-const ARC_SEGMENTS = 16;
 
 function writeCurveLines(lines: THREE.Line[], curves: number[][][]): void {
   for (let c = 0; c < lines.length; c += 1) {
@@ -417,6 +426,7 @@ export function FFDGizmo({
   ffdEditMode,
   selectionBoxMode = "local",
   cylindricalFrame = null,
+  meridionalSliceThetaDeg = 90,
   isCurvilinearParamSpace = false,
   cpStatusMap,
   selectedCpIndex,
@@ -426,27 +436,65 @@ export function FFDGizmo({
   onCpDragEnd,
   onCpsBatchDragEnd,
   onBaselineCpChange,
-  onBaselineCpsBatchChange
+  onBaselineCpsBatchChange,
+  onCp2dDragEnd,
+  onCps2dBatchDragEnd,
+  onBaselineCp2dChange,
+  onBaselineCp2dBatchChange
 }: FFDGizmoProps) {
-  const { activeBlock, activeBlockIdx1, activeIsPrimary, secondaryBlocks } = useMemo(() => {
-    const blocks3d = (ffdBlocks ?? []).filter((b) => b.dim === 3);
-    if (blocks3d.length === 0) {
+  const meridionalFrame = useMemo<MeridionalFrame>(() => {
+    const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
+    const axis: Vec3 = cylindricalFrame?.axis ?? [0, 0, 1];
+    return meridionalFrameFromAxis(origin, axis, meridionalSliceThetaDeg);
+  }, [cylindricalFrame?.origin, cylindricalFrame?.axis, meridionalSliceThetaDeg]);
+
+  const { activeBlock, activeBlockIdx1, activeIsPrimary, activeIs2d, activeBase2d, secondaryBlocks } = useMemo(() => {
+    const allBlocks = ffdBlocks ?? [];
+    if (allBlocks.length === 0) {
       return {
         activeBlock: ffd,
         activeBlockIdx1: 1,
         activeIsPrimary: true,
+        activeIs2d: false,
+        activeBase2d: null as [number, number][] | null,
         secondaryBlocks: [] as FFDBlockInfo[]
       };
     }
-    const chosen = blocks3d.find((b) => b.index === activeFfdBlockIndex) ?? null;
+    const chosen = allBlocks.find((b) => b.index === activeFfdBlockIndex) ?? null;
     if (!chosen) {
       return {
         activeBlock: null,
         activeBlockIdx1: 0,
         activeIsPrimary: false,
-        secondaryBlocks: blocks3d
+        activeIs2d: false,
+        activeBase2d: null as [number, number][] | null,
+        secondaryBlocks: allBlocks.filter((b) => b.dim === 3)
       };
     }
+    if (chosen.dim === 2) {
+      const base2d = chosen.cp_coords0.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const cur2d = chosen.cp_coords.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const activeInfo: FFDInfo = {
+        name: chosen.name,
+        kind: "box",
+        n_cp: [chosen.n_cp[0] ?? 2, chosen.n_cp[1] ?? 2, 1],
+        degrees: [chosen.degrees[0] ?? 1, chosen.degrees[1] ?? 1, 0],
+        bmin: meridionalFrame.to3d(chosen.bmin[0] ?? 0, chosen.bmin[1] ?? 0),
+        bmax: meridionalFrame.to3d(chosen.bmax[0] ?? 0, chosen.bmax[1] ?? 0),
+        cp_coords0: base2d.map(([z, r]) => meridionalFrame.to3d(z, r)),
+        cp_coords: cur2d.map(([z, r]) => meridionalFrame.to3d(z, r)),
+        edges: chosen.edges
+      };
+      return {
+        activeBlock: activeInfo,
+        activeBlockIdx1: chosen.index,
+        activeIsPrimary: false,
+        activeIs2d: true,
+        activeBase2d: base2d,
+        secondaryBlocks: [] as FFDBlockInfo[]
+      };
+    }
+    const blocks3d = allBlocks.filter((b) => b.dim === 3);
     const activeInfo: FFDInfo = {
       name: chosen.name,
       kind: chosen.kind === "control_points" ? "control_points" : "box",
@@ -461,18 +509,25 @@ export function FFDGizmo({
     return {
       activeBlock: activeInfo,
       activeBlockIdx1: chosen.index,
-      activeIsPrimary: chosen.index === blocks3d[0].index,
+      activeIsPrimary: blocks3d.length > 0 && chosen.index === blocks3d[0].index,
+      activeIs2d: false,
+      activeBase2d: null as [number, number][] | null,
       secondaryBlocks: blocks3d.filter((b) => b.index !== chosen.index)
     };
-  }, [ffd, ffdBlocks, activeFfdBlockIndex]);
+  }, [ffd, ffdBlocks, activeFfdBlockIndex, meridionalFrame]);
 
   const activeLiveCoords = useMemo((): Vec3[] => {
     if (!activeBlock) return [];
     const fromBlock = activeBlockIdx1 >= 1 ? liveBlockCpCoords?.[activeBlockIdx1 - 1] : undefined;
-    if (fromBlock && fromBlock.length === activeBlock.cp_coords0.length) return toVec3List(fromBlock);
+    if (fromBlock && fromBlock.length === activeBlock.cp_coords0.length) {
+      if (activeIs2d) {
+        return fromBlock.map((p) => meridionalFrame.to3d(p[0] ?? 0, p[1] ?? 0));
+      }
+      return toVec3List(fromBlock);
+    }
     if (activeIsPrimary && cpCoords.length === activeBlock.cp_coords0.length) return cpCoords;
     return activeBlock.cp_coords;
-  }, [activeBlock, activeBlockIdx1, activeIsPrimary, liveBlockCpCoords, cpCoords]);
+  }, [activeBlock, activeBlockIdx1, activeIsPrimary, activeIs2d, liveBlockCpCoords, cpCoords, meridionalFrame]);
 
   const groupRef = useRef<THREE.Group | null>(null);
   const linesRef = useRef<THREE.LineSegments | null>(null);
@@ -518,6 +573,23 @@ export function FFDGizmo({
   const onBaselineRef = useRef(onBaselineCpChange);
   onBaselineRef.current = onBaselineCpChange;
   const onBaselineBatchRef = useRef(onBaselineCpsBatchChange);
+  onBaselineBatchRef.current = onBaselineCpsBatchChange;
+  const activeIs2dRef = useRef(activeIs2d);
+  activeIs2dRef.current = activeIs2d;
+  const activeBlockIdx1Ref = useRef(activeBlockIdx1);
+  activeBlockIdx1Ref.current = activeBlockIdx1;
+  const activeBase2dRef = useRef(activeBase2d);
+  activeBase2dRef.current = activeBase2d;
+  const meridionalFrameRef = useRef(meridionalFrame);
+  meridionalFrameRef.current = meridionalFrame;
+  const onCp2dDragEndRef = useRef(onCp2dDragEnd);
+  onCp2dDragEndRef.current = onCp2dDragEnd;
+  const onCps2dBatchDragEndRef = useRef(onCps2dBatchDragEnd);
+  onCps2dBatchDragEndRef.current = onCps2dBatchDragEnd;
+  const onBaselineCp2dRef = useRef(onBaselineCp2dChange);
+  onBaselineCp2dRef.current = onBaselineCp2dChange;
+  const onBaselineCp2dBatchRef = useRef(onBaselineCp2dBatchChange);
+  onBaselineCp2dBatchRef.current = onBaselineCp2dBatchChange;
   onBaselineBatchRef.current = onBaselineCpsBatchChange;
   const ffdRef = useRef<FFDInfo | null>(activeBlock);
   ffdRef.current = activeBlock;
@@ -792,16 +864,64 @@ export function FFDGizmo({
       }
       posAttr.needsUpdate = true;
       if (outlineLines.length > 0 && outlineLines[0].visible) {
-        writeCurveLines(
-          outlineLines,
-          sample3DBlockBoundaryCurves(scratch, curFfd.n_cp, curFfd.degrees, OUTLINE_SAMPLES_3D)
-        );
+        if (activeIs2dRef.current) {
+          const mf = meridionalFrameRef.current;
+          const pts2d = scratch.map((p) => mf.project3d(p));
+          const curves2d = sample2DBlockBoundaryCurves(
+            pts2d,
+            [curFfd.n_cp[0], curFfd.n_cp[1]],
+            [curFfd.degrees[0], curFfd.degrees[1]],
+            OUTLINE_SAMPLES_3D
+          );
+          writeCurveLines(
+            outlineLines,
+            curves2d.map((c) => c.map(([z, r]) => mf.to3d(z, r)))
+          );
+        } else {
+          writeCurveLines(
+            outlineLines,
+            sample3DBlockBoundaryCurves(scratch, curFfd.n_cp, curFfd.degrees, OUTLINE_SAMPLES_3D)
+          );
+        }
       }
       updateTriadFromCoords(scratch, curFfd, group.visible);
     };
 
     const commitUpdates = (editMode: FfdEditMode, curFfd: FFDInfo, updates: Array<{ cp_index: number; position: Vec3 }>) => {
       if (updates.length === 0) return;
+      if (activeIs2dRef.current) {
+        const mf = meridionalFrameRef.current;
+        const bIdx = activeBlockIdx1Ref.current;
+        const base2d = activeBase2dRef.current;
+        const mapped = updates.map((u) => {
+          const [z, r] = mf.project3d(u.position);
+          return { cp_index: u.cp_index, position: [z, Math.max(0, r)] as [number, number] };
+        });
+        if (editMode === "baseline") {
+          if (mapped.length === 1) {
+            onBaselineCp2dRef.current?.(bIdx, mapped[0].cp_index, mapped[0].position);
+          } else {
+            onBaselineCp2dBatchRef.current?.(bIdx, mapped);
+          }
+        } else if (base2d) {
+          const deltas = mapped
+            .map((u) => {
+              const b = base2d[u.cp_index - 1];
+              if (!b) return null;
+              return {
+                cp_index: u.cp_index,
+                delta: [u.position[0] - b[0], u.position[1] - b[1]] as [number, number]
+              };
+            })
+            .filter((x): x is { cp_index: number; delta: [number, number] } => x !== null);
+          if (deltas.length === 1) {
+            onCp2dDragEndRef.current?.(bIdx, deltas[0].cp_index, deltas[0].delta);
+          } else if (deltas.length > 0) {
+            onCps2dBatchDragEndRef.current?.(bIdx, deltas);
+          }
+        }
+        return;
+      }
       if (updates.length === 1) {
         const u = updates[0];
         if (editMode === "baseline") {
@@ -875,7 +995,7 @@ export function FFDGizmo({
       for (const item of positions) centroid.z += item.position[2];
       centroid.multiplyScalar(1 / positions.length);
 
-      const useCurv = Boolean(isCurvRef.current && cylFrameRef.current && kind === "move");
+      const useCurv = false;
       let curvOrigin: THREE.Vector3 | undefined;
       let curvBasis: { ez: THREE.Vector3; e1: THREE.Vector3; e2: THREE.Vector3 } | undefined;
       let curvStartCenter: { z: number; r: number; theta: number; er: THREE.Vector3; et: THREE.Vector3 } | undefined;
@@ -947,13 +1067,14 @@ export function FFDGizmo({
         if (n > 0) {
           c.multiplyScalar(1 / n);
           target.position.copy(c);
-          if (isCurvRef.current && cylFrameRef.current) {
-            const cf = cylindricalLocalFrame(
-              c,
-              new THREE.Vector3(...cylFrameRef.current.origin),
-              orthonormalBasisFromAxis(cylFrameRef.current.axis)
+          if (activeIs2dRef.current) {
+            const mf = meridionalFrameRef.current;
+            const mMat = new THREE.Matrix4().makeBasis(
+              new THREE.Vector3(...mf.ez),
+              new THREE.Vector3(...mf.er),
+              new THREE.Vector3(...mf.normal)
             );
-            target.quaternion.copy(cf.quat);
+            target.quaternion.setFromRotationMatrix(mMat);
           } else {
             target.rotation.set(0, 0, 0);
           }
@@ -963,7 +1084,7 @@ export function FFDGizmo({
       }
       if (gizmoActiveRef.current && group.visible && idxs.length > 0) {
         tcMove.enabled = true;
-        if (idxs.length > 1) tcRotate.enabled = true;
+        if (idxs.length > 1 && !activeIs2dRef.current) tcRotate.enabled = true;
       }
     };
 
@@ -1001,14 +1122,27 @@ export function FFDGizmo({
           target.position.y - ds.startTargetPos.y,
           target.position.z - ds.startTargetPos.z
         ];
-        updates = applyGroupTransform(
-          ds.positions,
-          [ds.centroid.x, ds.centroid.y, ds.centroid.z],
-          "translate",
-          deltaPos,
-          [0, 0, 0, 1],
-          [1, 1, 1]
-        );
+        if (activeIs2dRef.current) {
+          const mf = meridionalFrameRef.current;
+          const ezV = new THREE.Vector3(...mf.ez);
+          const erV = new THREE.Vector3(...mf.er);
+          const dV = new THREE.Vector3(deltaPos[0], deltaPos[1], deltaPos[2]);
+          const dz = dV.dot(ezV);
+          const dr = dV.dot(erV);
+          updates = ds.positions.map((item) => {
+            const [z0, r0] = mf.project3d(item.position);
+            return { cp_index: item.cp_index, position: mf.to3d(z0 + dz, Math.max(0, r0 + dr)) };
+          });
+        } else {
+          updates = applyGroupTransform(
+            ds.positions,
+            [ds.centroid.x, ds.centroid.y, ds.centroid.z],
+            "translate",
+            deltaPos,
+            [0, 0, 0, 1],
+            [1, 1, 1]
+          );
+        }
       }
       ds.latestUpdates = updates;
       const scratch = dragCoordsScratchRef.current;
@@ -1283,7 +1417,14 @@ export function FFDGizmo({
 
     const liveCurves =
       showBsplineOutline && coords.length > 0
-        ? sample3DBlockBoundaryCurves(coords, activeBlock.n_cp, activeBlock.degrees, OUTLINE_SAMPLES_3D)
+        ? activeIs2d
+          ? sample2DBlockBoundaryCurves(
+              coords.map((p) => meridionalFrame.project3d(p)),
+              [activeBlock.n_cp[0], activeBlock.n_cp[1]],
+              [activeBlock.degrees[0], activeBlock.degrees[1]],
+              OUTLINE_SAMPLES_3D
+            ).map((c) => c.map(([z, r]) => meridionalFrame.to3d(z, r)))
+          : sample3DBlockBoundaryCurves(coords, activeBlock.n_cp, activeBlock.degrees, OUTLINE_SAMPLES_3D)
         : [];
     lineMat.opacity = liveCurves.length > 0 ? 0.58 : 0.78;
     if (liveCurves.length > 0) writeCurveLines(outlineLines, liveCurves);
@@ -1371,62 +1512,15 @@ export function FFDGizmo({
           depthWrite: false
         });
 
-        if (isCurvilinearParamSpace && selectionBoxMode === "local" && cylindricalFrame) {
-          const orig = new THREE.Vector3(...cylindricalFrame.origin);
-          const basis = orthonormalBasisFromAxis(cylindricalFrame.axis);
-          let zMin = Infinity, zMax = -Infinity, rMin = Infinity, rMax = -Infinity;
-          const thetas = selPts.map((p) => {
-            const cf = cylindricalLocalFrame(p, orig, basis);
-            if (cf.z < zMin) zMin = cf.z;
-            if (cf.z > zMax) zMax = cf.z;
-            if (cf.r < rMin) rMin = cf.r;
-            if (cf.r > rMax) rMax = cf.r;
-            return cf.theta;
-          });
-          // Unwrap angles around first angle to keep arc tight across +/-pi.
-          const tRef = thetas[0];
-          let tMin = 0, tMax = 0;
-          for (const th of thetas) {
-            let dt = th - tRef;
-            while (dt > Math.PI) dt -= 2 * Math.PI;
-            while (dt < -Math.PI) dt += 2 * Math.PI;
-            if (dt < tMin) tMin = dt;
-            if (dt > tMax) tMax = dt;
-          }
-          const addSeg = (pts: THREE.Vector3[]) => {
-            const g = new THREE.BufferGeometry().setFromPoints(pts);
-            selBoxGroup.add(new THREE.Line(g, boxMat));
-          };
-          for (const z of [zMin, zMax]) {
-            for (const r of [rMin, rMax]) {
-              const arc: THREE.Vector3[] = [];
-              for (let s = 0; s <= ARC_SEGMENTS; s += 1) {
-                const th = tRef + tMin + ((tMax - tMin) * s) / ARC_SEGMENTS;
-                arc.push(cylToWorld(orig, basis, z, r, th));
-              }
-              addSeg(arc);
-              if (r === rMin) {
-                addSeg([cylToWorld(orig, basis, z, rMin, tRef + tMin), cylToWorld(orig, basis, z, rMax, tRef + tMin)]);
-                addSeg([cylToWorld(orig, basis, z, rMin, tRef + tMax), cylToWorld(orig, basis, z, rMax, tRef + tMax)]);
-              }
-            }
-          }
-          for (const r of [rMin, rMax]) {
-            for (const dt of [tMin, tMax]) {
-              addSeg([cylToWorld(orig, basis, zMin, r, tRef + dt), cylToWorld(orig, basis, zMax, r, tRef + dt)]);
-            }
-          }
-        } else {
-          const edgeVerts: number[] = [];
-          for (const [a, b] of BOX_EDGES) {
-            const pa = boxCornerWorld(box, a[0], a[1], a[2]);
-            const pb = boxCornerWorld(box, b[0], b[1], b[2]);
-            edgeVerts.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
-          }
-          const eg = new THREE.BufferGeometry();
-          eg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(edgeVerts), 3));
-          selBoxGroup.add(new THREE.LineSegments(eg, boxMat));
+        const edgeVerts: number[] = [];
+        for (const [a, b] of BOX_EDGES) {
+          const pa = boxCornerWorld(box, a[0], a[1], a[2]);
+          const pb = boxCornerWorld(box, b[0], b[1], b[2]);
+          edgeVerts.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
         }
+        const eg = new THREE.BufferGeometry();
+        eg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(edgeVerts), 3));
+        selBoxGroup.add(new THREE.LineSegments(eg, boxMat));
 
         if (gizmoActive) {
           const spans: Vec3 = [
@@ -1442,13 +1536,26 @@ export function FFDGizmo({
           );
           if (activeHandles.length > 0) {
             const hGeo = new THREE.BoxGeometry(1, 1, 1);
-            const hMatFace = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
-            const hMatCorner = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+            const hMatFace = new THREE.MeshBasicMaterial({
+              color: 0x06b6d4,
+              depthTest: false,
+              depthWrite: false,
+              transparent: true,
+              opacity: 0.96
+            });
+            const hMatCorner = new THREE.MeshBasicMaterial({
+              color: 0xf97316,
+              depthTest: false,
+              depthWrite: false,
+              transparent: true,
+              opacity: 0.96
+            });
             const created: THREE.Mesh[] = [];
             for (const dir of activeHandles) {
               const isFace = Math.abs(dir[0]) + Math.abs(dir[1]) + Math.abs(dir[2]) === 1;
               const hm = new THREE.Mesh(hGeo, isFace ? hMatFace : hMatCorner);
               hm.position.copy(boxCornerWorld(box, dir[0], dir[1], dir[2]));
+              hm.renderOrder = 30;
               hm.userData = { scaleDir: dir, scaleBox: box };
               selBoxGroup.add(hm);
               created.push(hm);
@@ -1483,24 +1590,26 @@ export function FFDGizmo({
           }
           c.multiplyScalar(1 / idxs.length);
           target.position.copy(c);
-          if (isCurvilinearParamSpace && cylindricalFrame) {
-            const cf = cylindricalLocalFrame(
-              c,
-              new THREE.Vector3(...cylindricalFrame.origin),
-              orthonormalBasisFromAxis(cylindricalFrame.axis)
+          if (activeIs2d) {
+            const mMat = new THREE.Matrix4().makeBasis(
+              new THREE.Vector3(...meridionalFrame.ez),
+              new THREE.Vector3(...meridionalFrame.er),
+              new THREE.Vector3(...meridionalFrame.normal)
             );
-            target.quaternion.copy(cf.quat);
+            target.quaternion.setFromRotationMatrix(mMat);
             tcMove.setSpace("local");
+            tcMove.showZ = false;
           } else {
             target.quaternion.identity();
             tcMove.setSpace("world");
+            tcMove.showZ = true;
           }
           target.scale.set(1, 1, 1);
         }
         tcMove.attach(target);
         moveHelper.visible = true;
         tcMove.enabled = true;
-        if (idxs.length > 1) {
+        if (idxs.length > 1 && !activeIs2d) {
           tcRotate.attach(target);
           rotHelper.visible = true;
           tcRotate.enabled = true;
@@ -1524,6 +1633,8 @@ export function FFDGizmo({
     domElement,
     activeBlock,
     activeLiveCoords,
+    activeIs2d,
+    meridionalFrame,
     showBsplineOutline,
     selectionBoxMode,
     cylindricalFrame,

@@ -335,6 +335,17 @@ export function App() {
         if (shouldAutoUpdate) {
           try {
             nodeState = await api.updateNode(nodeId);
+            if (nodeState.node_kind === "deform_mesh") {
+              dispatch({ type: "SET_APP_STATE", payload: nodeState });
+              if (nodeState.zones && nodeState.zones.length > 0) {
+                try {
+                  const fullSurface = await api.fetchSurfaceMesh();
+                  dispatch({ type: "SET_SURFACE", surface: fullSurface, fitCamera });
+                } catch {
+                  // Fall back to node surface below.
+                }
+              }
+            }
           } catch (err) {
             reportError(err);
           }
@@ -938,6 +949,30 @@ export function App() {
       );
     },
     [cancelDeferredPreview, state.liveConstraintsEnabled]
+  );
+
+  const handleCps2dBatchDragEnd = useCallback(
+    (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => {
+      if (updates.length === 0) return;
+      cancelDeferredPreview();
+      const blk = state.app?.ffd_blocks?.find((b) => b.index === blockIndex);
+      if (blk) {
+        dispatch({
+          type: "OPTIMISTIC_DEFORM_CPS",
+          blockIndex,
+          updates: updates.map((u) => {
+            const base = blk.cp_coords0[u.cp_index - 1];
+            return {
+              cp_index: u.cp_index,
+              position: [(base?.[0] ?? 0) + u.delta[0], (base?.[1] ?? 0) + u.delta[1]]
+            };
+          })
+        });
+      }
+      wsRef.current?.sendCpsBatch(updates, false, blockIndex, false);
+      scheduleDeferredPreview();
+    },
+    [cancelDeferredPreview, scheduleDeferredPreview, state.app?.ffd_blocks]
   );
 
   const handleCp2dDragEnd = useCallback(
@@ -2088,6 +2123,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2138,6 +2174,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2173,6 +2210,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2217,6 +2255,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2248,6 +2287,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2289,6 +2329,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           ffdEditMode={state.ffdEditMode}
@@ -2296,6 +2337,10 @@ export function App() {
           selectedCpIndices={state.selectedCpIndices}
           selectionBoxMode={state.selectionBoxMode}
           show2dFfdIn3d={state.show2dFfdIn3d}
+          meridionalSliceThetaDeg={state.meridionalSliceThetaDeg}
+          onMeridionalSliceThetaChange={(thetaDeg) =>
+            dispatch({ type: "SET_MERIDIONAL_SLICE_THETA", thetaDeg })
+          }
           soloActiveFfd={state.soloActiveFfd}
           showFfd={state.showFfd}
           showObstacles={state.showObstacles}
@@ -2337,6 +2382,7 @@ export function App() {
           onCpsBatchDragEnd={handleCpsBatchDragEnd}
           onCp2dDelta={handleCp2dDelta}
           onCp2dDragEnd={handleCp2dDragEnd}
+          onCps2dBatchDragEnd={handleCps2dBatchDragEnd}
           onBaselineCpChange={(idx, pos) =>
             void handleFfdAction({
               action: "set_baseline_cp",
@@ -2393,6 +2439,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2422,14 +2469,32 @@ export function App() {
         <Define2DFfdEditor
           tabId={activeTab.id}
           app={stageApp}
+          surface={stageSurface}
           theme={state.theme}
+          renderMode={state.renderMode}
+          projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
+          surfaceColorMode={state.surfaceColorMode}
+          toolMode={state.toolMode}
+          cameraFitKey={state.cameraFitKey}
+          initialCamera={savedCamera}
+          meridionalSliceThetaDeg={state.meridionalSliceThetaDeg}
+          onMeridionalSliceThetaChange={(thetaDeg) =>
+            dispatch({ type: "SET_MERIDIONAL_SLICE_THETA", thetaDeg })
+          }
           activeFfdBlockIndex={state.activeFfdBlockIndex}
           hubPatches={currentWorkflow.flowpath_hub_patches ?? []}
           shroudPatches={currentWorkflow.flowpath_shroud_patches ?? []}
           busy={busy}
           onSelectFfdBlock={(index) => dispatch({ type: "SET_ACTIVE_FFD_BLOCK", index })}
+          onSelectCp={(idx) => dispatch({ type: "SET_SELECTION", selection: { kind: "cp", index: idx } })}
+          onSelectCpIndices={(indices) => dispatch({ type: "SET_SELECTED_CP_INDICES", indices })}
+          onToolMode={(mode) => dispatch({ type: "SET_TOOL_MODE", mode })}
+          onCameraChange={handleTabCameraChange}
+          onFitView={handleFitView}
+          onViewportContextMenu={handleViewportContextMenu}
           onFlowpathPatchesChange={handleFlowpathPatchesChange}
           onFfdAction={(b) => void handleFfdAction(b)}
           onNotify={notify}
@@ -2464,6 +2529,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           activeFfdBlockIndex={active3dBlockIndex}
@@ -2536,6 +2602,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2569,6 +2636,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           cameraFitKey={state.cameraFitKey}
@@ -2617,6 +2685,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           toolMode={state.toolMode}
           activeFfdBlockIndex={state.activeFfdBlockIndex}
@@ -2714,6 +2783,7 @@ export function App() {
           projectionMode={state.projectionMode}
           showGrid={state.showGrid}
           showAxes={state.showAxes}
+          showFeatureEdges={state.showFeatureEdges}
           surfaceColorMode={state.surfaceColorMode}
           isRecording={isRecording}
           recordedStepsCount={recordedCount}
@@ -2741,6 +2811,9 @@ export function App() {
           onSetProjectionMode={(mode) => dispatch({ type: "SET_PROJECTION_MODE", mode })}
           onToggleShowGrid={() => dispatch({ type: "SET_SHOW_GRID", show: !state.showGrid })}
           onToggleShowAxes={() => dispatch({ type: "SET_SHOW_AXES", show: !state.showAxes })}
+          onToggleShowFeatureEdges={() =>
+            dispatch({ type: "SET_SHOW_FEATURE_EDGES", show: !state.showFeatureEdges })
+          }
           onSetSurfaceColorMode={(mode) => dispatch({ type: "SET_SURFACE_COLOR_MODE", mode })}
           onStartRecording={handleStartRecording}
           onStopAndSaveScript={handleStopAndSaveScript}
@@ -2878,6 +2951,8 @@ export function App() {
               else p.play();
             }}
             onStepForward={() => void playerRef.current?.stepForward()}
+            onJumpToStep={(step) => void playerRef.current?.stepTo(step)}
+            onJumpToEnd={() => void playerRef.current?.stepTo(replayState.totalSteps)}
             onSpeedChange={(speed: ReplaySpeed) => playerRef.current?.setSpeed(speed)}
             onExit={() => playerRef.current?.exit()}
           />

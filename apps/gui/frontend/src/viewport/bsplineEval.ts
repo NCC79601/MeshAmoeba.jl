@@ -341,3 +341,112 @@ export function sample3DBlockBoundaryCurves(
   }
   return curves;
 }
+
+export interface MeridionalFrame {
+  origin: [number, number, number];
+  ez: [number, number, number];
+  e1: [number, number, number];
+  e2: [number, number, number];
+  er: [number, number, number];
+  /** Unit normal pointing from the half-plane toward the camera (`cross(ez, er)`). */
+  normal: [number, number, number];
+  to3d: (z: number, r: number) => [number, number, number];
+  project3d: (p: [number, number, number]) => [number, number];
+}
+
+function norm3(v: [number, number, number]): [number, number, number] {
+  const len = Math.hypot(v[0], v[1], v[2]);
+  return len > 1e-12 ? [v[0] / len, v[1] / len, v[2] / len] : [0, 0, 1];
+}
+
+function dot3(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function cross3(
+  a: [number, number, number],
+  b: [number, number, number]
+): [number, number, number] {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]
+  ];
+}
+
+/**
+ * Orthonormal cylindrical frame at meridional azimuth `thetaDeg` around `axis`.
+ * For `axis = [0, 0, 1]`, `e1 = +X`, `e2 = +Y`, so `0°` is XOZ and `90°` is YOZ.
+ * Looking along `-normal` with `up = er` places `+ez` right and `+er` up.
+ */
+export function meridionalFrameFromAxis(
+  origin: [number, number, number],
+  axis: [number, number, number],
+  thetaDeg: number
+): MeridionalFrame {
+  const ez = Math.hypot(axis[0], axis[1], axis[2]) > 1e-12 ? norm3(axis) : ([0, 0, 1] as [number, number, number]);
+  const ref: [number, number, number] = Math.abs(ez[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const d = dot3(ref, ez);
+  const e1 = norm3([ref[0] - d * ez[0], ref[1] - d * ez[1], ref[2] - d * ez[2]]);
+  const e2 = norm3(cross3(ez, e1));
+  const rad = (thetaDeg * Math.PI) / 180;
+  const ct = Math.cos(rad);
+  const st = Math.sin(rad);
+  const er: [number, number, number] = [
+    ct * e1[0] + st * e2[0],
+    ct * e1[1] + st * e2[1],
+    ct * e1[2] + st * e2[2]
+  ];
+  const normal = norm3(cross3(ez, er));
+  const to3d = (z: number, r: number): [number, number, number] => [
+    origin[0] + z * ez[0] + r * er[0],
+    origin[1] + z * ez[1] + r * er[1],
+    origin[2] + z * ez[2] + r * er[2]
+  ];
+  const project3d = (p: [number, number, number]): [number, number] => {
+    const dx = p[0] - origin[0];
+    const dy = p[1] - origin[1];
+    const dz = p[2] - origin[2];
+    const rel: [number, number, number] = [dx, dy, dz];
+    return [dot3(rel, ez), Math.max(0, dot3(rel, er))];
+  };
+  return { origin, ez, e1, e2, er, normal, to3d, project3d };
+}
+
+/**
+ * Circular mean azimuth (degrees in `[0, 360)`) of sampled mesh vertices around `axis`.
+ */
+export function computeMeshMidPitchDeg(
+  zones: ReadonlyArray<{ positions: Float32Array }> | null | undefined,
+  origin: [number, number, number],
+  axis: [number, number, number]
+): number | null {
+  if (!zones || zones.length === 0) return null;
+  const { ez, e1, e2 } = meridionalFrameFromAxis(origin, axis, 0);
+  let sumC = 0;
+  let sumS = 0;
+  let count = 0;
+  for (const z of zones) {
+    const pos = z.positions;
+    const nVerts = Math.floor(pos.length / 3);
+    const step = Math.max(1, Math.floor(nVerts / 400));
+    for (let i = 0; i < nVerts; i += step) {
+      const dx = pos[i * 3] - origin[0];
+      const dy = pos[i * 3 + 1] - origin[1];
+      const dz = pos[i * 3 + 2] - origin[2];
+      // Suppress unused ez warning while keeping frame consistent.
+      void ez;
+      const c1 = dx * e1[0] + dy * e1[1] + dz * e1[2];
+      const c2 = dx * e2[0] + dy * e2[1] + dz * e2[2];
+      const r = Math.hypot(c1, c2);
+      if (r > 1e-6) {
+        sumC += c1 / r;
+        sumS += c2 / r;
+        count += 1;
+      }
+    }
+  }
+  if (count === 0 || Math.hypot(sumC, sumS) <= 1e-6) return null;
+  const deg = (Math.atan2(sumS, sumC) * 180) / Math.PI;
+  return ((deg % 360) + 360) % 360;
+}

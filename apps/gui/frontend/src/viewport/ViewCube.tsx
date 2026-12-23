@@ -46,6 +46,33 @@ function canonicalUpForDir(dir: Vec3): Vec3 {
   return normalize3([worldUp[0] - d * dir[0], worldUp[1] - d * dir[1], worldUp[2] - d * dir[2]]);
 }
 
+function nearestOrthoUp(dir: Vec3, currentUp: Vec3 | null, fallback: Vec3): Vec3 {
+  if (!currentUp) return fallback;
+  const n = normalize3(dir);
+  const d = dot3(currentUp, n);
+  const proj: Vec3 = [currentUp[0] - d * n[0], currentUp[1] - d * n[1], currentUp[2] - d * n[2]];
+  if (Math.hypot(proj[0], proj[1], proj[2]) < 1e-4) return fallback;
+  const p = normalize3(proj);
+  const baseV = fallback;
+  const baseU = normalize3(cross3(baseV, n));
+  const candidates: Vec3[] = [
+    baseV,
+    [-baseV[0], -baseV[1], -baseV[2]],
+    baseU,
+    [-baseU[0], -baseU[1], -baseU[2]]
+  ];
+  let best = fallback;
+  let bestDot = -Infinity;
+  for (const c of candidates) {
+    const score = dot3(p, c);
+    if (score > bestDot) {
+      bestDot = score;
+      best = c;
+    }
+  }
+  return best;
+}
+
 function buildCubeRegions(): CubeRegion[] {
   const regions: CubeRegion[] = [];
   const faces: Array<{ id: string; label: string; n: Vec3; up: Vec3; u: Vec3; v: Vec3 }> = [
@@ -263,7 +290,16 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
             onMouseLeave={() => setHoveredId((prev) => (prev === region.id ? null : prev))}
             onClick={(ev) => {
               ev.stopPropagation();
-              onSelectView(region.dir, region.upHint);
+              let curUp: Vec3 | null = null;
+              if (camera) {
+                const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+                curUp = [upVec.x, upVec.y, upVec.z];
+              }
+              const snappedUp =
+                region.kind === "face"
+                  ? nearestOrthoUp(region.dir, curUp, region.upHint)
+                  : region.upHint;
+              onSelectView(region.dir, snappedUp);
             }}
           >
             <polygon

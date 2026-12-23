@@ -159,6 +159,12 @@ export interface FFDBlockInfo {
   target_patches?: string[];
 }
 
+export interface TipClearanceEntry {
+  endwall: "hub" | "shroud";
+  clearance: number | null;
+  patches: string[];
+}
+
 export interface TurbomachineryInfo {
   tip_clearance: number | null;
   tip_clearance_profile: number[];
@@ -169,6 +175,7 @@ export interface TurbomachineryInfo {
   hub_tip_clearance?: number | null;
   shroud_tip_patches?: string[];
   shroud_tip_clearance?: number | null;
+  tip_clearances?: TipClearanceEntry[];
 }
 
 export interface DesignVarItem {
@@ -673,6 +680,19 @@ export interface SceneViewProps {
   onCpsBatchDragEnd?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
   selectionBoxMode?: "aabb" | "local";
   show2dFfdIn3d?: boolean;
+  showFeatureEdges?: boolean;
+  meridionalSliceThetaDeg?: number;
+  meridionalFlowpath?: FlowpathResponse | null;
+  showMeridionalHalfPlane?: boolean;
+  showMeridionalFlowpath?: boolean;
+  showMeridionalAutoCurves?: boolean;
+  alignMeridionalTrigger?: number;
+  onCp2dDelta?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCp2dDragEnd?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCps2dBatchDragEnd?: (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => void;
+  onBaselineCp2dChange?: (blockIndex: number, cpIndex: number, pos: [number, number]) => void;
+  onBaselineCp2dBatchChange?: (blockIndex: number, updates: Array<{ cp_index: number; position: [number, number] }>) => void;
+  onEmptyViewportClick?: () => void;
   ffd2dPreviews?: Ffd2dPreviewData[];
   brushSelect?: boolean;
   cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;

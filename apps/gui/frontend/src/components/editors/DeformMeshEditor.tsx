@@ -23,11 +23,13 @@ import {
   Play16Filled,
   Save16Regular
 } from "@fluentui/react-icons";
+import { api } from "../../api/client";
 import type {
   AppStatePayload,
   ConstraintTelemetry,
   Ffd2dPreviewData,
   FfdEditMode,
+  FlowpathResponse,
   Mag2SurfaceBundle,
   Mag3ObstacleMesh,
   NegativeCellsPayload,
@@ -48,14 +50,14 @@ import type {
 } from "../../api/types";
 import { formatPatchDisplayName } from "../../state/store";
 import { getRoleSwatchColor } from "../../theme/cadTheme";
-import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { ConfigSectionEditor } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
 import { DesignVarEditor } from "../DesignVarEditor";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
-import { MeridionalMiniOverlay } from "./MeridionalMiniOverlay";
+import { MeridionalPlaneBar } from "./MeridionalPlaneBar";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface DeformMeshEditorProps {
@@ -77,6 +79,9 @@ export interface DeformMeshEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
+  meridionalSliceThetaDeg?: number;
+  onMeridionalSliceThetaChange?: (thetaDeg: number) => void;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   ffdEditMode: FfdEditMode;
@@ -119,6 +124,7 @@ export interface DeformMeshEditorProps {
   onCpsBatchDragEnd: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
   onCp2dDelta: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
   onCp2dDragEnd: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCps2dBatchDragEnd?: (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => void;
   onBaselineCpChange: (idx: number, pos: Vec3) => void;
   onTogglePreviewIdwarp: (enabled: boolean) => void;
   onToggleShowNegativeCells: (show: boolean) => void;
@@ -204,6 +210,8 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const [maxNegDraft, setMaxNegDraft] = useState<string>(String(props.maxNegativeCells));
   const [showPeriodicGhost, setShowPeriodicGhost] = useState(false);
   const [runningVolume, setRunningVolume] = useState(false);
+  const [flowpath, setFlowpath] = useState<FlowpathResponse | null>(null);
+  const [alignMeridionalTrigger, setAlignMeridionalTrigger] = useState(0);
   const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
@@ -216,6 +224,8 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
 
   const isRunningVolume = runningVolume && Boolean(busy);
   const ffdBlocks = app?.ffd_blocks ?? [];
+  const has2dBlocks = useMemo(() => ffdBlocks.some((b) => b.dim === 2), [ffdBlocks]);
+  const nodeId = props.tabId.startsWith("node:") ? props.tabId.slice(5) : undefined;
   const activeBlock = useMemo(
     () => ffdBlocks.find((b) => b.index === props.activeFfdBlockIndex) ?? ffdBlocks[0] ?? null,
     [ffdBlocks, props.activeFfdBlockIndex]
@@ -225,6 +235,21 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     if (!cs || cs.type !== "cylindrical") return null;
     return { origin: cs.origin, axis: cs.axis };
   }, [app?.coordinate_system]);
+  const midPitchDeg = useMemo(() => {
+    if (!has2dBlocks) return null;
+    return computeMeshMidPitchDeg(
+      surface?.zones,
+      cylindricalFrame?.origin ?? [0, 0, 0],
+      cylindricalFrame?.axis ?? [0, 0, 1]
+    );
+  }, [has2dBlocks, surface?.zones, cylindricalFrame]);
+  useEffect(() => {
+    if (!app || app.zones.length === 0 || !has2dBlocks) return;
+    void api
+      .fetchFlowpath({ zone_index: 0, node_id: nodeId })
+      .then((res) => setFlowpath(res))
+      .catch(() => undefined);
+  }, [app?.zones.length, has2dBlocks, nodeId]);
   const isCurvilinearParamSpace = Boolean(
     activeBlock && activeBlock.parent && activeBlock.nesting_mode === "param_space"
   );
@@ -502,6 +527,11 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           boxSelectTarget="cp"
           selectionBoxMode={props.selectionBoxMode}
           show2dFfdIn3d={props.show2dFfdIn3d}
+          showFeatureEdges={props.showFeatureEdges}
+          meridionalSliceThetaDeg={props.meridionalSliceThetaDeg ?? 90}
+          meridionalFlowpath={flowpath}
+          showMeridionalHalfPlane={Boolean(activeBlock && activeBlock.dim === 2)}
+          alignMeridionalTrigger={alignMeridionalTrigger}
           ffd2dPreviews={ffd2dPreviews}
           cylindricalFrame={cylindricalFrame}
           isCurvilinearParamSpace={isCurvilinearParamSpace}
@@ -542,6 +572,9 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           onCpDragEnd={props.onCpDragEnd}
           onCpsBatchDelta={props.onCpsBatchDelta}
           onCpsBatchDragEnd={props.onCpsBatchDragEnd}
+          onCp2dDelta={props.onCp2dDelta}
+          onCp2dDragEnd={props.onCp2dDragEnd}
+          onCps2dBatchDragEnd={props.onCps2dBatchDragEnd}
           onBaselineCpChange={props.onBaselineCpChange}
           onViewportContextMenu={props.onViewportContextMenu}
           lastPick={props.lastPick}
@@ -550,14 +583,11 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         />
 
         {activeBlock && activeBlock.dim === 2 && (
-          <MeridionalMiniOverlay
-            block={activeBlock}
-            liveBlockCps={props.liveBlockCpCoords[activeBlock.index - 1]}
-            theme={theme}
-            zoneIndex={0}
-            onCp2dDelta={props.onCp2dDelta}
-            onCp2dDragEnd={props.onCp2dDragEnd}
-            onResetAll={props.onResetAlpha}
+          <MeridionalPlaneBar
+            thetaDeg={props.meridionalSliceThetaDeg ?? 90}
+            midPitchDeg={midPitchDeg}
+            onThetaChange={(deg) => props.onMeridionalSliceThetaChange?.(deg)}
+            onAlignView={() => setAlignMeridionalTrigger((n) => n + 1)}
           />
         )}
 

@@ -43,6 +43,7 @@ export interface PatchRenameEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   cameraFitKey: number;
@@ -98,8 +99,10 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   const [selectionAnchor, setSelectionAnchor] = useState<SelectedPatchRef | null>(null);
   const [toolbarInput, setToolbarInput] = useState("");
   const [toolbarMode, setToolbarMode] = useState<"merge" | "prefix">("merge");
+  const [listFocused, setListFocused] = useState(true);
   const [rawPatchesByZone, setRawPatchesByZone] = useState<Record<number, RawPatchInfo[]>>({});
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const editingCommittedRef = useRef<string | null>(null);
 
   const patchKey = (z: number, n: string) => `${z}:${n}`;
@@ -421,12 +424,13 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   };
 
   const highlightedPatches = useMemo<SelectedPatchRef[]>(() => {
+    if (!listFocused) return [];
     if (batchSelected.length > 0) return batchSelected;
     if (activePatchSelection) {
       return [{ zoneIndex: activePatchSelection.zoneIndex, name: activePatchSelection.patchName }];
     }
     return [];
-  }, [batchSelected, activePatchSelection]);
+  }, [listFocused, batchSelected, activePatchSelection]);
 
   const query = search.trim().toLowerCase();
 
@@ -462,6 +466,7 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="deform"
@@ -471,15 +476,15 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           surfaceModes={props.surfaceModes}
           hiddenKeys={props.hiddenKeys}
           selectedPatches={highlightedPatches}
-          xrayUnselectedOnSelect={true}
+          xrayUnselectedOnSelect={listFocused && highlightedPatches.length > 0}
           brushSelect={true}
-          activePatchSelection={activePatchSelection}
+          activePatchSelection={listFocused ? activePatchSelection : null}
+          onEmptyViewportClick={() => setListFocused(false)}
           onSelectPatch={(sel) => {
             if (!sel) {
-              setActiveSelection([]);
-              setSelectionAnchor(null);
-              props.onSelectPatch(null);
+              setListFocused(false);
             } else {
+              setListFocused(true);
               const ref = { zoneIndex: sel.zoneIndex, name: sel.patchName };
               setActiveSelection([ref]);
               setSelectionAnchor(ref);
@@ -488,9 +493,15 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           }}
           onSelectPatches={(patches, additive) => {
             if (!additive) {
+              if (patches.length === 0) {
+                setListFocused(false);
+                return;
+              }
+              setListFocused(true);
               setActiveSelection(patches);
-              if (patches.length > 0) setSelectionAnchor(patches[patches.length - 1]);
+              setSelectionAnchor(patches[patches.length - 1]);
             } else {
+              setListFocused(true);
               setActiveSelection((prev) => {
                 const next = [...prev];
                 for (const p of patches) {
@@ -504,8 +515,6 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                 zoneIndex: patches[0].zoneIndex,
                 patchName: patches[0].name
               });
-            } else if (!additive) {
-              props.onSelectPatch(null);
             }
           }}
           onTogglePatchSelection={(patch) => {
@@ -540,6 +549,11 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           toastInfo={props.toastInfo}
         />
 
+        <div
+          ref={panelRef}
+          onMouseDown={() => setListFocused(true)}
+          style={{ display: "contents" }}
+        >
         <FloatingMicaRail railLabel="Patch Manager Panels" width={346}>
           <FloatingMicaCard title="Manage Patches" defaultOpen={true} highlighted>
             {!hasZones || !app ? (
@@ -672,14 +686,15 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                               ref={(el) => {
                                 rowRefs.current[key] = el;
                               }}
-                              className={`tree-row ${isSel || activeSelection.some((r) => r.zoneIndex === z.zone_index && r.name === p.name) ? "selected" : ""}`}
+                              className={`tree-row ${isSel || activeSelection.some((r) => r.zoneIndex === z.zone_index && r.name === p.name) ? (listFocused ? "selected" : "selected unfocused") : ""}`}
                               style={{ paddingLeft: 2 }}
-                              onClick={(e) =>
+                              onClick={(e) => {
+                                setListFocused(true);
                                 applyExplorerClick(
                                   { zoneIndex: z.zone_index, name: p.name },
                                   { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey }
-                                )
-                              }
+                                );
+                              }}
                               onDoubleClick={(e) => {
                                 e.stopPropagation();
                                 if (isLocked) return;
@@ -923,6 +938,7 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
             )}
           </FloatingMicaCard>
         </FloatingMicaRail>
+        </div>
       </div>
     </div>
   );

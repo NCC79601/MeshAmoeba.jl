@@ -47,6 +47,7 @@ export interface ImportMeshEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   cameraFitKey: number;
@@ -245,6 +246,7 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="deform"

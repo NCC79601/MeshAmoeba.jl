@@ -15,6 +15,7 @@ import type {
 import { getPatchVisibility, isItemHidden } from "../state/store";
 import { FFDGizmo } from "./FFDGizmo";
 import { ViewCube } from "./ViewCube";
+import { meridionalFrameFromAxis } from "./bsplineEval";
 
 // Wire three-mesh-bvh acceleration once on module load.
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -344,6 +345,13 @@ export function SceneView(props: SceneViewProps) {
     projectionMode = "perspective",
     showGrid = true,
     showAxes = true,
+    showFeatureEdges = true,
+    meridionalSliceThetaDeg = 90,
+    meridionalFlowpath = null,
+    showMeridionalHalfPlane = false,
+    showMeridionalFlowpath = true,
+    showMeridionalAutoCurves = true,
+    alignMeridionalTrigger = 0,
     surfaceColorMode = "role",
     xrayUnselectedOnSelect = false,
     boxSelectTarget = "patch",
@@ -365,6 +373,7 @@ export function SceneView(props: SceneViewProps) {
     onSelectPatch,
     onSelectPatches,
     onTogglePatchSelection,
+    onEmptyViewportClick,
     onAddMeasurePoint,
     onToolMode,
     onPickHit,
@@ -377,6 +386,10 @@ export function SceneView(props: SceneViewProps) {
     onCpsBatchDragEnd,
     onBaselineCpChange,
     onBaselineCpsBatchChange,
+    onCp2dDragEnd,
+    onCps2dBatchDragEnd,
+    onBaselineCp2dChange,
+    onBaselineCp2dBatchChange,
     onViewportContextMenu,
     onFitCamera,
     lastPick,
@@ -415,6 +428,7 @@ export function SceneView(props: SceneViewProps) {
   const refPointMeshesRef = useRef<THREE.Mesh[]>([]);
   const refAxisGroupRef = useRef<THREE.Group | null>(null);
   const ffd2dPreviewGroupRef = useRef<THREE.Group | null>(null);
+  const featureEdgesGroupRef = useRef<THREE.Group | null>(null);
   const measureGroupRef = useRef<THREE.Group | null>(null);
   const measureMeshesRef = useRef<THREE.Mesh[]>([]);
   const sliceGroupRef = useRef<THREE.Group | null>(null);
@@ -445,6 +459,8 @@ export function SceneView(props: SceneViewProps) {
   onSelectPatchesRef.current = onSelectPatches;
   const onTogglePatchRef = useRef(onTogglePatchSelection);
   onTogglePatchRef.current = onTogglePatchSelection;
+  const onEmptyViewportClickRef = useRef(onEmptyViewportClick);
+  onEmptyViewportClickRef.current = onEmptyViewportClick;
   const boxSelectTargetRef = useRef(boxSelectTarget);
   boxSelectTargetRef.current = boxSelectTarget;
   const brushSelectRef = useRef(brushSelect);
@@ -556,6 +572,8 @@ export function SceneView(props: SceneViewProps) {
     refAxisGroup.name = "reference_axis_group";
     const ffd2dPreviewGroup = new THREE.Group();
     ffd2dPreviewGroup.name = "ffd2d_preview_group";
+    const featureEdgesGroup = new THREE.Group();
+    featureEdgesGroup.name = "feature_edges_group";
     const measureGroup = new THREE.Group();
     const sliceGroup = new THREE.Group();
     const negativeCellsGroup = new THREE.Group();
@@ -568,6 +586,7 @@ export function SceneView(props: SceneViewProps) {
       refGeomGroup,
       refAxisGroup,
       ffd2dPreviewGroup,
+      featureEdgesGroup,
       measureGroup,
       sliceGroup,
       negativeCellsGroup,
@@ -578,6 +597,7 @@ export function SceneView(props: SceneViewProps) {
     refGeomGroupRef.current = refGeomGroup;
     refAxisGroupRef.current = refAxisGroup;
     ffd2dPreviewGroupRef.current = ffd2dPreviewGroup;
+    featureEdgesGroupRef.current = featureEdgesGroup;
     measureGroupRef.current = measureGroup;
     sliceGroupRef.current = sliceGroup;
     negativeCellsGroupRef.current = negativeCellsGroup;
@@ -1101,6 +1121,7 @@ export function SceneView(props: SceneViewProps) {
           const entries = refitPickableSurfaces();
           if (entries.length === 0) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1113,6 +1134,7 @@ export function SceneView(props: SceneViewProps) {
           );
           if (hits.length === 0) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1121,6 +1143,7 @@ export function SceneView(props: SceneViewProps) {
           const entry = entries.find((e) => e.mesh === hits[0].object);
           if (!entry) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1469,6 +1492,102 @@ export function SceneView(props: SceneViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
 
+  // Build crisp patch-boundary Feature Edges (edges shared by >= 2 patches in a zone).
+  useEffect(() => {
+    const group = featureEdgesGroupRef.current;
+    if (!group || !threeCtx) return;
+    disposeObjectGroup(group);
+    if (!surface || !showFeatureEdges) return;
+    const feMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0f172a : 0xf1f5f9,
+      transparent: true,
+      opacity: theme === "light" ? 0.72 : 0.78,
+      depthWrite: false
+    });
+    for (const zone of surface.zones) {
+      const nVerts = zone.meta.n_verts || zone.positions.length / 3;
+      const edgePatchMap = new Map<string, number>();
+      const sharedPairs: number[] = [];
+      const seenShared = new Set<string>();
+      const hasEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
+      for (let pi = 0; pi < zone.meta.patches.length; pi += 1) {
+        const patch = zone.meta.patches[pi];
+        const addEdge = (a: number, b: number) => {
+          const lo = a < b ? a : b;
+          const hi = a < b ? b : a;
+          const k = `${lo}:${hi}`;
+          const prev = edgePatchMap.get(k);
+          if (prev === undefined) {
+            edgePatchMap.set(k, pi);
+          } else if (prev !== pi && !seenShared.has(k)) {
+            seenShared.add(k);
+            sharedPairs.push(lo, hi);
+          }
+        };
+        if (
+          hasEdges &&
+          typeof patch.edge_start === "number" &&
+          typeof patch.edge_count === "number" &&
+          patch.edge_start >= 0 &&
+          patch.edge_count > 0 &&
+          (patch.edge_start + patch.edge_count) * 2 <= zone.edgeIndices.length
+        ) {
+          const start = patch.edge_start * 2;
+          const end = start + patch.edge_count * 2;
+          for (let i = start; i < end; i += 2) {
+            addEdge(zone.edgeIndices[i], zone.edgeIndices[i + 1]);
+          }
+        } else {
+          const start = patch.tri_start * 3;
+          const end = start + patch.tri_count * 3;
+          for (let i = start; i < end; i += 3) {
+            const a = zone.indices[i];
+            const b = zone.indices[i + 1];
+            const c = zone.indices[i + 2];
+            addEdge(a, b);
+            addEdge(b, c);
+            addEdge(c, a);
+          }
+        }
+      }
+      if (sharedPairs.length === 0) continue;
+      const srcCoords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+      const geo = new THREE.BufferGeometry();
+      const posArr =
+        srcCoords.length === nVerts * 3 ? srcCoords.slice() : zone.positions.slice();
+      geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+      geo.setIndex(new THREE.BufferAttribute(new Uint32Array(sharedPairs), 1));
+      const lines = new THREE.LineSegments(geo, feMat);
+      lines.renderOrder = 10;
+      lines.raycast = () => undefined;
+      lines.userData = { zoneIndex: zone.meta.zone_index };
+      group.add(lines);
+    }
+    return () => {
+      disposeObjectGroup(group);
+      feMat.dispose();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [surface, showFeatureEdges, theme, threeCtx]);
+
+  // Keep Feature Edges synced to live MAG1 deformation coordinates.
+  useEffect(() => {
+    const group = featureEdgesGroupRef.current;
+    if (!group || !showFeatureEdges) return;
+    for (const child of group.children) {
+      const zi = child.userData?.zoneIndex as number | undefined;
+      if (zi === undefined) continue;
+      const coords = liveCoords[zi];
+      if (!coords) continue;
+      const ls = child as THREE.LineSegments;
+      const attr = ls.geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+      if (attr && attr.array.length === coords.length) {
+        (attr.array as Float32Array).set(coords);
+        attr.needsUpdate = true;
+      }
+    }
+  }, [liveCoords, showFeatureEdges]);
+
   // Rebuild dynamic bbox-scaled gradient-fade axes flush on y = 0 after baseBoxRef is populated.
   useEffect(() => {
     if (!threeCtx) return;
@@ -1653,7 +1772,7 @@ export function SceneView(props: SceneViewProps) {
       const wantEdges = renderMode === "surface_edges";
       const wantWire = renderMode === "wireframe";
       const xrayMode = xrayUnselectedOnSelect && selectedKeySet.size > 0;
-      mat.wireframe = wantWire;
+      mat.wireframe = false;
       mat.polygonOffset = wantEdges || (xrayMode && isSelected);
       mat.polygonOffsetFactor = 1;
       mat.polygonOffsetUnits = 1;
@@ -1662,6 +1781,13 @@ export function SceneView(props: SceneViewProps) {
         entry.mesh.visible = false;
         entry.edgeObject.visible = false;
         entry.pickable = false;
+      } else if (wantWire) {
+        // Diagonal-free quad/tri wireframe: hide triangulated solid mesh, show true unsplit edges.
+        entry.mesh.visible = false;
+        entry.edgeObject.visible = true;
+        entry.pickable = mode !== "ghost";
+        edgeMat.color.setHex(isSelected ? activeEdgeColor : baseColor);
+        edgeMat.opacity = mode === "ghost" ? 0.2 : xrayMode && !isSelected ? 0.18 : 0.92;
       } else if (xrayMode && !isSelected) {
         // Solid X-ray on unselected patches (no mesh edges) when xrayUnselectedOnSelect is active.
         entry.mesh.visible = true;
@@ -1935,66 +2061,294 @@ export function SceneView(props: SceneViewProps) {
     };
   }, [negativeCells, showNegativeCells, threeCtx]);
 
-  // Render 3D revolved sector wireframes for 2D meridional FFD blocks.
+  // Align camera orthogonally to the active meridional half-plane when triggered.
+  useEffect(() => {
+    if (!threeCtx || !alignMeridionalTrigger) return;
+    const frameOrigin: Vec3 = cylindricalFrame?.origin ?? referenceAxis?.origin ?? [0, 0, 0];
+    const frameAxis: Vec3 = cylindricalFrame?.axis ?? referenceAxis?.axis ?? [0, 0, 1];
+    const mf = meridionalFrameFromAxis(frameOrigin, frameAxis, meridionalSliceThetaDeg);
+    animateToView(mf.normal, mf.er);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alignMeridionalTrigger, threeCtx]);
+
+  // Render unified 3D meridional half-plane (live-warped flowpath, hub/shroud curves,
+  // rotation axis r=0, and 2D FFD blocks) or revolved sector previews.
   useEffect(() => {
     const group = ffd2dPreviewGroupRef.current;
     if (!group || !threeCtx) return;
-    if (show2dFfdIn3d && ffd2dPreviews && ffd2dPreviews.length > 0) {
-      const lineMat = new THREE.LineBasicMaterial({
-        color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
-        transparent: true,
-        opacity: 0.72,
-        depthWrite: false
-      });
-      const arcMat = new THREE.LineBasicMaterial({
-        color: theme === "light" ? 0x0284c7 : 0x7dd3fc,
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false
-      });
-      for (const p of ffd2dPreviews as Ffd2dPreviewData[]) {
-        const origin = new THREE.Vector3(...p.origin);
-        const ez = new THREE.Vector3(...p.axis);
-        if (ez.lengthSq() < 1e-12) ez.set(0, 0, 1);
-        else ez.normalize();
-        // Match core orthonormal_frame convention exactly.
-        const ref = Math.abs(ez.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
-        const e1 = new THREE.Vector3().crossVectors(ref, ez).normalize();
-        const e2 = new THREE.Vector3().crossVectors(ez, e1).normalize();
+    const previews = (ffd2dPreviews ?? []) as Ffd2dPreviewData[];
+    const wantHalfPlane = Boolean(showMeridionalHalfPlane);
+    const wantRevolved = !wantHalfPlane && show2dFfdIn3d && previews.length > 0;
+    if (!wantHalfPlane && !wantRevolved) {
+      return () => {
+        disposeObjectGroup(group);
+      };
+    }
 
-        // Auto-center symmetric default [thetaMin, thetaMax] on the actual mesh azimuth around ez.
-        let tMin = p.thetaMin;
-        let tMax = p.thetaMax;
-        if (Math.abs(tMin + tMax) < 1e-4 && patchEntriesRef.current.length > 0) {
-          const halfSpan = Math.max(0.08, (tMax - tMin) * 0.5);
-          const vTmp = new THREE.Vector3();
-          let sumC = 0;
-          let sumS = 0;
-          let nSamples = 0;
-          for (const entry of patchEntriesRef.current) {
-            if (!entry.mesh.visible) continue;
-            const posAttr = entry.geometry.getAttribute("position") as THREE.BufferAttribute;
-            const step = Math.max(1, Math.floor(posAttr.count / 120));
-            for (let i = 0; i < posAttr.count; i += step) {
-              vTmp.fromBufferAttribute(posAttr, i).sub(origin);
-              const c1 = vTmp.dot(e1);
-              const c2 = vTmp.dot(e2);
-              const r = Math.hypot(c1, c2);
-              if (r > 1e-6) {
-                sumC += c1 / r;
-                sumS += c2 / r;
-                nSamples += 1;
-              }
-            }
-          }
-          if (nSamples > 0 && Math.hypot(sumC, sumS) > 1e-6) {
-            const meanTheta = Math.atan2(sumS, sumC);
-            tMin = meanTheta - halfSpan;
-            tMax = meanTheta + halfSpan;
+    const frameOrigin: Vec3 =
+      previews[0]?.origin ?? cylindricalFrame?.origin ?? referenceAxis?.origin ?? [0, 0, 0];
+    const frameAxis: Vec3 =
+      previews[0]?.axis ?? cylindricalFrame?.axis ?? referenceAxis?.axis ?? [0, 0, 1];
+    const mf = meridionalFrameFromAxis(frameOrigin, frameAxis, meridionalSliceThetaDeg);
+    const toV3 = (z: number, r: number) => {
+      const p = mf.to3d(z, r);
+      return new THREE.Vector3(p[0], p[1], p[2]);
+    };
+
+    const lineMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false
+    });
+    const arcMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0284c7 : 0x7dd3fc,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false
+    });
+    const extraMats: THREE.Material[] = [lineMat, arcMat];
+    const noopRaycast = () => undefined;
+
+    if (wantHalfPlane) {
+      // Compute (z, r) bounds from flowpath, surface, and 2D previews.
+      let zMin = Infinity;
+      let zMax = -Infinity;
+      let rMax = 0;
+      const includeZR = (z: number, r: number) => {
+        if (!Number.isFinite(z) || !Number.isFinite(r)) return;
+        if (z < zMin) zMin = z;
+        if (z > zMax) zMax = z;
+        if (r > rMax) rMax = r;
+      };
+      if (meridionalFlowpath) {
+        includeZR(meridionalFlowpath.bounds.z_min, meridionalFlowpath.bounds.r_min);
+        includeZR(meridionalFlowpath.bounds.z_max, meridionalFlowpath.bounds.r_max);
+      }
+      for (const p of previews) {
+        for (const cp of p.cpFlat) includeZR(cp[0], cp[1]);
+      }
+      if (surface) {
+        const ezV = new THREE.Vector3(...mf.ez);
+        const e1V = new THREE.Vector3(...mf.e1);
+        const e2V = new THREE.Vector3(...mf.e2);
+        const orgV = new THREE.Vector3(...mf.origin);
+        const tmp = new THREE.Vector3();
+        for (const zone of surface.zones) {
+          const coords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+          const nV = Math.floor(coords.length / 3);
+          const step = Math.max(1, Math.floor(nV / 150));
+          for (let i = 0; i < nV; i += step) {
+            tmp.set(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]).sub(orgV);
+            includeZR(tmp.dot(ezV), Math.hypot(tmp.dot(e1V), tmp.dot(e2V)));
           }
         }
+      }
+      if (!Number.isFinite(zMin)) {
+        zMin = -0.2;
+        zMax = 0.2;
+        rMax = 0.2;
+      }
+      const zSpan = Math.max(1e-3, zMax - zMin);
+      const rSpan = Math.max(1e-3, rMax);
+      const padZ = zSpan * 0.12;
+      const padR = rSpan * 0.15;
 
-        const to3d = (z: number, r: number, th: number) =>
+      // Subtle translucent half-plane backing (r >= 0)
+      const p00 = toV3(zMin - padZ, 0);
+      const p10 = toV3(zMax + padZ, 0);
+      const p11 = toV3(zMax + padZ, rMax + padR);
+      const p01 = toV3(zMin - padZ, rMax + padR);
+      const planeGeo = new THREE.BufferGeometry();
+      planeGeo.setAttribute(
+        "position",
+        new THREE.BufferAttribute(
+          new Float32Array([
+            p00.x, p00.y, p00.z, p10.x, p10.y, p10.z, p11.x, p11.y, p11.z,
+            p00.x, p00.y, p00.z, p11.x, p11.y, p11.z, p01.x, p01.y, p01.z
+          ]),
+          3
+        )
+      );
+      const planeMat = new THREE.MeshBasicMaterial({
+        color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.055,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      extraMats.push(planeMat);
+      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+      planeMesh.renderOrder = 2;
+      planeMesh.raycast = noopRaycast;
+      group.add(planeMesh);
+
+      // Highlighted rotation axis r = 0
+      const axisGeo = new THREE.BufferGeometry().setFromPoints([
+        toV3(zMin - padZ * 1.4, 0),
+        toV3(zMax + padZ * 1.4, 0)
+      ]);
+      const axisMat = new THREE.LineBasicMaterial({
+        color: theme === "light" ? 0x0369a1 : 0x7dd3fc,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false
+      });
+      extraMats.push(axisMat);
+      const axisLine = new THREE.Line(axisGeo, axisMat);
+      axisLine.renderOrder = 11;
+      axisLine.raycast = noopRaycast;
+      group.add(axisLine);
+
+      // Half-plane outer border
+      const borderGeo = new THREE.BufferGeometry().setFromPoints([p00, p10, p11, p01, p00]);
+      const borderMat = new THREE.LineBasicMaterial({
+        color: theme === "light" ? 0x0284c7 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false
+      });
+      extraMats.push(borderMat);
+      const borderLine = new THREE.Line(borderGeo, borderMat);
+      borderLine.renderOrder = 3;
+      borderLine.raycast = noopRaycast;
+      group.add(borderLine);
+
+      // Live-warped multi-zone meridional flowpath wireframe (projected onto half-plane)
+      if (showMeridionalFlowpath && surface) {
+        const ezV = new THREE.Vector3(...mf.ez);
+        const e1V = new THREE.Vector3(...mf.e1);
+        const e2V = new THREE.Vector3(...mf.e2);
+        const orgV = new THREE.Vector3(...mf.origin);
+        const erV = new THREE.Vector3(...mf.er);
+        const zonePalette = [0x0f766e, 0x2563eb, 0x16a34a, 0x7c3aed];
+        surface.zones.forEach((zone, zIdx) => {
+          const coords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+          const hasEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
+          const maxEdges = 12000;
+          const totalEdges = hasEdges
+            ? Math.floor(zone.edgeIndices.length / 2)
+            : Math.floor(zone.indices.length / 3) * 3;
+          const stride = Math.max(1, Math.ceil(totalEdges / maxEdges));
+          const verts: number[] = [];
+          const pushPt = (vi: number) => {
+            const dx = coords[vi * 3] - orgV.x;
+            const dy = coords[vi * 3 + 1] - orgV.y;
+            const dz = coords[vi * 3 + 2] - orgV.z;
+            const zc = dx * ezV.x + dy * ezV.y + dz * ezV.z;
+            const c1 = dx * e1V.x + dy * e1V.y + dz * e1V.z;
+            const c2 = dx * e2V.x + dy * e2V.y + dz * e2V.z;
+            const rc = Math.hypot(c1, c2);
+            verts.push(
+              orgV.x + zc * ezV.x + rc * erV.x,
+              orgV.y + zc * ezV.y + rc * erV.y,
+              orgV.z + zc * ezV.z + rc * erV.z
+            );
+          };
+          if (hasEdges) {
+            for (let e = 0; e < totalEdges; e += stride) {
+              pushPt(zone.edgeIndices[e * 2]);
+              pushPt(zone.edgeIndices[e * 2 + 1]);
+            }
+          } else {
+            const nTris = Math.floor(zone.indices.length / 3);
+            for (let t = 0; t < nTris; t += stride) {
+              const a = zone.indices[t * 3];
+              const b = zone.indices[t * 3 + 1];
+              const c = zone.indices[t * 3 + 2];
+              pushPt(a); pushPt(b);
+              pushPt(b); pushPt(c);
+              pushPt(c); pushPt(a);
+            }
+          }
+          if (verts.length >= 6) {
+            const fg = new THREE.BufferGeometry();
+            fg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(verts), 3));
+            const fm = new THREE.LineBasicMaterial({
+              color: zonePalette[zIdx % zonePalette.length],
+              transparent: true,
+              opacity: ffdEditMode === "baseline" ? 0.55 : 0.34,
+              depthWrite: false
+            });
+            extraMats.push(fm);
+            const fl = new THREE.LineSegments(fg, fm);
+            fl.renderOrder = 12;
+            fl.raycast = noopRaycast;
+            group.add(fl);
+          }
+        });
+      }
+
+      // Baseline hub & shroud curves (faint dashed in deform mode, solid in baseline mode)
+      if (showMeridionalAutoCurves && meridionalFlowpath) {
+        const isDeform = ffdEditMode === "deform";
+        const addCurve = (pts: [number, number][], color: number) => {
+          if (pts.length < 2) return;
+          const g = new THREE.BufferGeometry().setFromPoints(pts.map(([z, r]) => toV3(z, r)));
+          const m = isDeform
+            ? new THREE.LineDashedMaterial({
+                color,
+                dashSize: zSpan * 0.03,
+                gapSize: zSpan * 0.02,
+                transparent: true,
+                opacity: 0.65,
+                depthTest: false
+              })
+            : new THREE.LineBasicMaterial({
+                color,
+                transparent: true,
+                opacity: 0.95,
+                depthTest: false
+              });
+          extraMats.push(m);
+          const l = new THREE.Line(g, m);
+          if (isDeform) l.computeLineDistances();
+          l.renderOrder = 14;
+          l.raycast = noopRaycast;
+          group.add(l);
+        };
+        if (meridionalFlowpath.zones && meridionalFlowpath.zones.length > 0) {
+          const zColors: Array<[number, number]> = [
+            [0x0d9488, 0xf59e0b],
+            [0x2563eb, 0xec4899],
+            [0x16a34a, 0xea580c],
+            [0x7c3aed, 0xca8a04]
+          ];
+          meridionalFlowpath.zones.forEach((zd, idx) => {
+            const [hc, sc] = zColors[idx % zColors.length];
+            addCurve(zd.hub_curve, hc);
+            addCurve(zd.shroud_curve, sc);
+          });
+        } else {
+          addCurve(meridionalFlowpath.hub_curve, 0x0d9488);
+          addCurve(meridionalFlowpath.shroud_curve, 0xf59e0b);
+        }
+      }
+
+      // Draw non-active 2D FFD preview outlines on the meridional half-plane.
+      const active2dName = ffdBlocks?.find((b) => b.index === activeFfdBlockIndex)?.name;
+      for (const p of previews) {
+        if (p.blockName === active2dName) continue;
+        for (const curve of p.curves) {
+          if (curve.length < 2) continue;
+          const g = new THREE.BufferGeometry().setFromPoints(curve.map(([z, r]) => toV3(z, r)));
+          const l = new THREE.Line(g, lineMat);
+          l.renderOrder = 15;
+          l.raycast = noopRaycast;
+          group.add(l);
+        }
+      }
+    } else if (wantRevolved) {
+      for (const p of previews) {
+        const origin = new THREE.Vector3(...p.origin);
+        const ez = new THREE.Vector3(...mf.ez);
+        const e1 = new THREE.Vector3(...mf.e1);
+        const e2 = new THREE.Vector3(...mf.e2);
+        const thMid = (meridionalSliceThetaDeg * Math.PI) / 180;
+        const halfSpan = Math.max(0.08, (p.thetaMax - p.thetaMin) * 0.5);
+        const tMin = thMid - halfSpan;
+        const tMax = thMid + halfSpan;
+        const to3dRev = (z: number, r: number, th: number) =>
           origin
             .clone()
             .addScaledVector(ez, z)
@@ -2003,11 +2357,9 @@ export function SceneView(props: SceneViewProps) {
         for (const th of [tMin, tMax]) {
           for (const curve of p.curves) {
             if (curve.length < 2) continue;
-            const g = new THREE.BufferGeometry().setFromPoints(
-              curve.map(([z, r]) => to3d(z, r, th))
-            );
+            const g = new THREE.BufferGeometry().setFromPoints(curve.map(([z, r]) => to3dRev(z, r, th)));
             const l = new THREE.Line(g, lineMat);
-            l.raycast = () => undefined;
+            l.raycast = noopRaycast;
             group.add(l);
           }
         }
@@ -2021,28 +2373,38 @@ export function SceneView(props: SceneViewProps) {
           const pts: THREE.Vector3[] = [];
           for (let s = 0; s <= segs; s += 1) {
             const th = tMin + ((tMax - tMin) * s) / segs;
-            pts.push(to3d(z, r, th));
+            pts.push(to3dRev(z, r, th));
           }
           const g = new THREE.BufferGeometry().setFromPoints(pts);
           const l = new THREE.Line(g, arcMat);
-          l.raycast = () => undefined;
+          l.raycast = noopRaycast;
           group.add(l);
         }
       }
-      return () => {
-        while (group.children.length > 0) {
-          const c = group.children[0] as THREE.Line;
-          c.geometry?.dispose();
-          group.remove(c);
-        }
-        lineMat.dispose();
-        arcMat.dispose();
-      };
     }
+
     return () => {
       disposeObjectGroup(group);
+      for (const m of extraMats) m.dispose();
     };
-  }, [show2dFfdIn3d, ffd2dPreviews, theme, threeCtx]);
+  }, [
+    showMeridionalHalfPlane,
+    showMeridionalFlowpath,
+    showMeridionalAutoCurves,
+    show2dFfdIn3d,
+    ffd2dPreviews,
+    meridionalSliceThetaDeg,
+    meridionalFlowpath,
+    surface,
+    liveCoords,
+    ffdEditMode,
+    ffdBlocks,
+    activeFfdBlockIndex,
+    cylindricalFrame,
+    referenceAxis,
+    theme,
+    threeCtx
+  ]);
 
   // Render +/-1 pitch translucent ghost copies for periodic interface preview.
   useEffect(() => {
@@ -2120,6 +2482,7 @@ export function SceneView(props: SceneViewProps) {
         gizmoTransformMode={gizmoTransformMode}
         selectionBoxMode={selectionBoxMode}
         cylindricalFrame={cylindricalFrame ?? referenceAxis ?? null}
+        meridionalSliceThetaDeg={meridionalSliceThetaDeg}
         isCurvilinearParamSpace={isCurvilinearParamSpace}
         cpStatusMap={cpStatusMap}
         ffdEditMode={ffdEditMode}
@@ -2133,6 +2496,10 @@ export function SceneView(props: SceneViewProps) {
         onCpsBatchDragEnd={onCpsBatchDragEnd}
         onBaselineCpChange={onBaselineCpChange}
         onBaselineCpsBatchChange={onBaselineCpsBatchChange}
+        onCp2dDragEnd={onCp2dDragEnd}
+        onCps2dBatchDragEnd={onCps2dBatchDragEnd}
+        onBaselineCp2dChange={onBaselineCp2dChange}
+        onBaselineCp2dBatchChange={onBaselineCp2dBatchChange}
       />
 
       {marquee && (

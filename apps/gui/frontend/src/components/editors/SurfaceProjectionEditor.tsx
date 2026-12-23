@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Checkbox, Input, Spinner, Switch, ToggleButton } from "@fluentui/react-components";
+import { Button, Input, Spinner, Switch, ToggleButton } from "@fluentui/react-components";
 import {
   Add16Regular,
   Cursor16Regular,
@@ -38,6 +38,7 @@ export interface SurfaceProjectionEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   cameraFitKey: number;
@@ -71,6 +72,20 @@ const CLEARANCE_UNIT_OPTIONS = [
   { value: "in", label: "in" }
 ];
 
+const CLEARANCE_ENDWALL_OPTIONS = [
+  { value: "shroud", label: "Shroud" },
+  { value: "hub", label: "Hub" }
+];
+
+interface ClearanceRowState {
+  id: string;
+  endwall: "hub" | "shroud";
+  clearance: string;
+  unit: "m" | "mm" | "cm" | "in";
+  patches: string[];
+  search: string;
+}
+
 const SC_KIND_OPTIONS = [
   { value: "plane_projection", label: "Plane Projection" },
   { value: "mirrored_cp", label: "Mirrored Control Points" }
@@ -88,7 +103,7 @@ function numVal(raw: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-type PickTarget = null | "endwall" | "hub_tip" | "shroud_tip" | "mixing" | "plane_sc";
+type PickTarget = null | "endwall" | "mixing" | "plane_sc" | `clearance:${string}`;
 
 export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   const { app, surface, busy } = props;
@@ -120,17 +135,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   const [flowpath, setFlowpath] = useState<FlowpathResponse | null>(null);
 
   const [turboEnabled, setTurboEnabled] = useState(false);
-  const [hubTipEnabled, setHubTipEnabled] = useState(false);
-  const [hubTipClearance, setHubTipClearance] = useState("");
-  const [hubTipUnit, setHubTipUnit] = useState<"m" | "mm" | "cm" | "in">("mm");
-  const [hubTipPatches, setHubTipPatches] = useState<string[]>([]);
-  const [hubTipSearch, setHubTipSearch] = useState("");
-
-  const [shroudTipEnabled, setShroudTipEnabled] = useState(false);
-  const [shroudTipClearance, setShroudTipClearance] = useState("");
-  const [shroudTipUnit, setShroudTipUnit] = useState<"m" | "mm" | "cm" | "in">("mm");
-  const [shroudTipPatches, setShroudTipPatches] = useState<string[]>([]);
-  const [shroudTipSearch, setShroudTipSearch] = useState("");
+  const [clearanceRows, setClearanceRows] = useState<ClearanceRowState[]>([]);
 
   const [endwallPatches, setEndwallPatches] = useState<string[]>([]);
   const [endwallSearch, setEndwallSearch] = useState("");
@@ -166,23 +171,48 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   useEffect(() => {
     const t = app?.turbomachinery;
     setTurboEnabled(Boolean(t));
-    const hubScale = UNIT_SCALE_TO_METERS[hubTipUnit] ?? 1;
-    const shroudScale = UNIT_SCALE_TO_METERS[shroudTipUnit] ?? 1;
-    const hVal = t?.hub_tip_clearance ?? null;
-    const hPatches = t?.hub_tip_patches ?? [];
-    setHubTipEnabled(hVal !== null || hPatches.length > 0);
-    setHubTipClearance(hVal !== null ? String(Number((hVal / hubScale).toPrecision(5))) : "");
-    setHubTipPatches([...hPatches]);
-
-    const sVal = t?.shroud_tip_clearance ?? t?.tip_clearance ?? null;
-    const sPatches = t?.shroud_tip_patches ?? [];
-    setShroudTipEnabled(sVal !== null || sPatches.length > 0);
-    setShroudTipClearance(sVal !== null ? String(Number((sVal / shroudScale).toPrecision(5))) : "");
-    setShroudTipPatches([...sPatches]);
-
+    const rows: ClearanceRowState[] = [];
+    if (t?.tip_clearances && t.tip_clearances.length > 0) {
+      t.tip_clearances.forEach((entry, idx) => {
+        const val = entry.clearance;
+        rows.push({
+          id: `tc-${idx}-${entry.endwall}`,
+          endwall: entry.endwall === "hub" ? "hub" : "shroud",
+          clearance: val !== null && val !== undefined ? String(Number((val / 0.001).toPrecision(5))) : "",
+          unit: "mm",
+          patches: [...(entry.patches ?? [])],
+          search: ""
+        });
+      });
+    } else {
+      const hVal = t?.hub_tip_clearance ?? null;
+      const hPatches = t?.hub_tip_patches ?? [];
+      if (hVal !== null || hPatches.length > 0) {
+        rows.push({
+          id: "tc-legacy-hub",
+          endwall: "hub",
+          clearance: hVal !== null ? String(Number((hVal / 0.001).toPrecision(5))) : "",
+          unit: "mm",
+          patches: [...hPatches],
+          search: ""
+        });
+      }
+      const sVal = t?.shroud_tip_clearance ?? t?.tip_clearance ?? null;
+      const sPatches = t?.shroud_tip_patches ?? [];
+      if (sVal !== null || sPatches.length > 0) {
+        rows.push({
+          id: "tc-legacy-shroud",
+          endwall: "shroud",
+          clearance: sVal !== null ? String(Number((sVal / 0.001).toPrecision(5))) : "",
+          unit: "mm",
+          patches: [...sPatches],
+          search: ""
+        });
+      }
+    }
+    setClearanceRows(rows);
     setEndwallPatches(t ? [...t.endwall_patches] : []);
     setMixingPatches(t ? [...t.mixing_plane_patches] : []);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [app?.turbomachinery]);
 
   const handleToolModeChange = (mode: ToolMode) => {
@@ -190,24 +220,36 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
     props.onToolMode(mode);
   };
 
-  const handleHubUnitChange = (nextUnit: "m" | "mm" | "cm" | "in") => {
-    const oldScale = UNIT_SCALE_TO_METERS[hubTipUnit] ?? 1;
-    const newScale = UNIT_SCALE_TO_METERS[nextUnit] ?? 1;
-    const parsed = parseFloat(hubTipClearance);
-    if (Number.isFinite(parsed)) {
-      setHubTipClearance(String(Number(((parsed * oldScale) / newScale).toPrecision(6))));
-    }
-    setHubTipUnit(nextUnit);
+  const updateClearanceRow = (
+    id: string,
+    updater: (row: ClearanceRowState) => ClearanceRowState
+  ) => {
+    setClearanceRows((prev) => prev.map((r) => (r.id === id ? updater(r) : r)));
   };
 
-  const handleShroudUnitChange = (nextUnit: "m" | "mm" | "cm" | "in") => {
-    const oldScale = UNIT_SCALE_TO_METERS[shroudTipUnit] ?? 1;
-    const newScale = UNIT_SCALE_TO_METERS[nextUnit] ?? 1;
-    const parsed = parseFloat(shroudTipClearance);
-    if (Number.isFinite(parsed)) {
-      setShroudTipClearance(String(Number(((parsed * oldScale) / newScale).toPrecision(6))));
-    }
-    setShroudTipUnit(nextUnit);
+  const handleClearanceUnitChange = (id: string, nextUnit: "m" | "mm" | "cm" | "in") => {
+    updateClearanceRow(id, (row) => {
+      const oldScale = UNIT_SCALE_TO_METERS[row.unit] ?? 1;
+      const newScale = UNIT_SCALE_TO_METERS[nextUnit] ?? 1;
+      const parsed = parseFloat(row.clearance);
+      const nextVal = Number.isFinite(parsed)
+        ? String(Number(((parsed * oldScale) / newScale).toPrecision(6)))
+        : row.clearance;
+      return { ...row, unit: nextUnit, clearance: nextVal };
+    });
+  };
+
+  const handleAddClearance = () => {
+    const id = `tc-${Date.now()}-${clearanceRows.length}`;
+    setClearanceRows((prev) => [
+      ...prev,
+      { id, endwall: "shroud", clearance: "", unit: "mm", patches: [], search: "" }
+    ]);
+  };
+
+  const handleRemoveClearance = (id: string) => {
+    setClearanceRows((prev) => prev.filter((r) => r.id !== id));
+    if (pickTarget === `clearance:${id}`) setPickTarget(null);
   };
 
   const handleSaveTurbo = (forceEnable = turboEnabled) => {
@@ -222,17 +264,29 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
       const p = parseFloat(trimmed);
       return Number.isFinite(p) ? p * (UNIT_SCALE_TO_METERS[unit] ?? 1) : null;
     };
-    const hubMeters = hubTipEnabled ? parseMeters(hubTipClearance, hubTipUnit) : null;
-    const shroudMeters = shroudTipEnabled ? parseMeters(shroudTipClearance, shroudTipUnit) : null;
+    const tipClearances = clearanceRows.map((row) => ({
+      endwall: row.endwall,
+      clearance: parseMeters(row.clearance, row.unit) ?? 0,
+      patches: [...row.patches]
+    }));
+    const firstHub = tipClearances.find((r) => r.endwall === "hub");
+    const firstShroud = tipClearances.find((r) => r.endwall === "shroud");
+    const allHubPatches = Array.from(
+      new Set(tipClearances.filter((r) => r.endwall === "hub").flatMap((r) => r.patches))
+    );
+    const allShroudPatches = Array.from(
+      new Set(tipClearances.filter((r) => r.endwall === "shroud").flatMap((r) => r.patches))
+    );
     props.onFfdAction({
       action: "set_turbomachinery",
       enabled: true,
-      tip_clearance: shroudMeters,
+      tip_clearances: tipClearances,
+      tip_clearance: firstShroud ? firstShroud.clearance : null,
       tip_clearance_profile: app?.turbomachinery?.tip_clearance_profile ?? [],
-      hub_tip_patches: hubTipEnabled ? hubTipPatches : [],
-      hub_tip_clearance: hubMeters,
-      shroud_tip_patches: shroudTipEnabled ? shroudTipPatches : [],
-      shroud_tip_clearance: shroudMeters,
+      hub_tip_patches: allHubPatches,
+      hub_tip_clearance: firstHub ? firstHub.clearance : null,
+      shroud_tip_patches: allShroudPatches,
+      shroud_tip_clearance: firstShroud ? firstShroud.clearance : null,
       endwall_patches: endwallPatches,
       mixing_plane_patches: mixingPatches,
       mixing_plane_uv: app?.turbomachinery?.mixing_plane_uv ?? []
@@ -305,16 +359,14 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   };
 
   const selectedPatches: SelectedPatchRef[] = useMemo(() => {
-    const activeKeys =
-      pickTarget === "hub_tip"
-        ? hubTipPatches
-        : pickTarget === "shroud_tip"
-          ? shroudTipPatches
-          : pickTarget === "mixing"
-            ? mixingPatches
-            : pickTarget === "plane_sc"
-              ? scPatches
-              : endwallPatches;
+    const clearanceId = pickTarget?.startsWith("clearance:") ? pickTarget.slice(10) : null;
+    const activeKeys = clearanceId
+      ? (clearanceRows.find((r) => r.id === clearanceId)?.patches ?? [])
+      : pickTarget === "mixing"
+        ? mixingPatches
+        : pickTarget === "plane_sc"
+          ? scPatches
+          : endwallPatches;
     const out: SelectedPatchRef[] = [];
     const fallbackZone = app?.zones[0]?.zone_index ?? 1;
     for (const k of activeKeys) {
@@ -327,9 +379,8 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
     app?.zones,
     patchEntries,
     pickTarget,
+    clearanceRows,
     endwallPatches,
-    hubTipPatches,
-    shroudTipPatches,
     mixingPatches,
     scPatches
   ]);
@@ -437,6 +488,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={props.surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="deform"
@@ -453,9 +505,10 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
             const keys = patches.map((p) => resolvePatchKey(p.zoneIndex, p.name));
             const merge = (prev: string[]) =>
               additive ? Array.from(new Set([...prev, ...keys])) : Array.from(new Set(keys));
-            if (pickTarget === "endwall") setEndwallPatches(merge);
-            else if (pickTarget === "hub_tip") setHubTipPatches(merge);
-            else if (pickTarget === "shroud_tip") setShroudTipPatches(merge);
+            if (pickTarget.startsWith("clearance:")) {
+              const cid = pickTarget.slice(10);
+              updateClearanceRow(cid, (r) => ({ ...r, patches: merge(r.patches) }));
+            } else if (pickTarget === "endwall") setEndwallPatches(merge);
             else if (pickTarget === "mixing") setMixingPatches(merge);
             else if (pickTarget === "plane_sc") setScPatches(merge);
           }}
@@ -464,18 +517,20 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
             const key = resolvePatchKey(patch.zoneIndex, patch.name);
             const toggle = (prev: string[]) =>
               prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key];
-            if (pickTarget === "endwall") setEndwallPatches(toggle);
-            else if (pickTarget === "hub_tip") setHubTipPatches(toggle);
-            else if (pickTarget === "shroud_tip") setShroudTipPatches(toggle);
+            if (pickTarget.startsWith("clearance:")) {
+              const cid = pickTarget.slice(10);
+              updateClearanceRow(cid, (r) => ({ ...r, patches: toggle(r.patches) }));
+            } else if (pickTarget === "endwall") setEndwallPatches(toggle);
             else if (pickTarget === "mixing") setMixingPatches(toggle);
             else if (pickTarget === "plane_sc") setScPatches(toggle);
           }}
           onSelectPatch={(sel) => {
             if (!sel || !pickTarget) return;
             const key = resolvePatchKey(sel.zoneIndex, sel.patchName);
-            if (pickTarget === "endwall") setEndwallPatches((prev) => addUnique(prev, key));
-            else if (pickTarget === "hub_tip") setHubTipPatches((prev) => addUnique(prev, key));
-            else if (pickTarget === "shroud_tip") setShroudTipPatches((prev) => addUnique(prev, key));
+            if (pickTarget.startsWith("clearance:")) {
+              const cid = pickTarget.slice(10);
+              updateClearanceRow(cid, (r) => ({ ...r, patches: addUnique(r.patches, key) }));
+            } else if (pickTarget === "endwall") setEndwallPatches((prev) => addUnique(prev, key));
             else if (pickTarget === "mixing") setMixingPatches((prev) => addUnique(prev, key));
             else if (pickTarget === "plane_sc") setScPatches((prev) => addUnique(prev, key));
           }}
@@ -535,88 +590,95 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
                       target: "endwall"
                     })}
 
-                    <div className="field-row" style={{ marginTop: 8 }}>
-                      <Checkbox
-                        size="medium"
-                        label="Hub Tip Clearance"
-                        checked={hubTipEnabled}
-                        onChange={(_, d) => setHubTipEnabled(Boolean(d.checked))}
-                      />
-                    </div>
-                    {hubTipEnabled && (
-                      <div className="mica-subform" style={{ marginTop: 2 }}>
-                        <div className="field-row">
-                          <span className="field-label">Clearance</span>
-                          <div className="path-row" style={{ width: 174 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              placeholder="0.0"
-                              value={hubTipClearance}
-                              onChange={(e) => setHubTipClearance(e.target.value)}
-                            />
-                            <FluentDropdown
-                              ariaLabel="Hub Clearance Unit"
-                              style={{ width: 72 }}
-                              value={hubTipUnit}
-                              options={CLEARANCE_UNIT_OPTIONS}
-                              onChange={(v) => handleHubUnitChange(v as "m" | "mm" | "cm" | "in")}
-                            />
-                          </div>
-                        </div>
-                        {renderPatchChipPicker({
-                          selected: hubTipPatches,
-                          setSelected: setHubTipPatches,
-                          search: hubTipSearch,
-                          setSearch: setHubTipSearch,
-                          target: "hub_tip"
-                        })}
+                    <div
+                      className="field-row"
+                      style={{ marginTop: 8, marginBottom: 4, justifyContent: "space-between" }}
+                    >
+                      <div className="insp-subtitle" style={{ marginTop: 0 }}>
+                        Tip Clearances ({clearanceRows.length})
                       </div>
-                    )}
-
-                    <div className="field-row" style={{ marginTop: 6 }}>
-                      <Checkbox
-                        size="medium"
-                        label="Shroud Tip Clearance"
-                        checked={shroudTipEnabled}
-                        onChange={(_, d) => setShroudTipEnabled(Boolean(d.checked))}
-                      />
+                      <Button
+                        size="small"
+                        appearance="subtle"
+                        icon={<Add16Regular />}
+                        onClick={handleAddClearance}
+                      >
+                        Add Clearance
+                      </Button>
                     </div>
-                    {shroudTipEnabled && (
-                      <div className="mica-subform" style={{ marginTop: 2 }}>
-                        <div className="field-row">
-                          <span className="field-label">Clearance</span>
-                          <div className="path-row" style={{ width: 174 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              placeholder="0.0"
-                              value={shroudTipClearance}
-                              onChange={(e) => setShroudTipClearance(e.target.value)}
-                            />
-                            <FluentDropdown
-                              ariaLabel="Shroud Clearance Unit"
-                              style={{ width: 72 }}
-                              value={shroudTipUnit}
-                              options={CLEARANCE_UNIT_OPTIONS}
-                              onChange={(v) =>
-                                handleShroudUnitChange(v as "m" | "mm" | "cm" | "in")
-                              }
-                            />
-                          </div>
-                        </div>
-                        {renderPatchChipPicker({
-                          selected: shroudTipPatches,
-                          setSelected: setShroudTipPatches,
-                          search: shroudTipSearch,
-                          setSearch: setShroudTipSearch,
-                          target: "shroud_tip"
-                        })}
+                    {clearanceRows.length === 0 ? (
+                      <div className="hint-text" style={{ marginBottom: 4 }}>
+                        No clearance entries configured. Add one per shrouded/cantilevered row.
                       </div>
+                    ) : (
+                      clearanceRows.map((row, idx) => (
+                        <div key={row.id} className="mica-subform" style={{ marginTop: 4 }}>
+                          <div className="field-row" style={{ marginBottom: 4 }}>
+                            <span className="field-label">#{idx + 1} Endwall</span>
+                            <div className="path-row" style={{ width: 174, gap: 4 }}>
+                              <FluentDropdown
+                                ariaLabel={`Clearance ${idx + 1} Endwall`}
+                                style={{ flex: 1 }}
+                                value={row.endwall}
+                                options={CLEARANCE_ENDWALL_OPTIONS}
+                                onChange={(v) =>
+                                  updateClearanceRow(row.id, (r) => ({
+                                    ...r,
+                                    endwall: v === "hub" ? "hub" : "shroud"
+                                  }))
+                                }
+                              />
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<Delete16Regular />}
+                                aria-label={`Remove clearance ${idx + 1}`}
+                                onClick={() => handleRemoveClearance(row.id)}
+                              />
+                            </div>
+                          </div>
+                          <div className="field-row" style={{ marginBottom: 4 }}>
+                            <span className="field-label">Clearance</span>
+                            <div className="path-row" style={{ width: 174 }}>
+                              <input
+                                className="cad-input"
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                placeholder="0.0"
+                                value={row.clearance}
+                                onChange={(e) =>
+                                  updateClearanceRow(row.id, (r) => ({
+                                    ...r,
+                                    clearance: e.target.value
+                                  }))
+                                }
+                              />
+                              <FluentDropdown
+                                ariaLabel={`Clearance ${idx + 1} Unit`}
+                                style={{ width: 72 }}
+                                value={row.unit}
+                                options={CLEARANCE_UNIT_OPTIONS}
+                                onChange={(v) =>
+                                  handleClearanceUnitChange(
+                                    row.id,
+                                    v as "m" | "mm" | "cm" | "in"
+                                  )
+                                }
+                              />
+                            </div>
+                          </div>
+                          {renderPatchChipPicker({
+                            selected: row.patches,
+                            setSelected: (next) =>
+                              updateClearanceRow(row.id, (r) => ({ ...r, patches: next })),
+                            search: row.search,
+                            setSearch: (s) =>
+                              updateClearanceRow(row.id, (r) => ({ ...r, search: s })),
+                            target: `clearance:${row.id}`
+                          })}
+                        </div>
+                      ))
                     )}
 
                     <div className="insp-subtitle" style={{ marginTop: 8 }}>

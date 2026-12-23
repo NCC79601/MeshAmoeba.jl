@@ -89,6 +89,8 @@ export interface GuiStoreState {
   stageSurfaceByTab: Record<string, Mag2SurfaceBundle>;
   selectionBoxMode: "aabb" | "local";
   show2dFfdIn3d: boolean;
+  showFeatureEdges: boolean;
+  meridionalSliceThetaDeg: number;
 }
 
 const MAX_WORKFLOW_HISTORY = 40;
@@ -165,7 +167,9 @@ export const initialStoreState: GuiStoreState = {
   stageStateByTab: {},
   stageSurfaceByTab: {},
   selectionBoxMode: "local",
-  show2dFfdIn3d: true
+  show2dFfdIn3d: true,
+  showFeatureEdges: true,
+  meridionalSliceThetaDeg: 90
 };
 
 export type GuiAction =
@@ -250,7 +254,9 @@ export type GuiAction =
   | { type: "SET_TAB_STAGE_SURFACE"; tabId: string; surface: Mag2SurfaceBundle | null; fitCamera?: boolean }
   | { type: "CLEAR_ALL_TAB_STAGES" }
   | { type: "SET_SELECTION_BOX_MODE"; mode: "aabb" | "local" }
-  | { type: "SET_SHOW_2D_FFD_IN_3D"; show: boolean };
+  | { type: "SET_SHOW_2D_FFD_IN_3D"; show: boolean }
+  | { type: "SET_SHOW_FEATURE_EDGES"; show: boolean }
+  | { type: "SET_MERIDIONAL_SLICE_THETA"; thetaDeg: number };
 
 function applyNodeStatusesToWorkflow(
   wf: WorkflowGraph | null,
@@ -773,6 +779,10 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, selectionBoxMode: action.mode };
     case "SET_SHOW_2D_FFD_IN_3D":
       return { ...state, show2dFfdIn3d: action.show };
+    case "SET_SHOW_FEATURE_EDGES":
+      return { ...state, showFeatureEdges: action.show };
+    case "SET_MERIDIONAL_SLICE_THETA":
+      return { ...state, meridionalSliceThetaDeg: action.thetaDeg };
     default:
       return state;
   }
