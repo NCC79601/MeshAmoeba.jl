@@ -315,6 +315,133 @@ function _compute_2d_default_bounds_from_surfaces(
     return [bmin3[1], bmin3[2]], [bmax3[1], bmax3[2]]
 end
 
+function _compute_ffd_target_bounds_from_surfaces(
+        cfg::DeformationConfig,
+        surfaces::Vector{SurfaceZoneCache},
+        target_zones::Vector{String},
+        target_patches::Vector{String}
+)
+    tz_set = Set{String}(target_zones)
+    tp_set = Set{String}(target_patches)
+    bmin = fill(Inf, 3)
+    bmax = fill(-Inf, 3)
+    for (iz, zc) in enumerate(cfg.mesh.zones)
+        iz <= length(surfaces) || continue
+        (!isempty(tz_set) && !(zc.name in tz_set)) && continue
+        sc = surfaces[iz]
+        for pm in sc.patches
+            pname = String(get(pm, "name", ""))
+            role = String(get(pm, "role", ""))
+            role == "internal" && continue
+            if !isempty(tp_set)
+                ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
+            elseif role != "moving"
+                continue
+            end
+            t0 = Int(get(pm, "tri_start", 0))
+            tc = Int(get(pm, "tri_count", 0))
+            @inbounds for ti in (t0 + 1):(t0 + tc)
+                ti <= size(sc.tris, 2) || break
+                for corner in 1:3
+                    vi = sc.tris[corner, ti]
+                    for d in 1:3
+                        v = sc.verts0[d, vi]
+                        bmin[d] = min(bmin[d], v)
+                        bmax[d] = max(bmax[d], v)
+                    end
+                end
+            end
+        end
+    end
+    if !all(isfinite, bmin)
+        return _compute_ffd_default_bounds_from_surfaces(cfg, surfaces)
+    end
+    for d in 1:3
+        span = max(bmax[d] - bmin[d], 1.0e-3)
+        bmin[d] -= 0.05 * span
+        bmax[d] += 0.05 * span
+    end
+    return bmin, bmax
+end
+
+function _parse_curve_type(raw, dim::Int, ncp::Vector{Int}, degs::Vector{Int})::Symbol
+    ct = Symbol(lowercase(strip(String(raw))))
+    ct in (:bspline, :bezier_hermite) ||
+        throw(ArgumentError("Unsupported `curve_type`: `:$ct` (expected `bspline` or `bezier_hermite`)."))
+    if ct === :bezier_hermite
+        dim == 2 || throw(
+            ArgumentError("`curve_type: bezier_hermite` is only supported for 2D FFD blocks.")
+        )
+        (degs[1] == 3 && ncp[1] >= 4 && (ncp[1] - 1) % 3 == 0) || throw(
+            ArgumentError(
+            "`curve_type: bezier_hermite` requires `degrees[1] == 3`, `n_cp[1] >= 4`, and `(n_cp[1] - 1) % 3 == 0`."
+        )
+        )
+    end
+    return ct
+end
+
+function _build_reinit_block(
+        cfg::DeformationConfig,
+        surfaces::Vector{SurfaceZoneCache},
+        blk::FFDBlockConfig,
+        body,
+        old_cpl::NestedCouplingConfig
+)
+    dim = blk.dim
+    ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : copy(blk.n_cp)
+    (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
+        throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
+    degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
+           Int[min(n - 1, 3) for n in ncp_raw]
+    length(degs) == dim || throw(ArgumentError("`degrees` must have $dim entries."))
+    cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
+         copy(blk.clamped_faces)
+    tz = haskey(body, "target_zones") ?
+         String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
+         copy(blk.target_zones)
+    tp = haskey(body, "target_patches") ?
+         String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
+         copy(blk.target_patches)
+    ct = haskey(body, "curve_type") ?
+         _parse_curve_type(body["curve_type"], dim, ncp_raw, degs) : blk.curve_type
+    parent_in = haskey(body, "parent") ? String(strip(String(body["parent"]))) :
+                old_cpl.parent_name
+    mode_in = haskey(body, "nesting_mode") ?
+              Symbol(lowercase(strip(String(body["nesting_mode"])))) :
+              (isempty(parent_in) ? :root : old_cpl.mode)
+    mode_in in (:root, :param_space, :physical_additive) ||
+        throw(ArgumentError("Invalid `nesting_mode` `:$mode_in`."))
+    has_2d_parent = !isempty(parent_in) && cfg.ffd !== nothing &&
+                    any(b -> b.name == parent_in && b.dim == 2, cfg.ffd.blocks)
+    if dim == 3
+        bmin, bmax = _compute_ffd_target_bounds_from_surfaces(cfg, surfaces, tz, tp)
+        if mode_in !== :physical_additive &&
+           (has_2d_parent || cfg.mesh.coordinate_system isa CylindricalCoordSystem)
+            cyl_cp = _init_cylindrical_sector_cp(
+                cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
+            )
+            if cyl_cp !== nothing
+                new_blk = FFDBlockConfig(
+                    blk.name, :control_points, 3, cyl_cp[2], cyl_cp[3],
+                    ncp_raw, degs, cf, cyl_cp[1], tz, tp, :bspline
+                )
+                return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
+            end
+        end
+        new_blk = FFDBlockConfig(
+            blk.name, :box, 3, bmin, bmax, ncp_raw, degs, cf, nothing, tz, tp, :bspline
+        )
+        return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
+    else
+        bmin, bmax = _compute_2d_default_bounds_from_surfaces(cfg, surfaces)
+        new_blk = FFDBlockConfig(
+            blk.name, :meridional_2d, 2, bmin, bmax, ncp_raw, degs, cf, nothing, tz, tp, ct
+        )
+        return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
+    end
+end
+
 """
     _mutate_ffd_config(cfg, surfaces, body, action) -> Union{Nothing, FFDConfig}
 
@@ -412,7 +539,9 @@ function _mutate_ffd_config(
             end
         end
         new_blk = FFDBlockConfig(
-            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
+            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp,
+            haskey(body, "curve_type") ?
+            _parse_curve_type(body["curve_type"], dim, ncp_raw, degs) : :bspline
         )
         blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
         cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
@@ -475,8 +604,10 @@ function _mutate_ffd_config(
         tp = haskey(body, "target_patches") ?
              String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
              copy(blk.target_patches)
+        ct = haskey(body, "curve_type") ?
+             _parse_curve_type(body["curve_type"], dim, ncp_raw, degs) : blk.curve_type
         blks[bidx] = FFDBlockConfig(
-            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
+            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp, ct
         )
         c_idx = findfirst(c -> c.block_name == old_name, cpls)
         old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -536,13 +667,39 @@ function _mutate_ffd_config(
         blks[bidx] = FFDBlockConfig(
             blk.name, :control_points, dim, new_bmin, new_bmax,
             copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-            copy(blk.target_zones), copy(blk.target_patches)
+            copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
         )
         ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
             cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+        )
+        )
+        return ffd_cfg
+    elseif action == "reinit_block"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to re-initialize."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        blks = copy(cfg.ffd.blocks)
+        cpls = copy(cfg.ffd.couplings)
+        blk = blks[bidx]
+        c_idx = findfirst(c -> c.block_name == blk.name, cpls)
+        old_cpl = c_idx === nothing ? NestedCouplingConfig(blk.name, "", :root) :
+                  cpls[c_idx]
+        new_blk, updated_cpl = _build_reinit_block(cfg, surfaces, blk, body, old_cpl)
+        same_ncp = new_blk.n_cp == blk.n_cp
+        blks[bidx] = new_blk
+        c_idx === nothing ? push!(cpls, updated_cpl) : (cpls[c_idx] = updated_cpl)
+        ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+        validate_config(
+            DeformationConfig(
+            cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+            same_ncp ? cfg.design_variables : DesignVarConfig[],
+            same_ncp ? cfg.surface_constraints : SurfaceConstraintConfig[],
+            cfg.idwarp, cfg.constraints
         )
         )
         return ffd_cfg
@@ -577,7 +734,8 @@ function _mutate_ffd_config(
         cp_arr = reshape(flat0, dim, blk.n_cp...)
         blks[bidx] = FFDBlockConfig(
             blk.name, :control_points, dim, new_bmin, new_bmax,
-            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+            copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
+            copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
         )
         ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
         validate_config(
@@ -728,7 +886,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 end
             end
             new_blk = FFDBlockConfig(
-                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
+                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp,
+                haskey(body, "curve_type") ?
+                _parse_curve_type(body["curve_type"], dim, ncp_raw, degs) : :bspline
             )
             blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
             cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
@@ -791,8 +951,10 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                  String[String(x)
                         for x in body["target_patches"] if !isempty(strip(String(x)))] :
                  copy(blk.target_patches)
+            ct = haskey(body, "curve_type") ?
+                 _parse_curve_type(body["curve_type"], dim, ncp_raw, degs) : blk.curve_type
             blks[bidx] = FFDBlockConfig(
-                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp
+                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp, ct
             )
             c_idx = findfirst(c -> c.block_name == old_name, cpls)
             old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -850,12 +1012,36 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             blks[bidx] = FFDBlockConfig(
                 blk.name, :control_points, dim, new_bmin, new_bmax,
                 copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-                copy(blk.target_zones), copy(blk.target_patches)
+                copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
             )
             ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
+            )
+            return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
+        elseif action == "reinit_block"
+            (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+                throw(ArgumentError("No active FFD block to re-initialize."))
+            bidx = Int(get(body, "block_index", 1))
+            (1 <= bidx <= length(cfg.ffd.blocks)) ||
+                throw(ArgumentError("`block_index` ($bidx) out of range."))
+            blks = copy(cfg.ffd.blocks)
+            cpls = copy(cfg.ffd.couplings)
+            blk = blks[bidx]
+            c_idx = findfirst(c -> c.block_name == blk.name, cpls)
+            old_cpl = c_idx === nothing ? NestedCouplingConfig(blk.name, "", :root) :
+                      cpls[c_idx]
+            new_blk, updated_cpl = _build_reinit_block(cfg, st.surfaces, blk, body, old_cpl)
+            same_ncp = new_blk.n_cp == blk.n_cp
+            blks[bidx] = new_blk
+            c_idx === nothing ? push!(cpls, updated_cpl) : (cpls[c_idx] = updated_cpl)
+            ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+            new_cfg = DeformationConfig(
+                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+                same_ncp ? cfg.design_variables : DesignVarConfig[],
+                same_ncp ? cfg.surface_constraints : SurfaceConstraintConfig[],
+                cfg.idwarp, cfg.constraints
             )
             return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
         elseif action == "set_baseline_cps"
@@ -889,7 +1075,8 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             cp_arr = reshape(flat0, dim, blk.n_cp...)
             blks[bidx] = FFDBlockConfig(
                 blk.name, :control_points, dim, new_bmin, new_bmax,
-                copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr
+                copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
+                copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
             )
             ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
             new_cfg = DeformationConfig(

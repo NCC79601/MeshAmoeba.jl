@@ -19,7 +19,7 @@ function sample_ffd_boundary_curves(
         du, dv = b.degrees[1], b.degrees[2]
         (size(cp_flat, 1) == 2 && size(cp_flat, 2) == nu * nv &&
          nu >= 2 && nv >= 2 && 1 <= du < nu && 1 <= dv < nv) || return curves
-        ku = clamped_uniform_knots(nu, du)
+        ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
         kv = clamped_uniform_knots(nv, dv)
         cps = reshape(cp_flat, 2, nu, nv)
         for fixed_v in (0.0, 1.0)
@@ -45,7 +45,7 @@ function sample_ffd_boundary_curves(
         (size(cp_flat, 1) == 3 && size(cp_flat, 2) == nu * nv * nw &&
          nu >= 2 && nv >= 2 && nw >= 2 &&
          1 <= du < nu && 1 <= dv < nv && 1 <= dw < nw) || return curves
-        ku = clamped_uniform_knots(nu, du)
+        ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
         kv = clamped_uniform_knots(nv, dv)
         kw = clamped_uniform_knots(nw, dw)
         degs = (du, dv, dw)

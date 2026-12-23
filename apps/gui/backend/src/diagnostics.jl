@@ -201,14 +201,23 @@ end
 
 function _deform_volume_with_cp_deltas!(st::GUIState)
     sess = st.session
-    X_surfs, _ = _compute_deformed_surfaces(st)
-    for (iz, stage) in enumerate(sess.pipeline.zones)
-        deform_volume_idwarp!(
-            sess.mesh.zones[iz].coords, stage.X_vol0, X_surfs[iz],
-            stage.topo, stage.conn, stage.extractor, stage.state;
-            method = sess.pipeline.method, threaded = sess.pipeline.threaded
-        )
-        apply_session_post_volume!(sess.mesh.zones[iz].coords, sess, iz)
+    sm = sess.pipeline.surf_map!
+    has_2d = sm.ffd_2d !== nothing &&
+             sm.coord_sys isa CylindricalCoordSystem &&
+             ((size(st.cp_deltas_2d, 2) > 0 && any(!iszero, st.cp_deltas_2d)) ||
+              (sm.ffd_tree === nothing && sm.has_ffd && any(!iszero, st.alpha)))
+    if has_2d
+        _ensure_2d_embs!(st.vol_2d_embs, [z.X_vol0 for z in sess.pipeline.zones], sm)
+    end
+    X_vols = [copy(z.X_vol0) for z in sess.pipeline.zones]
+    deform_session_composite!(
+        X_vols, sess, st.alpha;
+        cp_deltas_3d = size(st.cp_deltas, 2) > 0 ? st.cp_deltas : nothing,
+        cp_deltas_2d = size(st.cp_deltas_2d, 2) > 0 ? st.cp_deltas_2d : nothing,
+        vol_2d_embs = has_2d ? st.vol_2d_embs : nothing
+    )
+    for iz in eachindex(sess.mesh.zones)
+        copyto!(sess.mesh.zones[iz].coords, X_vols[iz])
     end
     return sess.mesh
 end

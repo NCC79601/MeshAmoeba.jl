@@ -181,25 +181,29 @@ function _route_api(
     elseif (method == "POST" || method == "GET") && path == "/api/mesh/flowpath"
         return _json_resp(200, compute_flowpath(st, body), origin)
     elseif method == "POST" && path == "/api/history/undo"
+        nid_opt = String(strip(String(get(body, "node_id", ""))))
         snap_res = lock(st.lock) do
             if !isempty(st.undo_stack)
-                cur = _capture_history_snapshot(st)
                 prev = pop!(st.undo_stack)
+                cur = _capture_matching_snapshot(st, prev)
                 push!(st.redo_stack, cur)
                 _restore_history_snapshot!(st, prev)
             end
-            state_dict(st)
+            (!isempty(nid_opt) && haskey(st.node_records, nid_opt)) ?
+            node_state_dict(st, nid_opt) : state_dict(st)
         end
         return _json_resp(200, snap_res, origin)
     elseif method == "POST" && path == "/api/history/redo"
+        nid_opt = String(strip(String(get(body, "node_id", ""))))
         snap_res = lock(st.lock) do
             if !isempty(st.redo_stack)
-                cur = _capture_history_snapshot(st)
                 nxt = pop!(st.redo_stack)
+                cur = _capture_matching_snapshot(st, nxt)
                 push!(st.undo_stack, cur)
                 _restore_history_snapshot!(st, nxt)
             end
-            state_dict(st)
+            (!isempty(nid_opt) && haskey(st.node_records, nid_opt)) ?
+            node_state_dict(st, nid_opt) : state_dict(st)
         end
         return _json_resp(200, snap_res, origin)
     elseif method == "POST" &&
@@ -516,24 +520,35 @@ function _handle_ws_deform(st::GUIState, ws)
                     eval_c ? eval_surface_and_constraints!(st; run_preview = run_prev) :
                     eval_surface_fast!(st; run_preview = run_prev)
                 elseif mtype == "set_cp"
+                    if eval_c || Bool(get(data, "commit", false))
+                        push_deform_undo_snapshot!(st)
+                    end
                     _apply_cp_delta_unlocked!(
                         st, Int(data["cp_index"]), data["delta"];
                         eval_constraints = eval_c,
                         block_index = Int(get(data, "block_index", 1)),
-                        run_preview = run_prev
+                        run_preview = run_prev,
+                        world_space = lowercase(string(get(data, "space", "local"))) ==
+                                      "world"
                     )
                 elseif mtype == "set_cps"
+                    if eval_c || Bool(get(data, "commit", false))
+                        push_deform_undo_snapshot!(st)
+                    end
                     _apply_cp_deltas_batch_unlocked!(
                         st, get(data, "updates", Any[]);
                         eval_constraints = eval_c,
                         block_index = Int(get(data, "block_index", 1)),
-                        run_preview = run_prev
+                        run_preview = run_prev,
+                        world_space = lowercase(string(get(data, "space", "local"))) ==
+                                      "world"
                     )
                 elseif mtype == "eval_constraints"
                     eval_constraints_only!(st)
                 elseif mtype == "eval_preview"
                     eval_surface_and_constraints!(st; run_preview = true)
                 elseif mtype == "reset"
+                    push_deform_undo_snapshot!(st)
                     fill!(st.alpha, 0.0)
                     fill!(st.cp_deltas, 0.0)
                     fill!(st.cp_deltas_2d, 0.0)

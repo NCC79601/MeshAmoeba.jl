@@ -337,6 +337,7 @@ function _serialize_node_ffd_blocks(
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
+                "curve_type" => string(b.curve_type),
                 "cp_coords0" => cp0, "cp_coords" => deepcopy(cp0), "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
@@ -387,7 +388,8 @@ function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
         "degrees" => copy(b.degrees),
         "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
         "target_zones" => copy(b.target_zones),
-        "target_patches" => copy(b.target_patches)
+        "target_patches" => copy(b.target_patches),
+        "curve_type" => string(b.curve_type)
     )
     if b.control_points !== nothing
         d["control_points_flat"] = vec(b.control_points)
@@ -413,8 +415,10 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
                 for x in get(d, "target_zones", String[]) if !isempty(strip(String(x)))]
     tp = String[String(x)
                 for x in get(d, "target_patches", String[]) if !isempty(strip(String(x)))]
+    ct = Symbol(lowercase(strip(String(get(d, "curve_type", "bspline")))))
+    ct in (:bspline, :bezier_hermite) || (ct = :bspline)
     return FFDBlockConfig(
-        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp)
+        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp, ct)
 end
 
 function _copy_surface_cache(sc::SurfaceZoneCache)::SurfaceZoneCache
@@ -1052,16 +1056,50 @@ function _seed_node_specs_from_config!(st::GUIState)
     cfg === nothing && return nothing
     sync_node_records!(st)
     isempty(st.node_records) && return nothing
+
+    # Order import_mesh nodes deterministically so multi-zone configs map each
+    # zone to a distinct import_mesh node (assembly incoming edges first, then
+    # any remaining import_mesh nodes in workflow node order).
+    import_order = String[]
+    seen_import = Set{String}()
+    for e in _dag_edges(st)
+        tgt = String(get(e, "target", ""))
+        src = String(get(e, "source", ""))
+        (haskey(st.node_records, tgt) && st.node_records[tgt].kind == "mesh_assembly" &&
+         haskey(st.node_records, src) && st.node_records[src].kind == "import_mesh") ||
+            continue
+        if !(src in seen_import)
+            push!(import_order, src)
+            push!(seen_import, src)
+        end
+    end
+    if st.workflow !== nothing
+        for rn in get(st.workflow, "nodes", Any[])
+            rn isa AbstractDict || continue
+            nid = String(get(rn, "id", ""))
+            (haskey(st.node_records, nid) && st.node_records[nid].kind == "import_mesh") ||
+                continue
+            if !(nid in seen_import)
+                push!(import_order, nid)
+                push!(seen_import, nid)
+            end
+        end
+    end
+    import_zone_map = Dict{String, Int}(
+        nid => min(iz, length(cfg.mesh.zones)) for (iz, nid) in enumerate(import_order)
+    )
+
     for rec in values(st.node_records)
         !isempty(rec.spec) && continue
         k = rec.kind
         if k == "import_mesh" && !isempty(cfg.mesh.zones)
-            z1 = cfg.mesh.zones[1]
-            rec.spec["path"] = z1.mesh_file
-            rec.spec["unit"] = z1.unit_scale ≈ 1.0e-3 ? "mm" :
-                               (z1.unit_scale ≈ 1.0e-2 ? "cm" :
-                                (z1.unit_scale ≈ 0.0254 ? "in" : "m"))
-            rec.spec["zone_name"] = z1.name
+            zi = get(import_zone_map, rec.id, 1)
+            z = cfg.mesh.zones[zi]
+            rec.spec["path"] = z.mesh_file
+            rec.spec["unit"] = z.unit_scale ≈ 1.0e-3 ? "mm" :
+                               (z.unit_scale ≈ 1.0e-2 ? "cm" :
+                                (z.unit_scale ≈ 0.0254 ? "in" : "m"))
+            rec.spec["zone_name"] = z.name
         elseif k == "patch_rename"
             lp = Dict{String, Any}()
             for (iz, z) in enumerate(cfg.mesh.zones)
@@ -1144,6 +1182,7 @@ function _seed_node_specs_from_config!(st::GUIState)
             rec.spec["constraints"] = Any[_serialize_constraint_entry(cc)
                                           for cc in cfg.constraints]
         end
+        !isempty(rec.spec) && _sync_node_spec_to_workflow!(st, rec)
     end
     # Evaluate all non-terminal DAG nodes without rebuilding global st.session.
     for uid in _topo_order_all(st)
@@ -1967,7 +2006,7 @@ end
 
 const _FFD_NODE_ACTIONS = Set{String}([
     "create_block", "create_default", "update", "update_box", "update_block",
-    "set_baseline_cp", "set_baseline_cps", "delete_block", "delete",
+    "reinit_block", "set_baseline_cp", "set_baseline_cps", "delete_block", "delete",
     "set_turbomachinery", "reset_cps"
 ])
 
@@ -2104,6 +2143,11 @@ function handle_node_action!(
         snap_proles = had_proles ? deepcopy(rec.spec["patch_roles"]) : nothing
         touched_pres = false
         touched_proles = false
+        pushed_undo = false
+        if rec.kind != "deform_mesh" && act != "reset_cps"
+            push_node_undo_snapshot!(st, nid)
+            pushed_undo = true
+        end
         if rec.kind == "import_mesh"
             if haskey(body, "path") || haskey(body, "paths")
                 p = haskey(body, "path") ? String(body["path"]) :
@@ -2331,6 +2375,11 @@ function handle_node_action!(
             if touched_proles
                 had_proles ? (rec.spec["patch_roles"] = snap_proles) :
                 delete!(rec.spec, "patch_roles")
+            end
+            if pushed_undo && !isempty(st.undo_stack) &&
+               st.undo_stack[end].kind === :node_spec &&
+               st.undo_stack[end].node_id == nid
+                pop!(st.undo_stack)
             end
         end
         _mark_descendants_outdated!(st, nid)

@@ -96,12 +96,40 @@ function _global_2d_cp_offset(cfg::DeformationConfig, block_index::Int)::Int
     return off
 end
 
-function _compute_deformed_surfaces(st::GUIState)
+function _ensure_2d_embs!(
+        cache::Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}},
+        mats::AbstractVector{<:AbstractMatrix{Float64}},
+        sm
+)
+    sm.ffd_2d === nothing && return cache
+    !(sm.coord_sys isa CylindricalCoordSystem) && return cache
+    nz = length(mats)
+    if length(cache) != nz
+        resize!(cache, nz)
+        fill!(cache, nothing)
+    end
+    for iz in 1:nz
+        m = mats[iz]
+        if cache[iz] !== nothing && size(cache[iz].weights, 2) == size(m, 2)
+            continue
+        end
+        b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+        ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+        pts2 = MeshAmoeba._coords_to_2d(sm.coord_sys, m, collect(1:size(m, 2)))
+        cache[iz] = embed_points(ffd2d_blk, pts2; check_residual = false)
+    end
+    return cache
+end
+
+function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool = true)
     sess = st.session
     cfg = st.config
     X_surfs = [copy(z.X_surf0) for z in sess.pipeline.zones]
+    X_surfs_mid = [copy(z.X_surf0) for z in sess.pipeline.zones]
     cp_pts = Vector{Float64}[]
     block_pts = Vector{Vector{Float64}}[]
+    dP2_cl = nothing
+    use_composite = false
     sm = sess.pipeline.surf_map!
     has_2d_delta = sm.ffd_2d !== nothing && size(st.cp_deltas_2d, 2) > 0
     if sm.ffd_tree !== nothing || sm.ffd_2d !== nothing
@@ -165,7 +193,46 @@ function _compute_deformed_surfaces(st::GUIState)
         else
             nothing
         end
-        if eval_sm.has_ffd || eval_sm.ffd_tree !== nothing
+        if dP_2d !== nothing && eval_sm.ffd_2d !== nothing
+            m2 = copy(dP_2d)
+            off2_c = 0
+            for node2 in eval_sm.ffd_2d.nodes
+                nt2 = size(node2.base_cp_flat, 2)
+                if off2_c + nt2 <= size(m2, 2)
+                    apply_face_clamping_flat!(
+                        @view(m2[:, (off2_c + 1):(off2_c + nt2)]),
+                        node2.n_cp, node2.clamped_faces
+                    )
+                end
+                off2_c += nt2
+            end
+            dP2_cl = m2
+            use_composite = eval_sm.coord_sys isa CylindricalCoordSystem && any(!iszero, m2)
+        end
+        if use_composite
+            # Stage 1: reference axial passage surface deformation (dP_2d = nothing).
+            # Skip when 3D CP displacements are identically zero so baseline stays bit-exact
+            # and Stage 2 uses the fast sparse embedding path (sub-millisecond preview).
+            if eval_sm.ffd_tree !== nothing && any(!iszero, dP)
+                dP_stage1 = copy(dP)
+                MeshAmoeba._apply_session_cp_and_surface!(
+                    X_surfs_mid, eval_sm, dP_stage1, nothing
+                )
+                dP .= dP_stage1
+            end
+            for iz in eachindex(X_surfs)
+                copyto!(X_surfs[iz], X_surfs_mid[iz])
+                need_world_xsurfs || continue
+                b2i = iz <= length(eval_sm.zone_2d_block_idx) ?
+                      eval_sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, b2i)
+                ffd2d_blk = eval_sm.ffd_2d.nodes[b2i].block
+                apply_meridional_2d_map!(
+                    X_surfs[iz], ffd2d_blk, dP2_blk, eval_sm.coord_sys;
+                    is_baseline = false, threaded = sess.pipeline.threaded
+                )
+            end
+        elseif eval_sm.has_ffd || eval_sm.ffd_tree !== nothing
             if dP_2d !== nothing &&
                hasmethod(
                 MeshAmoeba._apply_session_cp_and_surface!,
@@ -176,20 +243,12 @@ function _compute_deformed_surfaces(st::GUIState)
             elseif eval_sm.ffd_tree !== nothing || eval_sm.has_ffd
                 MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
             end
-        elseif eval_sm.ffd_2d !== nothing && dP_2d !== nothing
-            # Standalone 2D FFD (single or multi-block) with zero design variables.
-            off2_c = 0
-            any_nz2 = false
-            for node2 in eval_sm.ffd_2d.nodes
-                nt2 = size(node2.base_cp_flat, 2)
-                if off2_c + nt2 <= size(dP_2d, 2)
-                    sl = @view dP_2d[:, (off2_c + 1):(off2_c + nt2)]
-                    apply_face_clamping_flat!(sl, node2.n_cp, node2.clamped_faces)
-                    any(!iszero, sl) && (any_nz2 = true)
-                end
-                off2_c += nt2
+            for iz in eachindex(X_surfs)
+                copyto!(X_surfs_mid[iz], X_surfs[iz])
             end
-            if any_nz2
+        elseif eval_sm.ffd_2d !== nothing && dP2_cl !== nothing
+            # Standalone non-cylindrical 2D FFD with zero design variables.
+            if any(!iszero, dP2_cl)
                 for iz in eachindex(X_surfs)
                     emb2 = eval_sm.zone_embs_2d[iz]
                     emb2 === nothing && continue
@@ -198,7 +257,7 @@ function _compute_deformed_surfaces(st::GUIState)
                     d2_pts = zeros(Float64, 2, size(X_surfs[iz], 2))
                     eval_ffd_displacement!(
                         d2_pts,
-                        MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, b2i),
+                        MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, b2i),
                         emb2
                     )
                     MeshAmoeba._apply_2d_displacement_to_surface!(
@@ -210,14 +269,14 @@ function _compute_deformed_surfaces(st::GUIState)
                     smap === nothing && continue
                     MeshAmoeba._apply_spanwise_endwall_map!(
                         X_surfs[iz], smap,
-                        MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, smap.block_idx_2d)
+                        MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, smap.block_idx_2d)
                     )
                 end
                 for iz in eachindex(eval_sm.endwall_slides)
                     for slide in eval_sm.endwall_slides[iz]
                         MeshAmoeba._apply_auto_endwall_slide!(
                             X_surfs[iz], slide,
-                            MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, slide.block_idx_2d)
+                            MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, slide.block_idx_2d)
                         )
                     end
                 end
@@ -225,32 +284,16 @@ function _compute_deformed_surfaces(st::GUIState)
                     for bnd in eval_sm.axisym_boundaries[iz]
                         MeshAmoeba._apply_axisym_boundary!(
                             X_surfs[iz], bnd,
-                            MeshAmoeba._slice_dP2(dP_2d, eval_sm.ffd_2d, bnd.block_idx_2d)
+                            MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, bnd.block_idx_2d)
                         )
                     end
                 end
             end
+            for iz in eachindex(X_surfs)
+                copyto!(X_surfs_mid[iz], X_surfs[iz])
+            end
         end
         if cfg !== nothing && cfg.ffd !== nothing
-            dP2_vis = if dP_2d !== nothing
-                m = copy(dP_2d)
-                if eval_sm.ffd_2d !== nothing
-                    off_cl = 0
-                    for node2 in eval_sm.ffd_2d.nodes
-                        nt2 = size(node2.base_cp_flat, 2)
-                        if off_cl + nt2 <= size(m, 2)
-                            apply_face_clamping_flat!(
-                                @view(m[:, (off_cl + 1):(off_cl + nt2)]),
-                                node2.n_cp, node2.clamped_faces
-                            )
-                        end
-                        off_cl += nt2
-                    end
-                end
-                m
-            else
-                nothing
-            end
             k3 = 0
             off2 = 0
             for b in cfg.ffd.blocks
@@ -258,17 +301,28 @@ function _compute_deformed_surfaces(st::GUIState)
                     k3 += 1
                     off = eval_sm.cp_offsets[k3]
                     nt = prod(b.n_cp)
-                    pts = _mat_to_pts(
-                        P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
-                    )
+                    p_mat = P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+                    p2 = k3 <= length(eval_sm.meridional_parents_3d) ?
+                         eval_sm.meridional_parents_3d[k3] : 0
+                    if use_composite && p2 > 0
+                        ffd2d_blk = eval_sm.ffd_2d.nodes[p2].block
+                        dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, p2)
+                        if any(!iszero, dP2_blk)
+                            apply_meridional_2d_map!(
+                                p_mat, ffd2d_blk, dP2_blk, eval_sm.coord_sys;
+                                threaded = false
+                            )
+                        end
+                    end
+                    pts = _mat_to_pts(p_mat)
                     k3 == 1 && (cp_pts = pts)
                     push!(block_pts, pts)
-                elseif b.dim == 2 && dP2_vis !== nothing
+                elseif b.dim == 2 && dP2_cl !== nothing
                     nt2 = prod(b.n_cp)
                     base2 = _block_base_cp_flat(b)
-                    if off2 + nt2 <= size(dP2_vis, 2)
+                    if off2 + nt2 <= size(dP2_cl, 2)
                         push!(block_pts, _mat_to_pts(base2 .+
-                                                     dP2_vis[:, (off2 + 1):(off2 + nt2)]))
+                                                     dP2_cl[:, (off2 + 1):(off2 + nt2)]))
                     else
                         push!(block_pts, _mat_to_pts(base2))
                     end
@@ -280,53 +334,112 @@ function _compute_deformed_surfaces(st::GUIState)
         elseif eval_sm.ffd_tree !== nothing
             off = eval_sm.cp_offsets[1]
             nt = prod(eval_sm.n_cps[1])
-            cp_pts = _mat_to_pts(P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)])
+            p_mat = P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+            p2 = !isempty(eval_sm.meridional_parents_3d) ?
+                 eval_sm.meridional_parents_3d[1] : 0
+            if use_composite && p2 > 0
+                ffd2d_blk = eval_sm.ffd_2d.nodes[p2].block
+                dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, p2)
+                if any(!iszero, dP2_blk)
+                    apply_meridional_2d_map!(
+                        p_mat, ffd2d_blk, dP2_blk, eval_sm.coord_sys; threaded = false
+                    )
+                end
+            end
+            cp_pts = _mat_to_pts(p_mat)
         end
     elseif cfg !== nothing && cfg.ffd !== nothing
         for b in cfg.ffd.blocks
             push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
         end
     end
+    return X_surfs, X_surfs_mid, dP2_cl, use_composite, cp_pts, block_pts
+end
+
+function _compute_deformed_surfaces(st::GUIState)
+    X_surfs, _, _, _, cp_pts, block_pts = _compute_deformed_surfaces_staged(st)
     return X_surfs, cp_pts, block_pts
 end
 
-function _eval_surface_fast_unlocked!(st::GUIState; run_preview::Bool = true)
+function _eval_surface_fast_unlocked!(
+        st::GUIState; run_preview::Bool = true, need_world_xsurfs::Bool = true
+)
     t0 = time_ns()
     sess = st.session
-    X_surfs, cp_pts, block_pts = _compute_deformed_surfaces(st)
+    need_xs = need_world_xsurfs &&
+              (st.config !== nothing && !isempty(st.config.constraints))
+    X_surfs, X_surfs_mid, dP2_cl, use_composite,
+    cp_pts, block_pts = _compute_deformed_surfaces_staged(
+        st; need_world_xsurfs = need_xs
+    )
     if sess.ffd_tree !== nothing
         st.cp_coords = cp_pts
     end
     st.cp_block_coords = block_pts
     all_zero = all(iszero, st.alpha) && all(iszero, st.cp_deltas) &&
                all(iszero, st.cp_deltas_2d)
-    for iz in eachindex(st.surfaces)
-        sc = st.surfaces[iz]
-        if all_zero || !st.preview_idwarp
-            if all_zero
-                copyto!(sc.verts, sc.verts0)
-            else
-                @inbounds for k in eachindex(sc.surf_map_indices)
-                    if sc.surf_map_indices[k] == 0
-                        sc.verts[1, k] = sc.verts0[1, k]
-                        sc.verts[2, k] = sc.verts0[2, k]
-                        sc.verts[3, k] = sc.verts0[3, k]
-                    end
+    if use_composite
+        sm = sess.pipeline.surf_map!
+        _ensure_2d_embs!(st.surf_2d_embs, [sc.verts0 for sc in st.surfaces], sm)
+        for iz in eachindex(st.surfaces)
+            sc = st.surfaces[iz]
+            copyto!(sc.verts, sc.verts0)
+            Xm = X_surfs_mid[iz]
+            @inbounds for k in eachindex(sc.surf_map_indices)
+                si = sc.surf_map_indices[k]
+                if si > 0
+                    sc.verts[1, k] = Xm[1, si]
+                    sc.verts[2, k] = Xm[2, si]
+                    sc.verts[3, k] = Xm[3, si]
                 end
             end
         end
-        Xs = X_surfs[iz]
-        @inbounds for k in eachindex(sc.surf_map_indices)
-            si = sc.surf_map_indices[k]
-            if si > 0
-                sc.verts[1, k] = Xs[1, si]
-                sc.verts[2, k] = Xs[2, si]
-                sc.verts[3, k] = Xs[3, si]
+        if run_preview && st.preview_idwarp
+            _eval_surface_idwarp_preview!(st, X_surfs_mid)
+        end
+        # Stage 2: push forward ALL surface vertices (Blade, Hub, Shroud, Periodic,
+        # Inlet, Outlet, Internal) through the same smooth ambient 2D diffeomorphism.
+        for iz in eachindex(st.surfaces)
+            sc = st.surfaces[iz]
+            b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+            dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, sm.ffd_2d, b2i)
+            ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+            is_base = X_surfs_mid[iz] == sess.pipeline.zones[iz].X_surf0
+            bemb = iz <= length(st.surf_2d_embs) ? st.surf_2d_embs[iz] : nothing
+            apply_meridional_2d_map!(
+                sc.verts, ffd2d_blk, dP2_blk, sm.coord_sys;
+                base_emb = bemb, is_baseline = is_base, threaded = sess.pipeline.threaded
+            )
+        end
+    else
+        for iz in eachindex(st.surfaces)
+            sc = st.surfaces[iz]
+            if all_zero || !st.preview_idwarp
+                if all_zero
+                    copyto!(sc.verts, sc.verts0)
+                else
+                    @inbounds for k in eachindex(sc.surf_map_indices)
+                        if sc.surf_map_indices[k] == 0
+                            sc.verts[1, k] = sc.verts0[1, k]
+                            sc.verts[2, k] = sc.verts0[2, k]
+                            sc.verts[3, k] = sc.verts0[3, k]
+                        end
+                    end
+                end
+            end
+            Xs = X_surfs[iz]
+            @inbounds for k in eachindex(sc.surf_map_indices)
+                si = sc.surf_map_indices[k]
+                if si > 0
+                    sc.verts[1, k] = Xs[1, si]
+                    sc.verts[2, k] = Xs[2, si]
+                    sc.verts[3, k] = Xs[3, si]
+                end
             end
         end
-    end
-    if run_preview && st.preview_idwarp && st.session !== nothing && !all_zero
-        _eval_surface_idwarp_preview!(st, X_surfs)
+        if run_preview && st.preview_idwarp && st.session !== nothing && !all_zero
+            _eval_surface_idwarp_preview!(st, X_surfs)
+        end
     end
     st.constraints_stale = true
     st.last_quality !== nothing && (st.volume_stale = true)
@@ -343,7 +456,9 @@ Caller must hold `st.lock`.
 """
 function eval_surface_fast!(st::GUIState; run_preview::Bool = false)::Float64
     (st.session === nothing || st.config === nothing) && return 0.0
-    ms, _ = _eval_surface_fast_unlocked!(st; run_preview = run_preview)
+    ms, _ = _eval_surface_fast_unlocked!(
+        st; run_preview = run_preview, need_world_xsurfs = false
+    )
     return ms
 end
 
@@ -382,12 +497,57 @@ function eval_constraints_only!(st::GUIState)::Float64
     return (time_ns() - t0) / 1.0e6
 end
 
+function _build_2d_parent_inv_ctx(st::GUIState, block_index::Int)
+    sess = st.session
+    cfg = st.config
+    (sess === nothing || cfg === nothing || cfg.ffd === nothing) && return nothing
+    sm = sess.pipeline.surf_map!
+    (sm.ffd_tree === nothing || sm.ffd_2d === nothing || !sm.has_2d_parent ||
+     !(sm.coord_sys isa CylindricalCoordSystem) || isempty(st.cp_deltas_2d)) &&
+        return nothing
+    nid = 0
+    for i in 1:block_index
+        cfg.ffd.blocks[i].dim == 3 && (nid += 1)
+    end
+    (1 <= nid <= length(sm.meridional_parents_3d)) || return nothing
+    p2 = sm.meridional_parents_3d[nid]
+    p2 > 0 || return nothing
+    dP2_cl = copy(st.cp_deltas_2d)
+    off2_cl = 0
+    for node2 in sm.ffd_2d.nodes
+        nt2 = size(node2.base_cp_flat, 2)
+        if off2_cl + nt2 <= size(dP2_cl, 2)
+            apply_face_clamping_flat!(
+                @view(dP2_cl[:, (off2_cl + 1):(off2_cl + nt2)]),
+                node2.n_cp, node2.clamped_faces
+            )
+        end
+        off2_cl += nt2
+    end
+    dP2_blk = Matrix{Float64}(MeshAmoeba._slice_dP2(dP2_cl, sm.ffd_2d, p2))
+    any(!iszero, dP2_blk) || return nothing
+    ffd2d_blk = sm.ffd_2d.nodes[p2].block
+    def_blk = MeshAmoeba._build_deformed_ffd2d(ffd2d_blk, dP2_blk)
+    seed_tree, seed_pts, seed_xis = MeshAmoeba._build_coarse_seed_tree(def_blk)
+    return (
+        ffd2d_blk = ffd2d_blk,
+        dP2_blk = dP2_blk,
+        def_blk = def_blk,
+        seed_tree = seed_tree,
+        seed_pts = seed_pts,
+        seed_xis = seed_xis,
+        cs = sm.coord_sys
+    )
+end
+
 function _set_single_cp_delta!(
         st::GUIState, cp_index::Int, delta;
         block_index::Int = 1,
         p0_3d::Union{Nothing, Matrix{Float64}} = nothing,
         pdef_3d::Union{Nothing, Matrix{Float64}} = nothing,
-        pdef_2d::Union{Nothing, Matrix{Float64}} = nothing
+        pdef_2d::Union{Nothing, Matrix{Float64}} = nothing,
+        inv_ctx = nothing,
+        world_space::Bool = false
 )
     sess = st.session
     cfg = st.config
@@ -449,9 +609,29 @@ function _set_single_cp_delta!(
             apply_design_variables!(buf, P0_all, sess.design_vars, st.alpha)
             buf
         end
-        st.cp_deltas[1, gidx] = d1 - (P_def[1, gidx] - P0_all[1, gidx])
-        st.cp_deltas[2, gidx] = d2 - (P_def[2, gidx] - P0_all[2, gidx])
-        st.cp_deltas[3, gidx] = d3 - (P_def[3, gidx] - P0_all[3, gidx])
+        r1, r2, r3 = d1, d2, d3
+        if world_space
+            ctx = inv_ctx !== nothing ? inv_ctx :
+                  _build_2d_parent_inv_ctx(st, block_index)
+            if ctx !== nothing
+                p0_pt = SVector{3, Float64}(
+                    P0_all[1, gidx], P0_all[2, gidx], P0_all[3, gidx]
+                )
+                xw = p0_pt + SVector{3, Float64}(d1, d2, d3)
+                xr = invert_meridional_2d_point(
+                    ctx.ffd2d_blk, ctx.dP2_blk, ctx.cs, xw;
+                    ffd2d_def = ctx.def_blk,
+                    seed_tree = ctx.seed_tree,
+                    seed_pts = ctx.seed_pts,
+                    seed_xis = ctx.seed_xis
+                )
+                dr = xr - p0_pt
+                r1, r2, r3 = dr[1], dr[2], dr[3]
+            end
+        end
+        st.cp_deltas[1, gidx] = r1 - (P_def[1, gidx] - P0_all[1, gidx])
+        st.cp_deltas[2, gidx] = r2 - (P_def[2, gidx] - P0_all[2, gidx])
+        st.cp_deltas[3, gidx] = r3 - (P_def[3, gidx] - P0_all[3, gidx])
     end
     return nothing
 end
@@ -459,9 +639,13 @@ end
 function _apply_cp_delta_unlocked!(
         st::GUIState, cp_index::Int, delta;
         eval_constraints::Bool = true, block_index::Int = 1,
-        run_preview::Bool = eval_constraints
+        run_preview::Bool = eval_constraints,
+        world_space::Bool = false
 )::Float64
-    _set_single_cp_delta!(st, cp_index, delta; block_index = block_index)
+    _set_single_cp_delta!(
+        st, cp_index, delta;
+        block_index = block_index, world_space = world_space
+    )
     return eval_constraints ?
            eval_surface_and_constraints!(st; run_preview = run_preview) :
            eval_surface_fast!(st; run_preview = run_preview)
@@ -470,7 +654,8 @@ end
 function _apply_cp_deltas_batch_unlocked!(
         st::GUIState, updates;
         eval_constraints::Bool = true, block_index::Int = 1,
-        run_preview::Bool = eval_constraints
+        run_preview::Bool = eval_constraints,
+        world_space::Bool = false
 )::Float64
     isempty(updates) && return 0.0
     sess = st.session
@@ -479,10 +664,12 @@ function _apply_cp_deltas_batch_unlocked!(
         throw(ArgumentError("No active FFD block loaded."))
     (1 <= block_index <= length(cfg.ffd.blocks)) ||
         throw(ArgumentError("`block_index` ($block_index) out of range."))
-    # Hoist DV evaluation once for the entire batch.
+    # Hoist DV evaluation and optional 2D-parent inverse context once for the batch.
     p0_3d = nothing
     pdef_3d = nothing
     pdef_2d = nothing
+    inv_ctx = (world_space && cfg.ffd.blocks[block_index].dim == 3) ?
+              _build_2d_parent_inv_ctx(st, block_index) : nothing
     if sess !== nothing
         if sess.ffd_tree !== nothing
             p0_3d = reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
@@ -506,7 +693,8 @@ function _apply_cp_deltas_batch_unlocked!(
             _set_single_cp_delta!(
                 st, Int(u["cp_index"]), u["delta"];
                 block_index = block_index,
-                p0_3d = p0_3d, pdef_3d = pdef_3d, pdef_2d = pdef_2d
+                p0_3d = p0_3d, pdef_3d = pdef_3d, pdef_2d = pdef_2d,
+                inv_ctx = inv_ctx, world_space = world_space
             )
         end
     catch

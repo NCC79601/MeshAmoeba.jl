@@ -45,6 +45,8 @@ function _apply_transform_matrix!(
 end
 
 function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{Float64}})
+    empty!(st.surf_2d_embs)
+    empty!(st.vol_2d_embs)
     cfg = st.config
     sess = build_session(cfg; method = :tree, threaded = true)
     for iz in eachindex(sess.mesh.zones)

@@ -2855,6 +2855,176 @@ end
                 j_u2 = JSON3.read(String(r_u2.body))
                 @test j_u2["node_status"] == "ready"
                 @test j_u2["node_statuses"]["dm_a"]["status"] == "outdated"
+
+                # Round 05: set_baseline_cps preserves target_zones/target_patches and curve_type
+                j_b2_bz = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f2_a", "action" => "create_block",
+                        "name" => "merid_bz", "kind" => "meridional_2d", "dim" => 2,
+                        "n_cp" => [4, 2], "degrees" => [3, 1],
+                        "curve_type" => "bezier_hermite"
+                    ))).body))
+                bz_blk = only([b for b in j_b2_bz["ffd_blocks"] if b["name"] == "merid_bz"])
+                @test bz_blk["curve_type"] == "bezier_hermite"
+                @test j_b2_bz["can_undo"] == true
+
+                # Multi-CP baseline edit via canonical set_baseline_cps action
+                p0_1 = Float64.(bz_blk["cp_coords0"][1])
+                p0_2 = Float64.(bz_blk["cp_coords0"][2])
+                j_b2_mv = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f2_a", "action" => "set_baseline_cps",
+                        "block_index" => bz_blk["index"],
+                        "updates" => [
+                            Dict("cp_index" => 1, "position" =>
+                                [p0_1[1] - 0.01, p0_1[2]]),
+                            Dict("cp_index" => 2, "position" =>
+                                [p0_2[1] - 0.01, p0_2[2]])
+                        ]
+                    ))).body))
+                bz_after = only([b
+                                 for b in j_b2_mv["ffd_blocks"] if b["name"] == "merid_bz"])
+                @test bz_after["cp_coords0"][1][1] ≈ p0_1[1] - 0.01 atol = 1.0e-12
+                @test bz_after["curve_type"] == "bezier_hermite"
+
+                # Node-scoped Undo reverts only the last CP move (keeps merid_bz block!)
+                j_undo = JSON3.read(String(HTTP.post("$base/api/history/undo",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "f2_a"))).body))
+                @test any(b -> b["name"] == "merid_bz", j_undo["ffd_blocks"])
+                bz_undone = only([b
+                                  for b in j_undo["ffd_blocks"] if b["name"] == "merid_bz"])
+                @test bz_undone["cp_coords0"][1][1] ≈ p0_1[1] atol = 1.0e-12
+                @test j_undo["can_redo"] == true
+
+                # reinit_block resets baseline cleanly
+                j_re = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f3_a", "action" => "reinit_block",
+                        "block_index" => cyl_blk["index"],
+                        "nesting_mode" => "physical_additive"
+                    ))).body))
+                re_blk = only([b for b in j_re["ffd_blocks"] if b["name"] == "cyl_child_3d"])
+                @test re_blk["nesting_mode"] == "physical_additive"
+
+                # Multi-zone _seed_node_specs_from_config! maps each import_mesh to its zone.
+                src_el = joinpath(tmp, "ellipsoid.cgns")
+                cp(src_el, joinpath(tmp, "mz_a.cgns"); force = true)
+                cp(src_el, joinpath(tmp, "mz_b.cgns"); force = true)
+                mz_yml = joinpath(tmp, "mz_seed.yml")
+                write(
+                    mz_yml,
+                    """
+                    metadata:
+                      name: mz_seed
+                      schema_version: 1
+                    mesh:
+                      coordinate_system:
+                        type: cylindrical
+                        origin: [0.0, 0.0, 0.0]
+                        axis: [0.0, 0.0, 1.0]
+                      zones:
+                        - name: ZA
+                          cgns_zone: SimpleEllipsoid_mesh
+                          reader: {type: cgns, path: mz_a.cgns, unit: m}
+                          patches:
+                            ellipsoid: {cgns_patch: ELLIPSOID_2D, role: moving}
+                            farfield: {cgns_patch: FARFIELD_2D, role: fixed}
+                        - name: ZB
+                          cgns_zone: SimpleEllipsoid_mesh
+                          reader: {type: cgns, path: mz_b.cgns, unit: m}
+                          patches:
+                            ellipsoid: {cgns_patch: ELLIPSOID_2D, role: moving}
+                            farfield: {cgns_patch: FARFIELD_2D, role: fixed}
+                    output:
+                      directory: out
+                      cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
+                      vtk_export: {enabled: false, surface: false, volume: false}
+                    ffd:
+                      blocks:
+                        - name: m2_nl
+                          type: box
+                          dim: 2
+                          min: [-0.2, 0.0]
+                          max: [0.2, 0.25]
+                          n_cp: [3, 2]
+                          degrees: [2, 1]
+                          clamped_faces: [[1, 0], [0, 0]]
+                        - name: b3_nl
+                          type: box
+                          dim: 3
+                          parent: m2_nl
+                          nesting_mode: param_space
+                          min: [-0.15, -0.08, -0.08]
+                          max: [0.15, 0.08, 0.08]
+                          n_cp: [2, 2, 2]
+                          degrees: [1, 1, 1]
+                          clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                    workflow:
+                      version: 1
+                      nodes:
+                        - id: imp_1
+                          type: import_mesh
+                          position: {x: 0, y: 0}
+                          data: {label: Import 1, nodeType: import_mesh}
+                        - id: imp_2
+                          type: import_mesh
+                          position: {x: 0, y: 120}
+                          data: {label: Import 2, nodeType: import_mesh}
+                        - id: asm_1
+                          type: mesh_assembly
+                          position: {x: 240, y: 60}
+                          data: {label: Assembly, nodeType: mesh_assembly}
+                        - id: pm_1
+                          type: patch_rename
+                          position: {x: 480, y: 60}
+                          data: {label: Patch Manager, nodeType: patch_rename}
+                      edges:
+                        - id: e1
+                          source: imp_1
+                          sourceHandle: mesh-out
+                          target: asm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                        - id: e2
+                          source: imp_2
+                          sourceHandle: mesh-out
+                          target: asm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                        - id: e3
+                          source: asm_1
+                          sourceHandle: mesh-out
+                          target: pm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                    """
+                )
+                mz_st = MeshAmoebaGUI.GUIState()
+                MeshAmoebaGUI.load_case!(mz_st, mz_yml)
+                @test mz_st.node_records["imp_1"].spec["path"] !=
+                      mz_st.node_records["imp_2"].spec["path"]
+                @test basename(mz_st.node_records["imp_1"].spec["path"]) == "mz_a.cgns"
+                @test basename(mz_st.node_records["imp_2"].spec["path"]) == "mz_b.cgns"
+                @test mz_st.node_records["pm_1"].status == "ready"
+
+                # Nonlinear F_2D^-1 world_space 3D CP drag gives < 1e-12 post-release jump
+                mz_st.cp_deltas_2d[:, 3] .= (0.04, 0.05)
+                mz_st.cp_deltas_2d[:, 6] .= (0.01, 0.07)
+                MeshAmoebaGUI.eval_surface_and_constraints!(mz_st; run_preview = false)
+                p0_nl = mz_st.session.ffd_tree.nodes[1].base_cp_flat[:, 5]
+                d_world = [0.02, 0.03, -0.01]
+                target_world = p0_nl .+ d_world
+                MeshAmoebaGUI._apply_cp_delta_unlocked!(
+                    mz_st, 5, d_world;
+                    block_index = 2, eval_constraints = false,
+                    run_preview = false, world_space = true
+                )
+                disp_cp5 = mz_st.cp_block_coords[2][5]
+                @test sqrt(sum(abs2, disp_cp5 .- target_world)) < 1.0e-12
             finally
                 close(server)
             end

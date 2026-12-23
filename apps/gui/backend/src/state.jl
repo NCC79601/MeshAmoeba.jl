@@ -18,11 +18,30 @@ struct ObstacleCache
 end
 
 struct HistorySnapshot
-    config::DeformationConfig
+    kind::Symbol
+    config::Union{Nothing, DeformationConfig}
     baseline_coords::Vector{Matrix{Float64}}
     vol0_coords::Vector{Matrix{Float64}}
     zone_transformed::Vector{Bool}
     workflow::Union{Nothing, Dict{String, Any}}
+    node_id::String
+    node_spec::Dict{String, Any}
+    alpha::Vector{Float64}
+    cp_deltas::Matrix{Float64}
+    cp_deltas_2d::Matrix{Float64}
+end
+
+function HistorySnapshot(
+        config::DeformationConfig,
+        baseline_coords::Vector{Matrix{Float64}},
+        vol0_coords::Vector{Matrix{Float64}},
+        zone_transformed::Vector{Bool},
+        workflow::Union{Nothing, Dict{String, Any}}
+)
+    return HistorySnapshot(
+        :global, config, baseline_coords, vol0_coords, zone_transformed, workflow,
+        "", Dict{String, Any}(), Float64[], zeros(Float64, 3, 0), zeros(Float64, 2, 0)
+    )
 end
 
 const _MAX_HISTORY_DEPTH = 30
@@ -101,6 +120,8 @@ mutable struct GUIState
     node_records::Dict{String, NodeRecord}
     undo_stack::Vector{HistorySnapshot}
     redo_stack::Vector{HistorySnapshot}
+    surf_2d_embs::Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}
+    vol_2d_embs::Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}
 end
 
 function GUIState()
@@ -110,7 +131,9 @@ function GUIState()
         SurfaceZoneCache[], ObstacleCache[], Matrix{Float64}[], Bool[],
         Dict{String, Any}[], nothing, false, false, false, true,
         Vector{Dict{String, Any}}[], nothing, Dict{String, NodeRecord}(),
-        HistorySnapshot[], HistorySnapshot[]
+        HistorySnapshot[], HistorySnapshot[],
+        Union{Nothing, FFDBlockEmbedding{2, Float64}}[],
+        Union{Nothing, FFDBlockEmbedding{2, Float64}}[]
     )
 end
 
@@ -149,6 +172,37 @@ function _commit_undo_snapshot!(st::GUIState, snap::HistorySnapshot)
     return nothing
 end
 
+function _capture_node_history_snapshot(
+        st::GUIState, nid::AbstractString
+)::HistorySnapshot
+    rec = st.node_records[nid]
+    wf_copy = st.workflow === nothing ? nothing : deepcopy(st.workflow)
+    return HistorySnapshot(
+        :node_spec, nothing, Matrix{Float64}[], Matrix{Float64}[], Bool[], wf_copy,
+        String(nid), deepcopy(rec.spec), Float64[],
+        zeros(Float64, 3, 0), zeros(Float64, 2, 0)
+    )
+end
+
+function _capture_deform_history_snapshot(st::GUIState)::HistorySnapshot
+    return HistorySnapshot(
+        :deform_state, nothing, Matrix{Float64}[], Matrix{Float64}[], Bool[], nothing,
+        "", Dict{String, Any}(),
+        copy(st.alpha), copy(st.cp_deltas), copy(st.cp_deltas_2d)
+    )
+end
+
+function _capture_matching_snapshot(
+        st::GUIState, ref_snap::HistorySnapshot
+)::HistorySnapshot
+    if ref_snap.kind === :node_spec && haskey(st.node_records, ref_snap.node_id)
+        return _capture_node_history_snapshot(st, ref_snap.node_id)
+    elseif ref_snap.kind === :deform_state
+        return _capture_deform_history_snapshot(st)
+    end
+    return _capture_history_snapshot(st)
+end
+
 """
     push_undo_snapshot!(st::GUIState)
 
@@ -162,7 +216,55 @@ function push_undo_snapshot!(st::GUIState)
     return nothing
 end
 
+"""
+    push_node_undo_snapshot!(st::GUIState, nid::AbstractString)
+
+Capture only node `nid`'s `spec` and the current workflow metadata onto `st.undo_stack`
+so Undo reverts a single node edit without resetting FFD blocks or invalidating unrelated
+workflow stages. Caller must hold `st.lock`.
+"""
+function push_node_undo_snapshot!(st::GUIState, nid::AbstractString)
+    haskey(st.node_records, nid) || return nothing
+    _commit_undo_snapshot!(st, _capture_node_history_snapshot(st, nid))
+    return nothing
+end
+
+"""
+    push_deform_undo_snapshot!(st::GUIState)
+
+Capture `alpha`, `cp_deltas`, and `cp_deltas_2d` onto `st.undo_stack` for instant
+deformation Undo/Redo without rebuilding the session or workflow graph. Caller must hold
+`st.lock`.
+"""
+function push_deform_undo_snapshot!(st::GUIState)
+    st.session === nothing && return nothing
+    _commit_undo_snapshot!(st, _capture_deform_history_snapshot(st))
+    return nothing
+end
+
 function _restore_history_snapshot!(st::GUIState, snap::HistorySnapshot)
+    if snap.kind === :node_spec
+        haskey(st.node_records, snap.node_id) || return nothing
+        rec = st.node_records[snap.node_id]
+        rec.spec = deepcopy(snap.node_spec)
+        _sync_node_spec_to_workflow!(st, rec)
+        _evaluate_node!(st, snap.node_id)
+        _mark_descendants_outdated!(st, snap.node_id)
+        return nothing
+    elseif snap.kind === :deform_state
+        if length(st.alpha) == length(snap.alpha)
+            copyto!(st.alpha, snap.alpha)
+        end
+        if size(st.cp_deltas) == size(snap.cp_deltas)
+            copyto!(st.cp_deltas, snap.cp_deltas)
+        end
+        if size(st.cp_deltas_2d) == size(snap.cp_deltas_2d)
+            copyto!(st.cp_deltas_2d, snap.cp_deltas_2d)
+        end
+        eval_surface_and_constraints!(st)
+        return nothing
+    end
+    snap.config === nothing && return nothing
     has_tx = any(snap.zone_transformed) &&
              length(snap.baseline_coords) == length(snap.config.mesh.zones) &&
              length(snap.vol0_coords) == length(snap.config.mesh.zones)
@@ -180,6 +282,7 @@ function _restore_history_snapshot!(st::GUIState, snap::HistorySnapshot)
             st, snap.config, ""; preserve_alpha = false, preserve_baselines = false
         )
     end
+    sync_node_records!(st)
     return nothing
 end
 
@@ -490,6 +593,8 @@ function _install_session!(
     st.obstacles = _collect_obstacles(session)
     st.last_quality = nothing
     st.volume_stale = false
+    empty!(st.surf_2d_embs)
+    empty!(st.vol_2d_embs)
     if !preserve_baselines || length(st.raw_patches) != n_z
         _refresh_raw_patches!(st)
     end
@@ -563,6 +668,8 @@ function reset_session!(st::GUIState)::Dict{String, Any}
         st.raw_patches = Vector{Dict{String, Any}}[]
         st.workflow = nothing
         empty!(st.node_records)
+        empty!(st.surf_2d_embs)
+        empty!(st.vol_2d_embs)
         _clear_history!(st)
         _empty_state_dict()
     end
@@ -707,6 +814,7 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
+                "curve_type" => string(b.curve_type),
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
