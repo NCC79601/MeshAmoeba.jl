@@ -1638,4 +1638,157 @@ end
         @test d3_l ≈ d3
         @test d2_l ≈ d2
     end
+
+    @testset "Curvilinear spanwise endwall mapping under 90-degree bend" begin
+        cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        # Concentric quarter-circle hub (r=0.5) and shroud (r=0.7) centered at (z=0, r=0.9).
+        ts = range(0.0, π / 2; length = 10)
+        h_pts = vcat(
+            reshape(0.5 .* sin.(ts), 1, :), reshape(0.9 .- 0.5 .* cos.(ts), 1, :))
+        s_pts = vcat(
+            reshape(0.7 .* sin.(ts), 1, :), reshape(0.9 .- 0.7 .* cos.(ts), 1, :))
+        hc = MeridionalCurve(h_pts; degree = 3)
+        sc = MeridionalCurve(s_pts; degree = 3)
+        # Mid-span sample along the 45-degree station stays midway between hub and shroud.
+        ph = eval_meridional_curve(hc, 0.5)
+        ps = eval_meridional_curve(sc, 0.5)
+        pm = 0.5 * (ph + ps)
+        Xs = reshape([pm[2], 0.0, pm[1]], 3, 1)
+        smap = MeshAmoeba._SpanwiseEndwallMap{Float64}(
+            cs, true, true, hc, sc, 0.0, 0.0, true, [1], [0.5], nothing, nothing, 1
+        )
+        MeshAmoeba._apply_spanwise_endwall_map!(Xs, smap, nothing)
+        @test Xs[3, 1] ≈ pm[1] atol = 1.0e-3
+        @test hypot(Xs[1, 1], Xs[2, 1]) ≈ pm[2] atol = 1.0e-3
+        # Ensure axial-bent tip/root points stay on their respective curves without z-clamping.
+        p_sh_end = eval_meridional_curve(sc, 0.95)
+        Xs_tip = reshape([p_sh_end[2], 0.0, p_sh_end[1]], 3, 1)
+        smap_tip = MeshAmoeba._SpanwiseEndwallMap{Float64}(
+            cs, true, true, hc, sc, 0.0, 0.0, true, [1], [1.0], nothing, nothing, 1
+        )
+        MeshAmoeba._apply_spanwise_endwall_map!(Xs_tip, smap_tip, nothing)
+        @test Xs_tip[3, 1] ≈ p_sh_end[1] atol = 1.0e-3
+        @test hypot(Xs_tip[1, 1], Xs_tip[2, 1]) ≈ p_sh_end[2] atol = 1.0e-3
+        # Exact zero-shift identity on a sloped hub + horizontal shroud at dP = 0.
+        zs_l = collect(range(0.0, 0.2; length = 6))
+        hc_sl = MeridionalCurve(vcat(reshape(zs_l, 1, :), reshape(0.1 .+ 0.25 .* zs_l, 1, :)); degree = 3)
+        sc_sl = MeridionalCurve(vcat(reshape(zs_l, 1, :), reshape(fill(0.3, 6), 1, :)); degree = 3)
+        q_sl = SVector(0.1, 0.2)
+        uh_sl = project_meridional_param(
+            hc_sl.cps, hc_sl.degree, hc_sl.knots, q_sl[1], q_sl[2])
+        us_sl = project_meridional_param(
+            sc_sl.cps, sc_sl.degree, sc_sl.knots, q_sl[1], q_sl[2])
+        ph_sl = eval_meridional_curve(hc_sl, uh_sl)
+        ps_sl = eval_meridional_curve(sc_sl, us_sl)
+        d_sl = ps_sl - ph_sl
+        sn_sl = dot(q_sl - ph_sl, d_sl) / dot(d_sl, d_sl)
+        Xs_sl = reshape([q_sl[2], 0.0, q_sl[1]], 3, 1)
+        smap_sl = MeshAmoeba._SpanwiseEndwallMap{Float64}(
+            cs, true, true, hc_sl, sc_sl, 0.0, 0.0, true, [1], [sn_sl], nothing, nothing, 1
+        )
+        MeshAmoeba._apply_spanwise_endwall_map!(Xs_sl, smap_sl, nothing)
+        @test Xs_sl[3, 1] ≈ q_sl[1] atol = 1.0e-12
+        @test hypot(Xs_sl[1, 1], Xs_sl[2, 1]) ≈ q_sl[2] atol = 1.0e-12
+    end
+
+    @testset "Composite 2D/3D meridional diffeomorphism & inverse" begin
+        cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        ffd2 = create_box_ffd(
+            "m2", SVector(0.0, 0.5), SVector(1.0, 1.0), (3, 2); degrees = (2, 1)
+        )
+        dP2_zero = zeros(Float64, 2, 6)
+        x_test = SVector(0.6 * cos(0.4), 0.6 * sin(0.4), 0.35)
+        @test eval_meridional_2d_point(ffd2, dP2_zero, cs, x_test) === x_test
+        @test invert_meridional_2d_point(ffd2, dP2_zero, cs, x_test) === x_test
+
+        # Nonlinear 90-degree meridional bend keeping det(J) > 0
+        dP2 = zeros(Float64, 2, 6)
+        dP2[:, 2] .= (0.15, 0.08)
+        dP2[:, 3] .= (-0.15, 0.45)
+        dP2[:, 5] .= (0.05, 0.06)
+        dP2[:, 6] .= (-0.45, 0.35)
+        x_fwd = eval_meridional_2d_point(ffd2, dP2, cs, x_test)
+        @test atan(x_fwd[2], x_fwd[1]) ≈ atan(x_test[2], x_test[1]) atol = 1.0e-12
+        x_inv = invert_meridional_2d_point(ffd2, dP2, cs, x_fwd)
+        @test x_inv ≈ x_test atol = 1.0e-12
+
+        # Batch map matches pointwise evaluation and preserves exact zero identity
+        X_mat = hcat(collect(x_test), [0.8 * cos(-0.2), 0.8 * sin(-0.2), 0.7])
+        X_zero = copy(X_mat)
+        apply_meridional_2d_map!(X_zero, ffd2, dP2_zero, cs; threaded = false)
+        @test X_zero == X_mat
+        apply_meridional_2d_map!(X_mat, ffd2, dP2, cs; threaded = false)
+        @test SVector{3, Float64}(X_mat[:, 1]) ≈ x_fwd atol = 1.0e-12
+
+        # End-to-end deform_session_composite! on a synthetic cylindrical hex zone
+        mktempdir() do tmp
+            cgns_c = _write_synth_hex_cgns(joinpath(tmp, "cyl_cube.cgns"), "Z1", 0.0)
+            cfg_c = joinpath(tmp, "comp.yml")
+            write(
+                cfg_c,
+                """
+                metadata:
+                  name: comp_test
+                  schema_version: 1
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  name: z1
+                  cgns_zone: Z1
+                  reader:
+                    type: cgns
+                    path: cyl_cube.cgns
+                    unit: m
+                  patches:
+                    bottom: {role: fixed}
+                    top: {role: fixed}
+                    front: {role: free}
+                    back: {role: free}
+                    left: {role: moving}
+                    right: {role: moving}
+                output:
+                  directory: out
+                  cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
+                  vtk_export: {enabled: false, surface: false, volume: false}
+                ffd:
+                  blocks:
+                    - name: merid
+                      type: box
+                      dim: 2
+                      min: [-0.2, 0.0]
+                      max: [1.2, 2.0]
+                      n_cp: [3, 2]
+                      degrees: [2, 1]
+                      clamped_faces: [[1, 0], [0, 0]]
+                    - name: b3
+                      type: box
+                      dim: 3
+                      parent: merid
+                      nesting_mode: param_space
+                      min: [-0.2, -0.2, -0.2]
+                      max: [1.2, 1.2, 1.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                """
+            )
+            sc = build_session(cfg_c; method = :tree, threaded = false)
+            X_vols = [copy(z.X_vol0) for z in sc.pipeline.zones]
+            deform_session_composite!(X_vols, sc, Float64[])
+            @test X_vols[1] == sc.pipeline.zones[1].X_vol0
+
+            d2_c = zeros(Float64, 2, 6)
+            d2_c[:, 3] .= (0.12, 0.08)
+            d2_c[:, 6] .= (0.12, 0.08)
+            d3_c = zeros(Float64, 3, 8)
+            d3_c[1, :] .= 0.02
+            deform_session_composite!(
+                X_vols, sc, Float64[]; cp_deltas_3d = d3_c, cp_deltas_2d = d2_c
+            )
+            @test all(isfinite, X_vols[1])
+            @test maximum(abs, X_vols[1] .- sc.pipeline.zones[1].X_vol0) > 0.05
+        end
+    end
 end

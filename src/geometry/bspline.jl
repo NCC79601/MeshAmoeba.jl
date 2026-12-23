@@ -27,6 +27,40 @@ function clamped_uniform_knots(n_cp::Int, degree::Int)::Vector{Float64}
 end
 
 """
+    piecewise_cubic_bezier_knots(n_cp::Int) -> Vector{Float64}
+
+Construct a clamped degree-3 knot vector on `[0, 1]` with multiplicity-3 interior knots
+encoding a piecewise cubic Bézier / Hermite spline (`n_cp >= 4`, `(n_cp - 1) % 3 == 0`).
+"""
+function piecewise_cubic_bezier_knots(n_cp::Int)::Vector{Float64}
+    (n_cp >= 4 && (n_cp - 1) % 3 == 0) || throw(
+        ArgumentError(
+        "`piecewise_cubic_bezier_knots` requires `n_cp >= 4` and `(n_cp - 1) % 3 == 0`, got $n_cp."
+    )
+    )
+    n_seg = div(n_cp - 1, 3)
+    knots = zeros(Float64, n_cp + 4)
+    @inbounds for s in 1:(n_seg - 1)
+        u = Float64(s) / Float64(n_seg)
+        base = 4 + 3 * (s - 1)
+        knots[base + 1] = u
+        knots[base + 2] = u
+        knots[base + 3] = u
+    end
+    @inbounds knots[(n_cp + 1):end] .= 1.0
+    return knots
+end
+
+@inline function ffd_axis_knots(
+        n_cp::Int, degree::Int, curve_type::Symbol
+)::Vector{Float64}
+    if curve_type === :bezier_hermite && degree == 3 && n_cp >= 4 && (n_cp - 1) % 3 == 0
+        return piecewise_cubic_bezier_knots(n_cp)
+    end
+    return clamped_uniform_knots(n_cp, degree)
+end
+
+"""
     find_span(n_cp::Int, degree::Int, u::T, knots::AbstractVector{T}) -> Int
 
 Return the 1-based knot span `span` with `knots[span] <= u < knots[span + 1]`, clamping

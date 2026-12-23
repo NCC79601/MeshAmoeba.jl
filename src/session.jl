@@ -134,6 +134,47 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     zone_2d_block_idx::Vector{Int}
 end
 
+# DV-free geometry kernel struct so Enzyme compiles `_apply_geom_only!` once per
+# `(T, S, F3, F2, CS)` regardless of how the design-variable tuple `D` varies.
+struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
+    has_ffd::Bool
+    P0::Matrix{T}
+    cp_offsets::Vector{Int}
+    n_cps::Vector{NTuple{3, Int}}
+    clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}}
+    surf_constraints::S
+    ffd_tree::F3
+    zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    ffd_2d::F2
+    zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}}
+    coord_sys::CS
+    mov_locals::Vector{Vector{Int}}
+    P0_2d::Matrix{T}
+    n_cp_2d::NTuple{2, Int}
+    clamped_2d::NTuple{2, Tuple{Int, Int}}
+    meridional_parents_3d::Vector{Int}
+    child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}}
+    has_2d_parent::Bool
+    spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}}
+    endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}}
+    axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
+    zone_2d_block_idx::Vector{Int}
+end
+
+const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
+
+@inline function _geom_core(sm::_SessionSurfMap{T}) where {T <: AbstractFloat}
+    return _SessionGeomCore(
+        sm.has_ffd, sm.P0, sm.cp_offsets, sm.n_cps, sm.clamped_faces,
+        sm.surf_constraints, sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs,
+        sm.ffd_2d, sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
+        sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
+        sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
+        sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx
+    )
+end
+
 # Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1).
 function _SessionSurfMap(
         has_ffd::Bool,
@@ -269,73 +310,101 @@ function _apply_spanwise_endwall_map!(
         r_cur = r2 > zero(Te) ? sqrt(r2) : zero(Te)
         r_cur <= tol && continue
         sn = Te(smap.s_norm[j])
+        inv_r = one(Te) / r_cur
+        e_r = inv_r * (c1 * e1 + c2 * e2)
         # Exact junction snapping onto the deformed meridional curve eliminates root/shroud gap.
         if smap.has_hub && δ_hub == zero(Te) && sn == zero(Te)
-            uh = solve_meridional_param_at_z(
+            uh = project_meridional_param(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
             )
             pt_h = _eval_bspline_curve(
                 Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
             )
             r_new = max(zero(Te), pt_h[2])
-            inv_r = one(Te) / r_cur
-            xn = origin + pt_h[1] * e3 + (r_new * inv_r) * (c1 * e1 + c2 * e2)
+            xn = origin + pt_h[1] * e3 + r_new * e_r
             Xs[1, si] = xn[1]
             Xs[2, si] = xn[2]
             Xs[3, si] = xn[3]
             continue
         elseif smap.has_shroud && smap.blade_touches_shroud && δ_tip == zero(Te) &&
                ((smap.has_hub && sn == one(Te)) || (!smap.has_hub && sn == zero(Te)))
-            us = solve_meridional_param_at_z(
+            us = project_meridional_param(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
             )
             pt_s = _eval_bspline_curve(
                 Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
             )
             r_new = max(zero(Te), pt_s[2])
-            inv_r = one(Te) / r_cur
-            xn = origin + pt_s[1] * e3 + (r_new * inv_r) * (c1 * e1 + c2 * e2)
+            xn = origin + pt_s[1] * e3 + r_new * e_r
             Xs[1, si] = xn[1]
             Xs[2, si] = xn[2]
             Xs[3, si] = xn[3]
             continue
         end
-        r_new = if smap.has_hub && smap.has_shroud
-            uh = solve_meridional_param_at_z(
+        q = SVector{2, Te}(qz, r_cur)
+        pt_new = if smap.has_hub && smap.has_shroud
+            uh = project_meridional_param(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
             )
-            rh = _eval_bspline_curve(
+            ph, th, _ = _eval_bspline_curve_ders(
                 Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
-            )[2] + δ_hub
-            us = solve_meridional_param_at_z(
+            )
+            us = project_meridional_param(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
             )
-            rs = _eval_bspline_curve(
+            ps, ts, _ = _eval_bspline_curve_ders(
                 Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
-            )[2]
-            rt = rs - δ_tip
-            rh + sn * (rt - rh)
+            )
+            span_vec = ps - ph
+            nh_raw = SVector{2, Te}(-th[2], th[1])
+            nh_len = sqrt(dot(nh_raw, nh_raw))
+            nh = nh_len > Te(1.0e-15) ? nh_raw / nh_len : SVector{2, Te}(zero(Te), one(Te))
+            dot(nh, span_vec) < zero(Te) && (nh = -nh)
+            ns_raw = SVector{2, Te}(-ts[2], ts[1])
+            ns_len = sqrt(dot(ns_raw, ns_raw))
+            ns = ns_len > Te(1.0e-15) ? ns_raw / ns_len :
+                 SVector{2, Te}(zero(Te), -one(Te))
+            dot(ns, -span_vec) < zero(Te) && (ns = -ns)
+            ph_eff = ph + δ_hub * nh
+            ps_eff = ps + δ_tip * ns
+            p_span = (one(Te) - sn) * ph_eff + sn * ps_eff
+            d_eff = ps_eff - ph_eff
+            d_len = sqrt(dot(d_eff, d_eff))
+            e_s = d_len > Te(1.0e-15) ? d_eff / d_len : SVector{2, Te}(zero(Te), one(Te))
+            q - dot(q - p_span, e_s) * e_s
         elseif smap.has_hub
-            uh = solve_meridional_param_at_z(
+            uh = project_meridional_param(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
             )
-            rh = _eval_bspline_curve(
+            ph, th, _ = _eval_bspline_curve_ders(
                 Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
-            )[2] + δ_hub
-            rh + sn
+            )
+            nh_raw = SVector{2, Te}(-th[2], th[1])
+            nh_len = sqrt(dot(nh_raw, nh_raw))
+            nh = nh_len > Te(1.0e-15) ? nh_raw / nh_len : SVector{2, Te}(zero(Te), one(Te))
+            dot(nh, q - ph) < zero(Te) && (nh = -nh)
+            ph_eff = ph + δ_hub * nh
+            p_target = ph_eff + sn * nh
+            q - dot(q - p_target, nh) * nh
         else
-            us = solve_meridional_param_at_z(
+            us = project_meridional_param(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
             )
-            rs = _eval_bspline_curve(
+            ps, ts, _ = _eval_bspline_curve_ders(
                 Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
-            )[2] - δ_tip
-            rs + sn
+            )
+            ns_raw = SVector{2, Te}(-ts[2], ts[1])
+            ns_len = sqrt(dot(ns_raw, ns_raw))
+            ns = ns_len > Te(1.0e-15) ? ns_raw / ns_len :
+                 SVector{2, Te}(zero(Te), -one(Te))
+            dot(ns, q - ps) < zero(Te) && (ns = -ns)
+            ps_eff = ps + δ_tip * ns
+            p_target = ps_eff + sn * ns
+            q - dot(q - p_target, ns) * ns
         end
-        r_new = max(zero(Te), r_new)
-        dr = r_new - r_cur
-        radial_shift = (dr / r_cur) * (c1 * e1 + c2 * e2)
-        xn = x + radial_shift
+        z_new = pt_new[1]
+        r_new = max(zero(Te), pt_new[2])
+        xn = origin + z_new * e3 + r_new * e_r
         Xs[1, si] = xn[1]
         Xs[2, si] = xn[2]
         Xs[3, si] = xn[3]
@@ -494,7 +563,7 @@ end
 # Mutates `dP` (clamped and mirrored) and `X_surfs` in place, returning `dP`.
 function _apply_session_cp_and_surface!(
         X_surfs::AbstractVector{<:AbstractMatrix},
-        sm::_SessionSurfMap{T},
+        sm::_SessionSurfGeom{T},
         dP::AbstractMatrix,
         dP_2d_in = nothing
 ) where {T <: AbstractFloat}
@@ -675,6 +744,124 @@ function (sm::_SessionSurfMap{T})(
     dP = P_def .- sm.P0
     _apply_session_cp_and_surface!(X_surfs, sm, dP)
     return nothing
+end
+
+# Split AD kernels decoupling DV evaluation (`alpha -> dP`) from DV-free geometry
+# (`dP -> X_surfs`) so Enzyme caches one compiled kernel per geometry configuration.
+function _eval_dvs_to_dP!(
+        dP::Matrix{T}, P0::Matrix{T}, dvs::Tuple, alpha::Vector{T}
+) where {T <: AbstractFloat}
+    P_def = Matrix{T}(undef, size(P0))
+    apply_design_variables!(P_def, P0, dvs, alpha)
+    @inbounds for j in axes(P0, 2), i in axes(P0, 1)
+
+        dP[i, j] = P_def[i, j] - P0[i, j]
+    end
+    return nothing
+end
+
+function _apply_geom_only!(
+        X_surfs::Vector{Matrix{T}},
+        geom::_SessionGeomCore{T},
+        dP::Matrix{T}
+) where {T <: AbstractFloat}
+    _apply_session_cp_and_surface!(X_surfs, geom, dP)
+    return nothing
+end
+
+function _session_surf_jvp!(
+        X_surfs::Vector{Matrix{T}},
+        dX_surfs::Vector{Matrix{T}},
+        sm::_SessionSurfMap{T},
+        zones::Tuple,
+        alpha::Vector{T},
+        dalpha::Vector{T}
+) where {T <: AbstractFloat}
+    _copy_zone_surfs!(X_surfs, zones)
+    for i in eachindex(dX_surfs)
+        fill!(dX_surfs[i], zero(T))
+    end
+    sm.has_ffd || return nothing
+    dP = zeros(T, size(sm.P0))
+    ddP = zeros(T, size(sm.P0))
+    Enzyme.autodiff(
+        Enzyme.Forward,
+        _eval_dvs_to_dP!,
+        Duplicated(dP, ddP),
+        Const(sm.P0),
+        Const(sm.dvs),
+        Duplicated(alpha, dalpha)
+    )
+    geom = _geom_core(sm)
+    Enzyme.autodiff(
+        Enzyme.Forward,
+        _apply_geom_only!,
+        Duplicated(X_surfs, dX_surfs),
+        Const(geom),
+        Duplicated(dP, ddP)
+    )
+    return nothing
+end
+
+function _session_surf_vjp!(
+        d_alpha::AbstractVector{T},
+        sm::_SessionSurfMap{T},
+        X_surf0s::Vector{Matrix{T}},
+        alpha::Vector{T},
+        X_surf_bars::AbstractVector{<:AbstractMatrix{T}}
+) where {T <: AbstractFloat}
+    fill!(d_alpha, zero(T))
+    sm.has_ffd || return nothing
+    dP = zeros(T, size(sm.P0))
+    _eval_dvs_to_dP!(dP, sm.P0, sm.dvs, alpha)
+    dP_bar = zeros(T, size(sm.P0))
+    X_work = [copy(x0) for x0 in X_surf0s]
+    dX_work = [Matrix{T}(xb) for xb in X_surf_bars]
+    geom = _geom_core(sm)
+    Enzyme.autodiff(
+        Enzyme.Reverse,
+        _apply_geom_only!,
+        Duplicated(X_work, dX_work),
+        Const(geom),
+        Duplicated(dP, dP_bar)
+    )
+    dP_dummy = zeros(T, size(sm.P0))
+    a_bar = zeros(T, length(alpha))
+    Enzyme.autodiff(
+        Enzyme.Reverse,
+        _eval_dvs_to_dP!,
+        Duplicated(dP_dummy, dP_bar),
+        Const(sm.P0),
+        Const(sm.dvs),
+        Duplicated(alpha, a_bar)
+    )
+    copyto!(d_alpha, a_bar)
+    return nothing
+end
+
+function _pipeline_surf_jvp!(
+        X_surfs::Vector{Matrix{T}},
+        dX_surfs::Vector{Matrix{T}},
+        pipeline::DeformationPipeline{T, <:_SessionSurfMap{T}},
+        alpha::Vector{T},
+        dalpha::Vector{T}
+) where {T <: AbstractFloat}
+    return _session_surf_jvp!(
+        X_surfs, dX_surfs, pipeline.surf_map!, pipeline.zones, alpha, dalpha
+    )
+end
+
+function surface_vjp!(
+        d_alpha::AbstractVector{T},
+        pipeline::DeformationPipeline{T, <:_SessionSurfMap{T}},
+        alpha::AbstractVector{T},
+        X_surf_bars::AbstractVector{<:AbstractMatrix{T}}
+) where {T <: AbstractFloat}
+    _validate_surf_buffers(X_surf_bars, pipeline.zones, "X_surf_bars")
+    X_surf0s = Matrix{T}[z.X_surf0 for z in pipeline.zones]
+    return _session_surf_vjp!(
+        d_alpha, pipeline.surf_map!, X_surf0s, collect(T, alpha), X_surf_bars
+    )
 end
 
 """
@@ -995,6 +1182,150 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
     return session.mesh
 end
 
+"""
+    deform_session_composite!(X_vols, session, alpha; cp_deltas_3d=nothing, cp_deltas_2d=nothing) -> nothing
+
+Evaluate explicit two-layer composite volume deformation `X_vol = F_2D(IDWarp(X_surf_3D))`
+when a 2D meridional FFD is active in cylindrical coordinates, falling back cleanly to pure
+single-stage IDWarp whenever the clamped 2D displacement is identically zero or coordinates
+are non-cylindrical.
+
+Stage 1 deforms surfaces and runs IDWarp strictly inside the clean reference axial passage
+(`dP_2d = nothing`). Stage 2 pushes forward every volume vertex through the smooth ambient
+2D meridional diffeomorphism `F_2D`, guaranteeing zero periodic/endwall penetration. Stage 3
+applies any remaining `post_volume_constraints`.
+"""
+function deform_session_composite!(
+        X_vols::AbstractVector{<:AbstractMatrix{T}},
+        session::DeformationSession{T},
+        alpha::AbstractVector{T};
+        cp_deltas_3d::Union{Nothing, AbstractMatrix{T}} = nothing,
+        cp_deltas_2d::Union{Nothing, AbstractMatrix{T}} = nothing,
+        vol_2d_embs::Union{Nothing, AbstractVector} = nothing
+) where {T <: AbstractFloat}
+    zones = session.pipeline.zones
+    length(X_vols) == length(zones) || throw(
+        ArgumentError("`X_vols` length ($(length(X_vols))) must match zones ($(length(zones))).")
+    )
+    length(alpha) == session.n_dv || throw(
+        ArgumentError("`alpha` length ($(length(alpha))) must equal `session.n_dv` ($(session.n_dv)).")
+    )
+    sm = session.pipeline.surf_map!
+    nz = length(zones)
+
+    dP3 = if sm.ffd_tree !== nothing
+        buf = if sm.has_ffd
+            d = zeros(T, size(sm.P0))
+            _eval_dvs_to_dP!(d, sm.P0, sm.dvs, collect(T, alpha))
+            d
+        else
+            zeros(T, 3, sum(size(n.base_cp_flat, 2) for n in sm.ffd_tree.nodes))
+        end
+        if cp_deltas_3d !== nothing && size(cp_deltas_3d) == size(buf)
+            buf .+= cp_deltas_3d
+        end
+        buf
+    elseif sm.has_ffd && size(sm.P0, 1) >= 2
+        d = zeros(T, size(sm.P0))
+        _eval_dvs_to_dP!(d, sm.P0, sm.dvs, collect(T, alpha))
+        d
+    else
+        zeros(T, 3, 0)
+    end
+
+    dP2 = if sm.ffd_2d !== nothing
+        nt2_tot = sum(size(n.base_cp_flat, 2) for n in sm.ffd_2d.nodes)
+        buf2 = zeros(T, 2, nt2_tot)
+        if sm.ffd_tree === nothing && sm.has_ffd && size(dP3, 1) >= 2 &&
+           size(dP3, 2) == nt2_tot
+            @views buf2 .= dP3[1:2, :]
+        end
+        if cp_deltas_2d !== nothing && size(cp_deltas_2d) == size(buf2)
+            buf2 .+= cp_deltas_2d
+        end
+        off2 = 0
+        for node2 in sm.ffd_2d.nodes
+            nt2 = size(node2.base_cp_flat, 2)
+            apply_face_clamping_flat!(
+                @view(buf2[:, (off2 + 1):(off2 + nt2)]),
+                node2.n_cp, node2.clamped_faces
+            )
+            off2 += nt2
+        end
+        buf2
+    else
+        nothing
+    end
+
+    use_composite = sm.ffd_2d !== nothing && dP2 !== nothing &&
+                    sm.coord_sys isa CylindricalCoordSystem && any(!iszero, dP2)
+    method = session.pipeline.method
+    threaded = session.pipeline.threaded
+
+    if !use_composite
+        X_surfs = [copy(z.X_surf0) for z in zones]
+        if sm.ffd_tree !== nothing || sm.has_ffd
+            dP_eff = sm.ffd_tree === nothing && dP2 !== nothing &&
+                     size(dP3, 2) == size(dP2, 2) ?
+            begin
+                tmp = copy(dP3)
+                @views tmp[1:2, :] .= dP2
+                tmp
+            end : copy(dP3)
+            _apply_session_cp_and_surface!(X_surfs, sm, dP_eff)
+        end
+        for iz in 1:nz
+            stage = zones[iz]
+            if X_surfs[iz] == stage.X_surf0
+                copyto!(X_vols[iz], stage.X_vol0)
+            else
+                deform_volume_idwarp!(
+                    X_vols[iz], stage.X_vol0, X_surfs[iz],
+                    stage.topo, stage.conn, stage.extractor, stage.state;
+                    method = method, threaded = threaded
+                )
+            end
+            apply_session_post_volume!(X_vols[iz], session, iz)
+        end
+        return nothing
+    end
+
+    # Stage 1: Reference axial passage deformation (3D FFD + reference endwalls + IDWarp).
+    # Skip entirely when 3D CP displacements are identically zero so baseline geometry
+    # stays bit-exact and Stage 2 hits the fast sparse embedding path.
+    X_surfs_mid = [copy(z.X_surf0) for z in zones]
+    if sm.ffd_tree !== nothing && any(!iszero, dP3)
+        dP3_work = copy(dP3)
+        _apply_session_cp_and_surface!(X_surfs_mid, sm, dP3_work, nothing)
+    end
+    for iz in 1:nz
+        stage = zones[iz]
+        is_base = X_surfs_mid[iz] == stage.X_surf0
+        if is_base
+            copyto!(X_vols[iz], stage.X_vol0)
+        else
+            deform_volume_idwarp!(
+                X_vols[iz], stage.X_vol0, X_surfs_mid[iz],
+                stage.topo, stage.conn, stage.extractor, stage.state;
+                method = method, threaded = threaded
+            )
+        end
+        # Stage 2: Smooth ambient 2D meridional diffeomorphism over the entire volume.
+        b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+        dP2_blk = _slice_dP2(dP2, sm.ffd_2d, b2i)
+        ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+        bemb = (vol_2d_embs !== nothing && iz <= length(vol_2d_embs)) ?
+               vol_2d_embs[iz] : nothing
+        apply_meridional_2d_map!(
+            X_vols[iz], ffd2d_blk, dP2_blk, sm.coord_sys;
+            base_emb = bemb, is_baseline = is_base, threaded = threaded
+        )
+        # Stage 3: Post-volume constraints (empty when auto endwalls are embedded).
+        apply_session_post_volume!(X_vols[iz], session, iz)
+    end
+    return nothing
+end
+
 @inline _eval_session_cs_tuple!(
     ::AbstractVector, ::Int, ::Tuple{}, ::Vector{Int}, ::Vector{Vector{Int}},
     ::Int, ::AbstractVector
@@ -1019,6 +1350,17 @@ end
     )
 end
 
+function _eval_session_cs_only!(
+        g_out::AbstractVector,
+        X_surfs::Vector{<:Matrix},
+        cs::Tuple,
+        zone_ids::Vector{Int},
+        local_maps::Vector{Vector{Int}}
+)
+    _eval_session_cs_tuple!(g_out, 1, cs, zone_ids, local_maps, 1, X_surfs)
+    return nothing
+end
+
 function _eval_session_cs_wrap!(
         g_out::AbstractVector,
         alpha::AbstractVector,
@@ -1030,7 +1372,7 @@ function _eval_session_cs_wrap!(
 )
     X_surfs = [copy(x0) for x0 in X_surf0s]
     surf_map!(X_surfs, alpha)
-    _eval_session_cs_tuple!(g_out, 1, cs, zone_ids, local_maps, 1, X_surfs)
+    _eval_session_cs_only!(g_out, X_surfs, cs, zone_ids, local_maps)
     return nothing
 end
 
@@ -1090,7 +1432,16 @@ function session_jvp!(
     )
     a_vec = collect(T, alpha)
     da_vec = collect(T, dalpha)
-    deform_jvp!(dX_vols, session.pipeline, a_vec, da_vec)
+    nz = length(session.pipeline.zones)
+    X_surfs = session.pipeline.X_surf_bufs
+    dX_surfs = [zeros(T, size(X_surfs[i])) for i in 1:nz]
+    _session_surf_jvp!(
+        X_surfs, dX_surfs, session.pipeline.surf_map!, session.pipeline.zones, a_vec, da_vec
+    )
+    _volume_jvp_zones!(
+        dX_vols, session.pipeline.X_vol_bufs, X_surfs, dX_surfs,
+        session.pipeline.zones, session.pipeline.method, session.pipeline.threaded, Val(1)
+    )
     if any(!isempty, session.post_volume_constraints)
         X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
         deform!(X_vols, session.pipeline, a_vec)
@@ -1111,14 +1462,11 @@ function session_jvp!(
     if session.n_constraints > 0
         g_buf = zeros(T, session.n_constraints)
         dg_buf = zeros(T, session.n_constraints)
-        X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
         Enzyme.autodiff(
             Enzyme.Forward,
-            _eval_session_cs_wrap!,
+            _eval_session_cs_only!,
             Duplicated(g_buf, dg_buf),
-            Duplicated(a_vec, da_vec),
-            Const(session.pipeline.surf_map!),
-            Const(X_surf0s),
+            Duplicated(X_surfs, dX_surfs),
             Const(session.constraints.constraints),
             Const(session.constraint_zone_ids),
             Const(session.constraint_local_maps)
@@ -1152,22 +1500,23 @@ function session_constraints_vjp!(
     )
     fill!(alpha_bar, zero(T))
     session.n_constraints == 0 && return nothing
+    a_vec = collect(T, alpha)
+    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
+    X_surfs = [copy(x0) for x0 in X_surf0s]
+    session.pipeline.surf_map!(X_surfs, a_vec)
+    X_surf_bars = [zeros(T, size(x0)) for x0 in X_surf0s]
     g_buf = zeros(T, session.n_constraints)
     g_seed = collect(T, g_bar)
-    a_bar_buf = zeros(T, session.n_dv)
-    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
     Enzyme.autodiff(
         Enzyme.Reverse,
-        _eval_session_cs_wrap!,
+        _eval_session_cs_only!,
         Duplicated(g_buf, g_seed),
-        Duplicated(collect(T, alpha), a_bar_buf),
-        Const(session.pipeline.surf_map!),
-        Const(X_surf0s),
+        Duplicated(X_surfs, X_surf_bars),
         Const(session.constraints.constraints),
         Const(session.constraint_zone_ids),
         Const(session.constraint_local_maps)
     )
-    copyto!(alpha_bar, a_bar_buf)
+    _session_surf_vjp!(alpha_bar, session.pipeline.surf_map!, X_surf0s, a_vec, X_surf_bars)
     return nothing
 end
 

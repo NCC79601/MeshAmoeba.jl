@@ -31,9 +31,10 @@ struct FFDBlockConfig
     control_points::Union{Nothing, Array{Float64}}
     target_zones::Vector{String}
     target_patches::Vector{String}
+    curve_type::Symbol
 end
 
-# Backward-compatible 9-argument constructor (defaults empty target filters).
+# Backward-compatible 9-argument constructor (defaults empty target filters and :bspline).
 function FFDBlockConfig(
         name::String,
         kind::Symbol,
@@ -47,7 +48,27 @@ function FFDBlockConfig(
 )
     return FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        String[], String[]
+        String[], String[], :bspline
+    )
+end
+
+# Backward-compatible 11-argument constructor (defaults curve_type = :bspline).
+function FFDBlockConfig(
+        name::String,
+        kind::Symbol,
+        dim::Int,
+        bmin::Vector{Float64},
+        bmax::Vector{Float64},
+        n_cp::Vector{Int},
+        degrees::Vector{Int},
+        clamped_faces::Vector{Tuple{Int, Int}},
+        control_points::Union{Nothing, Array{Float64}},
+        target_zones::Vector{String},
+        target_patches::Vector{String}
+)
+    return FFDBlockConfig(
+        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
+        target_zones, target_patches, :bspline
     )
 end
 
@@ -56,29 +77,36 @@ function Base.:(==)(a::FFDBlockConfig, b::FFDBlockConfig)
            a.bmin == b.bmin && a.bmax == b.bmax && a.n_cp == b.n_cp &&
            a.degrees == b.degrees && a.clamped_faces == b.clamped_faces &&
            a.control_points == b.control_points &&
-           a.target_zones == b.target_zones && a.target_patches == b.target_patches
+           a.target_zones == b.target_zones && a.target_patches == b.target_patches &&
+           a.curve_type === b.curve_type
 end
 
 function Base.hash(a::FFDBlockConfig, h::UInt)
     return hash(
-        a.target_patches,
+        a.curve_type,
         hash(
-            a.target_zones,
+            a.target_patches,
             hash(
-                a.control_points,
+                a.target_zones,
                 hash(
-                    a.clamped_faces,
+                    a.control_points,
                     hash(
-                        a.degrees,
+                        a.clamped_faces,
                         hash(
-                            a.n_cp,
+                            a.degrees,
                             hash(
-                                a.bmax,
+                                a.n_cp,
                                 hash(
-                                    a.bmin,
+                                    a.bmax,
                                     hash(
-                                        a.dim,
-                                        hash(a.kind, hash(a.name, hash(:FFDBlockConfig, h)))
+                                        a.bmin,
+                                        hash(
+                                            a.dim,
+                                            hash(
+                                                a.kind,
+                                                hash(a.name, hash(:FFDBlockConfig, h))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -191,7 +219,8 @@ end
 const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
-    "control_points", "parent", "nesting_mode", "target_zones", "target_patches"
+    "control_points", "parent", "nesting_mode", "target_zones", "target_patches",
+    "curve_type"
 ])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
@@ -469,9 +498,25 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
     target_patches = haskey(item, "target_patches") && item["target_patches"] !== nothing ?
                      _parse_string_vec(item["target_patches"], "$ctx.target_patches") :
                      String[]
+    curve_type = Symbol(lowercase(_optional_string(item, "curve_type", "bspline")))
+    curve_type in (:bspline, :bezier_hermite) || throw(
+        ConfigError(
+        "Invalid `curve_type` (`:$curve_type`) in `$ctx` (expected `bspline` or `bezier_hermite`)."
+    )
+    )
+    if curve_type === :bezier_hermite
+        dim == 2 || throw(
+            ConfigError("Block `$name`: `curve_type: bezier_hermite` is only supported for 2D FFD blocks.")
+        )
+        (degs[1] == 3 && n_cp[1] >= 4 && (n_cp[1] - 1) % 3 == 0) || throw(
+            ConfigError(
+            "Block `$name`: `curve_type: bezier_hermite` requires `degrees[1] == 3`, `n_cp[1] >= 4`, and `(n_cp[1] - 1) % 3 == 0`."
+        )
+        )
+    end
     blk = FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr,
-        target_zones, target_patches
+        target_zones, target_patches, curve_type
     )
     cpl = NestedCouplingConfig(name, parent_name, mode)
     return blk, cpl

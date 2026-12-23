@@ -304,4 +304,31 @@ using MeshAmoeba
         # Parent-mapped base face displacement remains non-trivial under nonlinear parent.
         @test norm(Xc_nl[:, 1] - probe_pts[:, 1]) > 1.0e-3
     end
+
+    @testset "2D bezier_hermite piecewise cubic spline FFD" begin
+        @test piecewise_cubic_bezier_knots(4) == [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+        @test piecewise_cubic_bezier_knots(7) ≈
+              [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]
+        @test_throws ArgumentError piecewise_cubic_bezier_knots(5)
+        @test_throws ArgumentError create_box_ffd(
+            "bad3d", SVector(0.0, 0.0, 0.0), SVector(1.0, 1.0, 1.0), (4, 2, 2);
+            degrees = (3, 1, 1), curve_type = :bezier_hermite
+        )
+        ffd_bz = create_box_ffd(
+            "merid_bz", SVector(0.0, 0.1), SVector(1.0, 0.5), (7, 2);
+            degrees = (3, 1), curve_type = :bezier_hermite
+        )
+        @test ffd_bz.knots[1] ≈ piecewise_cubic_bezier_knots(7)
+        # Interior knot u = 0.5 interpolates anchor control point index 4 (zero overshoot).
+        pts_mid = [0.5; 0.3;;]
+        emb_mid = embed_points(ffd_bz, pts_mid)
+        @test size(emb_mid.weights, 2) == 1
+        dP = zeros(Float64, 2, n_cp_total(ffd_bz))
+        # Shift only anchor #4 (both j=1 and j=2 rows) by (0.04, -0.02).
+        dP[:, 4] .= (0.04, -0.02)
+        dP[:, 11] .= (0.04, -0.02)
+        dX = zeros(Float64, 2, 1)
+        eval_ffd_displacement!(dX, dP, emb_mid)
+        @test dX[:, 1] ≈ [0.04, -0.02] atol = 1.0e-12
+    end
 end

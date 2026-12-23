@@ -40,12 +40,17 @@ function _build_ffd_block(b::FFDBlockConfig)
         degs = (b.degrees[1], b.degrees[2])
         ncp = (b.n_cp[1], b.n_cp[2])
         if b.kind === :control_points
-            knots = ntuple(d -> clamped_uniform_knots(ncp[d], degs[d]), 2)
+            knots = ntuple(
+                d -> ffd_axis_knots(ncp[d], degs[d], d == 1 ? b.curve_type : :bspline), 2
+            )
             return BSplineFFD{2, Float64}(b.name, degs, knots, copy(b.control_points), cf)
         end
         bmin = SVector{2, Float64}(b.bmin[1], b.bmin[2])
         bmax = SVector{2, Float64}(b.bmax[1], b.bmax[2])
-        return create_box_ffd(b.name, bmin, bmax, ncp; degrees = degs, clamped_faces = cf)
+        return create_box_ffd(
+            b.name, bmin, bmax, ncp;
+            degrees = degs, clamped_faces = cf, curve_type = b.curve_type
+        )
     end
 end
 
@@ -756,33 +761,65 @@ function _build_zone_endwall_maps(
             d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
             qz = dot(d, e3)
             qr = hypot(dot(d, e1), dot(d, e2))
+            q = SVector{2, Float64}(qz, qr)
             if has_hub && has_shroud
                 if vi in hub_vol_set && δ_hub == 0.0
                     s_norm[j] = 0.0
                 elseif vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
                     s_norm[j] = 1.0
                 else
-                    uh = solve_meridional_param_at_z(hc.cps, hc.degree, hc.knots, qz, qr)
-                    rh = eval_meridional_curve(hc, uh)[2] + δ_hub
-                    us = solve_meridional_param_at_z(sc.cps, sc.degree, sc.knots, qz, qr)
-                    rs = eval_meridional_curve(sc, us)[2]
-                    rt = rs - δ_tip
-                    denom = rt - rh
-                    s_norm[j] = abs(denom) > 1.0e-12 ? (qr - rh) / denom : 0.5
+                    uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                    ph, th, _ = _eval_bspline_curve_ders(
+                        Val(2), hc.cps, uh, hc.degree, hc.knots
+                    )
+                    us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                    ps, ts, _ = _eval_bspline_curve_ders(
+                        Val(2), sc.cps, us, sc.degree, sc.knots
+                    )
+                    span_vec = ps - ph
+                    nh_raw = SVector{2, Float64}(-th[2], th[1])
+                    nh_len = norm(nh_raw)
+                    nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
+                    dot(nh, span_vec) < 0.0 && (nh = -nh)
+                    ns_raw = SVector{2, Float64}(-ts[2], ts[1])
+                    ns_len = norm(ns_raw)
+                    ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
+                    dot(ns, -span_vec) < 0.0 && (ns = -ns)
+                    ph_eff = ph + δ_hub * nh
+                    ps_eff = ps + δ_tip * ns
+                    d_eff = ps_eff - ph_eff
+                    denom2 = dot(d_eff, d_eff)
+                    s_norm[j] = denom2 > 1.0e-24 ? dot(q - ph_eff, d_eff) / denom2 : 0.5
                 end
             elseif has_hub
                 if vi in hub_vol_set && δ_hub == 0.0
                     s_norm[j] = 0.0
                 else
-                    uh = solve_meridional_param_at_z(hc.cps, hc.degree, hc.knots, qz, qr)
-                    s_norm[j] = qr - (eval_meridional_curve(hc, uh)[2] + δ_hub)
+                    uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                    ph, th, _ = _eval_bspline_curve_ders(
+                        Val(2), hc.cps, uh, hc.degree, hc.knots
+                    )
+                    nh_raw = SVector{2, Float64}(-th[2], th[1])
+                    nh_len = norm(nh_raw)
+                    nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
+                    dot(nh, q - ph) < 0.0 && (nh = -nh)
+                    ph_eff = ph + δ_hub * nh
+                    s_norm[j] = dot(q - ph_eff, nh)
                 end
             else
                 if vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
                     s_norm[j] = 0.0
                 else
-                    us = solve_meridional_param_at_z(sc.cps, sc.degree, sc.knots, qz, qr)
-                    s_norm[j] = qr - (eval_meridional_curve(sc, us)[2] - δ_tip)
+                    us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                    ps, ts, _ = _eval_bspline_curve_ders(
+                        Val(2), sc.cps, us, sc.degree, sc.knots
+                    )
+                    ns_raw = SVector{2, Float64}(-ts[2], ts[1])
+                    ns_len = norm(ns_raw)
+                    ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
+                    dot(ns, q - ps) < 0.0 && (ns = -ns)
+                    ps_eff = ps + δ_tip * ns
+                    s_norm[j] = dot(q - ps_eff, ns)
                 end
             end
         end
