@@ -1,12 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  Button,
-  Input,
-  SpinButton,
-  Spinner,
-  ToggleButton,
-  Tooltip
-} from "@fluentui/react-components";
+import { Button, Checkbox, Input, SpinButton, Spinner, ToggleButton, Tooltip } from "@fluentui/react-components";
 import {
   Add16Regular,
   ArrowClockwise16Regular,
@@ -38,6 +31,7 @@ import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
 import { getRoleSwatchColor } from "../../theme/cadTheme";
 import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
+import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
@@ -108,7 +102,8 @@ const ROLE_BADGE_LABELS: Record<string, string> = {
   fixed: "Fixed",
   free: "Volume-Follow",
   periodic: "Periodic",
-  symmetry: "Symmetry"
+  symmetry: "Symmetry",
+  internal: "Internal (Ignored)"
 };
 
 function nextVis(m: VisibilityMode): VisibilityMode {
@@ -238,6 +233,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
+  const [newTargetPatches, setNewTargetPatches] = useState<string[]>([]);
 
   // Active block editor state
   const [editNcp, setEditNcp] = useState<[number, number, number]>([2, 2, 2]);
@@ -249,6 +246,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   ]);
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editTargetZones, setEditTargetZones] = useState<string[]>([]);
+  const [editTargetPatches, setEditTargetPatches] = useState<string[]>([]);
 
   // Selected baseline CP readout
   const selectedCpIdx =
@@ -307,6 +306,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     setEditNesting(
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
+    setEditTargetZones(activeBlock.target_zones ?? []);
+    setEditTargetPatches(activeBlock.target_patches ?? []);
   }, [activeBlock]);
 
   useEffect(() => {
@@ -319,6 +320,23 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ]);
   }, [activeBlock, selectedCpIdx]);
 
+  const targetPatchOptions = useMemo(() => {
+    const zones = app?.zones ?? [];
+    const multiZone = zones.length > 1;
+    const opts: Array<{ value: string; label: string }> = [];
+    for (const z of zones) {
+      for (const p of z.patches) {
+        if (p.role === "internal") continue;
+        const val = multiZone ? `${z.name}:${p.name}` : p.name;
+        opts.push({ value: val, label: val });
+      }
+    }
+    return opts;
+  }, [app?.zones]);
+
+  const toggleItem = (list: string[], item: string, checked: boolean) =>
+    checked ? (list.includes(item) ? list : [...list, item]) : list.filter((x) => x !== item);
+
   const handleCreate3DBlock = () => {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
     props.onFfdAction({
@@ -329,9 +347,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       n_cp: newNcp,
       degrees: degs,
       parent: newParent || "",
-      nesting_mode: newParent ? newNesting : "root"
+      nesting_mode: newParent ? newNesting : "root",
+      target_zones: newTargetZones,
+      target_patches: newTargetPatches
     });
     setNewName("");
+    setNewTargetZones([]);
+    setNewTargetPatches([]);
     setCreateOpen(false);
   };
 
@@ -353,7 +375,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       degrees: degs,
       clamped_faces: parsedClamp,
       parent: editParent || "",
-      nesting_mode: editParent ? editNesting : "root"
+      nesting_mode: editParent ? editNesting : "root",
+      target_zones: editTargetZones,
+      target_patches: editTargetPatches
     });
   };
 
@@ -388,6 +412,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const rightSlot = (
     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      <FfdHierarchyTree
+        blocks={allBlocks}
+        activeBlockIndex={activeBlock?.index ?? activeFfdBlockIndex}
+        soloActiveFfd={soloActiveFfd}
+        onSelectBlock={props.onSelectFfdBlock}
+        onToggleSolo={onToggleSoloActiveFfd}
+      />
       {blocks2d.length > 0 && (
         <Tooltip
           content="Toggle 2D Meridional FFD lattice preview in 3D viewport"
@@ -586,7 +617,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         ))}
                       </div>
                     </div>
-                    {blocks3d.length > 0 && (
+                    {allBlocks.length > 0 && (
                       <>
                         <div className="field-row">
                           <span className="field-label">Parent Block</span>
@@ -613,6 +644,46 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           </div>
                         )}
                       </>
+                    )}
+                    {(app?.zones.length ?? 0) > 1 && (
+                      <div className="field-stack">
+                        <span className="field-label">Target Zones (empty = all)</span>
+                        <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                          {(app?.zones ?? []).map((z) => (
+                            <Checkbox
+                              key={`ntz-${z.zone_index}`}
+                              size="medium"
+                              label={z.name}
+                              checked={newTargetZones.includes(z.name)}
+                              onChange={(_, d) =>
+                                setNewTargetZones((prev) =>
+                                  toggleItem(prev, z.name, Boolean(d.checked))
+                                )
+                              }
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {targetPatchOptions.length > 0 && (
+                      <div className="field-stack">
+                        <span className="field-label">Target Patches (empty = auto)</span>
+                        <div className="bounds-check-list" style={{ maxHeight: 112 }}>
+                          {targetPatchOptions.map((opt) => (
+                            <Checkbox
+                              key={`ntp-${opt.value}`}
+                              size="medium"
+                              label={opt.label}
+                              checked={newTargetPatches.includes(opt.value)}
+                              onChange={(_, d) =>
+                                setNewTargetPatches((prev) =>
+                                  toggleItem(prev, opt.value, Boolean(d.checked))
+                                )
+                              }
+                            />
+                          ))}
+                        </div>
+                      </div>
                     )}
                     <div className="field-row" style={{ marginBottom: 0 }}>
                       <Button
@@ -800,6 +871,48 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 setEditNesting(v as "param_space" | "physical_additive")
                               }
                             />
+                          </div>
+                        )}
+
+                        {(app?.zones.length ?? 0) > 1 && (
+                          <div className="field-stack">
+                            <span className="field-label">Target Zones (empty = all)</span>
+                            <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                              {(app?.zones ?? []).map((z) => (
+                                <Checkbox
+                                  key={`etz-${z.zone_index}`}
+                                  size="medium"
+                                  label={z.name}
+                                  checked={editTargetZones.includes(z.name)}
+                                  onChange={(_, d) =>
+                                    setEditTargetZones((prev) =>
+                                      toggleItem(prev, z.name, Boolean(d.checked))
+                                    )
+                                  }
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {targetPatchOptions.length > 0 && (
+                          <div className="field-stack">
+                            <span className="field-label">Target Patches (empty = auto)</span>
+                            <div className="bounds-check-list" style={{ maxHeight: 112 }}>
+                              {targetPatchOptions.map((opt) => (
+                                <Checkbox
+                                  key={`etp-${opt.value}`}
+                                  size="medium"
+                                  label={opt.label}
+                                  checked={editTargetPatches.includes(opt.value)}
+                                  onChange={(_, d) =>
+                                    setEditTargetPatches((prev) =>
+                                      toggleItem(prev, opt.value, Boolean(d.checked))
+                                    )
+                                  }
+                                />
+                              ))}
+                            </div>
                           </div>
                         )}
 

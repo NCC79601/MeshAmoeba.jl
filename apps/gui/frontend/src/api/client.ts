@@ -211,6 +211,30 @@ export const api = {
       body: JSON.stringify({ path })
     }),
 
+  saveState: (path: string) =>
+    jsonRequest<{ path: string }>("/api/state/save", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
+  loadState: (path: string) =>
+    jsonRequest<AppStatePayload>("/api/state/load", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
+  saveScript: (path: string, content: string) =>
+    jsonRequest<{ path: string }>("/api/script/save", {
+      method: "POST",
+      body: JSON.stringify({ path, content })
+    }),
+
+  loadScript: (path: string) =>
+    jsonRequest<{ path: string; name: string; content: string }>("/api/script/load", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
   saveConfig: (path: string, relativize = true, workflow?: WorkflowGraph | null) =>
     jsonRequest<{ path: string }>("/api/config/save", {
       method: "POST",

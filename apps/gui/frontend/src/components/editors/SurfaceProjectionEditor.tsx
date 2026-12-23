@@ -158,7 +158,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   useEffect(() => {
     if (!hasZones) return;
     void api
-      .fetchFlowpath({ zone_index: app?.zones[0]?.zone_index, node_id: nodeId })
+      .fetchFlowpath({ zone_index: 0, node_id: nodeId })
       .then((res) => setFlowpath(res))
       .catch(() => undefined);
   }, [hasZones, app?.zones, nodeId]);

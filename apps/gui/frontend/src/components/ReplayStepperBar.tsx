@@ -1,4 +1,4 @@
-import { Button, Spinner, ToggleButton, Tooltip } from "@fluentui/react-components";
+import { Button, Spinner, Tooltip } from "@fluentui/react-components";
 import {
   ArrowResetRegular,
   Dismiss16Regular,
@@ -19,8 +19,6 @@ export interface ReplayStepperBarProps {
   onExit: () => void;
 }
 
-const SPEEDS: ReplaySpeed[] = [0.5, 1, 2];
-
 export function ReplayStepperBar(props: ReplayStepperBarProps) {
   const { state } = props;
   if (!state.active) return null;
@@ -29,30 +27,36 @@ export function ReplayStepperBar(props: ReplayStepperBarProps) {
   const atEnd = state.currentStep >= state.totalSteps;
 
   return (
-    <div className="replay-stepper-bar" role="region" aria-label="Script Replay Controls">
-      <Tooltip content="Restart script from step 0" relationship="label">
+    <div
+      className="replay-stepper-bar acrylic-popover"
+      role="region"
+      aria-label="Script Replay Controls"
+    >
+      <div className="replay-stepper-controls">
+        <Tooltip content="Restart from step 0" relationship="label">
+          <Button
+            size="small"
+            appearance="subtle"
+            icon={<ArrowResetRegular fontSize={15} />}
+            disabled={state.busy}
+            onClick={props.onRestart}
+            aria-label="Restart"
+          />
+        </Tooltip>
         <Button
           size="small"
-          appearance="subtle"
-          icon={<ArrowResetRegular fontSize={16} />}
-          disabled={state.busy}
-          onClick={props.onRestart}
-        />
-      </Tooltip>
-      <Tooltip content="Step backward (replays cleanly to previous step)" relationship="label">
-        <Button
-          size="small"
-          appearance="subtle"
+          appearance="secondary"
+          className="replay-nav-btn"
           icon={<Previous16Regular />}
           disabled={state.busy || atStart}
           onClick={props.onStepBack}
-        />
-      </Tooltip>
-      <Tooltip content={state.playing ? "Pause replay" : "Play replay"} relationship="label">
+        >
+          Prev
+        </Button>
         <Button
           size="small"
           appearance="primary"
-          className="fluent-cta-btn"
+          className="fluent-cta-btn replay-play-btn"
           icon={
             state.busy && !state.playing ? (
               <Spinner size="tiny" />
@@ -67,50 +71,44 @@ export function ReplayStepperBar(props: ReplayStepperBarProps) {
         >
           {state.playing ? "Pause" : "Play"}
         </Button>
-      </Tooltip>
-      <Tooltip content="Execute next step" relationship="label">
         <Button
           size="small"
-          appearance="subtle"
+          appearance="secondary"
+          className="replay-nav-btn"
           icon={<Next16Regular />}
+          iconPosition="after"
           disabled={state.busy || atEnd || state.playing}
           onClick={props.onStepForward}
-        />
-      </Tooltip>
+        >
+          Next
+        </Button>
+      </div>
 
       <div className="replay-stepper-meta">
         <span className="replay-step-counter tabular-num">
-          Step {state.currentStep} / {state.totalSteps}
+          {state.currentStep} / {state.totalSteps}
         </span>
-        <span className="replay-step-label" title={state.error ?? state.currentLabel}>
-          {state.error ? state.error : state.currentLabel}
+        <span
+          className={`replay-step-label${state.error ? " error" : ""}`}
+          title={state.error ?? state.currentLabel}
+        >
+          {state.error ? state.error : state.currentLabel || "Ready"}
         </span>
       </div>
 
-      <div className="replay-speed-group">
-        {SPEEDS.map((sp) => (
-          <ToggleButton
-            key={sp}
+      <div className="replay-stepper-right">
+        <Tooltip content="Exit replay mode" relationship="label">
+          <Button
             size="small"
             appearance="subtle"
-            checked={state.speed === sp}
-            onClick={() => props.onSpeedChange(sp)}
+            icon={<Dismiss16Regular />}
+            onClick={props.onExit}
+            aria-label="Exit replay"
           >
-            {sp}x
-          </ToggleButton>
-        ))}
+            Exit
+          </Button>
+        </Tooltip>
       </div>
-
-      <Tooltip content="Exit replay mode" relationship="label">
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<Dismiss16Regular />}
-          onClick={props.onExit}
-        >
-          Exit
-        </Button>
-      </Tooltip>
     </div>
   );
 }

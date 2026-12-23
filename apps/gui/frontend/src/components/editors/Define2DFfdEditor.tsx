@@ -11,6 +11,7 @@ import { api } from "../../api/client";
 import type { AppStatePayload, FFDBlockInfo, FlowpathResponse, ThemeMode } from "../../api/types";
 import { getRoleSwatchColor } from "../../theme/cadTheme";
 import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 
 export interface Define2DFfdEditorProps {
@@ -32,6 +33,13 @@ export interface Define2DFfdEditorProps {
 const COUPLING_OPTIONS = [
   { value: "param_space", label: "Parametric Space" },
   { value: "physical_additive", label: "Physical Additive" }
+];
+
+const ZONE_FLOWPATH_PALETTE: ReadonlyArray<readonly [string, string]> = [
+  ["#0d9488", "#f59e0b"],
+  ["#2563eb", "#ec4899"],
+  ["#16a34a", "#ea580c"],
+  ["#7c3aed", "#ca8a04"]
 ];
 
 function intVal(raw: string, fallback: number, minVal = 0): number {
@@ -92,6 +100,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[string, string]>(["3", "2"]);
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
 
   // Active block edits
   const [editNcp, setEditNcp] = useState<[string, string]>(["4", "3"]);
@@ -102,6 +111,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   ]);
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editTargetZones, setEditTargetZones] = useState<string[]>([]);
 
   // Canvas2D 60 FPS state (strict 1:1 equal aspect ratio!)
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -121,10 +131,14 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const dragModeRef = useRef<null | { type: "cp"; idx: number; startX: number; startY: number; moved: boolean; latest: [number, number] | null; orig: [number, number][] } | { type: "pan"; startX: number; startY: number; startCZ: number; startCR: number }>(null);
 
   const hasZones = Boolean(app && app.zones.length > 0);
+  const multiZone = (app?.zones.length ?? 0) > 1;
   const allPatches = useMemo(
     () => Array.from(new Set((app?.zones ?? []).flatMap((z) => z.patches.map((p) => p.name)))),
     [app?.zones]
   );
+
+  const toggleItem = (list: string[], item: string, checked: boolean) =>
+    checked ? (list.includes(item) ? list : [...list, item]) : list.filter((x) => x !== item);
 
   const nodeId = props.tabId?.startsWith("node:") ? props.tabId.slice(5) : undefined;
   const loadFlowpath = useCallback(
@@ -136,7 +150,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       setLoadingFp(true);
       try {
         const res = await api.fetchFlowpath({
-          zone_index: app?.zones[0]?.zone_index,
+          zone_index: 0,
           node_id: nodeId,
           hub_patches: hubList.length > 0 ? hubList : undefined,
           shroud_patches: shroudList.length > 0 ? shroudList : undefined
@@ -148,7 +162,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
         setLoadingFp(false);
       }
     },
-    [hasZones, app?.zones, nodeId, hubPatches, shroudPatches, onNotify]
+    [hasZones, nodeId, hubPatches, shroudPatches, onNotify]
   );
 
   useEffect(() => {
@@ -176,6 +190,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     setEditNesting(
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
+    setEditTargetZones(activeBlock.target_zones ?? []);
     setSelectedCp((prev) => Math.min(Math.max(1, prev), Math.max(1, pts.length)));
   }, [activeBlock]);
 
@@ -422,8 +437,28 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       };
 
       if (showAutoCurves && flowpath) {
-        drawPolyline(flowpath.hub_curve, "#0d9488", 2.4);
-        drawPolyline(flowpath.shroud_curve, "#f59e0b", 2.4);
+        if (flowpath.zones && flowpath.zones.length > 0) {
+          flowpath.zones.forEach((zd, idx) => {
+            const [hubColor, shroudColor] =
+              ZONE_FLOWPATH_PALETTE[idx % ZONE_FLOWPATH_PALETTE.length];
+            drawPolyline(zd.hub_curve, hubColor, 2.4);
+            drawPolyline(zd.shroud_curve, shroudColor, 2.4);
+            if (zd.shroud_curve.length > 0) {
+              const mid = zd.shroud_curve[Math.floor(zd.shroud_curve.length / 2)];
+              const lx = toX(mid[0]);
+              const ly = toY(mid[1]) - 10;
+              ctx.save();
+              ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
+              ctx.textAlign = "center";
+              ctx.fillStyle = shroudColor;
+              ctx.fillText(zd.name, lx, ly);
+              ctx.restore();
+            }
+          });
+        } else {
+          drawPolyline(flowpath.hub_curve, "#0d9488", 2.4);
+          drawPolyline(flowpath.shroud_curve, "#f59e0b", 2.4);
+        }
       }
 
       // 5. Secondary & Active 2D FFD blocks (Control Net + Live B-Spline Boundary Curves + CPs)
@@ -629,7 +664,8 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       n_cp: ncp,
       degrees: deg,
       parent: newParent || "",
-      nesting_mode: newParent ? newNesting : "root"
+      nesting_mode: newParent ? newNesting : "root",
+      target_zones: newTargetZones
     };
     if (flowpath) {
       body.bmin = [flowpath.bounds.z_min, flowpath.bounds.r_min];
@@ -637,6 +673,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     }
     onFfdAction(body);
     setNewName("");
+    setNewTargetZones([]);
     setCreateOpen(false);
   };
 
@@ -662,7 +699,8 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       degrees: deg,
       clamped_faces: clamped,
       parent: editParent || "",
-      nesting_mode: editParent ? editNesting : "root"
+      nesting_mode: editParent ? editNesting : "root",
+      target_zones: editTargetZones
     });
   };
 
@@ -747,6 +785,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
         </div>
 
         <div className="editor-cmdbar-group">
+          <FfdHierarchyTree
+            blocks={app?.ffd_blocks ?? []}
+            activeBlockIndex={activeBlock?.index ?? activeFfdBlockIndex}
+            onSelectBlock={onSelectFfdBlock}
+          />
           {blocks2d.length > 0 && (
             <FluentDropdown
               ariaLabel="Active 2D Meridional Block"
@@ -870,6 +913,26 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                           </div>
                         )}
                       </>
+                    )}
+                    {multiZone && (
+                      <div className="field-stack">
+                        <span className="field-label">Target Zones (empty = all)</span>
+                        <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                          {(app?.zones ?? []).map((z) => (
+                            <Checkbox
+                              key={`n2tz-${z.zone_index}`}
+                              size="medium"
+                              label={z.name}
+                              checked={newTargetZones.includes(z.name)}
+                              onChange={(_, d) =>
+                                setNewTargetZones((prev) =>
+                                  toggleItem(prev, z.name, Boolean(d.checked))
+                                )
+                              }
+                            />
+                          ))}
+                        </div>
+                      </div>
                     )}
                     <div className="field-row" style={{ marginBottom: 0 }}>
                       <Button
@@ -1046,6 +1109,26 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             />
                           </div>
                         )}
+                        {multiZone && (
+                          <div className="field-stack">
+                            <span className="field-label">Target Zones (empty = all)</span>
+                            <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                              {(app?.zones ?? []).map((z) => (
+                                <Checkbox
+                                  key={`e2tz-${z.zone_index}`}
+                                  size="medium"
+                                  label={z.name}
+                                  checked={editTargetZones.includes(z.name)}
+                                  onChange={(_, d) =>
+                                    setEditTargetZones((prev) =>
+                                      toggleItem(prev, z.name, Boolean(d.checked))
+                                    )
+                                  }
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <Button
                           size="small"
                           appearance="primary"
@@ -1115,6 +1198,25 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
               </span>
               <Switch checked={showAutoCurves} onChange={(_, d) => setShowAutoCurves(d.checked)} />
             </div>
+            {flowpath?.zones && flowpath.zones.length > 1 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 4 }}>
+                {flowpath.zones.map((zd, idx) => {
+                  const [hubColor, shroudColor] =
+                    ZONE_FLOWPATH_PALETTE[idx % ZONE_FLOWPATH_PALETTE.length];
+                  return (
+                    <span
+                      key={`zleg-${zd.zone_index}`}
+                      className="hint-text"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <span className="legend-line" style={{ background: hubColor, width: 8 }} />
+                      <span className="legend-line" style={{ background: shroudColor, width: 8 }} />
+                      {zd.name}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="bounds-grid-2x2" style={{ marginTop: 6 }}>
               <div>
@@ -1126,15 +1228,37 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   Hub Patches
                 </div>
                 <div className="bounds-check-list mica-scroll-fade">
-                  {allPatches.map((pn) => (
-                    <Checkbox
-                      key={`hub-${pn}`}
-                      size="medium"
-                      label={pn}
-                      checked={hubPatches.includes(pn)}
-                      onChange={(_, d) => toggleHubPatch(pn, Boolean(d.checked))}
-                    />
-                  ))}
+                  {multiZone
+                    ? (app?.zones ?? []).map((z) => (
+                        <div key={`hubg-${z.zone_index}`}>
+                          <div className="hint-text" style={{ fontWeight: 600, marginTop: 2 }}>
+                            {z.name}
+                          </div>
+                          {z.patches
+                            .filter((p) => p.role !== "internal")
+                            .map((p) => {
+                              const qual = `${z.name}:${p.name}`;
+                              return (
+                                <Checkbox
+                                  key={`hub-${qual}`}
+                                  size="medium"
+                                  label={p.name}
+                                  checked={hubPatches.includes(qual) || hubPatches.includes(p.name)}
+                                  onChange={(_, d) => toggleHubPatch(qual, Boolean(d.checked))}
+                                />
+                              );
+                            })}
+                        </div>
+                      ))
+                    : allPatches.map((pn) => (
+                        <Checkbox
+                          key={`hub-${pn}`}
+                          size="medium"
+                          label={pn}
+                          checked={hubPatches.includes(pn)}
+                          onChange={(_, d) => toggleHubPatch(pn, Boolean(d.checked))}
+                        />
+                      ))}
                 </div>
               </div>
 
@@ -1147,15 +1271,39 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   Shroud Patches
                 </div>
                 <div className="bounds-check-list mica-scroll-fade">
-                  {allPatches.map((pn) => (
-                    <Checkbox
-                      key={`shroud-${pn}`}
-                      size="medium"
-                      label={pn}
-                      checked={shroudPatches.includes(pn)}
-                      onChange={(_, d) => toggleShroudPatch(pn, Boolean(d.checked))}
-                    />
-                  ))}
+                  {multiZone
+                    ? (app?.zones ?? []).map((z) => (
+                        <div key={`shroudg-${z.zone_index}`}>
+                          <div className="hint-text" style={{ fontWeight: 600, marginTop: 2 }}>
+                            {z.name}
+                          </div>
+                          {z.patches
+                            .filter((p) => p.role !== "internal")
+                            .map((p) => {
+                              const qual = `${z.name}:${p.name}`;
+                              return (
+                                <Checkbox
+                                  key={`shroud-${qual}`}
+                                  size="medium"
+                                  label={p.name}
+                                  checked={
+                                    shroudPatches.includes(qual) || shroudPatches.includes(p.name)
+                                  }
+                                  onChange={(_, d) => toggleShroudPatch(qual, Boolean(d.checked))}
+                                />
+                              );
+                            })}
+                        </div>
+                      ))
+                    : allPatches.map((pn) => (
+                        <Checkbox
+                          key={`shroud-${pn}`}
+                          size="medium"
+                          label={pn}
+                          checked={shroudPatches.includes(pn)}
+                          onChange={(_, d) => toggleShroudPatch(pn, Boolean(d.checked))}
+                        />
+                      ))}
                 </div>
               </div>
             </div>

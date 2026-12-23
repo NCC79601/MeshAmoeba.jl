@@ -17,6 +17,7 @@ import { FluentDropdown } from "../FloatingMicaCard";
 export interface ViewportCommandBarProps {
   toolMode: ToolMode;
   renderMode: SurfaceRenderMode;
+  compact?: boolean;
   showPickTools?: boolean;
   showMeasureTool?: boolean;
   showGizmoTool?: boolean;
@@ -43,6 +44,7 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
   const {
     toolMode,
     renderMode,
+    compact = false,
     showPickTools = false,
     showMeasureTool = true,
     showGizmoTool = false,
@@ -59,11 +61,12 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           <ToggleButton
             size="small"
             appearance="subtle"
+            aria-label="Orbit"
             checked={toolMode === "orbit"}
             icon={<Cube16Regular />}
             onClick={() => props.onToolMode("orbit")}
           >
-            Orbit
+            {compact ? null : "Orbit"}
           </ToggleButton>
         </Tooltip>
 
@@ -71,34 +74,41 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           <ToggleButton
             size="small"
             appearance="subtle"
+            aria-label="Select"
             checked={toolMode === "select"}
             icon={<Cursor16Regular />}
             onClick={() => props.onToolMode("select")}
           >
-            Select
+            {compact ? null : "Select"}
           </ToggleButton>
         </Tooltip>
 
         {showPickTools && (
           <>
-            <ToggleButton
-              size="small"
-              appearance="subtle"
-              checked={toolMode === "pick_point"}
-              icon={<Target16Regular />}
-              onClick={() => props.onToolMode("pick_point")}
-            >
-              Pick Point
-            </ToggleButton>
-            <ToggleButton
-              size="small"
-              appearance="subtle"
-              checked={toolMode === "pick_face"}
-              icon={<LayerRegular fontSize={16} />}
-              onClick={() => props.onToolMode("pick_face")}
-            >
-              Pick Face
-            </ToggleButton>
+            <Tooltip content="Pick Point" relationship="label" positioning="below">
+              <ToggleButton
+                size="small"
+                appearance="subtle"
+                aria-label="Pick Point"
+                checked={toolMode === "pick_point"}
+                icon={<Target16Regular />}
+                onClick={() => props.onToolMode("pick_point")}
+              >
+                {compact ? null : "Pick Point"}
+              </ToggleButton>
+            </Tooltip>
+            <Tooltip content="Pick Face" relationship="label" positioning="below">
+              <ToggleButton
+                size="small"
+                appearance="subtle"
+                aria-label="Pick Face"
+                checked={toolMode === "pick_face"}
+                icon={<LayerRegular fontSize={16} />}
+                onClick={() => props.onToolMode("pick_face")}
+              >
+                {compact ? null : "Pick Face"}
+              </ToggleButton>
+            </Tooltip>
           </>
         )}
 
@@ -107,25 +117,29 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
             <ToggleButton
               size="small"
               appearance="subtle"
+              aria-label="Measure"
               checked={toolMode === "measure"}
               icon={<Ruler16Regular />}
               onClick={() => props.onToolMode("measure")}
             >
-              Measure
+              {compact ? null : "Measure"}
             </ToggleButton>
           </Tooltip>
         )}
 
         {showGizmoTool && (
-          <ToggleButton
-            size="small"
-            appearance="subtle"
-            checked={toolMode === "gizmo"}
-            icon={<ArrowMoveRegular fontSize={16} />}
-            onClick={() => props.onToolMode("gizmo")}
-          >
-            Move Control Points
-          </ToggleButton>
+          <Tooltip content="Move Control Points" relationship="label" positioning="below">
+            <ToggleButton
+              size="small"
+              appearance="subtle"
+              aria-label="Move Control Points"
+              checked={toolMode === "gizmo"}
+              icon={<ArrowMoveRegular fontSize={16} />}
+              onClick={() => props.onToolMode("gizmo")}
+            >
+              {compact ? "CPs" : "Move Control Points"}
+            </ToggleButton>
+          </Tooltip>
         )}
 
         <span className="menubar-divider" />
@@ -133,6 +147,7 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
         <FluentDropdown
           ariaLabel="Surface Shading Mode"
           className="cmdbar-render-select"
+          style={compact ? { width: 104 } : undefined}
           value={renderMode}
           options={RENDER_OPTIONS}
           onChange={(val) => {
@@ -145,25 +160,31 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           }}
         />
 
-        <Button
-          size="small"
-          appearance="subtle"
-          icon={<FullScreenMaximize16Regular />}
-          onClick={props.onFitView}
-        >
-          Fit View
-        </Button>
-
-        {showFfdToggle && props.onToggleFfd && (
-          <ToggleButton
+        <Tooltip content="Fit View" relationship="label" positioning="below">
+          <Button
             size="small"
             appearance="subtle"
-            icon={<Grid16Regular />}
-            checked={showFfd}
-            onClick={props.onToggleFfd}
+            aria-label="Fit View"
+            icon={<FullScreenMaximize16Regular />}
+            onClick={props.onFitView}
           >
-            Show FFD
-          </ToggleButton>
+            {compact ? null : "Fit View"}
+          </Button>
+        </Tooltip>
+
+        {showFfdToggle && props.onToggleFfd && (
+          <Tooltip content="Toggle FFD visibility" relationship="label" positioning="below">
+            <ToggleButton
+              size="small"
+              appearance="subtle"
+              aria-label="Show FFD"
+              icon={<Grid16Regular />}
+              checked={showFfd}
+              onClick={props.onToggleFfd}
+            >
+              {compact ? "FFD" : "Show FFD"}
+            </ToggleButton>
+          </Tooltip>
         )}
 
         {showSliceToggle && props.onToggleSlice && (
@@ -171,11 +192,12 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
             <ToggleButton
               size="small"
               appearance="subtle"
+              aria-label="Slice"
               icon={<SplitHorizontal16Regular />}
               checked={sliceEnabled}
               onClick={props.onToggleSlice}
             >
-              Slice
+              {compact ? null : "Slice"}
             </ToggleButton>
           </Tooltip>
         )}

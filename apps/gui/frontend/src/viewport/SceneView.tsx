@@ -26,7 +26,8 @@ const ROLE_COLORS_LIGHT: Record<string, number> = {
   fixed: 0xcbd5e1, // Mist Grey
   free: 0x60a5fa, // Sky Blue
   periodic: 0x8b5cf6, // Violet
-  symmetry: 0xf59e0b // Amber
+  symmetry: 0xf59e0b, // Amber
+  internal: 0x64748b // Slate Grey
 };
 
 const ROLE_COLORS_DARK: Record<string, number> = {
@@ -34,7 +35,8 @@ const ROLE_COLORS_DARK: Record<string, number> = {
   fixed: 0x475569,
   free: 0x38bdf8,
   periodic: 0xa78bfa,
-  symmetry: 0xfbbf24
+  symmetry: 0xfbbf24,
+  internal: 0x94a3b8
 };
 
 const PATCH_PALETTE_LIGHT: number[] = [
@@ -396,7 +398,6 @@ export function SceneView(props: SceneViewProps) {
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(
     null
   );
-  const [brushTrail, setBrushTrail] = useState<{ points: string; fading: boolean } | null>(null);
 
   const activeCameraRef = useRef<THREE.Camera | null>(null);
   const lastAppliedCamRef = useRef<typeof initialCamera>(undefined);
@@ -802,11 +803,9 @@ export function SceneView(props: SceneViewProps) {
       });
     };
 
-    let brushFadeTimer: number | null = null;
     let brushRafId = 0;
     let pendingBrushEv: PointerEvent | null = null;
     let brushActive = false;
-    let brushPts: Array<[number, number]> = [];
     let brushEntriesCache: PatchEntry[] = [];
     const brushPatchSet = new Map<string, SelectedPatchRef>();
     const brushCpSet = new Set<number>();
@@ -817,18 +816,6 @@ export function SceneView(props: SceneViewProps) {
         brushRafId = 0;
       }
       pendingBrushEv = null;
-      if (brushPts.length > 0) {
-        const ptsStr = brushPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-        setBrushTrail({ points: ptsStr, fading: true });
-        if (brushFadeTimer !== null) window.clearTimeout(brushFadeTimer);
-        brushFadeTimer = window.setTimeout(() => {
-          brushFadeTimer = null;
-          setBrushTrail(null);
-        }, 190);
-      } else {
-        setBrushTrail(null);
-      }
-      brushPts = [];
       brushActive = false;
       brushEntriesCache = [];
       brushPatchSet.clear();
@@ -870,14 +857,6 @@ export function SceneView(props: SceneViewProps) {
       const rect = renderer.domElement.getBoundingClientRect();
       const lx = ev.clientX - rect.left;
       const ly = ev.clientY - rect.top;
-      const last = brushPts[brushPts.length - 1];
-      if (!last || Math.hypot(lx - last[0], ly - last[1]) >= 2) {
-        brushPts.push([lx, ly]);
-      }
-      setBrushTrail({
-        points: brushPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "),
-        fading: false
-      });
 
       if (boxSelectTargetRef.current === "cp" && onSelectCpIndicesRef.current) {
         const hitCps = sampleCpIdsNearScreenPoint(lx, ly, 16);
@@ -922,11 +901,6 @@ export function SceneView(props: SceneViewProps) {
       if (brushSelectRef.current) {
         if (!brushActive) {
           brushActive = true;
-          if (brushFadeTimer !== null) {
-            window.clearTimeout(brushFadeTimer);
-            brushFadeTimer = null;
-          }
-          brushPts = [[leftDownLocalX, leftDownLocalY]];
           // Refit BVH trees once at stroke start rather than every rAF move event.
           brushEntriesCache = boxSelectTargetRef.current === "cp" ? [] : refitPickableSurfaces();
           const isAdditive = ev.shiftKey || ev.metaKey || ev.ctrlKey;
@@ -1202,7 +1176,6 @@ export function SceneView(props: SceneViewProps) {
     return () => {
       window.cancelAnimationFrame(raf);
       if (brushRafId) window.cancelAnimationFrame(brushRafId);
-      if (brushFadeTimer !== null) window.clearTimeout(brushFadeTimer);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
@@ -2161,30 +2134,6 @@ export function SceneView(props: SceneViewProps) {
         onBaselineCpChange={onBaselineCpChange}
         onBaselineCpsBatchChange={onBaselineCpsBatchChange}
       />
-
-      {brushTrail && (
-        <svg
-          width="100%"
-          height="100%"
-          style={{
-            position: "absolute",
-            inset: 0,
-            pointerEvents: "none",
-            zIndex: 15,
-            opacity: brushTrail.fading ? 0 : 1,
-            transition: brushTrail.fading ? "opacity 180ms ease-out" : "none"
-          }}
-        >
-          <polyline
-            points={brushTrail.points}
-            fill="none"
-            stroke="rgba(0, 120, 212, 0.55)"
-            strokeWidth={14}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )}
 
       {marquee && (
         <div

@@ -21,6 +21,7 @@ function makeMockHost() {
     }),
     api: {
       openNode: noop("openNode"),
+      focusTab: noop("focusTab"),
       syncWorkflow: noop("syncWorkflow"),
       importMesh: noop("importMesh"),
       nodeAction: noop("nodeAction"),
@@ -37,6 +38,9 @@ function makeMockHost() {
       refGeomAction: noop("refGeomAction"),
       obstacleAction: noop("obstacleAction"),
       setAlpha: noop("setAlpha"),
+      setCpDelta: noop("setCpDelta"),
+      setCpsBatchDelta: noop("setCpsBatchDelta"),
+      setCp2dDelta: noop("setCp2dDelta"),
       setCpBaseline: noop("setCpBaseline"),
       setCpsBaselineBatch: noop("setCpsBaselineBatch"),
       runVolumeDeform: noop("runVolumeDeform")

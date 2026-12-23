@@ -93,12 +93,54 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [batchSelected, setBatchSelected] = useState<SelectedPatchRef[]>([]);
+  const [pinnedChecked, setPinnedChecked] = useState<SelectedPatchRef[]>([]);
+  const [activeSelection, setActiveSelection] = useState<SelectedPatchRef[]>([]);
+  const [selectionAnchor, setSelectionAnchor] = useState<SelectedPatchRef | null>(null);
   const [toolbarInput, setToolbarInput] = useState("");
   const [toolbarMode, setToolbarMode] = useState<"merge" | "prefix">("merge");
   const [rawPatchesByZone, setRawPatchesByZone] = useState<Record<number, RawPatchInfo[]>>({});
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const editingCommittedRef = useRef<string | null>(null);
+
+  const patchKey = (z: number, n: string) => `${z}:${n}`;
+  const sameRef = (a: SelectedPatchRef, b: SelectedPatchRef) =>
+    a.zoneIndex === b.zoneIndex && a.name === b.name;
+
+  const batchSelected = useMemo<SelectedPatchRef[]>(() => {
+    const out: SelectedPatchRef[] = [];
+    const seen = new Set<string>();
+    for (const r of [...pinnedChecked, ...activeSelection]) {
+      const k = patchKey(r.zoneIndex, r.name);
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(r);
+      }
+    }
+    return out;
+  }, [pinnedChecked, activeSelection]);
+
+  const setBatchSelected = (next: SelectedPatchRef[]) => {
+    setPinnedChecked(next);
+    setActiveSelection([]);
+  };
+
+  const orderedVisiblePatches = useMemo<SelectedPatchRef[]>(() => {
+    const q = search.trim().toLowerCase();
+    const out: SelectedPatchRef[] = [];
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        if (
+          !q ||
+          p.name.toLowerCase().includes(q) ||
+          (p.cgns_patch ?? "").toLowerCase().includes(q) ||
+          (p.cgns_patches ?? []).some((s) => s.toLowerCase().includes(q))
+        ) {
+          out.push({ zoneIndex: z.zone_index, name: p.name });
+        }
+      }
+    }
+    return out;
+  }, [app?.zones, search]);
 
   const hasZones = Boolean(app && app.zones.length > 0);
 
@@ -139,16 +181,15 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   }, [hasZones, app, nodeId]);
 
   useEffect(() => {
-    setBatchSelected((prev) =>
-      prev.filter((sel) =>
-        Boolean(
-          app?.zones.some(
-            (z) =>
-              z.zone_index === sel.zoneIndex && z.patches.some((p) => p.name === sel.name)
-          )
+    const exists = (sel: SelectedPatchRef) =>
+      Boolean(
+        app?.zones.some(
+          (z) =>
+            z.zone_index === sel.zoneIndex && z.patches.some((p) => p.name === sel.name)
         )
-      )
-    );
+      );
+    setPinnedChecked((prev) => prev.filter(exists));
+    setActiveSelection((prev) => prev.filter(exists));
   }, [app]);
 
   useEffect(() => {
@@ -157,24 +198,60 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
     rowRefs.current[key]?.scrollIntoView?.({ block: "nearest" });
   }, [activePatchSelection]);
 
-  // F2 keyboard shortcut to inline-rename the selected unlocked patch
+  // Windows Explorer keyboard navigation: F2 rename, ArrowUp/ArrowDown (+Shift range)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "F2" || !activePatchSelection) return;
       const el = document.activeElement as HTMLElement | null;
       if (el?.tagName === "INPUT" || el?.tagName === "TEXTAREA") return;
-      const zone = app?.zones.find((z) => z.zone_index === activePatchSelection.zoneIndex);
-      const patch = zone?.patches.find((p) => p.name === activePatchSelection.patchName);
-      if (patch?.locked) return;
-      e.preventDefault();
-      const key = `patch:${activePatchSelection.zoneIndex}:${activePatchSelection.patchName}`;
-      editingCommittedRef.current = null;
-      setEditingKey(key);
-      setEditingDraft(activePatchSelection.patchName);
+      if (e.key === "F2" && activePatchSelection) {
+        const zone = app?.zones.find((z) => z.zone_index === activePatchSelection.zoneIndex);
+        const patch = zone?.patches.find((p) => p.name === activePatchSelection.patchName);
+        if (patch?.locked) return;
+        e.preventDefault();
+        const key = `patch:${activePatchSelection.zoneIndex}:${activePatchSelection.patchName}`;
+        editingCommittedRef.current = null;
+        setEditingKey(key);
+        setEditingDraft(activePatchSelection.patchName);
+        return;
+      }
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && orderedVisiblePatches.length > 0) {
+        e.preventDefault();
+        const curIdx = activePatchSelection
+          ? orderedVisiblePatches.findIndex(
+              (r) =>
+                r.zoneIndex === activePatchSelection.zoneIndex &&
+                r.name === activePatchSelection.patchName
+            )
+          : -1;
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? e.key === "ArrowDown"
+              ? 0
+              : orderedVisiblePatches.length - 1
+            : Math.max(0, Math.min(orderedVisiblePatches.length - 1, curIdx + delta));
+        const target = orderedVisiblePatches[nextIdx];
+        if (!target) return;
+        if (e.shiftKey && selectionAnchor) {
+          const aIdx = orderedVisiblePatches.findIndex((r) => sameRef(r, selectionAnchor));
+          if (aIdx >= 0) {
+            const lo = Math.min(aIdx, nextIdx);
+            const hi = Math.max(aIdx, nextIdx);
+            setActiveSelection(orderedVisiblePatches.slice(lo, hi + 1));
+          } else {
+            setActiveSelection([target]);
+            setSelectionAnchor(target);
+          }
+        } else {
+          setActiveSelection([target]);
+          setSelectionAnchor(target);
+        }
+        props.onSelectPatch({ zoneIndex: target.zoneIndex, patchName: target.name });
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activePatchSelection, app?.zones]);
+  }, [activePatchSelection, app?.zones, orderedVisiblePatches, selectionAnchor, props]);
 
   const flatPatchIndexMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -218,11 +295,44 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   };
 
   const toggleBatchPatch = (ref: SelectedPatchRef, checked: boolean) => {
-    setBatchSelected((prev) => {
-      const exists = prev.some((p) => p.zoneIndex === ref.zoneIndex && p.name === ref.name);
-      if (checked) return exists ? prev : [...prev, ref];
-      return prev.filter((p) => !(p.zoneIndex === ref.zoneIndex && p.name === ref.name));
-    });
+    if (checked) {
+      setPinnedChecked((prev) => (prev.some((p) => sameRef(p, ref)) ? prev : [...prev, ref]));
+    } else {
+      setPinnedChecked((prev) => prev.filter((p) => !sameRef(p, ref)));
+      setActiveSelection((prev) => prev.filter((p) => !sameRef(p, ref)));
+    }
+  };
+
+  const applyExplorerClick = (
+    ref: SelectedPatchRef,
+    mods: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
+  ) => {
+    const isToggle = Boolean(mods.metaKey || mods.ctrlKey);
+    if (mods.shiftKey && selectionAnchor) {
+      const aIdx = orderedVisiblePatches.findIndex((r) => sameRef(r, selectionAnchor));
+      const bIdx = orderedVisiblePatches.findIndex((r) => sameRef(r, ref));
+      if (aIdx >= 0 && bIdx >= 0) {
+        const lo = Math.min(aIdx, bIdx);
+        const hi = Math.max(aIdx, bIdx);
+        setActiveSelection(orderedVisiblePatches.slice(lo, hi + 1));
+        props.onSelectPatch({ zoneIndex: ref.zoneIndex, patchName: ref.name });
+        return;
+      }
+    }
+    if (isToggle) {
+      const already = activeSelection.some((r) => sameRef(r, ref));
+      const next = already
+        ? activeSelection.filter((r) => !sameRef(r, ref))
+        : [...activeSelection, ref];
+      setActiveSelection(next);
+      setSelectionAnchor(ref);
+      const last = next[next.length - 1];
+      props.onSelectPatch(last ? { zoneIndex: last.zoneIndex, patchName: last.name } : null);
+      return;
+    }
+    setActiveSelection([ref]);
+    setSelectionAnchor(ref);
+    props.onSelectPatch({ zoneIndex: ref.zoneIndex, patchName: ref.name });
   };
 
   const selectedPatchInfos = useMemo(() => {
@@ -244,7 +354,8 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
   const splittableTarget =
     selectedPatchInfos.length === 1 &&
     !selectedPatchInfos[0].patch.locked &&
-    (selectedPatchInfos[0].patch.cgns_patches?.length ?? 0) > 1
+    ((selectedPatchInfos[0].patch.cgns_patches?.length ?? 0) > 1 ||
+      (selectedPatchInfos[0].patch.cgns_atoms?.length ?? 0) > 1)
       ? selectedPatchInfos[0]
       : null;
   const canSplit = Boolean(splittableTarget) && !busy;
@@ -364,20 +475,30 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           brushSelect={true}
           activePatchSelection={activePatchSelection}
           onSelectPatch={(sel) => {
-            setBatchSelected([]);
-            props.onSelectPatch(sel);
+            if (!sel) {
+              setActiveSelection([]);
+              setSelectionAnchor(null);
+              props.onSelectPatch(null);
+            } else {
+              const ref = { zoneIndex: sel.zoneIndex, name: sel.patchName };
+              setActiveSelection([ref]);
+              setSelectionAnchor(ref);
+              props.onSelectPatch(sel);
+            }
           }}
           onSelectPatches={(patches, additive) => {
-            setBatchSelected((prev) => {
-              if (!additive) return patches;
-              const next = [...prev];
-              for (const p of patches) {
-                if (!next.some((x) => x.zoneIndex === p.zoneIndex && x.name === p.name)) {
-                  next.push(p);
+            if (!additive) {
+              setActiveSelection(patches);
+              if (patches.length > 0) setSelectionAnchor(patches[patches.length - 1]);
+            } else {
+              setActiveSelection((prev) => {
+                const next = [...prev];
+                for (const p of patches) {
+                  if (!next.some((x) => sameRef(x, p))) next.push(p);
                 }
-              }
-              return next;
-            });
+                return next;
+              });
+            }
             if (patches.length > 0) {
               props.onSelectPatch({
                 zoneIndex: patches[0].zoneIndex,
@@ -388,14 +509,14 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
             }
           }}
           onTogglePatchSelection={(patch) => {
-            setBatchSelected((prev) => {
-              const exists = prev.some(
-                (x) => x.zoneIndex === patch.zoneIndex && x.name === patch.name
-              );
-              return exists
-                ? prev.filter((x) => !(x.zoneIndex === patch.zoneIndex && x.name === patch.name))
-                : [...prev, patch];
+            setActiveSelection((prev) => {
+              const exists = prev.some((x) => sameRef(x, patch));
+              const next = exists ? prev.filter((x) => !sameRef(x, patch)) : [...prev, patch];
+              const last = next[next.length - 1];
+              props.onSelectPatch(last ? { zoneIndex: last.zoneIndex, patchName: last.name } : null);
+              return next;
             });
+            setSelectionAnchor(patch);
           }}
           toolMode={props.toolMode}
           selection={
@@ -551,10 +672,13 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                               ref={(el) => {
                                 rowRefs.current[key] = el;
                               }}
-                              className={`tree-row ${isSel ? "selected" : ""}`}
+                              className={`tree-row ${isSel || activeSelection.some((r) => r.zoneIndex === z.zone_index && r.name === p.name) ? "selected" : ""}`}
                               style={{ paddingLeft: 2 }}
-                              onClick={() =>
-                                props.onSelectPatch({ zoneIndex: z.zone_index, patchName: p.name })
+                              onClick={(e) =>
+                                applyExplorerClick(
+                                  { zoneIndex: z.zone_index, name: p.name },
+                                  { shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey }
+                                )
                               }
                               onDoubleClick={(e) => {
                                 e.stopPropagation();
@@ -611,15 +735,6 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                                     </span>
                                     {disp.zoneTag && (
                                       <span className="zone-tag-muted">{disp.zoneTag}</span>
-                                    )}
-                                    {typeof p.n_faces === "number" && (
-                                      <span
-                                        className="hint-text tabular-num"
-                                        style={{ marginLeft: 4 }}
-                                        title={`${p.n_faces.toLocaleString()} faces`}
-                                      >
-                                        {p.n_faces.toLocaleString()} f
-                                      </span>
                                     )}
                                   </>
                                 )}
@@ -744,49 +859,47 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                         </div>
                       )}
                       {raws.map((raw) => {
-                        const isPreserved = Boolean(
-                          z.patches.some((p) => p.name === raw.name && p.locked)
-                        );
+                        const ownerName =
+                          raw.owned_by ||
+                          z.patches.find(
+                            (p) =>
+                              p.name === raw.name ||
+                              p.cgns_patch === raw.name ||
+                              (p.cgns_patches ?? []).includes(raw.name)
+                          )?.name ||
+                          "";
+                        const isRawSel =
+                          Boolean(ownerName) &&
+                          activePatchSelection?.zoneIndex === z.zone_index &&
+                          activePatchSelection?.patchName === ownerName;
                         const totalShared = raw.overlaps.reduce(
                           (acc, ov) => acc + ov.shared_faces,
                           0
                         );
                         return (
-                          <div key={`raw-${z.zone_index}-${raw.name}`} className="raw-section-row">
+                          <div
+                            key={`raw-${z.zone_index}-${raw.name}`}
+                            className={`raw-section-row ${isRawSel ? "selected" : ""}`}
+                            style={{ cursor: ownerName ? "pointer" : "default" }}
+                            onClick={() => {
+                              if (!ownerName) return;
+                              const ref = { zoneIndex: z.zone_index, name: ownerName };
+                              setActiveSelection([ref]);
+                              setSelectionAnchor(ref);
+                              props.onSelectPatch({ zoneIndex: z.zone_index, patchName: ownerName });
+                            }}
+                          >
                             <div className="raw-section-top">
                               <span
                                 className="tree-label-text"
                                 style={{ flex: 1 }}
-                                title={raw.name}
+                                title={ownerName ? `${raw.name} → ${ownerName}` : raw.name}
                               >
                                 {raw.name}
                               </span>
-                              <span className="hint-text tabular-num" style={{ marginRight: 6 }}>
-                                {raw.n_faces.toLocaleString()} f
-                              </span>
-                              <Checkbox
-                                size="medium"
-                                label="Preserve"
-                                disabled={busy}
-                                checked={isPreserved}
-                                onChange={(_, d) => {
-                                  const checked = Boolean(d.checked);
-                                  const currentPreserved = z.patches
-                                    .filter((p) => p.locked)
-                                    .map((p) => p.name);
-                                  const nextPreserved = checked
-                                    ? Array.from(new Set([...currentPreserved, raw.name]))
-                                    : currentPreserved.filter((n) => n !== raw.name);
-                                  void props.onPatchAction({
-                                    zone_index: z.zone_index,
-                                    action: "set_preserve",
-                                    patch_names: [raw.name],
-                                    cgns_patches: nextPreserved,
-                                    raw_patch: raw.name,
-                                    preserved: checked
-                                  });
-                                }}
-                              />
+                              {ownerName && ownerName !== raw.name && (
+                                <span className="zone-tag-muted">{ownerName}</span>
+                              )}
                             </div>
                             {totalShared > 0 && (
                               <div className="raw-section-meta" style={{ paddingLeft: 0 }}>

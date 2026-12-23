@@ -1,10 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Spinner, Switch, ToggleButton, Tooltip } from "@fluentui/react-components";
+import {
+  Button,
+  Input,
+  Menu,
+  MenuDivider,
+  MenuItem,
+  MenuList,
+  MenuPopover,
+  MenuTrigger,
+  Spinner,
+  Switch,
+  ToggleButton,
+  Tooltip
+} from "@fluentui/react-components";
 import {
   Add16Regular,
   ArrowExport16Regular,
   ArrowResetRegular,
+  ChevronDown12Regular,
   Eye16Regular,
+  FolderOpen16Regular,
   Play16Filled,
   Save16Regular
 } from "@fluentui/react-icons";
@@ -38,6 +53,7 @@ import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { ConfigSectionEditor } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
 import { DesignVarEditor } from "../DesignVarEditor";
+import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 import { MeridionalMiniOverlay } from "./MeridionalMiniOverlay";
 import { ViewportCommandBar } from "./ViewportCommandBar";
@@ -144,6 +160,8 @@ export interface DeformMeshEditorProps {
   onFetchSlice: () => void;
   onOpenStress: () => void;
   onSaveConfig: () => void;
+  onSaveState?: () => void;
+  onLoadState?: () => void;
   onExport: () => void;
 }
 
@@ -151,7 +169,8 @@ const ASSIGNABLE_ROLE_OPTIONS = [
   { value: "moving", label: "Deforming" },
   { value: "fixed", label: "Fixed" },
   { value: "free", label: "Volume-Follow" },
-  { value: "symmetry", label: "Symmetry" }
+  { value: "symmetry", label: "Symmetry" },
+  { value: "internal", label: "Internal (Ignored)" }
 ];
 
 const SLICE_AXIS_OPTIONS = [
@@ -329,13 +348,29 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
       {hasFfd ? (
         <>
+          <FfdHierarchyTree
+            blocks={ffdBlocks}
+            activeBlockIndex={props.activeFfdBlockIndex}
+            soloActiveFfd={soloActiveFfd}
+            onSelectBlock={props.onSelectFfdBlock}
+            onToggleSolo={onToggleSoloActiveFfd}
+          />
           <FluentDropdown
             ariaLabel="Active FFD Block Navigator"
-            style={{ width: 158 }}
+            style={{ width: 136 }}
             value={String(props.activeFfdBlockIndex)}
             options={ffdBlockOptions}
             onChange={(v) => props.onSelectFfdBlock(parseInt(v, 10) || 1)}
           />
+          {app?.n_threads === 1 && (
+            <Tooltip
+              content="Backend is running single-threaded. Restart with `julia -t auto` for faster IDWarp."
+              relationship="label"
+              positioning="below"
+            >
+              <span className="thread-warn-badge">1 thread</span>
+            </Tooltip>
+          )}
           {ffdBlocks.length > 1 && (
             <Tooltip
               content={soloActiveFfd ? "Show all FFD blocks" : "Solo active FFD block"}
@@ -348,7 +383,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                 checked={soloActiveFfd}
                 onClick={() => onToggleSoloActiveFfd(!soloActiveFfd)}
               >
-                {soloActiveFfd ? "Solo Block" : `All (${ffdBlocks.length})`}
+                {soloActiveFfd ? "Solo" : `All (${ffdBlocks.length})`}
               </ToggleButton>
             </Tooltip>
           )}
@@ -362,38 +397,65 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           disabled={!hasZones || busy}
           onClick={props.onCreateDefaultFfd}
         >
-          Create Default 3D FFD
+          Default FFD
         </Button>
       )}
 
       <span className="menubar-divider" />
 
-      <Tooltip
-        content={app?.config_path ? `Save ${app.config_path}` : "Save YAML configuration"}
-        relationship="label"
-        positioning="below"
-      >
-        <Button
-          size="small"
-          appearance="secondary"
-          style={{ whiteSpace: "nowrap" }}
-          icon={<Save16Regular />}
-          disabled={!hasZones || busy}
-          onClick={props.onSaveConfig}
-        >
-          Save YAML
-        </Button>
-      </Tooltip>
-      <Button
-        size="small"
-        appearance="secondary"
-        style={{ whiteSpace: "nowrap" }}
-        icon={<ArrowExport16Regular />}
-        disabled={!hasZones || busy}
-        onClick={props.onExport}
-      >
-        Export
-      </Button>
+      <Menu>
+        <MenuTrigger disableButtonEnhancement>
+          <Button
+            size="small"
+            appearance="secondary"
+            style={{ whiteSpace: "nowrap" }}
+            icon={<Save16Regular />}
+            disabled={!hasZones || busy}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              Save / Export
+              <ChevronDown12Regular />
+            </span>
+          </Button>
+        </MenuTrigger>
+        <MenuPopover className="acrylic-popover">
+          <MenuList>
+            <MenuItem
+              icon={<Save16Regular />}
+              disabled={!hasZones || busy}
+              onClick={props.onSaveConfig}
+            >
+              Save YAML
+            </MenuItem>
+            {props.onSaveState && (
+              <MenuItem
+                icon={<Save16Regular />}
+                disabled={!hasZones || busy}
+                onClick={props.onSaveState}
+              >
+                Save State...
+              </MenuItem>
+            )}
+            {props.onLoadState && (
+              <MenuItem
+                icon={<FolderOpen16Regular />}
+                disabled={!hasZones || busy}
+                onClick={props.onLoadState}
+              >
+                Load State...
+              </MenuItem>
+            )}
+            <MenuDivider />
+            <MenuItem
+              icon={<ArrowExport16Regular />}
+              disabled={!hasZones || busy}
+              onClick={props.onExport}
+            >
+              Export Deformed Mesh...
+            </MenuItem>
+          </MenuList>
+        </MenuPopover>
+      </Menu>
     </div>
   );
 
@@ -404,6 +466,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   return (
     <div className="editor-workspace">
       <ViewportCommandBar
+        compact={true}
         toolMode={props.toolMode}
         renderMode={props.renderMode}
         showPickTools={true}
@@ -491,7 +554,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
             block={activeBlock}
             liveBlockCps={props.liveBlockCpCoords[activeBlock.index - 1]}
             theme={theme}
-            zoneIndex={app?.zones[0]?.zone_index}
+            zoneIndex={0}
             onCp2dDelta={props.onCp2dDelta}
             onCp2dDragEnd={props.onCp2dDragEnd}
             onResetAll={props.onResetAlpha}

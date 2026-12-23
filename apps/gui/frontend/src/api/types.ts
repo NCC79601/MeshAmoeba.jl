@@ -98,6 +98,7 @@ export interface PatchInfo {
   n_faces?: number;
   cgns_patch?: string;
   cgns_patches?: string[];
+  cgns_atoms?: Array<{ include: string[]; exclude: string[] }>;
   partner?: string;
   locked?: boolean;
 }
@@ -154,6 +155,8 @@ export interface FFDBlockInfo {
   edges: [number, number][];
   boundary_curves?: number[][][];
   cp_offset: number;
+  target_zones?: string[];
+  target_patches?: string[];
 }
 
 export interface TurbomachineryInfo {
@@ -280,6 +283,7 @@ export interface AppStatePayload {
   can_undo?: boolean;
   can_redo?: boolean;
   alpha: number[];
+  n_threads?: number;
 }
 
 export interface ApiErrorPayload {
@@ -425,6 +429,15 @@ export interface FlowpathPatch {
   segments: [number, number, number, number][];
 }
 
+export interface FlowpathZoneData {
+  zone_index: number;
+  name: string;
+  bounds: { z_min: number; z_max: number; r_min: number; r_max: number };
+  patches: FlowpathPatch[];
+  hub_curve: [number, number][];
+  shroud_curve: [number, number][];
+}
+
 export interface FlowpathResponse {
   ok: true;
   axis_source: string;
@@ -432,6 +445,7 @@ export interface FlowpathResponse {
   patches: FlowpathPatch[];
   hub_curve: [number, number][];
   shroud_curve: [number, number][];
+  zones?: FlowpathZoneData[];
 }
 
 export interface WorkflowCompileResult {

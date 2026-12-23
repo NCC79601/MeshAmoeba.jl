@@ -117,6 +117,187 @@ export function sample2DBlockBoundaryCurves(
 }
 
 /**
+ * Evaluate 1D clamped open uniform B-spline basis values and first derivatives
+ * at parameter `u` for `nCp` control points and degree `p`.
+ */
+function basisAndDeriv1D(
+  u: number,
+  nCp: number,
+  degree: number
+): { span: number; N: number[]; dN: number[] } {
+  const p = Math.max(1, Math.min(degree, nCp - 1));
+  const uc = Math.max(0, Math.min(1, u));
+  const knots = clampedUniformKnots(nCp, p);
+  const span = findSpan(nCp, p, uc, knots);
+  const ndu: number[][] = Array.from({ length: p + 1 }, () => new Array<number>(p + 1).fill(0));
+  const left = new Array<number>(p + 1).fill(0);
+  const right = new Array<number>(p + 1).fill(0);
+  ndu[0][0] = 1;
+  for (let j = 1; j <= p; j += 1) {
+    left[j] = uc - knots[span + 1 - j];
+    right[j] = knots[span + j] - uc;
+    let saved = 0;
+    for (let r = 0; r < j; r += 1) {
+      ndu[j][r] = right[r + 1] + left[j - r];
+      const temp = ndu[j][r] > 1e-15 ? ndu[r][j - 1] / ndu[j][r] : 0;
+      ndu[r][j] = saved + right[r + 1] * temp;
+      saved = left[j - r] * temp;
+    }
+    ndu[j][j] = saved;
+  }
+  const N = new Array<number>(p + 1);
+  const dN = new Array<number>(p + 1);
+  for (let j = 0; j <= p; j += 1) N[j] = ndu[j][p];
+  // First derivative via standard Piegl & Tiller formula (k = 1)
+  for (let r = 0; r <= p; r += 1) {
+    let d = 0;
+    if (r >= 1) {
+      const denom = ndu[p][r - 1];
+      if (denom > 1e-15) d += ndu[r - 1][p - 1] / denom;
+    }
+    if (r <= p - 1) {
+      const denom = ndu[p][r];
+      if (denom > 1e-15) d -= ndu[r][p - 1] / denom;
+    }
+    dN[r] = p * d;
+  }
+  return { span, N, dN };
+}
+
+/**
+ * Evaluate a clamped 2D tensor-product B-spline surface and its first partial derivatives
+ * at `(u, v) in [0, 1]^2`. Returns `{ pos, du, dv }`.
+ */
+export function eval2DBSplineSurface(
+  u: number,
+  v: number,
+  cpCoords: number[][],
+  nCp: number[],
+  degrees: number[]
+): { pos: [number, number]; du: [number, number]; dv: [number, number] } {
+  const nu = nCp[0] ?? 2;
+  const nv = nCp[1] ?? 2;
+  const pu = Math.max(1, Math.min(degrees[0] ?? 1, nu - 1));
+  const pv = Math.max(1, Math.min(degrees[1] ?? 1, nv - 1));
+  const bu = basisAndDeriv1D(u, nu, pu);
+  const bv = basisAndDeriv1D(v, nv, pv);
+  let pz = 0;
+  let pr = 0;
+  let duz = 0;
+  let dur = 0;
+  let dvz = 0;
+  let dvr = 0;
+  for (let j = 0; j <= pv; j += 1) {
+    const cj = bv.span - pv + j;
+    const Nj = bv.N[j];
+    const dNj = bv.dN[j];
+    for (let i = 0; i <= pu; i += 1) {
+      const ci = bu.span - pu + i;
+      const cp = cpCoords[ci + cj * nu];
+      if (!cp) continue;
+      const Ni = bu.N[i];
+      const dNi = bu.dN[i];
+      const z = cp[0] ?? 0;
+      const r = cp[1] ?? 0;
+      const w = Ni * Nj;
+      const wu = dNi * Nj;
+      const wv = Ni * dNj;
+      pz += w * z;
+      pr += w * r;
+      duz += wu * z;
+      dur += wu * r;
+      dvz += wv * z;
+      dvr += wv * r;
+    }
+  }
+  return { pos: [pz, pr], du: [duz, dur], dv: [dvz, dvr] };
+}
+
+/**
+ * Invert a baseline 2D point `(z, r)` to parametric coordinates `(u, v) in [0, 1]^2`
+ * using safeguarded 2D Newton iteration. Returns `null` if the point lies more than
+ * 5% of the block span outside the baseline control net bounds.
+ */
+export function invert2DBSplineParam(
+  z: number,
+  r: number,
+  cpCoords0: number[][],
+  nCp: number[],
+  degrees: number[]
+): [number, number] | null {
+  if (cpCoords0.length === 0 || nCp.length < 2 || degrees.length < 2) return null;
+  let zMin = Infinity;
+  let zMax = -Infinity;
+  let rMin = Infinity;
+  let rMax = -Infinity;
+  for (const p of cpCoords0) {
+    const pz = p[0] ?? 0;
+    const pr = p[1] ?? 0;
+    if (pz < zMin) zMin = pz;
+    if (pz > zMax) zMax = pz;
+    if (pr < rMin) rMin = pr;
+    if (pr > rMax) rMax = pr;
+  }
+  const spanZ = Math.max(1e-9, zMax - zMin);
+  const spanR = Math.max(1e-9, rMax - rMin);
+  const padZ = 0.05 * spanZ;
+  const padR = 0.05 * spanR;
+  if (z < zMin - padZ || z > zMax + padZ || r < rMin - padR || r > rMax + padR) {
+    return null;
+  }
+  let u = Math.max(0, Math.min(1, (z - zMin) / spanZ));
+  let v = Math.max(0, Math.min(1, (r - rMin) / spanR));
+  for (let iter = 0; iter < 5; iter += 1) {
+    const ev = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees);
+    const fz = ev.pos[0] - z;
+    const fr = ev.pos[1] - r;
+    if (fz * fz + fr * fr <= 1e-18 * (spanZ * spanZ + spanR * spanR)) break;
+    const det = ev.du[0] * ev.dv[1] - ev.du[1] * ev.dv[0];
+    if (Math.abs(det) <= 1e-18) break;
+    const invDet = 1 / det;
+    const du = (fz * ev.dv[1] - fr * ev.dv[0]) * invDet;
+    const dv = (ev.du[0] * fr - ev.du[1] * fz) * invDet;
+    u = Math.max(0, Math.min(1, u - du));
+    v = Math.max(0, Math.min(1, v - dv));
+  }
+  return [u, v];
+}
+
+/**
+ * Evaluate the 2D FFD displacement `[dz, dr]` at parametric coordinates `(u, v)`
+ * given control-point delta array `dP`.
+ */
+export function eval2DBSplineDisplacement(
+  u: number,
+  v: number,
+  dP: number[][],
+  nCp: number[],
+  degrees: number[]
+): [number, number] {
+  const nu = nCp[0] ?? 2;
+  const nv = nCp[1] ?? 2;
+  const pu = Math.max(1, Math.min(degrees[0] ?? 1, nu - 1));
+  const pv = Math.max(1, Math.min(degrees[1] ?? 1, nv - 1));
+  const bu = basisAndDeriv1D(u, nu, pu);
+  const bv = basisAndDeriv1D(v, nv, pv);
+  let dz = 0;
+  let dr = 0;
+  for (let j = 0; j <= pv; j += 1) {
+    const cj = bv.span - pv + j;
+    const Nj = bv.N[j];
+    for (let i = 0; i <= pu; i += 1) {
+      const ci = bu.span - pu + i;
+      const dp = dP[ci + cj * nu];
+      if (!dp) continue;
+      const w = bu.N[i] * Nj;
+      dz += w * (dp[0] ?? 0);
+      dr += w * (dp[1] ?? 0);
+    }
+  }
+  return [dz, dr];
+}
+
+/**
  * Sample the 12 exact boundary edge curves of a clamped 3D tensor-product B-spline FFD block.
  * Order matches backend: 4 `u`-edges, 4 `v`-edges, then 4 `w`-edges.
  */

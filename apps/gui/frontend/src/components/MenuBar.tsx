@@ -39,6 +39,8 @@ export interface MenuBarProps {
   onOpenConfig: () => void;
   onSaveConfig: () => void;
   onSaveConfigAs: () => void;
+  onSaveState?: () => void;
+  onLoadState?: () => void;
   onExport: () => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -92,6 +94,21 @@ export function MenuBar(props: MenuBarProps) {
                 onClick={props.onSaveConfigAs}
               >
                 Save YAML As...
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem
+                icon={<Save16Regular />}
+                disabled={!props.hasConfig}
+                onClick={() => props.onSaveState?.()}
+              >
+                Save State...
+              </MenuItem>
+              <MenuItem
+                icon={<FolderOpen16Regular />}
+                disabled={!props.hasConfig}
+                onClick={() => props.onLoadState?.()}
+              >
+                Load State...
               </MenuItem>
               <MenuDivider />
               <MenuItem

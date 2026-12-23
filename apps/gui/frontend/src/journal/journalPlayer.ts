@@ -28,6 +28,7 @@ export interface JournalPlayerHost {
 
 const RUNTIME_METHODS: JournalMethodName[] = [
   "openNode",
+  "focusTab",
   "syncWorkflow",
   "importMesh",
   "nodeAction",
@@ -44,6 +45,9 @@ const RUNTIME_METHODS: JournalMethodName[] = [
   "refGeomAction",
   "obstacleAction",
   "setAlpha",
+  "setCpDelta",
+  "setCpsBatchDelta",
+  "setCp2dDelta",
   "setCpBaseline",
   "setCpsBaselineBatch",
   "runVolumeDeform"

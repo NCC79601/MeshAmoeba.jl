@@ -394,9 +394,22 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         state.app && header.volume_stale !== undefined
           ? { ...state.app, volume_stale: header.volume_stale }
           : state.app;
+      let nextStageStateByTab = state.stageStateByTab;
+      if (header.volume_stale !== undefined) {
+        let changed = false;
+        const copy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+        for (const [tid, st] of Object.entries(copy)) {
+          if (st && st.node_kind === "deform_mesh") {
+            copy[tid] = { ...st, volume_stale: header.volume_stale };
+            changed = true;
+          }
+        }
+        if (changed) nextStageStateByTab = copy;
+      }
       return {
         ...state,
         app: nextApp,
+        stageStateByTab: nextStageStateByTab,
         liveCoords: nextCoords,
         liveCpCoords: header.cp_coords.length > 0 ? header.cp_coords : state.liveCpCoords,
         liveBlockCpCoords:
@@ -569,9 +582,24 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, slice: { ...state.slice, ...action.patch } };
     case "SET_SLICE_DATA":
       return { ...state, slice: { ...state.slice, data: action.data } };
-    case "SET_QUALITY":
+    case "SET_QUALITY": {
       if (!state.app) return state;
-      return { ...state, app: { ...state.app, last_quality: action.quality } };
+      let nextStageStateByTab = state.stageStateByTab;
+      let changed = false;
+      const copy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+      for (const [tid, st] of Object.entries(copy)) {
+        if (st && st.node_kind === "deform_mesh") {
+          copy[tid] = { ...st, last_quality: action.quality, volume_stale: false };
+          changed = true;
+        }
+      }
+      if (changed) nextStageStateByTab = copy;
+      return {
+        ...state,
+        app: { ...state.app, last_quality: action.quality, volume_stale: false },
+        stageStateByTab: nextStageStateByTab
+      };
+    }
     case "SET_STRESS_OPEN":
       return { ...state, stressOpen: action.open };
     case "SET_STRESS_SAMPLES":

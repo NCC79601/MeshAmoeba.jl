@@ -68,7 +68,15 @@ import { cadDarkTheme, cadLightTheme } from "./theme/cadTheme";
 import { WorkflowCanvas } from "./workflow/WorkflowCanvas";
 import { NODE_CATALOG_BY_KIND } from "./workflow/nodeCatalog";
 
-type PathModalMode = null | "load" | "save" | "export";
+type PathModalMode =
+  | null
+  | "load"
+  | "save"
+  | "export"
+  | "save_state"
+  | "load_state"
+  | "save_script"
+  | "load_script";
 
 const EMPTY_LIVE_COORDS: Record<number, Float32Array> = {};
 
@@ -105,7 +113,7 @@ export function App() {
 
   // JS Journal Record & Step-by-Step Replay
   const recorderRef = useRef<JournalRecorder>(new JournalRecorder());
-  const scriptInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingScriptTextRef = useRef<string>("");
   const playerRef = useRef<JournalPlayer | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordedCount, setRecordedCount] = useState(0);
@@ -307,10 +315,15 @@ export function App() {
     [activeTab.id, activeTab.nodeId, state.tabViewStates]
   );
 
+  const flushPendingFfdSaves = useCallback(async () => {
+    await ffdSaveChainRef.current.catch(() => undefined);
+  }, []);
+
   const loadNodeStage = useCallback(
     async (nodeId: string, fitCamera = false) => {
       const tabId = `node:${nodeId}`;
       try {
+        await flushPendingFfdSaves();
         await flushPendingWorkflowSave();
         let nodeState = await api.fetchNodeState(nodeId);
         const shouldAutoUpdate =
@@ -337,16 +350,16 @@ export function App() {
               fitCamera
             });
           } catch {
-            // Fall back to global surface if node surface is unavailable.
+            dispatch({ type: "SET_TAB_STAGE_SURFACE", tabId, surface: null });
           }
         } else {
           dispatch({ type: "SET_TAB_STAGE_SURFACE", tabId, surface: null });
         }
       } catch {
-        // Node may not yet be synced on backend; gracefully fall back to global state.
+        dispatch({ type: "SET_TAB_STAGE_SURFACE", tabId, surface: null });
       }
     },
-    [flushPendingWorkflowSave, reportError]
+    [flushPendingFfdSaves, flushPendingWorkflowSave, reportError]
   );
 
   // Sync isolated stage snapshot whenever a node tab is opened or focused
@@ -400,7 +413,26 @@ export function App() {
         dispatch({ type: "SET_NODE_STATUSES", nodeStatuses: nextStatuses });
       }
       scheduleWorkflowPersist(next);
-      recordStep("Update workflow graph", "syncWorkflow", next.nodes, next.edges);
+      // Skip recording pure node-position drags in the journal script.
+      const prevSig = JSON.stringify({
+        n: currentWorkflow.nodes
+          .map((x) => `${x.id}:${x.type}:${x.data.label ?? ""}`)
+          .sort(),
+        e: currentWorkflow.edges
+          .map((x) => `${x.source}->${x.target}:${x.sourceHandle ?? ""}:${x.targetHandle ?? ""}`)
+          .sort()
+      });
+      const nextSig = JSON.stringify({
+        n: next.nodes
+          .map((x) => `${x.id}:${x.type}:${x.data.label ?? ""}`)
+          .sort(),
+        e: next.edges
+          .map((x) => `${x.source}->${x.target}:${x.sourceHandle ?? ""}:${x.targetHandle ?? ""}`)
+          .sort()
+      });
+      if (prevSig !== nextSig) {
+        recordStep("Update workflow graph", "syncWorkflow", next.nodes, next.edges);
+      }
     },
     [currentWorkflow, state.app?.node_statuses, scheduleWorkflowPersist, recordStep]
   );
@@ -601,6 +633,7 @@ export function App() {
 
   const handleUpdateNode = useCallback(
     async (nodeId: string, label?: string) => {
+      await flushPendingFfdSaves();
       await flushPendingWorkflowSave();
       setBusy(true);
       try {
@@ -628,11 +661,12 @@ export function App() {
         setBusy(false);
       }
     },
-    [flushPendingWorkflowSave, refreshBinaryAssets, recordStep, flashInfo, reportError]
+    [flushPendingFfdSaves, flushPendingWorkflowSave, refreshBinaryAssets, recordStep, flashInfo, reportError]
   );
 
   const handleResetNode = useCallback(
     async (nodeId: string, label?: string) => {
+      await flushPendingFfdSaves();
       await flushPendingWorkflowSave();
       setBusy(true);
       try {
@@ -659,10 +693,11 @@ export function App() {
         setBusy(false);
       }
     },
-    [flushPendingWorkflowSave, recordStep, flashInfo, reportError]
+    [flushPendingFfdSaves, flushPendingWorkflowSave, recordStep, flashInfo, reportError]
   );
 
   const handleUpdateAllNodes = useCallback(async () => {
+    await flushPendingFfdSaves();
     await flushPendingWorkflowSave();
     setUpdatingAll(true);
     setBusy(true);
@@ -685,6 +720,7 @@ export function App() {
       setBusy(false);
     }
   }, [
+    flushPendingFfdSaves,
     flushPendingWorkflowSave,
     refreshBinaryAssets,
     activeTab.nodeId,
@@ -694,23 +730,31 @@ export function App() {
     reportError
   ]);
 
-  const handleOpenNode = useCallback((node: WorkflowNode) => {
-    const spec = NODE_CATALOG_BY_KIND[node.type];
-    const tab: EditorTab = {
-      id: `node:${node.id}`,
-      kind: node.type,
-      title: node.data.label || spec?.title || node.type,
-      nodeId: node.id
-    };
-    dispatch({ type: "OPEN_OR_FOCUS_TAB", tab });
-    if (node.type === "patch_rename") {
-      dispatch({ type: "SET_TOOL_MODE", mode: "select" });
-    } else if (node.type === "import_mesh" || node.type === "mesh_assembly") {
-      dispatch({ type: "SET_TOOL_MODE", mode: "orbit" });
-    } else if (node.type === "define_2d_ffd" || node.type === "define_3d_ffd") {
-      dispatch({ type: "SET_SELECTION", selection: { kind: "ffd" } });
-    }
-  }, []);
+  const handleOpenNode = useCallback(
+    (node: WorkflowNode) => {
+      const spec = NODE_CATALOG_BY_KIND[node.type];
+      const tab: EditorTab = {
+        id: `node:${node.id}`,
+        kind: node.type,
+        title: node.data.label || spec?.title || node.type,
+        nodeId: node.id
+      };
+      dispatch({ type: "OPEN_OR_FOCUS_TAB", tab });
+      if (node.type === "patch_rename" || node.type === "import_mesh" || node.type === "mesh_assembly") {
+        dispatch({ type: "SET_TOOL_MODE", mode: "orbit" });
+      } else if (node.type === "define_2d_ffd" || node.type === "define_3d_ffd") {
+        dispatch({ type: "SET_SELECTION", selection: { kind: "ffd" } });
+      }
+      if (recorderRef.current.isRecording()) {
+        recorderRef.current.record(
+          { label: `Open ${tab.title}`, nodeId: node.id },
+          "openNode",
+          node.id
+        );
+      }
+    },
+    []
+  );
 
   const allPatchKeys = useCallback((): string[] => {
     if (!state.app) return [];
@@ -807,8 +851,21 @@ export function App() {
       }
       wsRef.current?.sendCpDelta(idx1Based, delta, false, state.activeFfdBlockIndex, false);
       scheduleDeferredPreview();
+      recordStep(
+        `Deform CP #${idx1Based}`,
+        "setCpDelta",
+        state.activeFfdBlockIndex,
+        idx1Based,
+        delta
+      );
     },
-    [cancelDeferredPreview, scheduleDeferredPreview, state.app?.ffd_blocks, state.activeFfdBlockIndex]
+    [
+      cancelDeferredPreview,
+      scheduleDeferredPreview,
+      recordStep,
+      state.app?.ffd_blocks,
+      state.activeFfdBlockIndex
+    ]
   );
 
   const handleCpsBatchDelta = useCallback(
@@ -853,8 +910,20 @@ export function App() {
       }
       wsRef.current?.sendCpsBatch(updates, false, state.activeFfdBlockIndex, false);
       scheduleDeferredPreview();
+      recordStep(
+        `Deform ${updates.length} CPs`,
+        "setCpsBatchDelta",
+        state.activeFfdBlockIndex,
+        updates
+      );
     },
-    [cancelDeferredPreview, scheduleDeferredPreview, state.app?.ffd_blocks, state.activeFfdBlockIndex]
+    [
+      cancelDeferredPreview,
+      scheduleDeferredPreview,
+      recordStep,
+      state.app?.ffd_blocks,
+      state.activeFfdBlockIndex
+    ]
   );
 
   const handleCp2dDelta = useCallback(
@@ -890,8 +959,15 @@ export function App() {
       }
       wsRef.current?.sendCpDelta(cpIndex1Based, delta, false, blockIndex, false);
       scheduleDeferredPreview();
+      recordStep(
+        `Deform 2D CP #${cpIndex1Based}`,
+        "setCp2dDelta",
+        blockIndex,
+        cpIndex1Based,
+        delta
+      );
     },
-    [cancelDeferredPreview, scheduleDeferredPreview, state.app?.ffd_blocks]
+    [cancelDeferredPreview, scheduleDeferredPreview, recordStep, state.app?.ffd_blocks]
   );
 
   const handleResetSingleCp = useCallback(
@@ -912,22 +988,39 @@ export function App() {
     flashInfo("Reset design variables to baseline.");
   }, [flashInfo]);
 
-  // File / YAML / Mesh operations
+  // File / YAML / State / Script / Mesh operations
   const handleBrowsePathModal = async () => {
     if (!pathModal) return;
     setPathPickerNote(null);
     try {
       const mode =
-        pathModal === "load" ? "open_file" : pathModal === "save" ? "save_file" : "open_dir";
+        pathModal === "load" || pathModal === "load_state" || pathModal === "load_script"
+          ? "open_file"
+          : pathModal === "save" || pathModal === "save_state" || pathModal === "save_script"
+            ? "save_file"
+            : "open_dir";
+      const titleMap: Record<Exclude<PathModalMode, null>, string> = {
+        load: "Open YAML Configuration",
+        save: "Save YAML Configuration",
+        export: "Select Export Directory",
+        save_state: "Save Deformation State",
+        load_state: "Load Deformation State",
+        save_script: "Save Recorded Journal Script",
+        load_script: "Load Journal Script for Replay"
+      };
+      const extMap: Record<Exclude<PathModalMode, null>, string[]> = {
+        load: ["yml", "yaml"],
+        save: ["yml", "yaml"],
+        export: [],
+        save_state: ["yml", "yaml"],
+        load_state: ["yml", "yaml"],
+        save_script: ["js"],
+        load_script: ["js"]
+      };
       const res = await api.pickPath({
         mode,
-        title:
-          pathModal === "load"
-            ? "Open YAML Configuration"
-            : pathModal === "save"
-              ? "Save YAML Configuration"
-              : "Select Export Directory",
-        extensions: pathModal === "export" ? [] : ["yml", "yaml"],
+        title: titleMap[pathModal],
+        extensions: extMap[pathModal],
         multiple: false
       });
       if (res.available === false) {
@@ -950,6 +1043,7 @@ export function App() {
       setPathModal("save");
       return;
     }
+    await flushPendingFfdSaves();
     cancelPendingWorkflowSave();
     setBusy(true);
     try {
@@ -962,28 +1056,57 @@ export function App() {
     }
   };
 
+  const openPathModalFor = (mode: Exclude<PathModalMode, null>, defaultPath: string) => {
+    setPathPickerNote(null);
+    setModalPath(defaultPath);
+    setPathModal(mode);
+  };
+
   const handlePathSubmit = async () => {
     const trimmed = modalPath.trim();
     if (!trimmed || !pathModal) return;
+    const mode = pathModal;
     setPathModal(null);
-    if (pathModal === "load" || pathModal === "save") {
+    if (mode === "load" || mode === "save") {
       cancelPendingWorkflowSave();
+    }
+    if (mode === "save" || mode === "export" || mode === "save_state") {
+      await flushPendingFfdSaves();
     }
     setBusy(true);
     try {
-      if (pathModal === "load") {
+      if (mode === "load") {
         const next = await api.loadConfig(trimmed);
         dispatch({ type: "RESET_SESSION_UI" });
         dispatch({ type: "SET_APP_STATE", payload: next });
         await syncWorkflowAfterLoad(next.workflow, next.zones.length > 0);
         await refreshBinaryAssets(next.obstacles.map((o) => o.index), true);
         notify("success", "Configuration Loaded", trimmed);
-      } else if (pathModal === "save") {
+      } else if (mode === "save") {
         const res = await api.saveConfig(trimmed, true, currentWorkflow);
         notify("success", "YAML Saved", `Saved configuration to ${res.path}`);
-      } else if (pathModal === "export") {
+      } else if (mode === "export") {
         const res = await api.exportOutputs(trimmed);
         notify("success", "Export Complete", `Wrote ${res.files.length} file(s).`);
+      } else if (mode === "save_state") {
+        const res = await api.saveState(trimmed);
+        notify("success", "Deformation State Saved", res.path);
+      } else if (mode === "load_state") {
+        const next = await api.loadState(trimmed);
+        dispatch({ type: "SET_APP_STATE", payload: next });
+        if (next.zones.length > 0) {
+          const frame = await api.fetchDeformedFrame();
+          dispatch({ type: "APPLY_MAG1", frame });
+        }
+        notify("success", "Deformation State Loaded", trimmed);
+      } else if (mode === "save_script") {
+        const res = await api.saveScript(trimmed, pendingScriptTextRef.current);
+        notify("success", "Script Saved", `Saved recorded journal script to ${res.path}`);
+      } else if (mode === "load_script") {
+        const res = await api.loadScript(trimmed);
+        const player = ensureJournalPlayer();
+        const count = await player.load(res.content, res.name || trimmed);
+        notify("info", "Script Loaded", `Loaded ${count} step(s) from ${res.name || trimmed}.`);
       }
     } catch (err) {
       reportError(err);
@@ -1326,7 +1449,6 @@ export function App() {
       ffdSaveChainRef.current = ffdSaveChainRef.current
         .catch(() => undefined)
         .then(async () => {
-          await flushPendingWorkflowSave();
           const next = await api.ffdAction(payload);
           if (seq === ffdSaveSeqRef.current) {
             await applyNodeOrGlobalMutationResult(next, nodeId, false, {
@@ -1598,22 +1720,16 @@ export function App() {
 
   const handleStopAndSaveScript = useCallback(() => {
     const steps = recorderRef.current.stop();
-    const scriptText = serializeJournalScript(steps, {
+    pendingScriptTextRef.current = serializeJournalScript(steps, {
       title: `MeshAmoeba Journal (${state.app?.metadata?.name || "Workbench"})`
     });
-    const blob = new Blob([scriptText], { type: "text/javascript;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "mesh_amoeba_journal.js";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setPathPickerNote(null);
+    setModalPath("output/mesh_amoeba_journal.js");
+    setPathModal("save_script");
     notify(
-      "success",
-      "Script Saved",
-      `Saved ${steps.length} recorded step${steps.length === 1 ? "" : "s"} to mesh_amoeba_journal.js.`
+      "info",
+      "Recording Stopped",
+      `Captured ${steps.length} step${steps.length === 1 ? "" : "s"}. Choose where to save the script.`
     );
   }, [notify, state.app?.metadata?.name]);
 
@@ -1621,6 +1737,10 @@ export function App() {
   workflowRef.current = displayWorkflow;
   const alphaRef = useRef<number[]>(state.alpha);
   alphaRef.current = state.alpha;
+  const openTabsRef = useRef<EditorTab[]>(state.openTabs);
+  openTabsRef.current = state.openTabs;
+  const blocksRef = useRef(state.app?.ffd_blocks ?? []);
+  blocksRef.current = state.app?.ffd_blocks ?? [];
   const journalHostRef = useRef({
     applyNodeOrGlobalMutationResult,
     handleOpenNode,
@@ -1675,6 +1795,22 @@ export function App() {
             if (node) {
               await Promise.resolve(journalHostRef.current.handleOpenNode(node));
               await journalHostRef.current.loadNodeStage(node.id, false);
+            }
+          },
+          focusTab: async (tabId: string) => {
+            const existing = openTabsRef.current.find((t) => t.id === tabId);
+            if (existing) {
+              dispatch({ type: "OPEN_OR_FOCUS_TAB", tab: existing });
+              if (existing.nodeId) {
+                await journalHostRef.current.loadNodeStage(existing.nodeId, false);
+              }
+            } else if (tabId.startsWith("node:")) {
+              const nodeId = tabId.slice(5);
+              const node = workflowRef.current.nodes.find((n) => n.id === nodeId);
+              if (node) {
+                await Promise.resolve(journalHostRef.current.handleOpenNode(node));
+                await journalHostRef.current.loadNodeStage(node.id, false);
+              }
             }
           },
           syncWorkflow: async (nodes: WorkflowNode[], edges: WorkflowEdge[]) => {
@@ -1785,6 +1921,74 @@ export function App() {
               wsRef.current?.sendAlpha(nextAlpha, true, true);
             }
           },
+          setCpDelta: async (blockIndex: number, cpIndex: number, delta: Vec3) => {
+            const blk = blocksRef.current.find((b) => b.index === blockIndex);
+            const base = blk?.cp_coords0[cpIndex - 1];
+            if (base) {
+              dispatch({
+                type: "OPTIMISTIC_DEFORM_CPS",
+                blockIndex,
+                updates: [
+                  {
+                    cp_index: cpIndex,
+                    position: [
+                      (base[0] ?? 0) + delta[0],
+                      (base[1] ?? 0) + delta[1],
+                      (base[2] ?? 0) + delta[2]
+                    ]
+                  }
+                ]
+              });
+            }
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false);
+          },
+          setCpsBatchDelta: async (
+            blockIndex: number,
+            updates: Array<{ cp_index: number; delta: Vec3 }>
+          ) => {
+            const blk = blocksRef.current.find((b) => b.index === blockIndex);
+            if (blk) {
+              const absUpdates = updates
+                .map((u) => {
+                  const base = blk.cp_coords0[u.cp_index - 1];
+                  if (!base) return null;
+                  return {
+                    cp_index: u.cp_index,
+                    position: [
+                      (base[0] ?? 0) + u.delta[0],
+                      (base[1] ?? 0) + u.delta[1],
+                      (base[2] ?? 0) + u.delta[2]
+                    ]
+                  };
+                })
+                .filter((x): x is { cp_index: number; position: number[] } => x !== null);
+              if (absUpdates.length > 0) {
+                dispatch({
+                  type: "OPTIMISTIC_DEFORM_CPS",
+                  blockIndex,
+                  updates: absUpdates
+                });
+              }
+            }
+            wsRef.current?.sendCpsBatch(updates, false, blockIndex, false);
+          },
+          setCp2dDelta: async (blockIndex: number, cpIndex: number, delta: [number, number]) => {
+            const blk = blocksRef.current.find((b) => b.index === blockIndex);
+            const base = blk?.cp_coords0[cpIndex - 1];
+            if (base) {
+              dispatch({
+                type: "OPTIMISTIC_DEFORM_CPS",
+                blockIndex,
+                updates: [
+                  {
+                    cp_index: cpIndex,
+                    position: [(base[0] ?? 0) + delta[0], (base[1] ?? 0) + delta[1]]
+                  }
+                ]
+              });
+            }
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false);
+          },
           setCpBaseline: async (
             blockIndex: number,
             cpIndex: number,
@@ -1834,24 +2038,13 @@ export function App() {
     return player;
   }, []);
 
-  const handleLoadScriptFile = useCallback(
-    async (file: File) => {
-      try {
-        const source = await file.text();
-        const player = ensureJournalPlayer();
-        const count = await player.load(source, file.name);
-        notify("info", "Script Loaded", `Loaded ${count} step(s) from ${file.name}.`);
-      } catch (err) {
-        reportError(err);
-      }
-    },
-    [ensureJournalPlayer, notify, reportError]
-  );
-
-  const stageApp: AppStatePayload | null =
-    (activeTab.nodeId ? state.stageStateByTab[activeTab.id] : undefined) ?? state.app;
-  const stageSurface =
-    (activeTab.nodeId ? state.stageSurfaceByTab[activeTab.id] : undefined) ?? state.surface;
+  const isIsolatedStageTab = Boolean(activeTab.nodeId && activeTab.kind !== "deform_mesh");
+  const stageApp: AppStatePayload | null = isIsolatedStageTab
+    ? (state.stageStateByTab[activeTab.id] ?? null)
+    : ((activeTab.nodeId ? state.stageStateByTab[activeTab.id] : undefined) ?? state.app);
+  const stageSurface = isIsolatedStageTab
+    ? (state.stageSurfaceByTab[activeTab.id] ?? null)
+    : ((activeTab.nodeId ? state.stageSurfaceByTab[activeTab.id] : undefined) ?? state.surface);
 
   const activeNodeObj = activeTab.nodeId
     ? displayWorkflow.nodes.find((n) => n.id === activeTab.nodeId)
@@ -2177,6 +2370,8 @@ export function App() {
           onFetchSlice={() => void handleFetchSlice()}
           onOpenStress={() => dispatch({ type: "SET_STRESS_OPEN", open: true })}
           onSaveConfig={() => void handleDirectSave()}
+          onSaveState={() => openPathModalFor("save_state", "output/deformation_state.yml")}
+          onLoadState={() => openPathModalFor("load_state", "output/deformation_state.yml")}
           onExport={() => {
             setPathPickerNote(null);
             setModalPath(state.app?.output?.directory ?? "output/gui_export");
@@ -2534,6 +2729,8 @@ export function App() {
             setModalPath(state.app?.config_path ?? "output/saved_config.yml");
             setPathModal("save");
           }}
+          onSaveState={() => openPathModalFor("save_state", "output/deformation_state.yml")}
+          onLoadState={() => openPathModalFor("load_state", "output/deformation_state.yml")}
           onExport={() => {
             setPathPickerNote(null);
             setModalPath(state.app?.output?.directory ?? "output/gui_export");
@@ -2547,19 +2744,8 @@ export function App() {
           onSetSurfaceColorMode={(mode) => dispatch({ type: "SET_SURFACE_COLOR_MODE", mode })}
           onStartRecording={handleStartRecording}
           onStopAndSaveScript={handleStopAndSaveScript}
-          onLoadReplayScript={() => scriptInputRef.current?.click()}
+          onLoadReplayScript={() => openPathModalFor("load_script", "output/mesh_amoeba_journal.js")}
           onToggleTheme={() => dispatch({ type: "TOGGLE_THEME" })}
-        />
-        <input
-          ref={scriptInputRef}
-          type="file"
-          accept=".js,text/javascript"
-          style={{ display: "none" }}
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void handleLoadScriptFile(file);
-            e.target.value = "";
-          }}
         />
 
         {/* Chrome-Style Connected & Draggable Tab Bar (Pinned Tab 0: Workflow + Reorderable Node Tabs) */}
@@ -2595,7 +2781,16 @@ export function App() {
                 ]
                   .filter(Boolean)
                   .join(" ")}
-                onClick={() => dispatch({ type: "OPEN_OR_FOCUS_TAB", tab })}
+                onClick={() => {
+                  dispatch({ type: "OPEN_OR_FOCUS_TAB", tab });
+                  if (recorderRef.current.isRecording() && tab.id !== activeTab.id) {
+                    recorderRef.current.record(
+                      { label: `Focus tab ${tab.title}`, nodeId: tab.nodeId },
+                      "focusTab",
+                      tab.id
+                    );
+                  }
+                }}
                 onDragStart={(e) => {
                   if (tab.pinned || idx < 1) {
                     e.preventDefault();
@@ -2792,12 +2987,26 @@ export function App() {
                   ? "Open YAML Configuration"
                   : pathModal === "save"
                     ? "Save YAML Configuration"
-                    : "Export Deformed Mesh (CGNS / VTK)"}
+                    : pathModal === "save_state"
+                      ? "Save Deformation State (YAML)"
+                      : pathModal === "load_state"
+                        ? "Load Deformation State (YAML)"
+                        : pathModal === "save_script"
+                          ? "Save Recorded Journal Script (.js)"
+                          : pathModal === "load_script"
+                            ? "Load Journal Script (.js)"
+                            : "Export Deformed Mesh (CGNS / VTK)"}
               </DialogTitle>
               <DialogContent>
                 <div className="field-stack">
                   <Label size="small" weight="semibold">
-                    {pathModal === "export" ? "Output Directory" : "Configuration File Path"}
+                    {pathModal === "export"
+                      ? "Output Directory"
+                      : pathModal === "save_script" || pathModal === "load_script"
+                        ? "Script File Path"
+                        : pathModal === "save_state" || pathModal === "load_state"
+                          ? "Deformation State File Path"
+                          : "Configuration File Path"}
                   </Label>
                   <div className="path-row">
                     <Input

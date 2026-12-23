@@ -153,6 +153,12 @@ export const PATCH_ROLE_META: Record<string, RoleVisualMeta> = {
     label: "Symmetry",
     description: "Slides tangentially on a symmetry plane",
     color: "#f59e0b"
+  },
+  internal: {
+    code: "Internal",
+    label: "Internal (Ignored)",
+    description: "Interior block interface; follows volume mesh freely",
+    color: "#64748b"
   }
 };
 
