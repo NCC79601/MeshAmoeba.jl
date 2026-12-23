@@ -32,10 +32,12 @@ jobs:
         with:
           version: '1.13'
       - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-depot-core-1.13
       - name: Check JuliaFormatter (SciMLStyle)
         working-directory: .
         run: |
-          julia --project=test -e '
+          julia --project=scripts/formatter -e '
             using Pkg
             Pkg.instantiate()
             using JuliaFormatter
@@ -46,7 +48,8 @@ jobs:
         env:
           JULIA_NUM_THREADS: '1'
         run: |
-          julia --project=. -e 'using Pkg; Pkg.develop(path="../../.."); Pkg.instantiate(); Pkg.test()'
+          julia --project=. -e 'using Pkg; Pkg.instantiate()'
+          julia --project=. test/runtests.jl
 
   gui-frontend:
     name: GUI Frontend (Node)
