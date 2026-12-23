@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="referrer" content="no-referrer"/><title>Getting Started · MeshAmoeba.jl</title><meta name="title" content="Getting Started · MeshAmoeba.jl"/><meta property="og:title" content="Getting Started · MeshAmoeba.jl"/><meta property="twitter:title" content="Getting Started · MeshAmoeba.jl"/><meta name="description" content="Documentation for MeshAmoeba.jl."/><meta property="og:description" content="Documentation for MeshAmoeba.jl."/><meta property="twitter:description" content="Documentation for MeshAmoeba.jl."/><meta property="og:url" content="https://NCC79601.github.io/MeshAmoeba.jl/guide/getting_started/"/><meta property="twitter:url" content="https://NCC79601.github.io/MeshAmoeba.jl/guide/getting_started/"/><link rel="canonical" href="https://NCC79601.github.io/MeshAmoeba.jl/guide/getting_started/"/><script data-outdated-warner src="../../assets/warner.js"></script><link href="https://cdnjs.cloudflare.com/ajax/libs/lato-font/3.0.0/css/lato-font.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.63.2/juliamono.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/fontawesome.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/solid.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/brands.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.8/katex.min.css" rel="stylesheet" type="text/css"/><script>documenterBaseURL="../.."</script><script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js" data-main="../../assets/documenter.js"></script><script src="../../search_index.js"></script><script src="../../siteinfo.js"></script><script src="../../../versions.js"></script><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-mocha.css" data-theme-name="catppuccin-mocha"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-macchiato.css" data-theme-name="catppuccin-macchiato"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-frappe.css" data-theme-name="catppuccin-frappe"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-latte.css" data-theme-name="catppuccin-latte"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-dark.css" data-theme-name="documenter-dark" data-theme-primary-dark/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-light.css" data-theme-name="documenter-light" data-theme-primary/><script src="../../assets/themeswap.js"></script><link href="../../assets/documentercitations/citations-hover.css" rel="stylesheet" type="text/css"/><link href="../../assets/documentercitations/citations.css" rel="stylesheet" type="text/css"/><script src="../../assets/documentercitations/citations-data.js"></script><script src="../../assets/documentercitations/citations-hover.js"></script><script src="../../assets/documentercitations/citations-backlinks.js"></script></head><body><div id="documenter"><nav class="docs-sidebar"><div class="docs-package-name"><span class="docs-autofit"><a href="../../">MeshAmoeba.jl</a></span></div><button class="docs-search-query input is-rounded is-small is-clickable my-2 mx-auto py-1 px-2" id="documenter-search-query">Search docs (Ctrl + /)</button><ul class="docs-menu"><li><a class="tocitem" href="../../">Home</a></li><li><span class="tocitem">User Guide</span><ul><li class="is-active"><a class="tocitem" href>Getting Started</a><ul class="internal"><li><a class="tocitem" href="#Quick-Inspection-and-Lossless-CGNS-Export"><span>Quick Inspection and Lossless CGNS Export</span></a></li><li><a class="tocitem" href="#Minimal-Configuration-Snippet"><span>Minimal Configuration Snippet</span></a></li><li><a class="tocitem" href="#End-to-End-Session-Workflow"><span>End-to-End Session Workflow</span></a></li><li><a class="tocitem" href="#Working-Directly-with-the-Low-Level-Pipeline"><span>Working Directly with the Low-Level Pipeline</span></a></li><li><a class="tocitem" href="#Next-Steps"><span>Next Steps</span></a></li></ul></li><li><a class="tocitem" href="../ffd_parameterization/">FFD Parameterization</a></li><li><a class="tocitem" href="../idwarp_adjoint/">IDWarp &amp; Reverse AD</a></li><li><a class="tocitem" href="../geometric_constraints/">Geometric Constraints</a></li></ul></li><li><a class="tocitem" href="../../reference/configuration/">Configuration Reference</a></li><li><span class="tocitem">Public API</span><ul><li><a class="tocitem" href="../../api/mesh_config/">Mesh &amp; Configuration</a></li><li><a class="tocitem" href="../../api/geometry_ffd/">Geometry &amp; FFD</a></li><li><a class="tocitem" href="../../api/idwarp_pipeline/">IDWarp &amp; Pipeline</a></li><li><a class="tocitem" href="../../api/constraints/">Geometric Constraints</a></li></ul></li><li><a class="tocitem" href="../../references/">References</a></li></ul><div class="docs-version-selector field has-addons"><div class="control"><span class="docs-label button is-static is-size-7">Version</span></div><div class="docs-selector control is-expanded"><div class="select is-fullwidth is-size-7"><select id="documenter-version-selector"></select></div></div></div></nav><div class="docs-main"><header class="docs-navbar"><a class="docs-sidebar-button docs-navbar-link fa-solid fa-bars is-hidden-desktop" id="documenter-sidebar-button" href="#"></a><nav class="breadcrumb"><ul class="is-hidden-mobile"><li><a class="is-disabled">User Guide</a></li><li class="is-active"><a href>Getting Started</a></li></ul><ul class="is-hidden-tablet"><li class="is-active"><a href>Getting Started</a></li></ul></nav><div class="docs-right"><a class="docs-navbar-link" href="https://github.com/NCC79601/MeshAmoeba.jl" title="View the repository on GitHub"><span class="docs-icon fa-brands"></span><span class="docs-label is-hidden-touch">GitHub</span></a><a class="docs-navbar-link" href="https://github.com/NCC79601/MeshAmoeba.jl/blob/main/docs/src/guide/getting_started.md" title="Edit source on GitHub"><span class="docs-icon fa-solid"></span></a><a class="docs-settings-button docs-navbar-link fa-solid fa-gear" id="documenter-settings-button" href="#" title="Settings"></a><a class="docs-article-toggle-button fa-solid fa-chevron-up" id="documenter-article-toggle-button" href="javascript:;" title="Collapse all docstrings"></a></div></header><article class="content" id="documenter-page"><h1 id="Getting-Started"><a class="docs-heading-anchor" href="#Getting-Started">Getting Started</a><a id="Getting-Started-1"></a><a class="docs-heading-anchor-permalink" href="#Getting-Started" title="Permalink"></a></h1><p><code>MeshAmoeba.jl</code> provides an end-to-end, Enzyme-differentiable workflow that maps a vector of design variables <span>$\alpha$</span> through surface parameterization (B-spline FFD), volume mesh deformation (IDWarp), and geometric constraints, while keeping mesh I/O and configuration strictly decoupled from any specific CFD or FEM solver.</p><p>For schema details on every YAML section, see the <a href="../../reference/configuration/">Configuration Reference</a>. For deeper mathematical formulations, see:</p><ul><li><a href="../ffd_parameterization/">FFD Parameterization</a></li><li><a href="../idwarp_adjoint/">IDWarp &amp; Reverse AD</a></li><li><a href="../geometric_constraints/">Geometric Constraints</a></li></ul><h2 id="Quick-Inspection-and-Lossless-CGNS-Export"><a class="docs-heading-anchor" href="#Quick-Inspection-and-Lossless-CGNS-Export">Quick Inspection and Lossless CGNS Export</a><a id="Quick-Inspection-and-Lossless-CGNS-Export-1"></a><a class="docs-heading-anchor-permalink" href="#Quick-Inspection-and-Lossless-CGNS-Export" title="Permalink"></a></h2><p>To load a baseline mesh, inspect cell quality [<a href="../../references/#grandy1997" id="grandy1997-cite-2">1</a>, <a href="../../references/#stimpson2007" id="stimpson2007-cite-2">2</a>], and write diagnostic VTK or lossless CGNS files:</p><pre><code class="language-julia hljs">using MeshAmoeba
+
+cfg = load_config(&quot;path/to/config.yml&quot;)
+mesh = read_mesh(cfg)
+reports = compute_mesh_quality(mesh)
+export_mesh_vtk(&quot;output/baseline&quot;, mesh; include_quality = true)
+
+# Copy the source .cgns and overwrite only GridCoordinates in place
+write_mesh(cfg, mesh)</code></pre><p><code>CGNSOverwriteWriter</code> copies the baseline <code>.cgns</code> file and updates only <code>GridCoordinates/Coordinate{X,Y,Z}/data</code> using the original HDF5 floating-point type, preserving all boundary conditions, connectivity, and solver metadata.</p><h2 id="Minimal-Configuration-Snippet"><a class="docs-heading-anchor" href="#Minimal-Configuration-Snippet">Minimal Configuration Snippet</a><a id="Minimal-Configuration-Snippet-1"></a><a class="docs-heading-anchor-permalink" href="#Minimal-Configuration-Snippet" title="Permalink"></a></h2><p>A monolithic <code>.yml</code> file configures mesh I/O, output handling, optional FFD and design-variable chains, volume IDWarp options, and geometric constraints:</p><pre><code class="language-yaml hljs">metadata:
+  name: wing_demo
+  description: Minimal FFD + IDWarp + constraint session
+  schema_version: 1
+
+mesh:
+  name: wing_domain
+  cgns_zone: Fluid
+  reader:
+    type: cgns
+    path: meshes/wing.cgns
+    unit: m
+  patches:
+    wing:
+      role: moving
+    farfield:
+      role: fixed
+
+output:
+  directory: output/wing_demo
+  cgns_export:
+    enabled: true
+    mode: cgns_overwrite
+    filename: deformed.cgns
+  vtk_export:
+    enabled: true
+    surface: true
+    volume: true
+
+ffd:
+  blocks:
+    - name: wing_box
+      type: box
+      dim: 3
+      min: [-0.1, -0.1, -0.1]
+      max: [1.1, 1.1, 0.2]
+      n_cp: [4, 3, 2]
+
+design_variables:
+  - name: wing_le_z
+    type: local_shift
+    target_indices: [1, 2, 3, 4]
+    direction: [0.0, 0.0, 1.0]
+    scale: 0.05
+    bounds: [-1.0, 1.0]
+
+idwarp:
+  rotation_extractor: procrustes
+  a_exp: 3.0
+  b_exp: 5.0
+  alpha: 0.25
+  error_tol: 1.0e-3
+  pushup_mode: area_weighted
+  n_chunks: auto
+
+constraints:
+  - name: enclosed_volume
+    type: gauss_volume
+    surface_patches: [wing]
+    relative: true
+    sense: min
+    min_value: 1.0
+  - name: spar_keepout
+    type: obstacle_containment
+    mode: keep_out
+    surface_patches: [wing]
+    obstacle_file: obstacles/spar.stl
+    ks_rho: 80.0
+    min_clearance: 0.005</code></pre><p>Obstacle STL files loaded through configuration or directly with <code>read_stl</code> support binary and ASCII formats, spatial-hash vertex welding, and optional unit scaling via <code>read_stl(path; scale = 1.0)</code>.</p><h2 id="End-to-End-Session-Workflow"><a class="docs-heading-anchor" href="#End-to-End-Session-Workflow">End-to-End Session Workflow</a><a id="End-to-End-Session-Workflow-1"></a><a class="docs-heading-anchor-permalink" href="#End-to-End-Session-Workflow" title="Permalink"></a></h2><p><code>build_session</code> reads the mesh and constructs a reusable <code>DeformationSession</code> combining the FFD parameterization, design-variable chain, surface constraints, per-zone IDWarp stages, and geometric constraints. You can pass <code>threaded = true</code> (or <code>false</code>) to control chunked parallel volume deformation.</p><pre><code class="language-julia hljs">using MeshAmoeba
+
+# 1. Load and validate configuration, then build a reusable session
+cfg = load_config(&quot;path/to/config.yml&quot;)
+session = build_session(cfg)
+
+# 2. Evaluate primal deformation and geometric constraints
+alpha = zeros(Float64, session.n_dv)
+alpha[1] = 0.2
+
+# Mutates session.mesh in place and returns session.mesh
+deform!(session, alpha)
+X_vols = [z.coords for z in session.mesh.zones]
+
+g = zeros(Float64, session.n_constraints)
+eval_session_constraints!(g, session, alpha)
+
+# 3. Forward-mode JVP for both volume coordinates and constraints
+d_alpha = zeros(Float64, session.n_dv)
+d_alpha[1] = 1.0
+dX_vols = [zeros(Float64, size(z.X_vol0)) for z in session.pipeline.zones]
+dg_out = zeros(Float64, session.n_constraints)
+session_jvp!(dX_vols, dg_out, session, alpha, d_alpha)
+
+# 4. Reverse-mode VJPs for combined (volume + constraint) and constraint-only gradients
+X_vol_bars = [randn(size(z.X_vol0)) for z in session.pipeline.zones]
+g_bar = ones(Float64, session.n_constraints)
+d_alpha_total = zeros(Float64, session.n_dv)
+session_vjp!(d_alpha_total, session, alpha, X_vol_bars, g_bar)
+
+d_alpha_con = zeros(Float64, session.n_dv)
+session_constraints_vjp!(d_alpha_con, session, alpha, g_bar)
+
+# 5. Export deformed CGNS / VTK outputs (uses session.mesh) and persist configuration
+export_session(session; output_dir = &quot;output/wing_demo&quot;)
+cfg_dict = config_to_dict(cfg)
+save_config(&quot;output/wing_demo/resolved_config.yml&quot;, cfg)</code></pre><h2 id="Working-Directly-with-the-Low-Level-Pipeline"><a class="docs-heading-anchor" href="#Working-Directly-with-the-Low-Level-Pipeline">Working Directly with the Low-Level Pipeline</a><a id="Working-Directly-with-the-Low-Level-Pipeline-1"></a><a class="docs-heading-anchor-permalink" href="#Working-Directly-with-the-Low-Level-Pipeline" title="Permalink"></a></h2><p>When embedding <code>MeshAmoeba.jl</code> inside an adjoint solver loop that manages surface wall-distance sensitivities or custom <code>surf_map!(X_surfs, alpha)</code> closures, use <code>DeformationPipeline</code> directly:</p><ul><li><code>deform!(X_vols, pipeline, alpha)</code> evaluates <span>$\alpha \to X_{\mathrm{surf}} \to X_{\mathrm{vol}}$</span>.</li><li><code>deform_jvp!(dX_vols, pipeline, alpha, d_alpha)</code> computes directional derivatives in Enzyme forward mode.</li><li><code>deform_vjp!(d_alpha, pipeline, alpha, X_vol_bars)</code> computes the full reverse-mode gradient <span>$\alpha_{\mathrm{bar}} = (\partial X_{\mathrm{vol}} / \partial \alpha)^\top \bar{X}_{\mathrm{vol}}$</span>.</li><li><code>volume_vjp!</code> and <code>surface_vjp!</code> split the reverse pass at the surface interface so external wall-distance adjoints can be accumulated onto <span>$\bar{X}_{\mathrm{surf}}$</span> before backpropagating to <span>$\alpha$</span>.</li></ul><p>See the <a href="../../api/idwarp_pipeline/">IDWarp &amp; Pipeline API</a> and <a href="../../api/mesh_config/">Mesh &amp; Configuration API</a> for full signatures.</p><h2 id="Next-Steps"><a class="docs-heading-anchor" href="#Next-Steps">Next Steps</a><a id="Next-Steps-1"></a><a class="docs-heading-anchor-permalink" href="#Next-Steps" title="Permalink"></a></h2><ul><li>Enable <code>normalize_ks: true</code> on dense-mesh <code>obstacle_containment</code> entries to subtract <code>log(15 * m * n) / ks_rho</code> from <code>KS_clear</code>; see <a href="../geometric_constraints/">Geometric Constraints</a>.</li><li>For turbomachinery domains using <code>meridional_2d</code> nesting, tip clearance, and conformal 2D endwall following, see <a href="../ffd_parameterization/">FFD Parameterization</a> and <a href="../idwarp_adjoint/">IDWarp &amp; Reverse AD</a>.</li><li>For interactive 3D mesh inspection, FFD gizmo editing, live constraint telemetry, and perturbation stress tests, see the decoupled Web GUI quick start in <code>apps/gui/README.md</code> (zero web dependencies are added to the core <code>Project.toml</code>).</li></ul></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../../">« Home</a><a class="docs-footer-nextpage" href="../ffd_parameterization/">FFD Parameterization »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 23 December 2026 03:52">Wednesday 23 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
