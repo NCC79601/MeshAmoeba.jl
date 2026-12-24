@@ -1879,8 +1879,28 @@ export function FFDGizmo({
           const { axis, spanIndex, t } = info;
           const s0 = spanIndex - 1;
           const s1 = spanIndex;
+          const evalBezierSpan = (j: number, b: number, tt: number): Vec3 => {
+            const base = s0 * 3;
+            const p0 = scratch[idxOf(base, j, b)] ?? [0, 0, 0];
+            const p1 = scratch[idxOf(base + 1, j, b)] ?? p0;
+            const p2 = scratch[idxOf(base + 2, j, b)] ?? p0;
+            const p3 = scratch[idxOf(base + 3, j, b)] ?? p0;
+            const om = 1 - tt;
+            const b0 = om * om * om;
+            const b1 = 3 * om * om * tt;
+            const b2 = 3 * om * tt * tt;
+            const b3 = tt * tt * tt;
+            return [
+              b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+              b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+              b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2]
+            ];
+          };
           const getPt = (a: number, b: number): Vec3 => {
-            if (axis === 1) return lerpPt(s0, a, b, s1, a, b, t);
+            if (axis === 1) {
+              if (isBezier2d) return evalBezierSpan(a, b, t);
+              return lerpPt(s0, a, b, s1, a, b, t);
+            }
             if (axis === 2) return lerpPt(a, s0, b, a, s1, b, t);
             return lerpPt(a, b, s0, a, b, s1, t);
           };
@@ -2012,22 +2032,58 @@ export function FFDGizmo({
           const aby = by - ay;
           const ab2 = abx * abx + aby * aby;
           if (ab2 < 1e-4) continue;
+          const c0 = [i0 % nu, Math.floor(i0 / nu) % nv, Math.floor(i0 / (nu * nv))];
+          const c1 = [i1 % nu, Math.floor(i1 / nu) % nv, Math.floor(i1 / (nu * nv))];
+          const axIdx = c0[0] !== c1[0] ? 0 : c0[1] !== c1[1] ? 1 : 2;
+          // In 2D bezier_hermite mode, horizontal (u) spans are curved — pick against evaluated
+          // outline polylines below instead of the straight control polygon.
+          if (isBezier2d && axIdx === 0) continue;
           const rawT = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / ab2));
           const dist = Math.hypot(px - (ax + abx * rawT), py - (ay + aby * rawT));
           if (dist < bestDist) {
             bestDist = dist;
-            const c0 = [i0 % nu, Math.floor(i0 / nu) % nv, Math.floor(i0 / (nu * nv))];
-            const c1 = [i1 % nu, Math.floor(i1 / nu) % nv, Math.floor(i1 / (nu * nv))];
-            const axIdx = c0[0] !== c1[0] ? 0 : c0[1] !== c1[1] ? 1 : 2;
             const lo = Math.min(c0[axIdx], c1[axIdx]);
             const hi = Math.max(c0[axIdx], c1[axIdx]);
             const tDir = c0[axIdx] < c1[axIdx] ? rawT : 1 - rawT;
-            const spanIdx = isBezier2d && axIdx === 0 ? Math.floor(lo / 3) + 1 : lo + 1;
-            const tSpan =
-              isBezier2d && axIdx === 0
-                ? Math.max(0.1, Math.min(0.9, ((lo % 3) + tDir) / 3))
-                : Math.max(0.1, Math.min(0.9, tDir));
+            const spanIdx = lo + 1;
+            const tSpan = Math.max(0.1, Math.min(0.9, tDir));
             best = { axis: axIdx + 1, spanIndex: spanIdx, t: tSpan, layerA: lo + 1, layerB: hi + 1 };
+          }
+        }
+        if (isBezier2d) {
+          const nSegs = Math.max(1, Math.floor((nu - 1) / 3));
+          const maxCurveIdx = Math.min(2, outlineLines.length);
+          for (let cIdx = 0; cIdx < maxCurveIdx; cIdx += 1) {
+            const line = outlineLines[cIdx];
+            if (!line.visible) continue;
+            const attr = line.geometry.getAttribute("position") as THREE.BufferAttribute;
+            const count = line.geometry.drawRange.count || attr.count;
+            const arr = attr.array as Float32Array;
+            for (let s = 0; s < count - 1; s += 1) {
+              proj.set(arr[s * 3], arr[s * 3 + 1], arr[s * 3 + 2]).project(camera);
+              projB.set(arr[(s + 1) * 3], arr[(s + 1) * 3 + 1], arr[(s + 1) * 3 + 2]).project(camera);
+              const ax = (proj.x * 0.5 + 0.5) * rect.width;
+              const ay = (-proj.y * 0.5 + 0.5) * rect.height;
+              const bx = (projB.x * 0.5 + 0.5) * rect.width;
+              const by = (-projB.y * 0.5 + 0.5) * rect.height;
+              const abx = bx - ax;
+              const aby = by - ay;
+              const ab2 = abx * abx + aby * aby;
+              if (ab2 < 1e-4) continue;
+              const tSub = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / ab2));
+              const dist = Math.hypot(px - (ax + abx * tSub), py - (ay + aby * tSub));
+              if (dist < bestDist) {
+                bestDist = dist;
+                const uFrac = (s + tSub) / Math.max(1, count - 1);
+                const uScaled = uFrac * nSegs;
+                const spanIdx = Math.min(nSegs, Math.floor(uScaled) + 1);
+                const tSpan = Math.max(0.1, Math.min(0.9, uScaled - (spanIdx - 1)));
+                const baseIdx = (spanIdx - 1) * 3;
+                const layerA = tSpan < 0.5 ? baseIdx + 1 : baseIdx + 4;
+                const layerB = tSpan < 0.5 ? baseIdx + 4 : baseIdx + 1;
+                best = { axis: 1, spanIndex: spanIdx, t: tSpan, layerA, layerB };
+              }
+            }
           }
         }
         return best;

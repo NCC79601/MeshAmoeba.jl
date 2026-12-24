@@ -73,6 +73,8 @@ export interface WorkflowCanvasProps {
   theme: ThemeMode;
   openNodeIds: string[];
   updatingAll?: boolean;
+  savedViewport?: { x: number; y: number; zoom: number } | null;
+  onViewportChange?: (vp: { x: number; y: number; zoom: number }) => void;
   onGraphChange: (next: WorkflowGraph) => void;
   onOpenNode: (node: WorkflowNode) => void;
   onUpdateNode?: (node: WorkflowNode) => void;
@@ -222,13 +224,25 @@ function makeVirtualRect(x: number, y: number) {
 }
 
 function WorkflowCanvasInner(props: WorkflowCanvasProps) {
-  const { graph, theme, openNodeIds, onGraphChange, onOpenNode, onNodeDeleted, onNotify } = props;
+  const {
+    graph,
+    theme,
+    openNodeIds,
+    savedViewport,
+    onViewportChange,
+    onGraphChange,
+    onOpenNode,
+    onNodeDeleted,
+    onNotify
+  } = props;
   const rf = useReactFlow();
   const canvasShellRef = useRef<HTMLDivElement | null>(null);
 
   const [rfNodes, setRfNodes] = useState<Node[]>(() => toRfNodes(graph.nodes));
   const [rfEdges, setRfEdges] = useState<Edge[]>(() => toRfEdges(graph.edges, graph.edge_style));
-  const [zoomPct, setZoomPct] = useState(100);
+  const [zoomPct, setZoomPct] = useState(() =>
+    savedViewport ? Math.round(savedViewport.zoom * 100) : 100
+  );
   const [boxSelectMode, setBoxSelectMode] = useState(false);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [quickInsert, setQuickInsert] = useState<QuickInsertState | null>(null);
@@ -868,8 +882,12 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           setNodeMenu(null);
           setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id });
         }}
-        onMoveEnd={(_, vp) => setZoomPct(Math.round(vp.zoom * 100))}
-        fitView
+        onMoveEnd={(_, vp) => {
+          setZoomPct(Math.round(vp.zoom * 100));
+          onViewportChange?.({ x: vp.x, y: vp.y, zoom: vp.zoom });
+        }}
+        defaultViewport={savedViewport ?? undefined}
+        fitView={!savedViewport}
         fitViewOptions={fitViewOptions}
         minZoom={0.25}
         maxZoom={2.0}

@@ -30,7 +30,12 @@ import {
   getPatchColorHex,
   slerpDirection
 } from "../viewport/SceneView";
-import { VIEWCUBE_GEOM, rollAlignedUpCW } from "../viewport/ViewCube";
+import {
+  VIEWCUBE_GEOM,
+  nearestCanonicalUp,
+  rollAlignedUpByAngle,
+  rollAlignedUpCW
+} from "../viewport/ViewCube";
 import {
   deform2DMeridionalCurve,
   evalClampedUniformBSplineCurve,
@@ -1039,6 +1044,21 @@ describe("Round 07 ViewCube geometry and 2D root-only validation", () => {
     expect(rolled[0]).toBeCloseTo(-1, 10);
     expect(rolled[1]).toBeCloseTo(0, 10);
     expect(rolled[2]).toBeCloseTo(0, 10);
+
+    // Three 120-degree CW rolls around a 3-fold corner return to the starting up vector.
+    const cDir: [number, number, number] = [1, 1, 1];
+    const startUp = nearestCanonicalUp(cDir, "corner", [0, 1, 0], [0, 1, 0]);
+    const r1 = rollAlignedUpByAngle(cDir, startUp, (2 * Math.PI) / 3);
+    const r2 = rollAlignedUpByAngle(cDir, r1, (2 * Math.PI) / 3);
+    const r3 = rollAlignedUpByAngle(cDir, r2, (2 * Math.PI) / 3);
+    expect(r3[0]).toBeCloseTo(startUp[0], 10);
+    expect(r3[1]).toBeCloseTo(startUp[1], 10);
+    expect(r3[2]).toBeCloseTo(startUp[2], 10);
+
+    // Edge chamfer snap picks the nearest projected axis instead of flipping upside down.
+    const eDir: [number, number, number] = [1, 0, 1];
+    const negUp = nearestCanonicalUp(eDir, "edge", [0, -1, 0], [0, 1, 0]);
+    expect(negUp[1]).toBeLessThan(-0.99);
   });
 
   it("removes XY plane handle only when requested in 2D translate gizmo pruning", () => {

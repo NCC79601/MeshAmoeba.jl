@@ -110,6 +110,7 @@ export function App() {
   const ffdSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const ffdSaveSeqRef = useRef(0);
   const previewTimerRef = useRef<number | null>(null);
+  const workflowViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null);
 
   // JS Journal Record & Step-by-Step Replay
   const recorderRef = useRef<JournalRecorder>(new JournalRecorder());
@@ -1157,6 +1158,7 @@ export function App() {
     try {
       if (mode === "load") {
         const next = await api.loadConfig(trimmed);
+        workflowViewportRef.current = null;
         dispatch({ type: "RESET_SESSION_UI" });
         dispatch({ type: "SET_APP_STATE", payload: next });
         await syncWorkflowAfterLoad(next.workflow, next.zones.length > 0);
@@ -2145,6 +2147,10 @@ export function App() {
           theme={state.theme}
           openNodeIds={state.openTabs.filter((t) => t.nodeId).map((t) => t.nodeId!)}
           updatingAll={updatingAll}
+          savedViewport={workflowViewportRef.current}
+          onViewportChange={(vp) => {
+            workflowViewportRef.current = vp;
+          }}
           onGraphChange={handleGraphChange}
           onOpenNode={handleOpenNode}
           onUpdateNode={(node) => void handleUpdateNode(node.id, node.data.label)}

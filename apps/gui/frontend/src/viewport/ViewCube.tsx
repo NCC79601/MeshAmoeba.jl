@@ -50,10 +50,10 @@ function computeConvexHull2D(pts: Array<[number, number]>): Array<[number, numbe
 }
 
 /**
- * Rotate a camera `up` vector by `dir x up` (CCW camera roll) so the viewed scene
- * rolls 90 degrees clockwise when looking along `-dir` (matches CAD ViewCube roll arrows).
+ * Rotate a camera `up` vector around `dir` by `angleRad` (right-handed Rodrigues rotation).
+ * Positive angles rotate the viewed scene clockwise when looking along `-dir`.
  */
-export function rollAlignedUpCW(dir: Vec3, currentUp: Vec3): Vec3 {
+export function rollAlignedUpByAngle(dir: Vec3, currentUp: Vec3, angleRad: number): Vec3 {
   const n = normalize3(dir);
   const d = dot3(currentUp, n);
   const u: Vec3 = normalize3([
@@ -61,7 +61,22 @@ export function rollAlignedUpCW(dir: Vec3, currentUp: Vec3): Vec3 {
     currentUp[1] - d * n[1],
     currentUp[2] - d * n[2]
   ]);
-  return normalize3(cross3(n, u));
+  const v = normalize3(cross3(n, u));
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  return normalize3([
+    u[0] * c + v[0] * s,
+    u[1] * c + v[1] * s,
+    u[2] * c + v[2] * s
+  ]);
+}
+
+/**
+ * Rotate a camera `up` vector by `dir x up` (CCW camera roll) so the viewed scene
+ * rolls 90 degrees clockwise when looking along `-dir` (matches CAD ViewCube roll arrows).
+ */
+export function rollAlignedUpCW(dir: Vec3, currentUp: Vec3): Vec3 {
+  return rollAlignedUpByAngle(dir, currentUp, Math.PI / 2);
 }
 
 function normalize3(v: Vec3): Vec3 {
@@ -87,21 +102,48 @@ function canonicalUpForDir(dir: Vec3): Vec3 {
   return normalize3([worldUp[0] - d * dir[0], worldUp[1] - d * dir[1], worldUp[2] - d * dir[2]]);
 }
 
-function nearestOrthoUp(dir: Vec3, currentUp: Vec3 | null, fallback: Vec3): Vec3 {
+/**
+ * Select the nearest canonical camera `up` vector orthogonal to `dir` so clicking any
+ * face, edge chamfer, or corner chamfer avoids spinning unnecessarily to a fixed hint.
+ */
+export function nearestCanonicalUp(
+  dir: Vec3,
+  kind: "face" | "edge" | "corner",
+  currentUp: Vec3 | null,
+  fallback: Vec3
+): Vec3 {
   if (!currentUp) return fallback;
   const n = normalize3(dir);
   const d = dot3(currentUp, n);
   const proj: Vec3 = [currentUp[0] - d * n[0], currentUp[1] - d * n[1], currentUp[2] - d * n[2]];
   if (Math.hypot(proj[0], proj[1], proj[2]) < 1e-4) return fallback;
   const p = normalize3(proj);
-  const baseV = fallback;
-  const baseU = normalize3(cross3(baseV, n));
-  const candidates: Vec3[] = [
-    baseV,
-    [-baseV[0], -baseV[1], -baseV[2]],
-    baseU,
-    [-baseU[0], -baseU[1], -baseU[2]]
-  ];
+  let candidates: Vec3[];
+  if (kind === "face") {
+    const baseV = fallback;
+    const baseU = normalize3(cross3(baseV, n));
+    candidates = [
+      baseV,
+      [-baseV[0], -baseV[1], -baseV[2]],
+      baseU,
+      [-baseU[0], -baseU[1], -baseU[2]]
+    ];
+  } else {
+    const axes: Vec3[] = [
+      [1, 0, 0], [-1, 0, 0],
+      [0, 1, 0], [0, -1, 0],
+      [0, 0, 1], [0, 0, -1]
+    ];
+    candidates = [];
+    for (const a of axes) {
+      const ad = dot3(a, n);
+      if (Math.abs(ad) > 0.95) continue;
+      const q: Vec3 = [a[0] - ad * n[0], a[1] - ad * n[1], a[2] - ad * n[2]];
+      const ql = Math.hypot(q[0], q[1], q[2]);
+      if (ql > 1e-4) candidates.push([q[0] / ql, q[1] / ql, q[2] / ql]);
+    }
+    if (candidates.length === 0) return fallback;
+  }
   let best = fallback;
   let bestDot = -Infinity;
   for (const c of candidates) {
@@ -283,20 +325,20 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
     };
 
     const isLight = theme === "light";
-    const strokeColor = isLight ? "rgba(51, 65, 85, 0.56)" : "rgba(203, 213, 225, 0.48)";
+    const strokeColor = isLight ? "rgba(71, 85, 105, 0.36)" : "rgba(203, 213, 225, 0.34)";
     const textColor = isLight ? "#0f172a" : "#f8fafc";
-    const hoverFill = isLight ? "rgba(37, 99, 235, 0.78)" : "rgba(56, 189, 248, 0.78)";
+    const hoverFill = isLight ? "rgba(37, 99, 235, 0.72)" : "rgba(56, 189, 248, 0.72)";
 
     const fillFor = (shade: number, kind: CubeRegion["kind"], active: boolean) => {
       if (active) return hoverFill;
       if (isLight) {
         const base = kind === "face" ? 236 : kind === "edge" ? 214 : 194;
         const tone = Math.round(base - (1 - shade) * 36);
-        return `rgba(${tone}, ${Math.min(255, tone + 2)}, ${Math.min(255, tone + 8)}, 0.58)`;
+        return `rgba(${tone}, ${Math.min(255, tone + 2)}, ${Math.min(255, tone + 8)}, 0.40)`;
       }
       const base = kind === "face" ? 62 : kind === "edge" ? 46 : 34;
       const tone = Math.round(base + shade * 38);
-      return `rgba(${tone}, ${tone + 8}, ${tone + 18}, 0.56)`;
+      return `rgba(${tone}, ${tone + 8}, ${tone + 18}, 0.42)`;
     };
 
     const items: DrawItem[] = [];
@@ -343,23 +385,21 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
                 const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
                 curUp = [upVec.x, upVec.y, upVec.z];
               }
-              const snappedUp =
-                region.kind === "face"
-                  ? nearestOrthoUp(region.dir, curUp, region.upHint)
-                  : region.upHint;
+              const snappedUp = nearestCanonicalUp(region.dir, region.kind, curUp, region.upHint);
               onSelectView(region.dir, snappedUp);
             }}
             onDoubleClick={(ev) => {
               ev.stopPropagation();
-              if (region.kind !== "face" || !camera) return;
+              if (!camera) return;
               const camDir = new THREE.Vector3(0, 0, 1).applyQuaternion(camera.quaternion);
               const alignDot = camDir.x * region.dir[0] + camDir.y * region.dir[1] + camDir.z * region.dir[2];
+              const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+              const curUp: Vec3 = [upVec.x, upVec.y, upVec.z];
               if (alignDot > 0.94) {
-                const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-                const curUp: Vec3 = [upVec.x, upVec.y, upVec.z];
-                onSelectView(region.dir, rollAlignedUpCW(region.dir, curUp));
+                const rollStep = region.kind === "corner" ? (2 * Math.PI) / 3 : Math.PI / 2;
+                onSelectView(region.dir, rollAlignedUpByAngle(region.dir, curUp, rollStep));
               } else {
-                onSelectView(region.dir, region.upHint);
+                onSelectView(region.dir, nearestCanonicalUp(region.dir, region.kind, curUp, region.upHint));
               }
             }}
           >
@@ -367,7 +407,7 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
               points={pointsAttr}
               fill={fillFor(shade, region.kind, isHover)}
               stroke={strokeColor}
-              strokeWidth={region.kind === "face" ? 1.15 : 0.85}
+              strokeWidth={region.kind === "face" ? 0.95 : 0.70}
               strokeLinejoin="round"
             />
             {showLabel && (
@@ -527,9 +567,9 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
           inset: 0,
           clipPath: hullClipPath,
           WebkitClipPath: hullClipPath,
-          backdropFilter: "blur(5px) saturate(150%)",
-          WebkitBackdropFilter: "blur(5px) saturate(150%)",
-          background: isLightMode ? "rgba(241, 245, 249, 0.16)" : "rgba(15, 23, 42, 0.22)",
+          backdropFilter: "blur(3px) saturate(145%)",
+          WebkitBackdropFilter: "blur(3px) saturate(145%)",
+          background: isLightMode ? "rgba(241, 245, 249, 0.10)" : "rgba(15, 23, 42, 0.16)",
           pointerEvents: "none"
         }}
       />

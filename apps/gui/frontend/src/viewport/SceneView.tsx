@@ -1534,6 +1534,7 @@ export function SceneView(props: SceneViewProps) {
             wireframe: false
           });
           const mesh = new THREE.Mesh(geo, mat);
+          mesh.frustumCulled = false;
 
           let edgeObject: THREE.LineSegments | THREE.Mesh;
           let edgeGeometry: THREE.BufferGeometry | null = null;
@@ -1572,6 +1573,7 @@ export function SceneView(props: SceneViewProps) {
             edgeObject = new THREE.Mesh(geo, edgeMat);
           }
           edgeObject.visible = false;
+          edgeObject.frustumCulled = false;
           edgeObject.raycast = () => undefined;
 
           group.add(mesh);
@@ -1632,6 +1634,7 @@ export function SceneView(props: SceneViewProps) {
       geo.setIndex(new THREE.BufferAttribute(new Uint32Array(sharedPairs), 1));
       const lines = new THREE.LineSegments(geo, feMat);
       lines.renderOrder = 10;
+      lines.frustumCulled = false;
       lines.raycast = () => undefined;
       lines.userData = { zoneIndex: zone.meta.zone_index };
       group.add(lines);
@@ -1657,6 +1660,7 @@ export function SceneView(props: SceneViewProps) {
       if (attr && attr.array.length === coords.length) {
         (attr.array as Float32Array).set(coords);
         attr.needsUpdate = true;
+        ls.geometry.computeBoundingSphere();
       }
     }
   }, [liveCoords, showFeatureEdges]);
@@ -1845,7 +1849,7 @@ export function SceneView(props: SceneViewProps) {
       const wantWire = renderMode === "wireframe";
       const xrayMode = xrayUnselectedOnSelect && selectedKeySet.size > 0;
       mat.wireframe = false;
-      mat.polygonOffset = wantEdges || (xrayMode && isSelected);
+      mat.polygonOffset = wantEdges || showFeatureEdges || (xrayMode && isSelected);
       mat.polygonOffsetFactor = 1;
       mat.polygonOffsetUnits = 1;
 
@@ -1921,6 +1925,7 @@ export function SceneView(props: SceneViewProps) {
     surfaceModes,
     hiddenKeys,
     renderMode,
+    showFeatureEdges,
     selection,
     selectedPatches,
     activePatchSelection

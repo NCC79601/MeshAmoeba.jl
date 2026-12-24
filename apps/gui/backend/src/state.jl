@@ -407,11 +407,11 @@ function _extract_raw_patch_boundary_edges!(
         zone::UnstructuredZone{Float64},
         node_to_local::Dict{Int, Int}
 )
-    # Collect unsplit edges per patch: an edge is a feature edge if shared by >= 2 distinct
-    # patches or if it appears only once inside its owning patch (open patch perimeter).
-    edge_patch = Dict{Tuple{Int, Int}, Int}()
-    edge_count = Dict{Tuple{Int, Int}, Int}()
-    for (pi, pname) in enumerate(sort!(collect(keys(zone.patches))))
+    # Strict per-raw-patch perimeter extraction: overlapping raw CGNS patches (e.g.
+    # BLADE ∩ BLD HIGH) share interior faces, so inter-patch checks would emit every
+    # interior edge. An unsplit edge is a true perimeter edge iff it appears once inside
+    # at least one raw patch.
+    for pname in sort!(collect(keys(zone.patches)))
         patch = zone.patches[pname]
         seen_in_patch = Dict{Tuple{Int, Int}, Int}()
         for f in 1:n_faces(patch)
@@ -426,17 +426,7 @@ function _extract_raw_patch_boundary_edges!(
             end
         end
         for (key, cnt) in seen_in_patch
-            edge_count[key] = get(edge_count, key, 0) + cnt
-            prev_p = get(edge_patch, key, 0)
-            if prev_p == 0
-                edge_patch[key] = pi
-            elseif prev_p != pi
-                edge_patch[key] = -1
-            end
-        end
-    end
-    for (key, owner) in edge_patch
-        if owner == -1 || get(edge_count, key, 0) == 1
+            cnt == 1 || continue
             la = get(node_to_local, key[1], 0)
             lb = get(node_to_local, key[2], 0)
             (la > 0 && lb > 0 && la != lb) &&
