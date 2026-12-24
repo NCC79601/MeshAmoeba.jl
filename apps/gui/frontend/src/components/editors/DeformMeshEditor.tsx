@@ -132,7 +132,6 @@ export interface DeformMeshEditorProps {
   onToggleShowNegativeCells: (show: boolean) => void;
   onMaxNegativeCellsChange: (maxCells: number) => void;
   onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
-  bezierSegToggleRequest?: { seq: number; axis: "u" | "v"; lineIdx: number; segIdx: number; straight: boolean } | null;
   onPickHit: (hit: PickedSurfaceHit) => void;
   onClearPick: () => void;
   onUnitMode: (m: "dimensionless" | "dimensional") => void;
@@ -357,8 +356,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         cpFlat,
         [nuBlock, b.n_cp[1] ?? 2],
         [b.degrees[0] ?? 1, b.degrees[1] ?? 1],
-        Math.max(64, (nuBlock - 1) * 16),
-        b.curve_type ?? "bspline"
+        Math.max(64, (nuBlock - 1) * 16)
       ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
       return {
         blockName: b.name,
@@ -669,7 +667,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           onCps2dBatchDragEnd={props.onCps2dBatchDragEnd}
           onBaselineCpChange={props.onBaselineCpChange}
           onViewportContextMenu={props.onViewportContextMenu}
-          bezierSegToggleRequest={props.bezierSegToggleRequest}
           lastPick={props.lastPick}
           evalMs={props.evalMs}
           toastInfo={props.toastInfo}

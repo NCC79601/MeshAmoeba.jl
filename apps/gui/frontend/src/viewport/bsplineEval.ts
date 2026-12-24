@@ -38,47 +38,14 @@ function findSpan(nCp: number, degree: number, u: number, knots: number[]): numb
   return mid;
 }
 
-export type CurveType = "bspline" | "bezier_hermite";
-
 /**
- * Construct a clamped degree-3 knot vector encoding a piecewise C^1 cubic Bezier /
- * Hermite spline with multiplicity-3 interior knots (`nCp >= 4`, `(nCp - 1) % 3 == 0`).
- */
-export function piecewiseCubicBezierKnots(nCp: number): number[] {
-  if (nCp < 4 || (nCp - 1) % 3 !== 0) {
-    throw new Error(
-      `piecewiseCubicBezierKnots requires nCp >= 4 and (nCp - 1) % 3 === 0, got ${nCp}`
-    );
-  }
-  const nSeg = Math.floor((nCp - 1) / 3);
-  const knots = new Array<number>(nCp + 4).fill(0);
-  for (let s = 1; s < nSeg; s += 1) {
-    const u = s / nSeg;
-    const base = 4 + 3 * (s - 1);
-    knots[base] = u;
-    knots[base + 1] = u;
-    knots[base + 2] = u;
-  }
-  for (let i = nCp; i < nCp + 4; i += 1) knots[i] = 1;
-  return knots;
-}
-
-function axisKnots(nCp: number, degree: number, curveType: CurveType = "bspline"): number[] {
-  if (curveType === "bezier_hermite" && degree === 3 && nCp >= 4 && (nCp - 1) % 3 === 0) {
-    return piecewiseCubicBezierKnots(nCp);
-  }
-  return clampedUniformKnots(nCp, degree);
-}
-
-/**
- * Evaluate a clamped open uniform B-spline (or piecewise cubic Bezier) curve through
- * 2D or 3D control points. Returns `nSamples` points uniformly sampled over `u in [0, 1]`.
+ * Evaluate a clamped open uniform B-spline curve through 2D or 3D control points.
+ * Returns `nSamples` points uniformly sampled over `u in [0, 1]`.
  */
 export function evalClampedUniformBSplineCurve(
   ctrlPts: number[][],
   degree: number,
-  nSamples = 25,
-  curveType: CurveType = "bspline"
+  nSamples = 25
 ): number[][] {
   const nCp = ctrlPts.length;
   if (nCp === 0) return [];
@@ -87,7 +54,7 @@ export function evalClampedUniformBSplineCurve(
 
   const p = Math.max(1, Math.min(degree, nCp - 1));
   const ns = Math.max(2, nSamples);
-  const knots = axisKnots(nCp, p, curveType);
+  const knots = clampedUniformKnots(nCp, p);
   const out: number[][] = new Array(ns);
   const d: number[][] = Array.from({ length: p + 1 }, () => new Array<number>(dim).fill(0));
 
@@ -125,8 +92,7 @@ export function sample2DBlockBoundaryCurves(
   cpCoords: number[][],
   nCp: number[],
   degrees: number[],
-  nSamples = 25,
-  curveType: CurveType = "bspline"
+  nSamples = 25
 ): number[][][] {
   if (nCp.length < 2 || degrees.length < 2) return [];
   const nu = nCp[0];
@@ -140,12 +106,12 @@ export function sample2DBlockBoundaryCurves(
   for (const jFixed of [0, nv - 1]) {
     const row: number[][] = new Array(nu);
     for (let i = 0; i < nu; i += 1) row[i] = at(i, jFixed);
-    curves.push(evalClampedUniformBSplineCurve(row, du, nSamples, curveType));
+    curves.push(evalClampedUniformBSplineCurve(row, du, nSamples));
   }
   for (const iFixed of [0, nu - 1]) {
     const col: number[][] = new Array(nv);
     for (let j = 0; j < nv; j += 1) col[j] = at(iFixed, j);
-    curves.push(evalClampedUniformBSplineCurve(col, dv, nSamples, curveType));
+    curves.push(evalClampedUniformBSplineCurve(col, dv, nSamples));
   }
   return curves;
 }
@@ -157,12 +123,11 @@ export function sample2DBlockBoundaryCurves(
 function basisAndDeriv1D(
   u: number,
   nCp: number,
-  degree: number,
-  curveType: CurveType = "bspline"
+  degree: number
 ): { span: number; N: number[]; dN: number[] } {
   const p = Math.max(1, Math.min(degree, nCp - 1));
   const uc = Math.max(0, Math.min(1, u));
-  const knots = axisKnots(nCp, p, curveType);
+  const knots = clampedUniformKnots(nCp, p);
   const span = findSpan(nCp, p, uc, knots);
   const ndu: number[][] = Array.from({ length: p + 1 }, () => new Array<number>(p + 1).fill(0));
   const left = new Array<number>(p + 1).fill(0);
@@ -208,15 +173,14 @@ export function eval2DBSplineSurface(
   v: number,
   cpCoords: number[][],
   nCp: number[],
-  degrees: number[],
-  curveType: CurveType = "bspline"
+  degrees: number[]
 ): { pos: [number, number]; du: [number, number]; dv: [number, number] } {
   const nu = nCp[0] ?? 2;
   const nv = nCp[1] ?? 2;
   const pu = Math.max(1, Math.min(degrees[0] ?? 1, nu - 1));
   const pv = Math.max(1, Math.min(degrees[1] ?? 1, nv - 1));
-  const bu = basisAndDeriv1D(u, nu, pu, curveType);
-  const bv = basisAndDeriv1D(v, nv, pv, "bspline");
+  const bu = basisAndDeriv1D(u, nu, pu);
+  const bv = basisAndDeriv1D(v, nv, pv);
   let pz = 0;
   let pr = 0;
   let duz = 0;
@@ -259,8 +223,7 @@ export function invert2DBSplineParam(
   r: number,
   cpCoords0: number[][],
   nCp: number[],
-  degrees: number[],
-  curveType: CurveType = "bspline"
+  degrees: number[]
 ): [number, number] | null {
   if (cpCoords0.length === 0 || nCp.length < 2 || degrees.length < 2) return null;
   let zMin = Infinity;
@@ -285,7 +248,7 @@ export function invert2DBSplineParam(
   let u = Math.max(0, Math.min(1, (z - zMin) / spanZ));
   let v = Math.max(0, Math.min(1, (r - rMin) / spanR));
   for (let iter = 0; iter < 5; iter += 1) {
-    const ev = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees, curveType);
+    const ev = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees);
     const fz = ev.pos[0] - z;
     const fr = ev.pos[1] - r;
     if (fz * fz + fr * fr <= 1e-18 * (spanZ * spanZ + spanR * spanR)) break;
@@ -498,8 +461,7 @@ export function invert2DBSplinePoint(
   r: number,
   cpCoords: number[][],
   nCp: number[],
-  degrees: number[],
-  curveType: CurveType = "bspline"
+  degrees: number[]
 ): [number, number] {
   const nu = nCp[0] ?? 2;
   const nv = nCp[1] ?? 2;
@@ -512,7 +474,7 @@ export function invert2DBSplinePoint(
     const u = ju / su;
     for (let jv = 0; jv <= sv; jv += 1) {
       const v = jv / sv;
-      const { pos } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees, curveType);
+      const { pos } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees);
       const dz = pos[0] - z;
       const dr = pos[1] - r;
       const d2 = dz * dz + dr * dr;
@@ -526,7 +488,7 @@ export function invert2DBSplinePoint(
   let u = bestU;
   let v = bestV;
   for (let it = 0; it < 12; it += 1) {
-    const { pos, du, dv } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees, curveType);
+    const { pos, du, dv } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees);
     const fz = pos[0] - z;
     const fr = pos[1] - r;
     if (fz * fz + fr * fr < 1e-20) break;
@@ -541,7 +503,7 @@ export function invert2DBSplinePoint(
     for (let ls = 0; ls < 6; ls += 1) {
       nextU = Math.max(0, Math.min(1, u - alpha * stepU));
       nextV = Math.max(0, Math.min(1, v - alpha * stepV));
-      const { pos: np } = eval2DBSplineSurface(nextU, nextV, cpCoords, nCp, degrees, curveType);
+      const { pos: np } = eval2DBSplineSurface(nextU, nextV, cpCoords, nCp, degrees);
       const nd2 = (np[0] - z) ** 2 + (np[1] - r) ** 2;
       if (nd2 < curD2) break;
       alpha *= 0.5;
@@ -563,8 +525,7 @@ export function deform2DMeridionalCurve(
   cpCoords0: number[][],
   cpCoordsLive: number[][],
   nCp: number[],
-  degrees: number[],
-  curveType: CurveType = "bspline"
+  degrees: number[]
 ): [number, number][] {
   if (
     pts.length === 0 ||
@@ -585,9 +546,9 @@ export function deform2DMeridionalCurve(
   if (maxDelta < 1e-12) return pts;
 
   return pts.map(([z, r]) => {
-    const [u, v] = invert2DBSplinePoint(z, r, cpCoords0, nCp, degrees, curveType);
-    const { pos: p0 } = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees, curveType);
-    const { pos: p1 } = eval2DBSplineSurface(u, v, cpCoordsLive, nCp, degrees, curveType);
+    const [u, v] = invert2DBSplinePoint(z, r, cpCoords0, nCp, degrees);
+    const { pos: p0 } = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees);
+    const { pos: p1 } = eval2DBSplineSurface(u, v, cpCoordsLive, nCp, degrees);
     const offZ = z - p0[0];
     const offR = r - p0[1];
     return [p1[0] + offZ, Math.max(0, p1[1] + offR)];

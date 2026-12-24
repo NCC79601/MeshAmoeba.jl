@@ -467,7 +467,6 @@ export function SceneView(props: SceneViewProps) {
     onBaselineCp2dChange,
     onBaselineCp2dBatchChange,
     onViewportContextMenu,
-    bezierSegToggleRequest,
     onFitCamera,
     lastPick,
     toastInfo
@@ -2392,8 +2391,6 @@ export function SceneView(props: SceneViewProps) {
         const active2dLive = active2dBlk
           ? liveBlockCpCoords?.[active2dBlk.index - 1] ?? active2dBlk.cp_coords
           : null;
-        const active2dCurveType =
-          active2dBlk?.curve_type === "bezier_hermite" ? "bezier_hermite" : "bspline";
         const resW = Math.max(1, threeCtx.renderer.domElement.clientWidth || 1);
         const resH = Math.max(1, threeCtx.renderer.domElement.clientHeight || 1);
         const addCurve = (pts: [number, number][], color: number) => {
@@ -2405,8 +2402,7 @@ export function SceneView(props: SceneViewProps) {
                   active2dBlk.cp_coords0,
                   active2dLive,
                   [active2dBlk.n_cp[0] ?? 2, active2dBlk.n_cp[1] ?? 2],
-                  [active2dBlk.degrees[0] ?? 1, active2dBlk.degrees[1] ?? 1],
-                  active2dCurveType
+                  [active2dBlk.degrees[0] ?? 1, active2dBlk.degrees[1] ?? 1]
                 )
               : pts;
           const flat: number[] = new Array(drawPts.length * 3);
@@ -2646,8 +2642,6 @@ export function SceneView(props: SceneViewProps) {
         layerEditMode={layerEditMode}
         onInsertLayer={onInsertLayer}
         onDeleteLayer={onDeleteLayer}
-        onViewportContextMenu={onViewportContextMenu}
-        bezierSegToggleRequest={bezierSegToggleRequest}
       />
 
       {marquee && (

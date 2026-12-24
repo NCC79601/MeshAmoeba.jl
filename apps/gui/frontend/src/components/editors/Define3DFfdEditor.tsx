@@ -189,8 +189,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         cpFlat,
         [ni, nj],
         [p, q],
-        24,
-        blk.curve_type ?? "bspline"
+        24
       ).map((curve) => curve.map((pt) => [pt[0] ?? 0, pt[1] ?? 0] as [number, number]));
       return {
         blockName: blk.name,
@@ -212,33 +211,6 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     const parentBlk = allBlocks.find((b) => b.name === activeBlock.parent);
     return Boolean(parentBlk && parentBlk.dim === 2);
   }, [activeBlock, allBlocks]);
-
-  const handleExpandSelectionAlong = (axis: 0 | 1 | 2) => {
-    if (!activeBlock) return;
-    const ni = activeBlock.n_cp[0] ?? 1;
-    const nj = activeBlock.n_cp[1] ?? 1;
-    const nk = activeBlock.n_cp[2] ?? 1;
-    const seed = selectedCpIndices.length > 0 ? selectedCpIndices : [selectedCpIdx];
-    const expanded = new Set<number>();
-    for (const idx1 of seed) {
-      const idx0 = idx1 - 1;
-      if (idx0 < 0 || idx0 >= ni * nj * nk) continue;
-      const i0 = idx0 % ni;
-      const j0 = Math.floor(idx0 / ni) % nj;
-      const k0 = Math.floor(idx0 / (ni * nj));
-      if (axis === 0) {
-        for (let i = 0; i < ni; i += 1) expanded.add(i + ni * j0 + ni * nj * k0 + 1);
-      } else if (axis === 1) {
-        for (let j = 0; j < nj; j += 1) expanded.add(i0 + ni * j + ni * nj * k0 + 1);
-      } else {
-        for (let k = 0; k < nk; k += 1) expanded.add(i0 + ni * j0 + ni * nj * k + 1);
-      }
-    }
-    if (expanded.size > 0) {
-      props.onToolMode("gizmo");
-      props.onSelectCpIndices(Array.from(expanded).sort((a, b) => a - b));
-    }
-  };
 
   const hasZones = Boolean(app && app.zones.length > 0);
   const [createOpen, setCreateOpen] = useState(false);
@@ -1194,36 +1166,6 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       Clear
                     </Button>
                   )}
-                </div>
-              </div>
-
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="field-label">Expand Line</span>
-                <div
-                  style={{
-                    display: "inline-flex",
-                    borderRadius: 6,
-                    border: "1px solid var(--colorNeutralStroke2)",
-                    overflow: "hidden"
-                  }}
-                >
-                  {(["i", "j", "k"] as const).map((lbl, ax) => (
-                    <Tooltip
-                      key={lbl}
-                      content={`Select entire ${lbl}-line(s) containing selected CPs`}
-                      relationship="label"
-                    >
-                      <Button
-                        size="small"
-                        appearance="subtle"
-                        style={{ minWidth: 32, borderRadius: 0 }}
-                        disabled={nTotalCps === 0 || selectedCpIndices.length === 0}
-                        onClick={() => handleExpandSelectionAlong(ax as 0 | 1 | 2)}
-                      >
-                        {lbl}
-                      </Button>
-                    </Tooltip>
-                  ))}
                 </div>
               </div>
 

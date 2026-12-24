@@ -79,14 +79,8 @@ export interface Define2DFfdEditorProps {
   onCameraChange?: (cam: TabCameraState) => void;
   onFitView?: () => void;
   onViewportContextMenu?: (target: ViewportContextTarget, x: number, y: number) => void;
-  bezierSegToggleRequest?: { seq: number; axis: "u" | "v"; lineIdx: number; segIdx: number; straight: boolean } | null;
   onNotify: (intent: "info" | "success" | "warning" | "error", title: string, body?: string) => void;
 }
-
-const CURVE_TYPE_OPTIONS = [
-  { value: "bspline", label: "B-Spline (C², Recommended)" },
-  { value: "bezier_hermite", label: "Bi-Cubic Bézier (C¹)" }
-];
 
 const ZONE_FLOWPATH_PALETTE: ReadonlyArray<readonly [string, string]> = [
   ["#0d9488", "#f59e0b"],
@@ -168,17 +162,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const [newName, setNewName] = useState("");
   const [newNcp, setNewNcp] = useState<[string, string]>(["4", "3"]);
   const [newDeg, setNewDeg] = useState<[string, string]>(["3", "2"]);
-  const [newCurveType, setNewCurveType] = useState<"bspline" | "bezier_hermite">("bspline");
-  const [newBezierSegs, setNewBezierSegs] = useState("2");
-  const [newBezierSegsV, setNewBezierSegsV] = useState("1");
   const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
 
   // Active block edits
   const [editNcp, setEditNcp] = useState<[string, string]>(["4", "3"]);
   const [editDeg, setEditDeg] = useState<[string, string]>(["3", "2"]);
-  const [editCurveType, setEditCurveType] = useState<"bspline" | "bezier_hermite">("bspline");
-  const [editBezierSegs, setEditBezierSegs] = useState("2");
-  const [editBezierSegsV, setEditBezierSegsV] = useState("1");
   const [editClamp, setEditClamp] = useState<[[string, string], [string, string]]>([
     ["0", "0"],
     ["0", "0"]
@@ -223,8 +211,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
         cpFlat,
         [nuBlock, b.n_cp[1] ?? 2],
         [b.degrees[0] ?? 1, b.degrees[1] ?? 2],
-        Math.max(64, (nuBlock - 1) * 16),
-        b.curve_type ?? "bspline"
+        Math.max(64, (nuBlock - 1) * 16)
       ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
       return {
         blockName: b.name,
@@ -283,18 +270,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     if (!activeBlock) return;
     setEditNcp([String(activeBlock.n_cp[0] ?? 2), String(activeBlock.n_cp[1] ?? 2)]);
     setEditDeg([String(activeBlock.degrees[0] ?? 1), String(activeBlock.degrees[1] ?? 1)]);
-    const ct = activeBlock.curve_type === "bezier_hermite" ? "bezier_hermite" : "bspline";
-    setEditCurveType(ct);
-    if (ct === "bezier_hermite") {
-      setEditBezierSegs(String(Math.max(1, Math.floor(((activeBlock.n_cp[0] ?? 4) - 1) / 3))));
-      const isBiCubicV =
-        (activeBlock.degrees[1] ?? 1) === 3 &&
-        (activeBlock.n_cp[1] ?? 2) >= 4 &&
-        ((activeBlock.n_cp[1] ?? 2) - 1) % 3 === 0;
-      setEditBezierSegsV(
-        isBiCubicV ? String(Math.max(1, Math.floor(((activeBlock.n_cp[1] ?? 4) - 1) / 3))) : "1"
-      );
-    }
     setEditClamp([
       [String(activeBlock.clamped_faces[0]?.[0] ?? 0), String(activeBlock.clamped_faces[0]?.[1] ?? 0)],
       [String(activeBlock.clamped_faces[1]?.[0] ?? 0), String(activeBlock.clamped_faces[1]?.[1] ?? 0)]
@@ -334,19 +309,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   };
 
   const handleCreate2DBlock = () => {
-    const segs = intVal(newBezierSegs, 2, 1);
-    const segsV = intVal(newBezierSegsV, 1, 1);
-    const ncp =
-      newCurveType === "bezier_hermite"
-        ? [3 * segs + 1, 3 * segsV + 1]
-        : [intVal(newNcp[0], 4, 2), intVal(newNcp[1], 3, 2)];
-    const deg =
-      newCurveType === "bezier_hermite"
-        ? [3, 3]
-        : [
-            Math.min(intVal(newDeg[0], 3, 1), Math.min(ncp[0] - 1, 3)),
-            Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))
-          ];
+    const ncp = [intVal(newNcp[0], 4, 2), intVal(newNcp[1], 3, 2)];
+    const deg = [
+      Math.min(intVal(newDeg[0], 3, 1), Math.min(ncp[0] - 1, 3)),
+      Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))
+    ];
     const body: Record<string, unknown> = {
       action: "create_block",
       name: newName.trim(),
@@ -354,7 +321,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       dim: 2,
       n_cp: ncp,
       degrees: deg,
-      curve_type: newCurveType,
       parent: "",
       nesting_mode: "root",
       target_zones: [...newTargetZones]
@@ -373,19 +339,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
 
   const handleUpdateBlock = () => {
     if (!activeBlock) return;
-    const segs = intVal(editBezierSegs, 2, 1);
-    const segsV = intVal(editBezierSegsV, 1, 1);
-    const ncp =
-      editCurveType === "bezier_hermite"
-        ? [3 * segs + 1, 3 * segsV + 1]
-        : [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
-    const deg =
-      editCurveType === "bezier_hermite"
-        ? [3, 3]
-        : [
-            Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
-            Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
-          ];
+    const ncp = [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
+    const deg = [
+      Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
+      Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
+    ];
     const clamped = [
       [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
       [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
@@ -399,7 +357,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       reset_box: false,
       n_cp: ncp,
       degrees: deg,
-      curve_type: editCurveType,
       clamped_faces: clamped,
       parent: "",
       nesting_mode: "root",
@@ -410,19 +367,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
 
   const handleReinitBlock = () => {
     if (!activeBlock) return;
-    const segs = intVal(editBezierSegs, 2, 1);
-    const segsV = intVal(editBezierSegsV, 1, 1);
-    const ncp =
-      editCurveType === "bezier_hermite"
-        ? [3 * segs + 1, 3 * segsV + 1]
-        : [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
-    const deg =
-      editCurveType === "bezier_hermite"
-        ? [3, 3]
-        : [
-            Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
-            Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
-          ];
+    const ncp = [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
+    const deg = [
+      Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
+      Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
+    ];
     const clamped = [
       [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
       [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
@@ -432,7 +381,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       block_index: activeBlock.index,
       n_cp: ncp,
       degrees: deg,
-      curve_type: editCurveType,
       clamped_faces: clamped,
       parent: "",
       nesting_mode: "root",
@@ -630,7 +578,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
           onBaselineCp2dChange={commitCp}
           onBaselineCp2dBatchChange={commitCpsBatch}
           onViewportContextMenu={props.onViewportContextMenu}
-          bezierSegToggleRequest={props.bezierSegToggleRequest}
           lastPick={null}
           evalMs={0}
           toastInfo={null}
@@ -677,85 +624,45 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                       />
                     </div>
                     <div className="field-row">
-                      <span className="field-label">Curve Type</span>
-                      <FluentDropdown
-                        ariaLabel="Curve Type"
-                        style={{ width: 152 }}
-                        value={newCurveType}
-                        options={CURVE_TYPE_OPTIONS}
-                        onChange={(v) => setNewCurveType(v as "bspline" | "bezier_hermite")}
-                      />
+                      <span className="field-label">Control Points (z, r)</span>
+                      <div className="path-row" style={{ width: 132 }}>
+                        <input
+                          className="cad-input"
+                          type="number"
+                          min={2}
+                          value={newNcp[0]}
+                          onChange={(e) => setNewNcp([e.target.value, newNcp[1]])}
+                        />
+                        <input
+                          className="cad-input"
+                          type="number"
+                          min={2}
+                          value={newNcp[1]}
+                          onChange={(e) => setNewNcp([newNcp[0], e.target.value])}
+                        />
+                      </div>
                     </div>
-                    {newCurveType === "bezier_hermite" ? (
-                      <>
-                        <div className="field-row">
-                          <span className="field-label">Segments (z, r)</span>
-                          <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={1}
-                              value={newBezierSegs}
-                              onChange={(e) => setNewBezierSegs(e.target.value)}
-                            />
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={1}
-                              value={newBezierSegsV}
-                              onChange={(e) => setNewBezierSegsV(e.target.value)}
-                            />
-                          </div>
-                        </div>
-                        <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
-                          Bi-cubic (deg 3×3). Right-click any boundary segment to switch Straight /
-                          Curve.
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div className="field-row">
-                          <span className="field-label">Control Points (z, r)</span>
-                          <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={2}
-                              value={newNcp[0]}
-                              onChange={(e) => setNewNcp([e.target.value, newNcp[1]])}
-                            />
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={2}
-                              value={newNcp[1]}
-                              onChange={(e) => setNewNcp([newNcp[0], e.target.value])}
-                            />
-                          </div>
-                        </div>
-                        <div className="field-row">
-                          <span className="field-label">Degrees (z, r)</span>
-                          <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={1}
-                              max={3}
-                              value={newDeg[0]}
-                              onChange={(e) => setNewDeg([e.target.value, newDeg[1]])}
-                            />
-                            <input
-                              className="cad-input"
-                              type="number"
-                              min={1}
-                              max={3}
-                              value={newDeg[1]}
-                              onChange={(e) => setNewDeg([newDeg[0], e.target.value])}
-                            />
-                          </div>
-                        </div>
-                      </>
-                    )}
+                    <div className="field-row">
+                      <span className="field-label">Degrees (z, r)</span>
+                      <div className="path-row" style={{ width: 132 }}>
+                        <input
+                          className="cad-input"
+                          type="number"
+                          min={1}
+                          max={3}
+                          value={newDeg[0]}
+                          onChange={(e) => setNewDeg([e.target.value, newDeg[1]])}
+                        />
+                        <input
+                          className="cad-input"
+                          type="number"
+                          min={1}
+                          max={3}
+                          value={newDeg[1]}
+                          onChange={(e) => setNewDeg([newDeg[0], e.target.value])}
+                        />
+                      </div>
+                    </div>
                     {multiZone && (
                       <div className="field-stack">
                         <span className="field-label">Target Zones (empty = all)</span>
@@ -842,89 +749,45 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                     {activeBlock && (
                       <>
                         <div className="field-row">
-                          <span className="field-label">Curve Type</span>
-                          <FluentDropdown
-                            ariaLabel="Edit Curve Type"
-                            style={{ width: 152 }}
-                            value={editCurveType}
-                            options={CURVE_TYPE_OPTIONS}
-                            onChange={(v) => setEditCurveType(v as "bspline" | "bezier_hermite")}
-                          />
+                          <span className="field-label">Control Points (z, r)</span>
+                          <div className="path-row" style={{ width: 132 }}>
+                            <input
+                              className="cad-input"
+                              type="number"
+                              min={2}
+                              value={editNcp[0]}
+                              onChange={(e) => setEditNcp([e.target.value, editNcp[1]])}
+                            />
+                            <input
+                              className="cad-input"
+                              type="number"
+                              min={2}
+                              value={editNcp[1]}
+                              onChange={(e) => setEditNcp([editNcp[0], e.target.value])}
+                            />
+                          </div>
                         </div>
-                        {editCurveType === "bezier_hermite" ? (
-                          <>
-                            <div className="field-row">
-                              <span className="field-label">Segments (z, r)</span>
-                              <div className="path-row" style={{ width: 132 }}>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={1}
-                                  value={editBezierSegs}
-                                  onChange={(e) => setEditBezierSegs(e.target.value)}
-                                />
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={1}
-                                  value={editBezierSegsV}
-                                  onChange={(e) => setEditBezierSegsV(e.target.value)}
-                                />
-                              </div>
-                            </div>
-                            {activeBlock.curve_type === "bezier_hermite" &&
-                              ((activeBlock.degrees[1] ?? 1) !== 3 ||
-                                ((activeBlock.n_cp[1] ?? 2) - 1) % 3 !== 0) && (
-                                <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
-                                  Legacy linear span (deg_r = {activeBlock.degrees[1] ?? 1}); Update
-                                  or Re-init upgrades to Bi-Cubic Bézier.
-                                </div>
-                              )}
-                          </>
-                        ) : (
-                          <>
-                            <div className="field-row">
-                              <span className="field-label">Control Points (z, r)</span>
-                              <div className="path-row" style={{ width: 132 }}>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={2}
-                                  value={editNcp[0]}
-                                  onChange={(e) => setEditNcp([e.target.value, editNcp[1]])}
-                                />
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={2}
-                                  value={editNcp[1]}
-                                  onChange={(e) => setEditNcp([editNcp[0], e.target.value])}
-                                />
-                              </div>
-                            </div>
-                            <div className="field-row">
-                              <span className="field-label">Degrees (z, r)</span>
-                              <div className="path-row" style={{ width: 132 }}>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={1}
-                                  max={3}
-                                  value={editDeg[0]}
-                                  onChange={(e) => setEditDeg([e.target.value, editDeg[1]])}
-                                />
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={1}
-                                  max={3}
-                                  value={editDeg[1]}
-                                  onChange={(e) => setEditDeg([editDeg[0], e.target.value])}
-                                />
-                              </div>
-                            </div>
-                          </>
-                        )}
+                        <div className="field-row">
+                          <span className="field-label">Degrees (z, r)</span>
+                          <div className="path-row" style={{ width: 132 }}>
+                            <input
+                              className="cad-input"
+                              type="number"
+                              min={1}
+                              max={3}
+                              value={editDeg[0]}
+                              onChange={(e) => setEditDeg([e.target.value, editDeg[1]])}
+                            />
+                            <input
+                              className="cad-input"
+                              type="number"
+                              min={1}
+                              max={3}
+                              value={editDeg[1]}
+                              onChange={(e) => setEditDeg([editDeg[0], e.target.value])}
+                            />
+                          </div>
+                        </div>
                         <div className="field-row">
                           <span className="field-label">Clamped z (- / +)</span>
                           <div className="path-row" style={{ width: 132 }}>
@@ -1012,14 +875,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             style={{ flex: 1 }}
                             disabled={
                               busy ||
-                              ((editCurveType === "bezier_hermite"
-                                ? (activeBlock.n_cp[0] ?? 4) < 7
-                                : (activeBlock.n_cp[0] ?? 2) < 3) &&
-                                (editCurveType === "bezier_hermite" &&
-                                (activeBlock.degrees[1] ?? 1) === 3 &&
-                                ((activeBlock.n_cp[1] ?? 2) - 1) % 3 === 0
-                                  ? (activeBlock.n_cp[1] ?? 4) < 7
-                                  : (activeBlock.n_cp[1] ?? 2) < 3))
+                              ((activeBlock.n_cp[0] ?? 2) < 3 && (activeBlock.n_cp[1] ?? 2) < 3)
                             }
                             checked={layerEditMode === "delete"}
                             onClick={() =>

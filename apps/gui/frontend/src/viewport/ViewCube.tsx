@@ -274,6 +274,81 @@ interface DrawItem {
   node: JSX.Element;
 }
 
+export interface ViewCubeClickState {
+  regionId: string | null;
+  time: number;
+  count: number;
+  pendingDir: Vec3 | null;
+  pendingUp: Vec3 | null;
+  pendingTime: number;
+}
+
+export const VIEWCUBE_MULTI_CLICK_MS = 450;
+export const VIEWCUBE_TARGET_MEM_MS = 800;
+
+/**
+ * Pure state machine for ViewCube region clicks:
+ * - Single click aligns to the clicked region using nearest canonical up.
+ * - Even clicks (2, 4, 6, ...) roll counter-clockwise (-90° for faces/edges, -120° for corners).
+ * - Rapid odd clicks >= 3 preserve the pending rolled target so continuous multi-clicks
+ *   accumulate rotations cleanly (e.g. 6 rapid clicks = 3 x 90° CCW).
+ */
+export function advanceViewCubeClickState(
+  prev: ViewCubeClickState,
+  region: { id: string; kind: "face" | "edge" | "corner"; dir: Vec3; upHint: Vec3 },
+  currentUp: Vec3 | null,
+  nowMs: number
+): { nextState: ViewCubeClickState; target: { dir: Vec3; up: Vec3 } | null } {
+  const isSame = prev.regionId === region.id && nowMs - prev.time <= VIEWCUBE_MULTI_CLICK_MS;
+  const count = isSame ? prev.count + 1 : 1;
+  const hasPending =
+    prev.regionId === region.id &&
+    prev.pendingUp !== null &&
+    nowMs - prev.pendingTime <= VIEWCUBE_TARGET_MEM_MS;
+  const baseUp = hasPending ? prev.pendingUp! : currentUp ?? region.upHint;
+
+  if (count === 1) {
+    const snappedUp = nearestCanonicalUp(region.dir, region.kind, currentUp, region.upHint);
+    return {
+      nextState: {
+        regionId: region.id,
+        time: nowMs,
+        count: 1,
+        pendingDir: region.dir,
+        pendingUp: snappedUp,
+        pendingTime: nowMs
+      },
+      target: { dir: region.dir, up: snappedUp }
+    };
+  }
+  if (count % 2 === 0) {
+    const rollStep = region.kind === "corner" ? -(2 * Math.PI) / 3 : -Math.PI / 2;
+    const nextUp = rollAlignedUpByAngle(region.dir, baseUp, rollStep);
+    return {
+      nextState: {
+        regionId: region.id,
+        time: nowMs,
+        count,
+        pendingDir: region.dir,
+        pendingUp: nextUp,
+        pendingTime: nowMs
+      },
+      target: { dir: region.dir, up: nextUp }
+    };
+  }
+  return {
+    nextState: {
+      regionId: region.id,
+      time: nowMs,
+      count,
+      pendingDir: prev.pendingDir ?? region.dir,
+      pendingUp: prev.pendingUp ?? baseUp,
+      pendingTime: prev.pendingTime || nowMs
+    },
+    target: null
+  };
+}
+
 /**
  * Interactive SVG 45-degree chamfered 3D orientation cube with rigidly attached
  * corner-mounted RGB XYZ triad synchronized live with the main camera quaternion.
@@ -282,6 +357,14 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [, setTick] = useState(0);
   const lastQuatRef = useRef<[number, number, number, number]>([0, 0, 0, 1]);
+  const clickStateRef = useRef<ViewCubeClickState>({
+    regionId: null,
+    time: 0,
+    count: 0,
+    pendingDir: null,
+    pendingUp: null,
+    pendingTime: 0
+  });
   const qInvRef = useRef(new THREE.Quaternion());
   const tmpVecRef = useRef(new THREE.Vector3());
 
@@ -385,22 +468,14 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
                 const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
                 curUp = [upVec.x, upVec.y, upVec.z];
               }
-              const snappedUp = nearestCanonicalUp(region.dir, region.kind, curUp, region.upHint);
-              onSelectView(region.dir, snappedUp);
-            }}
-            onDoubleClick={(ev) => {
-              ev.stopPropagation();
-              if (!camera) return;
-              const camDir = new THREE.Vector3(0, 0, 1).applyQuaternion(camera.quaternion);
-              const alignDot = camDir.x * region.dir[0] + camDir.y * region.dir[1] + camDir.z * region.dir[2];
-              const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-              const curUp: Vec3 = [upVec.x, upVec.y, upVec.z];
-              if (alignDot > 0.94) {
-                const rollStep = region.kind === "corner" ? (2 * Math.PI) / 3 : Math.PI / 2;
-                onSelectView(region.dir, rollAlignedUpByAngle(region.dir, curUp, rollStep));
-              } else {
-                onSelectView(region.dir, nearestCanonicalUp(region.dir, region.kind, curUp, region.upHint));
-              }
+              const { nextState, target } = advanceViewCubeClickState(
+                clickStateRef.current,
+                region,
+                curUp,
+                performance.now()
+              );
+              clickStateRef.current = nextState;
+              if (target) onSelectView(target.dir, target.up);
             }}
           >
             <polygon

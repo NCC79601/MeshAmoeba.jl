@@ -19,8 +19,8 @@ import { getRoleSwatchColor } from "../theme/cadTheme";
 import { validateConnection } from "../workflow/dagValidation";
 import {
   applyGroupTransform,
+  computeCpClickSelection,
   computeFullCircleRotateAngle,
-  computeVisibleBezierHandles,
   installXYPlaneVisibilityGuard,
   pruneReverseTranslateHandles,
   upgradeRotateRingsToFullCircles
@@ -33,6 +33,7 @@ import {
 } from "../viewport/SceneView";
 import {
   VIEWCUBE_GEOM,
+  advanceViewCubeClickState,
   nearestCanonicalUp,
   rollAlignedUpByAngle,
   rollAlignedUpCW
@@ -40,7 +41,6 @@ import {
 import {
   deform2DMeridionalCurve,
   evalClampedUniformBSplineCurve,
-  piecewiseCubicBezierKnots,
   sample2DBlockBoundaryCurves,
   sample3DBlockBoundaryCurves
 } from "../viewport/bsplineEval";
@@ -974,61 +974,45 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
   });
 });
 
-describe("Round 05 bezier_hermite knots and full-circle rotate gizmo", () => {
-  it("builds piecewise cubic Bezier knot vectors and evaluates C^1 boundary curves", () => {
-    expect(piecewiseCubicBezierKnots(4)).toEqual([0, 0, 0, 0, 1, 1, 1, 1]);
-    expect(piecewiseCubicBezierKnots(7)).toEqual([0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 1, 1, 1]);
-    expect(() => piecewiseCubicBezierKnots(5)).toThrow();
-    const cps: number[][] = [];
-    for (let j = 0; j < 2; j += 1) {
-      for (let i = 0; i < 7; i += 1) {
-        const y = i === 3 ? 0.5 : 0.0;
-        cps.push([i / 6, j + y]);
-      }
-    }
-    const curves = sample2DBlockBoundaryCurves(cps, [7, 2], [3, 1], 17, "bezier_hermite");
-    expect(curves).toHaveLength(4);
-    // Exact midpoint interpolation at anchor #4 (u = 0.5).
-    expect(curves[0][8][1]).toBeCloseTo(0.5, 6);
+describe("Round 13 FFD CP selection, ViewCube CCW multi-click, and full-circle rotate gizmo", () => {
+  it("supports Ctrl/Cmd toggle and Shift diagonal box selection in 2D and 3D", () => {
+    // 2D 4x3 grid: anchor=1 (0,0), Shift+click=10 (1,2) -> (0..1)x(0..2) = [1,2,5,6,9,10]
+    const r2d = computeCpClickSelection([1], 1, 10, [4, 3, 1], { shiftKey: true });
+    expect(r2d.selected).toEqual([1, 2, 5, 6, 9, 10]);
+    expect(r2d.anchor).toBe(1);
+
+    // 3D 3x3x3 grid: anchor=1 (0,0,0), Shift+click=14 (1,1,1) -> 2x2x2 cube
+    const r3d = computeCpClickSelection([1], 1, 14, [3, 3, 3], { shiftKey: true });
+    expect(r3d.selected).toEqual([1, 2, 4, 5, 10, 11, 13, 14]);
+
+    // Ctrl/Cmd toggle adds and removes single CPs without wiping others
+    const rAdd = computeCpClickSelection([1, 5], 5, 9, [4, 3, 1], { ctrlKey: true });
+    expect(rAdd.selected).toEqual([1, 5, 9]);
+    expect(rAdd.anchor).toBe(9);
+    const rRem = computeCpClickSelection(rAdd.selected, rAdd.anchor, 5, [4, 3, 1], { metaKey: true });
+    expect(rRem.selected).toEqual([1, 9]);
+    expect(rRem.anchor).toBe(5);
+
+    // Shift + Ctrl unions diagonal box with existing selection
+    const rUnion = computeCpClickSelection([12], 1, 6, [4, 3, 1], { shiftKey: true, ctrlKey: true });
+    expect(rUnion.selected).toEqual([1, 2, 5, 6, 12]);
   });
 
-  it("supports bi-cubic 2D Bezier along v and hides straight-locked segment handles", () => {
-    const nu = 7;
-    const nv = 4;
-    const cps: number[][] = [];
-    for (let j = 0; j < nv; j += 1) {
-      for (let i = 0; i < nu; i += 1) {
-        // Bow the u=0 vertical edge outward on the two interior v-handles.
-        const z = i === 0 && (j === 1 || j === 2) ? -0.25 : i / (nu - 1);
-        cps.push([z, j / (nv - 1)]);
-      }
+  it("rolls CCW on double-click and accumulates 3x90° CCW across 6 rapid clicks", () => {
+    const face = { id: "face:pz", kind: "face" as const, dir: [0, 0, 1] as [number, number, number], upHint: [0, 1, 0] as [number, number, number] };
+    let st = { regionId: null as string | null, time: 0, count: 0, pendingDir: null as [number, number, number] | null, pendingUp: null as [number, number, number] | null, pendingTime: 0 };
+    const targets: Array<[number, number, number]> = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = advanceViewCubeClickState(st, face, [0, 1, 0], 1000 + i * 120);
+      st = res.nextState;
+      if (res.target) targets.push(res.target.up);
     }
-    const curves = sample2DBlockBoundaryCurves(cps, [nu, nv], [3, 3], 17, "bezier_hermite");
-    expect(curves).toHaveLength(4);
-    // Curve 2 is u=0 along v; midpoint should bow negative along z.
-    expect(curves[2][8][0]).toBeLessThan(-0.15);
-
-    const unlocked = computeVisibleBezierHandles(
-      nu,
-      nv,
-      [],
-      { axis: "v", lineIdx: 0, segIdx: 0 },
-      { biCubicV: true }
-    );
-    expect(unlocked.has(nu * 1 + 1)).toBe(true);
-    expect(unlocked.has(nu * 2 + 1)).toBe(true);
-
-    const locked = computeVisibleBezierHandles(
-      nu,
-      nv,
-      [1],
-      { axis: "v", lineIdx: 0, segIdx: 0 },
-      { biCubicV: true, straightSegs: new Set(["v:0:0"]) }
-    );
-    expect(locked.has(nu * 1 + 1)).toBe(false);
-    expect(locked.has(nu * 2 + 1)).toBe(false);
-    // Adjacent u-handle on unlocked segment u:0:0 remains visible.
-    expect(locked.has(2)).toBe(true);
+    // Click 1 snaps to +Y; clicks 2, 4, 6 roll -90° CCW each (+Y -> +X -> -Y -> -X)
+    expect(targets).toHaveLength(4);
+    expect(targets[0][1]).toBeCloseTo(1, 10);
+    expect(targets[1][0]).toBeCloseTo(1, 10);
+    expect(targets[2][1]).toBeCloseTo(-1, 10);
+    expect(targets[3][0]).toBeCloseTo(-1, 10);
   });
 
   it("upgrades X/Y/Z rotate rings to full 2*PI while preserving the outer E ring", () => {
@@ -1166,11 +1150,11 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       [0, 0.10], [0.5, 0.10], [1, 0.10]
     ];
     const pts: [number, number][] = [[0.2, 0.06], [0.5, 0.075], [0.8, 0.09]];
-    const same = deform2DMeridionalCurve(pts, cp0, cp0, [3, 2], [2, 1], "bspline");
+    const same = deform2DMeridionalCurve(pts, cp0, cp0, [3, 2], [2, 1]);
     expect(same).toEqual(pts);
 
     const cpLive = cp0.map(([z, r]) => [z + 0.12, r + 0.04]);
-    const moved = deform2DMeridionalCurve(pts, cp0, cpLive, [3, 2], [2, 1], "bspline");
+    const moved = deform2DMeridionalCurve(pts, cp0, cpLive, [3, 2], [2, 1]);
     for (let i = 0; i < pts.length; i += 1) {
       expect(moved[i][0]).toBeCloseTo(pts[i][0] + 0.12, 6);
       expect(moved[i][1]).toBeCloseTo(pts[i][1] + 0.04, 6);
