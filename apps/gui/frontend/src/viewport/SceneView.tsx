@@ -467,6 +467,7 @@ export function SceneView(props: SceneViewProps) {
     onBaselineCp2dChange,
     onBaselineCp2dBatchChange,
     onViewportContextMenu,
+    bezierSegToggleRequest,
     onFitCamera,
     lastPick,
     toastInfo
@@ -2645,6 +2646,8 @@ export function SceneView(props: SceneViewProps) {
         layerEditMode={layerEditMode}
         onInsertLayer={onInsertLayer}
         onDeleteLayer={onDeleteLayer}
+        onViewportContextMenu={onViewportContextMenu}
+        bezierSegToggleRequest={bezierSegToggleRequest}
       />
 
       {marquee && (

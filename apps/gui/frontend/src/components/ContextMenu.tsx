@@ -71,6 +71,7 @@ export interface ContextMenuProps {
   onDeleteDv: (name: string) => void;
   onEvaluateConstraints: () => void;
   onDeleteConstraint: (name: string) => void;
+  onToggleBezierSegmentStraight?: (axis: "u" | "v", lineIdx: number, segIdx: number, straight: boolean) => void;
   onOpenZoneTransform?: (zoneIndex: number) => void;
   onSelectPeriodicity?: (zoneIndex: number) => void;
   onSelectSymmetry?: (zoneIndex: number) => void;
@@ -384,6 +385,21 @@ export function ContextMenu(props: ContextMenuProps) {
             </>
           )}
         </>
+      );
+    }
+
+    if (t.kind === "bezier_segment") {
+      return (
+        <MenuItem
+          icon={<Edit16Regular />}
+          onClick={() =>
+            act(() =>
+              props.onToggleBezierSegmentStraight?.(t.axis, t.lineIdx, t.segIdx, !t.isStraight)
+            )
+          }
+        >
+          {t.isStraight ? "Convert Segment to Curve" : "Convert Segment to Straight Line"}
+        </MenuItem>
       );
     }
 

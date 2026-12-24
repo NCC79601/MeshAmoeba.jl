@@ -10,6 +10,7 @@ import type {
   FFDInfo,
   FfdEditMode,
   GizmoTransformMode,
+  ViewportContextTarget,
   Vec3
 } from "../api/types";
 import {
@@ -65,6 +66,51 @@ export interface FFDGizmoProps {
   layerEditMode?: "none" | "insert" | "delete";
   onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
   onDeleteLayer?: (axis: number, layerIndex: number) => void;
+  onViewportContextMenu?: (target: ViewportContextTarget, clientX: number, clientY: number) => void;
+  bezierSegToggleRequest?: { seq: number; axis: "u" | "v"; lineIdx: number; segIdx: number; straight: boolean } | null;
+}
+
+export interface BezierSegRef {
+  axis: "u" | "v";
+  lineIdx: number;
+  segIdx: number;
+}
+
+export function bezierSegKey(seg: BezierSegRef): string {
+  return `${seg.axis}:${seg.lineIdx}:${seg.segIdx}`;
+}
+
+function isBiCubicVBlock(nCp: number[], degrees: number[]): boolean {
+  const nv = nCp[1] ?? 1;
+  return (degrees[1] ?? 1) === 3 && nv >= 4 && (nv - 1) % 3 === 0;
+}
+
+function computeAutoStraightVSegs(coords: Vec3[], nu: number, nv: number): Set<string> {
+  const out = new Set<string>();
+  const nSegV = Math.floor((nv - 1) / 3);
+  for (const col of [0, nu - 1]) {
+    for (let s = 0; s < nSegV; s += 1) {
+      const p0 = coords[s * 3 * nu + col];
+      const p1 = coords[(s * 3 + 1) * nu + col];
+      const p2 = coords[(s * 3 + 2) * nu + col];
+      const p3 = coords[(s * 3 + 3) * nu + col];
+      if (!p0 || !p1 || !p2 || !p3) continue;
+      const chord = Math.hypot(p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]);
+      const tol = Math.max(1e-5, chord * 1e-3);
+      const d1 = Math.hypot(
+        p1[0] - (p0[0] + (p3[0] - p0[0]) / 3),
+        p1[1] - (p0[1] + (p3[1] - p0[1]) / 3),
+        p1[2] - (p0[2] + (p3[2] - p0[2]) / 3)
+      );
+      const d2 = Math.hypot(
+        p2[0] - (p0[0] + (2 * (p3[0] - p0[0])) / 3),
+        p2[1] - (p0[1] + (2 * (p3[1] - p0[1])) / 3),
+        p2[2] - (p0[2] + (2 * (p3[2] - p0[2])) / 3)
+      );
+      if (d1 <= tol && d2 <= tol) out.add(`v:${col}:${s}`);
+    }
+  }
+  return out;
 }
 
 const CP_RADIUS_PX = 7.0;
@@ -72,38 +118,58 @@ const CP_SELECTED_RADIUS_PX = 9.0;
 const HANDLE_RADIUS_PX = 5.5;
 const OUTLINE_SAMPLES_3D = 17;
 
-function computeVisibleBezierHandles(
+export function computeVisibleBezierHandles(
   nu: number,
   nv: number,
   activeIndices: number[],
-  revealedSeg: { row: number; segIdx: number } | null
+  revealedSeg: BezierSegRef | null,
+  options?: { biCubicV?: boolean; straightSegs?: Set<string> }
 ): Set<number> {
+  const biCubicV = Boolean(options?.biCubicV);
+  const straightSegs = options?.straightSegs;
   const vis = new Set<number>();
-  const addIdx = (row: number, i: number) => {
-    if (row >= 0 && row < nv && i >= 0 && i < nu && i % 3 !== 0) {
-      vis.add(row * nu + i + 1);
-    }
+  const addUHandle = (row: number, i: number) => {
+    if (row < 0 || row >= nv || i < 0 || i >= nu || i % 3 === 0) return;
+    const segIdx = Math.floor(i / 3);
+    if (straightSegs?.has(`u:${row}:${segIdx}`)) return;
+    vis.add(row * nu + i + 1);
+  };
+  const addVHandle = (col: number, j: number) => {
+    if (!biCubicV || col < 0 || col >= nu || j < 0 || j >= nv || j % 3 === 0) return;
+    const segIdx = Math.floor(j / 3);
+    if (straightSegs?.has(`v:${col}:${segIdx}`)) return;
+    vis.add(j * nu + col + 1);
   };
   if (revealedSeg) {
-    addIdx(revealedSeg.row, revealedSeg.segIdx * 3 + 1);
-    addIdx(revealedSeg.row, revealedSeg.segIdx * 3 + 2);
+    if (revealedSeg.axis === "u") {
+      addUHandle(revealedSeg.lineIdx, revealedSeg.segIdx * 3 + 1);
+      addUHandle(revealedSeg.lineIdx, revealedSeg.segIdx * 3 + 2);
+    } else if (biCubicV) {
+      addVHandle(revealedSeg.lineIdx, revealedSeg.segIdx * 3 + 1);
+      addVHandle(revealedSeg.lineIdx, revealedSeg.segIdx * 3 + 2);
+    }
   }
   for (const idx1 of activeIndices) {
     const idx0 = idx1 - 1;
     const row = Math.floor(idx0 / nu);
     const i = idx0 - row * nu;
-    if (i % 3 === 0) {
-      addIdx(row, i - 1);
-      addIdx(row, i + 1);
-    } else {
-      addIdx(row, i);
-      const rem = i % 3;
-      const anchorI = rem === 1 ? i - 1 : i + 1;
-      const oppI = rem === 1 ? i - 2 : i + 2;
-      addIdx(row, oppI);
-      if (anchorI < 0 || anchorI >= nu) {
-        addIdx(row, i);
+    if (i % 3 === 0 && (!biCubicV || row % 3 === 0)) {
+      addUHandle(row, i - 1);
+      addUHandle(row, i + 1);
+      if (biCubicV) {
+        addVHandle(i, row - 1);
+        addVHandle(i, row + 1);
       }
+    } else if (i % 3 !== 0 && (!biCubicV || row % 3 === 0)) {
+      addUHandle(row, i);
+      const rem = i % 3;
+      const oppI = rem === 1 ? i - 2 : i + 2;
+      addUHandle(row, oppI);
+    } else if (biCubicV && i % 3 === 0 && row % 3 !== 0) {
+      addVHandle(i, row);
+      const rem = row % 3;
+      const oppJ = rem === 1 ? row - 2 : row + 2;
+      addVHandle(i, oppJ);
     }
   }
   return vis;
@@ -112,21 +178,121 @@ function computeVisibleBezierHandles(
 function includeAdjacentBezierHandles(
   indices: number[],
   nu: number,
-  nv: number
+  nv: number,
+  biCubicV = false
 ): number[] {
   const out = new Set<number>(indices);
   for (const idx1 of indices) {
     const idx0 = idx1 - 1;
     const row = Math.floor(idx0 / nu);
     const i = idx0 - row * nu;
-    if (i % 3 === 0) {
+    if (i % 3 === 0 && (!biCubicV || row % 3 === 0)) {
       if (row >= 0 && row < nv) {
         if (i - 1 >= 0) out.add(row * nu + i);
         if (i + 1 < nu) out.add(row * nu + i + 2);
       }
+      if (biCubicV && i >= 0 && i < nu) {
+        if (row - 1 >= 0) out.add((row - 1) * nu + i + 1);
+        if (row + 1 < nv) out.add((row + 1) * nu + i + 1);
+      }
     }
   }
   return Array.from(out);
+}
+
+// Keep straight-locked cubic segments collinear at exact 1/3 and 2/3 after endpoint moves,
+// and keep hidden bi-cubic interior twist CPs smoothly blended from their patch boundaries.
+function syncStraightAndTwistPoints(
+  scratch: Vec3[],
+  nu: number,
+  nv: number,
+  biCubicV: boolean,
+  straightSegs: Set<string>,
+  changed: Map<number, Vec3>
+) {
+  const setPt = (i0: number, p: Vec3) => {
+    if (!scratch[i0]) return;
+    scratch[i0][0] = p[0];
+    scratch[i0][1] = p[1];
+    scratch[i0][2] = p[2];
+    changed.set(i0 + 1, [p[0], p[1], p[2]]);
+  };
+  for (const key of straightSegs) {
+    const [ax, lineStr, segStr] = key.split(":");
+    const lineIdx = parseInt(lineStr, 10);
+    const segIdx = parseInt(segStr, 10);
+    if (ax === "u") {
+      const i0 = lineIdx * nu + segIdx * 3;
+      const p0 = scratch[i0];
+      const p3 = scratch[i0 + 3];
+      if (!p0 || !p3) continue;
+      setPt(i0 + 1, [
+        p0[0] + (p3[0] - p0[0]) / 3,
+        p0[1] + (p3[1] - p0[1]) / 3,
+        p0[2] + (p3[2] - p0[2]) / 3
+      ]);
+      setPt(i0 + 2, [
+        p0[0] + (2 * (p3[0] - p0[0])) / 3,
+        p0[1] + (2 * (p3[1] - p0[1])) / 3,
+        p0[2] + (2 * (p3[2] - p0[2])) / 3
+      ]);
+    } else if (biCubicV) {
+      const j0 = segIdx * 3;
+      const p0 = scratch[j0 * nu + lineIdx];
+      const p3 = scratch[(j0 + 3) * nu + lineIdx];
+      if (!p0 || !p3) continue;
+      setPt((j0 + 1) * nu + lineIdx, [
+        p0[0] + (p3[0] - p0[0]) / 3,
+        p0[1] + (p3[1] - p0[1]) / 3,
+        p0[2] + (p3[2] - p0[2]) / 3
+      ]);
+      setPt((j0 + 2) * nu + lineIdx, [
+        p0[0] + (2 * (p3[0] - p0[0])) / 3,
+        p0[1] + (2 * (p3[1] - p0[1])) / 3,
+        p0[2] + (2 * (p3[2] - p0[2])) / 3
+      ]);
+    }
+  }
+  if (biCubicV) {
+    const nSegU = Math.floor((nu - 1) / 3);
+    const nSegV = Math.floor((nv - 1) / 3);
+    for (let su = 0; su < nSegU; su += 1) {
+      const u0 = su * 3;
+      for (let sv = 0; sv < nSegV; sv += 1) {
+        const v0 = sv * 3;
+        const p00 = scratch[v0 * nu + u0];
+        const p30 = scratch[v0 * nu + u0 + 3];
+        const p03 = scratch[(v0 + 3) * nu + u0];
+        const p33 = scratch[(v0 + 3) * nu + u0 + 3];
+        if (!p00 || !p30 || !p03 || !p33) continue;
+        for (const du of [1, 2]) {
+          const s = du / 3;
+          const pu0 = scratch[v0 * nu + u0 + du];
+          const pu3 = scratch[(v0 + 3) * nu + u0 + du];
+          if (!pu0 || !pu3) continue;
+          for (const dv of [1, 2]) {
+            const t = dv / 3;
+            const p0v = scratch[(v0 + dv) * nu + u0];
+            const p3v = scratch[(v0 + dv) * nu + u0 + 3];
+            if (!p0v || !p3v) continue;
+            // Transfinite Coons blend of the 4 cubic patch boundary curves.
+            const outPt: Vec3 = [0, 0, 0];
+            for (let c = 0; c < 3; c += 1) {
+              const horiz = (1 - t) * pu0[c] + t * pu3[c];
+              const vert = (1 - s) * p0v[c] + s * p3v[c];
+              const bil =
+                (1 - s) * (1 - t) * p00[c] +
+                s * (1 - t) * p30[c] +
+                (1 - s) * t * p03[c] +
+                s * t * p33[c];
+              outPt[c] = horiz + vert - bil;
+            }
+            setPt((v0 + dv) * nu + u0 + du, outPt);
+          }
+        }
+      }
+    }
+  }
 }
 
 function writeCurveLines(lines: THREE.Line[], curves: number[][][]): void {
@@ -658,7 +824,9 @@ export function FFDGizmo({
   preRenderCallbacks,
   layerEditMode = "none",
   onInsertLayer,
-  onDeleteLayer
+  onDeleteLayer,
+  onViewportContextMenu,
+  bezierSegToggleRequest = null
 }: FFDGizmoProps) {
   const meridionalFrame = useMemo<MeridionalFrame>(() => {
     const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
@@ -811,8 +979,8 @@ export function FFDGizmo({
   const currentPointerRayRef = useRef<THREE.Ray | null>(null);
   const hoveredCpRef = useRef<number | null>(null);
   const hoveredHandleRef = useRef<number | null>(null);
-  const revealedBezierSegRef = useRef<{ row: number; segIdx: number } | null>(null);
-  const hoveredBezierSegRef = useRef<{ row: number; segIdx: number } | null>(null);
+  const revealedBezierSegRef = useRef<BezierSegRef | null>(null);
+  const hoveredBezierSegRef = useRef<BezierSegRef | null>(null);
   const hoverSegLineRef = useRef<Line2 | null>(null);
   const selectedSegLineRef = useRef<Line2 | null>(null);
   const layerPreviewGroupRef = useRef<THREE.Group | null>(null);
@@ -822,6 +990,11 @@ export function FFDGizmo({
   onInsertLayerRef.current = onInsertLayer;
   const onDeleteLayerRef = useRef(onDeleteLayer);
   onDeleteLayerRef.current = onDeleteLayer;
+  const onViewportContextMenuRef = useRef(onViewportContextMenu);
+  onViewportContextMenuRef.current = onViewportContextMenu;
+  const straightSegsRef = useRef<Set<string>>(new Set());
+  const rightDownBezierRef = useRef<{ x: number; y: number; seg: BezierSegRef } | null>(null);
+  const lastToggleSeqRef = useRef<number>(0);
   const preRenderCallbacksRef = useRef(preRenderCallbacks);
   preRenderCallbacksRef.current = preRenderCallbacks;
   const hoveredLayerRef = useRef<
@@ -996,7 +1169,14 @@ export function FFDGizmo({
 
     const isBezier2d = activeIs2d && activeCurveType === "bezier_hermite";
     const nuBlock = activeBlock.n_cp[0] ?? 2;
-    const outlineSamples = activeIs2d ? Math.max(64, (nuBlock - 1) * 16) : OUTLINE_SAMPLES_3D;
+    const nvBlockInit = activeBlock.n_cp[1] ?? 1;
+    const biCubicV = isBezier2d && isBiCubicVBlock(activeBlock.n_cp, activeBlock.degrees);
+    straightSegsRef.current = biCubicV
+      ? computeAutoStraightVSegs(activeBlock.cp_coords0, nuBlock, nvBlockInit)
+      : new Set();
+    const outlineSamples = activeIs2d
+      ? Math.max(64, (Math.max(nuBlock, nvBlockInit) - 1) * 16)
+      : OUTLINE_SAMPLES_3D;
     const outlineMat = new THREE.LineBasicMaterial({
       color: 0x0284c7,
       transparent: true,
@@ -1072,7 +1252,10 @@ export function FFDGizmo({
     const spheres: THREE.Mesh[] = [];
     for (let i = 0; i < activeBlock.cp_coords0.length; i += 1) {
       const iInRow = i % nuBlock;
-      const isHandle = isBezier2d && iInRow % 3 !== 0;
+      const jRow = Math.floor(i / nuBlock);
+      const isTwist = isBezier2d && biCubicV && iInRow % 3 !== 0 && jRow % 3 !== 0;
+      const isHandle =
+        isBezier2d && !isTwist && (iInRow % 3 !== 0 || (biCubicV && jRow % 3 !== 0));
       const mat = new THREE.MeshStandardMaterial({
         color: isHandle ? 0x38bdf8 : 0xfacc15,
         emissive: isHandle ? 0x0369a1 : 0x854d0e,
@@ -1083,11 +1266,10 @@ export function FFDGizmo({
       const mesh = new THREE.Mesh(isHandle ? handleGeo : sphereGeo, mat);
       const p0 = activeBlock.cp_coords0[i];
       if (p0) mesh.position.set(p0[0], p0[1], p0[2]);
-      // Start tiny; updateScreenScales runs in preRenderCallbacks before the first WebGL frame.
       mesh.scale.setScalar(1e-6);
-      mesh.visible = !isHandle;
+      mesh.visible = !isHandle && !isTwist;
       mesh.renderOrder = 20;
-      mesh.userData = { cpIndex1Based: i + 1, isBezierHandle: isHandle };
+      mesh.userData = { cpIndex1Based: i + 1, isBezierHandle: isHandle, isBezierTwist: isTwist };
       group.add(mesh);
       spheres.push(mesh);
     }
@@ -1104,10 +1286,19 @@ export function FFDGizmo({
       const nvBlock = activeBlock.n_cp[1] ?? 1;
       const stemPairs: number[] = [];
       for (let j = 0; j < nvBlock; j += 1) {
+        if (biCubicV && j % 3 !== 0) continue;
         const rowOff = j * nuBlock;
         for (let i = 0; i < nuBlock; i += 3) {
           if (i + 1 < nuBlock) stemPairs.push(rowOff + i, rowOff + i + 1);
           if (i - 1 >= 0) stemPairs.push(rowOff + i, rowOff + i - 1);
+        }
+      }
+      if (biCubicV) {
+        for (let i = 0; i < nuBlock; i += 3) {
+          for (let j = 0; j < nvBlock; j += 3) {
+            if (j + 1 < nvBlock) stemPairs.push(j * nuBlock + i, (j + 1) * nuBlock + i);
+            if (j - 1 >= 0) stemPairs.push(j * nuBlock + i, (j - 1) * nuBlock + i);
+          }
         }
       }
       stemGeo = new THREE.BufferGeometry();
@@ -1239,7 +1430,7 @@ export function FFDGizmo({
 
     const updateBezierSegmentOverlay = (
       line2: Line2 | null,
-      seg: { row: number; segIdx: number } | null,
+      seg: BezierSegRef | null,
       curFfd: FFDInfo,
       scratch: Vec3[]
     ) => {
@@ -1250,22 +1441,43 @@ export function FFDGizmo({
       }
       const nu = curFfd.n_cp[0] ?? 4;
       const nv = curFfd.n_cp[1] ?? 1;
-      const nSegs = Math.max(1, Math.floor((nu - 1) / 3));
-      if (seg.row < 0 || seg.row >= nv || seg.segIdx < 0 || seg.segIdx >= nSegs) {
-        line2.visible = false;
-        return;
-      }
       const mf = meridionalFrameRef.current;
-      const base = seg.row * nu + seg.segIdx * 3;
       const segPts2d: number[][] = [];
-      for (let k = 0; k < 4; k += 1) {
-        const p = scratch[base + k];
-        if (!p) {
+      if (seg.axis === "u") {
+        const nSegs = Math.max(1, Math.floor((nu - 1) / 3));
+        if (seg.lineIdx < 0 || seg.lineIdx >= nv || seg.segIdx < 0 || seg.segIdx >= nSegs) {
           line2.visible = false;
           return;
         }
-        const [z, r] = mf.project3d(p);
-        segPts2d.push([z, r]);
+        const base = seg.lineIdx * nu + seg.segIdx * 3;
+        for (let k = 0; k < 4; k += 1) {
+          const p = scratch[base + k];
+          if (!p) {
+            line2.visible = false;
+            return;
+          }
+          const [z, r] = mf.project3d(p);
+          segPts2d.push([z, r]);
+        }
+      } else {
+        if (!biCubicV) {
+          line2.visible = false;
+          return;
+        }
+        const nSegsV = Math.max(1, Math.floor((nv - 1) / 3));
+        if (seg.lineIdx < 0 || seg.lineIdx >= nu || seg.segIdx < 0 || seg.segIdx >= nSegsV) {
+          line2.visible = false;
+          return;
+        }
+        for (let k = 0; k < 4; k += 1) {
+          const p = scratch[(seg.segIdx * 3 + k) * nu + seg.lineIdx];
+          if (!p) {
+            line2.visible = false;
+            return;
+          }
+          const [z, r] = mf.project3d(p);
+          segPts2d.push([z, r]);
+        }
       }
       const sampled = evalClampedUniformBSplineCurve(segPts2d, 3, 33, "bspline");
       const flat: number[] = new Array(sampled.length * 3);
@@ -1352,7 +1564,12 @@ export function FFDGizmo({
       }
       updateTriadFromCoords(scratch, curFfd, group.visible);
     };
-    group.userData = { ...group.userData, updateBezierSegmentOverlay };
+    group.userData = {
+      ...group.userData,
+      updateBezierSegmentOverlay,
+      refreshVisualsFromScratch,
+      biCubicV
+    };
 
     const commitUpdates = (editMode: FfdEditMode, curFfd: FFDInfo, updates: Array<{ cp_index: number; position: Vec3 }>) => {
       if (updates.length === 0) return;
@@ -1421,6 +1638,7 @@ export function FFDGizmo({
         if (deltaUpdates.length > 0) onBatchDragEndRef.current?.(deltaUpdates);
       }
     };
+    group.userData = { ...group.userData, commitUpdates };
 
     const beginTcDrag = (kind: "move" | "rotate") => {
       const curFfd = ffdRef.current;
@@ -1768,6 +1986,23 @@ export function FFDGizmo({
           scratch[i0][2] = u.position[2];
         }
       }
+      if (activeIs2dRef.current && activeCurveTypeRef.current === "bezier_hermite") {
+        const extra = new Map<number, Vec3>();
+        syncStraightAndTwistPoints(
+          scratch,
+          curFfd.n_cp[0] ?? 4,
+          curFfd.n_cp[1] ?? 1,
+          biCubicV,
+          straightSegsRef.current,
+          extra
+        );
+        if (extra.size > 0) {
+          const merged = new Map<number, Vec3>();
+          for (const u of updates) merged.set(u.cp_index, u.position);
+          for (const [k, v] of extra) merged.set(k, v);
+          ds.latestUpdates = Array.from(merged, ([cp_index, position]) => ({ cp_index, position }));
+        }
+      }
       // Strictly local 60 FPS preview — zero backend/WS calls until pointerup!
       refreshVisualsFromScratch(curFfd);
     };
@@ -1797,13 +2032,18 @@ export function FFDGizmo({
           const mf = meridionalFrameRef.current;
           const idx0 = idx1 - 1;
           const nu = curFfd.n_cp[0] ?? 4;
-          const rowBase = Math.floor(idx0 / nu) * nu;
+          const nv = curFfd.n_cp[1] ?? 1;
+          const jRow = Math.floor(idx0 / nu);
+          const rowBase = jRow * nu;
           const iInRow = idx0 - rowBase;
-          if (iInRow % 3 === 0) {
+          const isAnchor = iInRow % 3 === 0 && (!biCubicV || jRow % 3 === 0);
+          if (isAnchor) {
             coupledHandles = [];
             for (const off of [-1, 1]) {
               const ni = iInRow + off;
               if (ni >= 0 && ni < nu && scratch[rowBase + ni]) {
+                const segIdx = Math.floor(ni / 3);
+                if (straightSegsRef.current.has(`u:${jRow}:${segIdx}`)) continue;
                 const hp = scratch[rowBase + ni];
                 coupledHandles.push({
                   cp_index: rowBase + ni + 1,
@@ -1811,11 +2051,32 @@ export function FFDGizmo({
                 });
               }
             }
-          } else {
+            if (biCubicV) {
+              for (const off of [-1, 1]) {
+                const nj = jRow + off;
+                if (nj >= 0 && nj < nv && scratch[nj * nu + iInRow]) {
+                  const segIdx = Math.floor(nj / 3);
+                  if (straightSegsRef.current.has(`v:${iInRow}:${segIdx}`)) continue;
+                  const hp = scratch[nj * nu + iInRow];
+                  coupledHandles.push({
+                    cp_index: nj * nu + iInRow + 1,
+                    position: [hp[0], hp[1], hp[2]]
+                  });
+                }
+              }
+            }
+          } else if (iInRow % 3 !== 0 && (!biCubicV || jRow % 3 === 0)) {
             const rem = iInRow % 3;
             const anchorI = rem === 1 ? iInRow - 1 : iInRow + 1;
             const oppI = rem === 1 ? iInRow - 2 : iInRow + 2;
-            if (anchorI > 0 && anchorI < nu - 1 && oppI >= 0 && oppI < nu) {
+            const oppSegIdx = Math.floor(oppI / 3);
+            if (
+              anchorI > 0 &&
+              anchorI < nu - 1 &&
+              oppI >= 0 &&
+              oppI < nu &&
+              !straightSegsRef.current.has(`u:${jRow}:${oppSegIdx}`)
+            ) {
               const aPos = scratch[rowBase + anchorI];
               const oPos = scratch[rowBase + oppI];
               const cPos = scratch[idx0];
@@ -1842,6 +2103,32 @@ export function FFDGizmo({
                   anchorIdx: rowBase + anchorI,
                   len: oppLen,
                   ratio
+                };
+              }
+            }
+          } else if (biCubicV && iInRow % 3 === 0 && jRow % 3 !== 0) {
+            const rem = jRow % 3;
+            const anchorJ = rem === 1 ? jRow - 1 : jRow + 1;
+            const oppJ = rem === 1 ? jRow - 2 : jRow + 2;
+            const oppSegIdx = Math.floor(oppJ / 3);
+            if (
+              anchorJ > 0 &&
+              anchorJ < nv - 1 &&
+              oppJ >= 0 &&
+              oppJ < nv &&
+              !straightSegsRef.current.has(`v:${iInRow}:${oppSegIdx}`)
+            ) {
+              const aPos = scratch[anchorJ * nu + iInRow];
+              const oPos = scratch[oppJ * nu + iInRow];
+              if (aPos && oPos) {
+                const [az, ar] = mf.project3d(aPos);
+                const [oz, or] = mf.project3d(oPos);
+                const oppLen = Math.hypot(oz - az, or - ar);
+                oppHandleStart = {
+                  cp_index: oppJ * nu + iInRow + 1,
+                  anchorIdx: anchorJ * nu + iInRow,
+                  len: oppLen,
+                  ratio: 1.0
                 };
               }
             }
@@ -1901,7 +2188,26 @@ export function FFDGizmo({
               if (isBezier2d) return evalBezierSpan(a, b, t);
               return lerpPt(s0, a, b, s1, a, b, t);
             }
-            if (axis === 2) return lerpPt(a, s0, b, a, s1, b, t);
+            if (axis === 2) {
+              if (biCubicV) {
+                const baseJ = s0 * 3;
+                const p0 = scratch[idxOf(a, baseJ, b)] ?? [0, 0, 0];
+                const p1 = scratch[idxOf(a, baseJ + 1, b)] ?? p0;
+                const p2 = scratch[idxOf(a, baseJ + 2, b)] ?? p0;
+                const p3 = scratch[idxOf(a, baseJ + 3, b)] ?? p0;
+                const om = 1 - t;
+                const b0 = om * om * om;
+                const b1 = 3 * om * om * t;
+                const b2 = 3 * om * t * t;
+                const b3 = t * t * t;
+                return [
+                  b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                  b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                  b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2]
+                ];
+              }
+              return lerpPt(a, s0, b, a, s1, b, t);
+            }
             return lerpPt(a, b, s0, a, b, s1, t);
           };
           const na = axis === 1 ? nv : nu;
@@ -1962,19 +2268,20 @@ export function FFDGizmo({
         clientX: number,
         clientY: number,
         curFfd: FFDInfo
-      ): { row: number; segIdx: number } | null => {
+      ): BezierSegRef | null => {
         if (!isBezier2d) return null;
         const rect = domElement.getBoundingClientRect();
         const px = clientX - rect.left;
         const py = clientY - rect.top;
         const nu = curFfd.n_cp[0] ?? 4;
         const nv = curFfd.n_cp[1] ?? 1;
-        const nSegs = Math.max(1, Math.floor((nu - 1) / 3));
+        const nSegsU = Math.max(1, Math.floor((nu - 1) / 3));
+        const nSegsV = Math.max(1, Math.floor((nv - 1) / 3));
         const pA = new THREE.Vector3();
         const pB = new THREE.Vector3();
         let bestDistPx = 8.0;
-        let best: { row: number; segIdx: number } | null = null;
-        const maxCurveIdx = Math.min(2, outlineLines.length);
+        let best: BezierSegRef | null = null;
+        const maxCurveIdx = Math.min(biCubicV ? 4 : 2, outlineLines.length);
         for (let cIdx = 0; cIdx < maxCurveIdx; cIdx += 1) {
           const line = outlineLines[cIdx];
           if (!line.visible) continue;
@@ -1982,6 +2289,8 @@ export function FFDGizmo({
           const arr = attr.array as Float32Array;
           const count = Math.min(line.geometry.drawRange.count, Math.floor(arr.length / 3));
           if (count < 2) continue;
+          const isU = cIdx < 2;
+          const nSegs = isU ? nSegsU : nSegsV;
           for (let s = 0; s < count - 1; s += 1) {
             pA.set(arr[s * 3], arr[s * 3 + 1], arr[s * 3 + 2]).project(camera);
             pB.set(arr[(s + 1) * 3], arr[(s + 1) * 3 + 1], arr[(s + 1) * 3 + 2]).project(camera);
@@ -1998,7 +2307,11 @@ export function FFDGizmo({
             if (dist <= bestDistPx) {
               bestDistPx = dist;
               const segIdx = Math.min(nSegs - 1, Math.floor(((s + t) / Math.max(1, count - 1)) * nSegs));
-              best = { row: cIdx === 0 ? 0 : nv - 1, segIdx };
+              if (isU) {
+                best = { axis: "u", lineIdx: cIdx === 0 ? 0 : nv - 1, segIdx };
+              } else {
+                best = { axis: "v", lineIdx: cIdx === 2 ? 0 : nu - 1, segIdx };
+              }
             }
           }
         }
@@ -2035,9 +2348,8 @@ export function FFDGizmo({
           const c0 = [i0 % nu, Math.floor(i0 / nu) % nv, Math.floor(i0 / (nu * nv))];
           const c1 = [i1 % nu, Math.floor(i1 / nu) % nv, Math.floor(i1 / (nu * nv))];
           const axIdx = c0[0] !== c1[0] ? 0 : c0[1] !== c1[1] ? 1 : 2;
-          // In 2D bezier_hermite mode, horizontal (u) spans are curved — pick against evaluated
-          // outline polylines below instead of the straight control polygon.
-          if (isBezier2d && axIdx === 0) continue;
+          // In 2D bezier_hermite mode, curved spans are picked against evaluated outline polylines.
+          if (isBezier2d && (axIdx === 0 || (biCubicV && axIdx === 1))) continue;
           const rawT = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / ab2));
           const dist = Math.hypot(px - (ax + abx * rawT), py - (ay + aby * rawT));
           if (dist < bestDist) {
@@ -2051,14 +2363,17 @@ export function FFDGizmo({
           }
         }
         if (isBezier2d) {
-          const nSegs = Math.max(1, Math.floor((nu - 1) / 3));
-          const maxCurveIdx = Math.min(2, outlineLines.length);
+          const nSegsU = Math.max(1, Math.floor((nu - 1) / 3));
+          const nSegsV = Math.max(1, Math.floor((nv - 1) / 3));
+          const maxCurveIdx = Math.min(biCubicV ? 4 : 2, outlineLines.length);
           for (let cIdx = 0; cIdx < maxCurveIdx; cIdx += 1) {
             const line = outlineLines[cIdx];
             if (!line.visible) continue;
             const attr = line.geometry.getAttribute("position") as THREE.BufferAttribute;
             const count = line.geometry.drawRange.count || attr.count;
             const arr = attr.array as Float32Array;
+            const isU = cIdx < 2;
+            const nSegs = isU ? nSegsU : nSegsV;
             for (let s = 0; s < count - 1; s += 1) {
               proj.set(arr[s * 3], arr[s * 3 + 1], arr[s * 3 + 2]).project(camera);
               projB.set(arr[(s + 1) * 3], arr[(s + 1) * 3 + 1], arr[(s + 1) * 3 + 2]).project(camera);
@@ -2081,7 +2396,7 @@ export function FFDGizmo({
                 const baseIdx = (spanIdx - 1) * 3;
                 const layerA = tSpan < 0.5 ? baseIdx + 1 : baseIdx + 4;
                 const layerB = tSpan < 0.5 ? baseIdx + 4 : baseIdx + 1;
-                best = { axis: 1, spanIndex: spanIdx, t: tSpan, layerA, layerB };
+                best = { axis: isU ? 1 : 2, spanIndex: spanIdx, t: tSpan, layerA, layerB };
               }
             }
           }
@@ -2093,7 +2408,7 @@ export function FFDGizmo({
         const curFfd = ffdRef.current;
         if (!curFfd) return false;
         const n = curFfd.n_cp[axis - 1] ?? 1;
-        if (isBezier2d && axis === 1) return n >= 7;
+        if (isBezier2d && (axis === 1 || (biCubicV && axis === 2))) return n >= 7;
         return n >= 3;
       };
 
@@ -2115,6 +2430,13 @@ export function FFDGizmo({
 
       const onPointerDown = (ev: PointerEvent) => {
         const curFfd = ffdRef.current;
+        if (ev.button === 2 && group.visible && isBezier2d && curFfd) {
+          const segHit = pick2dBezierCurveSegment(ev.clientX, ev.clientY, curFfd);
+          rightDownBezierRef.current = segHit
+            ? { x: ev.clientX, y: ev.clientY, seg: segHit }
+            : null;
+          return;
+        }
         if (ev.button !== 0 || !group.visible) return;
         const scratch = curFfd ? getLiveScratch(curFfd) : cpCoordsRef.current;
         const lMode = layerEditModeRef.current;
@@ -2189,7 +2511,8 @@ export function FFDGizmo({
               scaleIds = includeAdjacentBezierHandles(
                 scaleIds,
                 curFfd.n_cp[0] ?? 4,
-                curFfd.n_cp[1] ?? 1
+                curFfd.n_cp[1] ?? 1,
+                biCubicV
               ).filter((i1) => Boolean(scratch[i1 - 1]));
             }
             const positions = scaleIds.map((i1) => ({
@@ -2290,9 +2613,13 @@ export function FFDGizmo({
             rotHelper.visible = false;
             tcMove.enabled = false;
             tcRotate.enabled = false;
-            const visSet = computeVisibleBezierHandles(nu, nv, [], pickedSeg);
+            const visSet = computeVisibleBezierHandles(nu, nv, [], pickedSeg, {
+              biCubicV,
+              straightSegs: straightSegsRef.current
+            });
             for (let i = 0; i < spheres.length; i += 1) {
-              if (spheres[i].userData.isBezierHandle) spheres[i].visible = visSet.has(i + 1);
+              if (spheres[i].userData.isBezierTwist) spheres[i].visible = false;
+              else if (spheres[i].userData.isBezierHandle) spheres[i].visible = visSet.has(i + 1);
             }
             updateBezierSegmentOverlay(selectedSegLine, pickedSeg, curFfd, scratch);
             refreshVisualsFromScratch(curFfd);
@@ -2439,7 +2766,7 @@ export function FFDGizmo({
               const segHit = pick2dBezierCurveSegment(ev.clientX, ev.clientY, curFfd);
               if (segHit) {
                 const prev = hoveredBezierSegRef.current;
-                if (!prev || prev.row !== segHit.row || prev.segIdx !== segHit.segIdx) {
+                if (!prev || prev.axis !== segHit.axis || prev.lineIdx !== segHit.lineIdx || prev.segIdx !== segHit.segIdx) {
                   hoveredBezierSegRef.current = segHit;
                   updateBezierSegmentOverlay(hoverSegLine, segHit, curFfd, scratch);
                 }
@@ -2512,6 +2839,23 @@ export function FFDGizmo({
               scratch[i0][2] = u.position[2];
             }
           }
+          if (activeIs2dRef.current && activeCurveTypeRef.current === "bezier_hermite") {
+            const extra = new Map<number, Vec3>();
+            syncStraightAndTwistPoints(
+              scratch,
+              curFfd.n_cp[0] ?? 4,
+              curFfd.n_cp[1] ?? 1,
+              biCubicV,
+              straightSegsRef.current,
+              extra
+            );
+            if (extra.size > 0) {
+              const merged = new Map<number, Vec3>();
+              for (const u of updates) merged.set(u.cp_index, u.position);
+              for (const [k, v] of extra) merged.set(k, v);
+              ds.latestUpdates = Array.from(merged, ([cp_index, position]) => ({ cp_index, position }));
+            }
+          }
           // Keep the TransformControls gizmo anchored on the owning anchor (never jump onto a tangent handle).
           const isDraggingHandle =
             activeIs2dRef.current &&
@@ -2519,7 +2863,9 @@ export function FFDGizmo({
             (() => {
               const nu = curFfd.n_cp[0] ?? 4;
               const i0 = ds.positions[0].cp_index - 1;
-              return ((i0 % nu) % 3) !== 0;
+              const iIn = i0 % nu;
+              const jIn = Math.floor(i0 / nu);
+              return iIn % 3 !== 0 || (biCubicV && jIn % 3 !== 0);
             })();
           if (!isDraggingHandle) {
             target.position.set(updates[0].position[0], updates[0].position[1], updates[0].position[2]);
@@ -2572,6 +2918,26 @@ export function FFDGizmo({
       };
 
       const onWindowPointerUp = (ev: PointerEvent) => {
+        if (ev.button === 2 && rightDownBezierRef.current) {
+          const rb = rightDownBezierRef.current;
+          rightDownBezierRef.current = null;
+          if (Math.hypot(ev.clientX - rb.x, ev.clientY - rb.y) < 4) {
+            ev.stopImmediatePropagation();
+            const isStraight = straightSegsRef.current.has(bezierSegKey(rb.seg));
+            onViewportContextMenuRef.current?.(
+              {
+                kind: "bezier_segment",
+                axis: rb.seg.axis,
+                lineIdx: rb.seg.lineIdx,
+                segIdx: rb.seg.segIdx,
+                isStraight
+              },
+              ev.clientX,
+              ev.clientY
+            );
+            return;
+          }
+        }
         directDragPendingRef.current = null;
         if (dragStateRef.current?.kind === "scale_handle" || dragStateRef.current?.kind === "direct_cp") {
           endTcDrag();
@@ -2600,7 +2966,7 @@ export function FFDGizmo({
 
       domElement.addEventListener("pointerdown", onPointerDown, { capture: true });
       window.addEventListener("pointermove", onWindowPointerMove, { capture: true });
-      window.addEventListener("pointerup", onWindowPointerUp);
+      window.addEventListener("pointerup", onWindowPointerUp, { capture: true });
       window.addEventListener("pointercancel", onWindowPointerUp);
 
       const updateScreenScales = () => {
@@ -2658,7 +3024,7 @@ export function FFDGizmo({
         }
         domElement.removeEventListener("pointerdown", onPointerDown, { capture: true });
         window.removeEventListener("pointermove", onWindowPointerMove, { capture: true });
-        window.removeEventListener("pointerup", onWindowPointerUp);
+        window.removeEventListener("pointerup", onWindowPointerUp, { capture: true });
         window.removeEventListener("pointercancel", onWindowPointerUp);
         tcMove.removeEventListener("dragging-changed", onMoveDrag);
         tcRotate.removeEventListener("dragging-changed", onRotDrag);
@@ -2765,6 +3131,7 @@ export function FFDGizmo({
 
     const multiSet = new Set(selectedCpIndices ?? []);
     const isBezier2dNow = activeIs2d && activeCurveType === "bezier_hermite";
+    const biCubicVNow = isBezier2dNow && isBiCubicVBlock(activeBlock.n_cp, activeBlock.degrees);
     const activeSelForHandles =
       multiSet.size > 0 ? Array.from(multiSet) : selectedCpIndex !== null ? [selectedCpIndex] : [];
     const visHandles = isBezier2dNow
@@ -2772,7 +3139,8 @@ export function FFDGizmo({
           activeBlock.n_cp[0] ?? 4,
           activeBlock.n_cp[1] ?? 1,
           activeSelForHandles,
-          revealedBezierSegRef.current
+          revealedBezierSegRef.current,
+          { biCubicV: biCubicVNow, straightSegs: straightSegsRef.current }
         )
       : null;
     for (let i = 0; i < spheres.length; i += 1) {
@@ -2781,8 +3149,9 @@ export function FFDGizmo({
       spheres[i].position.set(p[0], p[1], p[2]);
       const mat = spheres[i].material as THREE.MeshStandardMaterial;
       const idx1 = i + 1;
+      const isTwist = Boolean(spheres[i].userData.isBezierTwist);
       const isHandle = Boolean(spheres[i].userData.isBezierHandle);
-      spheres[i].visible = isHandle && visHandles ? visHandles.has(idx1) : true;
+      spheres[i].visible = isTwist ? false : isHandle && visHandles ? visHandles.has(idx1) : true;
       const isSelected = selectedCpIndex === idx1 || multiSet.has(idx1);
       const isMulti = multiSet.size > 1 && multiSet.has(idx1);
       const status = cpStatusMap?.[idx1];
@@ -2865,7 +3234,7 @@ export function FFDGizmo({
     if (typeof group.userData.updateBezierSegmentOverlay === "function") {
       const fn = group.userData.updateBezierSegmentOverlay as (
         l: Line2 | null,
-        s: { row: number; segIdx: number } | null,
+        s: BezierSegRef | null,
         f: FFDInfo,
         sc: Vec3[]
       ) => void;
@@ -2990,14 +3359,22 @@ export function FFDGizmo({
         let effectivePosIdxs = idxs;
         if (activeIs2d && activeCurveType === "bezier_hermite" && idxs.length === 1) {
           const nu = activeBlock.n_cp[0] ?? 4;
+          const nv = activeBlock.n_cp[1] ?? 1;
           const i0 = idxs[0] - 1;
-          const rowBase = Math.floor(i0 / nu) * nu;
+          const jRow = Math.floor(i0 / nu);
+          const rowBase = jRow * nu;
           const iInRow = i0 - rowBase;
-          const rem = iInRow % 3;
-          if (rem !== 0) {
-            const anchorI = rem === 1 ? iInRow - 1 : iInRow + 1;
+          const remU = iInRow % 3;
+          const remV = biCubicVNow ? jRow % 3 : 0;
+          if (remU !== 0) {
+            const anchorI = remU === 1 ? iInRow - 1 : iInRow + 1;
             if (anchorI >= 0 && anchorI < nu && coords[rowBase + anchorI]) {
               effectivePosIdxs = [rowBase + anchorI + 1];
+            }
+          } else if (remV !== 0) {
+            const anchorJ = remV === 1 ? jRow - 1 : jRow + 1;
+            if (anchorJ >= 0 && anchorJ < nv && coords[anchorJ * nu + iInRow]) {
+              effectivePosIdxs = [anchorJ * nu + iInRow + 1];
             }
           }
         }
@@ -3086,6 +3463,77 @@ export function FFDGizmo({
     selectedCpIndices,
     layerEditMode
   ]);
+
+  // Apply right-click "Convert Segment to Straight Line / Curve" toggle requests.
+  useEffect(() => {
+    if (!bezierSegToggleRequest || bezierSegToggleRequest.seq === lastToggleSeqRef.current) return;
+    lastToggleSeqRef.current = bezierSegToggleRequest.seq;
+    if (!activeBlock || !activeIs2d || activeCurveType !== "bezier_hermite") return;
+    const grp = groupRef.current;
+    if (!grp) return;
+    const seg: BezierSegRef = {
+      axis: bezierSegToggleRequest.axis,
+      lineIdx: bezierSegToggleRequest.lineIdx,
+      segIdx: bezierSegToggleRequest.segIdx
+    };
+    const key = bezierSegKey(seg);
+    const nu = activeBlock.n_cp[0] ?? 4;
+    const nv = activeBlock.n_cp[1] ?? 1;
+    const biCubicVNow = isBiCubicVBlock(activeBlock.n_cp, activeBlock.degrees);
+    const scratch: Vec3[] = activeLiveCoords.map((p) => [p[0], p[1], p[2]]);
+    const spheres = spheresRef.current;
+    if (bezierSegToggleRequest.straight) {
+      straightSegsRef.current.add(key);
+      const changed = new Map<number, Vec3>();
+      syncStraightAndTwistPoints(scratch, nu, nv, biCubicVNow, straightSegsRef.current, changed);
+      if (revealedBezierSegRef.current && bezierSegKey(revealedBezierSegRef.current) === key) {
+        revealedBezierSegRef.current = null;
+        if (selectedSegLineRef.current) selectedSegLineRef.current.visible = false;
+      }
+      const visSet = computeVisibleBezierHandles(nu, nv, [], revealedBezierSegRef.current, {
+        biCubicV: biCubicVNow,
+        straightSegs: straightSegsRef.current
+      });
+      for (let i = 0; i < spheres.length; i += 1) {
+        if (spheres[i].userData.isBezierTwist) spheres[i].visible = false;
+        else if (spheres[i].userData.isBezierHandle) spheres[i].visible = visSet.has(i + 1);
+      }
+      dragCoordsScratchRef.current = scratch;
+      if (typeof grp.userData.refreshVisualsFromScratch === "function") {
+        (grp.userData.refreshVisualsFromScratch as (f: FFDInfo) => void)(activeBlock);
+      }
+      if (changed.size > 0 && typeof grp.userData.commitUpdates === "function") {
+        const updates = Array.from(changed, ([cp_index, position]) => ({ cp_index, position }));
+        (grp.userData.commitUpdates as (m: FfdEditMode, f: FFDInfo, u: Array<{ cp_index: number; position: Vec3 }>) => void)(
+          editModeRef.current,
+          activeBlock,
+          updates
+        );
+      }
+    } else {
+      straightSegsRef.current.delete(key);
+      revealedBezierSegRef.current = seg;
+      const visSet = computeVisibleBezierHandles(nu, nv, [], seg, {
+        biCubicV: biCubicVNow,
+        straightSegs: straightSegsRef.current
+      });
+      for (let i = 0; i < spheres.length; i += 1) {
+        if (spheres[i].userData.isBezierTwist) spheres[i].visible = false;
+        else if (spheres[i].userData.isBezierHandle) spheres[i].visible = visSet.has(i + 1);
+      }
+      if (typeof grp.userData.updateBezierSegmentOverlay === "function") {
+        (grp.userData.updateBezierSegmentOverlay as (
+          l: Line2 | null,
+          s: BezierSegRef | null,
+          f: FFDInfo,
+          sc: Vec3[]
+        ) => void)(selectedSegLineRef.current, seg, activeBlock, scratch);
+      }
+      if (typeof grp.userData.refreshVisualsFromScratch === "function") {
+        (grp.userData.refreshVisualsFromScratch as (f: FFDInfo) => void)(activeBlock);
+      }
+    }
+  }, [bezierSegToggleRequest, activeBlock, activeIs2d, activeCurveType, activeLiveCoords]);
 
   return null;
 }

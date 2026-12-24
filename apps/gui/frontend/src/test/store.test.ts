@@ -20,6 +20,7 @@ import { validateConnection } from "../workflow/dagValidation";
 import {
   applyGroupTransform,
   computeFullCircleRotateAngle,
+  computeVisibleBezierHandles,
   installXYPlaneVisibilityGuard,
   pruneReverseTranslateHandles,
   upgradeRotateRingsToFullCircles
@@ -989,6 +990,45 @@ describe("Round 05 bezier_hermite knots and full-circle rotate gizmo", () => {
     expect(curves).toHaveLength(4);
     // Exact midpoint interpolation at anchor #4 (u = 0.5).
     expect(curves[0][8][1]).toBeCloseTo(0.5, 6);
+  });
+
+  it("supports bi-cubic 2D Bezier along v and hides straight-locked segment handles", () => {
+    const nu = 7;
+    const nv = 4;
+    const cps: number[][] = [];
+    for (let j = 0; j < nv; j += 1) {
+      for (let i = 0; i < nu; i += 1) {
+        // Bow the u=0 vertical edge outward on the two interior v-handles.
+        const z = i === 0 && (j === 1 || j === 2) ? -0.25 : i / (nu - 1);
+        cps.push([z, j / (nv - 1)]);
+      }
+    }
+    const curves = sample2DBlockBoundaryCurves(cps, [nu, nv], [3, 3], 17, "bezier_hermite");
+    expect(curves).toHaveLength(4);
+    // Curve 2 is u=0 along v; midpoint should bow negative along z.
+    expect(curves[2][8][0]).toBeLessThan(-0.15);
+
+    const unlocked = computeVisibleBezierHandles(
+      nu,
+      nv,
+      [],
+      { axis: "v", lineIdx: 0, segIdx: 0 },
+      { biCubicV: true }
+    );
+    expect(unlocked.has(nu * 1 + 1)).toBe(true);
+    expect(unlocked.has(nu * 2 + 1)).toBe(true);
+
+    const locked = computeVisibleBezierHandles(
+      nu,
+      nv,
+      [1],
+      { axis: "v", lineIdx: 0, segIdx: 0 },
+      { biCubicV: true, straightSegs: new Set(["v:0:0"]) }
+    );
+    expect(locked.has(nu * 1 + 1)).toBe(false);
+    expect(locked.has(nu * 2 + 1)).toBe(false);
+    // Adjacent u-handle on unlocked segment u:0:0 remains visible.
+    expect(locked.has(2)).toBe(true);
   });
 
   it("upgrades X/Y/Z rotate rings to full 2*PI while preserving the outer E ring", () => {

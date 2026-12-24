@@ -567,8 +567,8 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
           inset: 0,
           clipPath: hullClipPath,
           WebkitClipPath: hullClipPath,
-          backdropFilter: "blur(3px) saturate(145%)",
-          WebkitBackdropFilter: "blur(3px) saturate(145%)",
+          backdropFilter: "blur(4.2px) saturate(145%)",
+          WebkitBackdropFilter: "blur(4.2px) saturate(145%)",
           background: isLightMode ? "rgba(241, 245, 249, 0.10)" : "rgba(15, 23, 42, 0.16)",
           pointerEvents: "none"
         }}

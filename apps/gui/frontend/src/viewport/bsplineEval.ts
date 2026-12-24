@@ -145,7 +145,7 @@ export function sample2DBlockBoundaryCurves(
   for (const iFixed of [0, nu - 1]) {
     const col: number[][] = new Array(nv);
     for (let j = 0; j < nv; j += 1) col[j] = at(iFixed, j);
-    curves.push(evalClampedUniformBSplineCurve(col, dv, nSamples, "bspline"));
+    curves.push(evalClampedUniformBSplineCurve(col, dv, nSamples, curveType));
   }
   return curves;
 }

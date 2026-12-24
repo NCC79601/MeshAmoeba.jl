@@ -79,12 +79,13 @@ export interface Define2DFfdEditorProps {
   onCameraChange?: (cam: TabCameraState) => void;
   onFitView?: () => void;
   onViewportContextMenu?: (target: ViewportContextTarget, x: number, y: number) => void;
+  bezierSegToggleRequest?: { seq: number; axis: "u" | "v"; lineIdx: number; segIdx: number; straight: boolean } | null;
   onNotify: (intent: "info" | "success" | "warning" | "error", title: string, body?: string) => void;
 }
 
 const CURVE_TYPE_OPTIONS = [
-  { value: "bspline", label: "B-Spline" },
-  { value: "bezier_hermite", label: "Cubic Bézier (C¹)" }
+  { value: "bspline", label: "B-Spline (C², Recommended)" },
+  { value: "bezier_hermite", label: "Bi-Cubic Bézier (C¹)" }
 ];
 
 const ZONE_FLOWPATH_PALETTE: ReadonlyArray<readonly [string, string]> = [
@@ -169,6 +170,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[string, string]>(["3", "2"]);
   const [newCurveType, setNewCurveType] = useState<"bspline" | "bezier_hermite">("bspline");
   const [newBezierSegs, setNewBezierSegs] = useState("2");
+  const [newBezierSegsV, setNewBezierSegsV] = useState("1");
   const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
 
   // Active block edits
@@ -176,6 +178,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const [editDeg, setEditDeg] = useState<[string, string]>(["3", "2"]);
   const [editCurveType, setEditCurveType] = useState<"bspline" | "bezier_hermite">("bspline");
   const [editBezierSegs, setEditBezierSegs] = useState("2");
+  const [editBezierSegsV, setEditBezierSegsV] = useState("1");
   const [editClamp, setEditClamp] = useState<[[string, string], [string, string]]>([
     ["0", "0"],
     ["0", "0"]
@@ -284,6 +287,13 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     setEditCurveType(ct);
     if (ct === "bezier_hermite") {
       setEditBezierSegs(String(Math.max(1, Math.floor(((activeBlock.n_cp[0] ?? 4) - 1) / 3))));
+      const isBiCubicV =
+        (activeBlock.degrees[1] ?? 1) === 3 &&
+        (activeBlock.n_cp[1] ?? 2) >= 4 &&
+        ((activeBlock.n_cp[1] ?? 2) - 1) % 3 === 0;
+      setEditBezierSegsV(
+        isBiCubicV ? String(Math.max(1, Math.floor(((activeBlock.n_cp[1] ?? 4) - 1) / 3))) : "1"
+      );
     }
     setEditClamp([
       [String(activeBlock.clamped_faces[0]?.[0] ?? 0), String(activeBlock.clamped_faces[0]?.[1] ?? 0)],
@@ -325,13 +335,14 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
 
   const handleCreate2DBlock = () => {
     const segs = intVal(newBezierSegs, 2, 1);
+    const segsV = intVal(newBezierSegsV, 1, 1);
     const ncp =
       newCurveType === "bezier_hermite"
-        ? [3 * segs + 1, intVal(newNcp[1], 3, 2)]
+        ? [3 * segs + 1, 3 * segsV + 1]
         : [intVal(newNcp[0], 4, 2), intVal(newNcp[1], 3, 2)];
     const deg =
       newCurveType === "bezier_hermite"
-        ? [3, Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))]
+        ? [3, 3]
         : [
             Math.min(intVal(newDeg[0], 3, 1), Math.min(ncp[0] - 1, 3)),
             Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))
@@ -363,13 +374,14 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const handleUpdateBlock = () => {
     if (!activeBlock) return;
     const segs = intVal(editBezierSegs, 2, 1);
+    const segsV = intVal(editBezierSegsV, 1, 1);
     const ncp =
       editCurveType === "bezier_hermite"
-        ? [3 * segs + 1, intVal(editNcp[1], 2, 2)]
+        ? [3 * segs + 1, 3 * segsV + 1]
         : [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
     const deg =
       editCurveType === "bezier_hermite"
-        ? [3, Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))]
+        ? [3, 3]
         : [
             Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
             Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
@@ -399,13 +411,14 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const handleReinitBlock = () => {
     if (!activeBlock) return;
     const segs = intVal(editBezierSegs, 2, 1);
+    const segsV = intVal(editBezierSegsV, 1, 1);
     const ncp =
       editCurveType === "bezier_hermite"
-        ? [3 * segs + 1, intVal(editNcp[1], 2, 2)]
+        ? [3 * segs + 1, 3 * segsV + 1]
         : [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
     const deg =
       editCurveType === "bezier_hermite"
-        ? [3, Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))]
+        ? [3, 3]
         : [
             Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
             Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
@@ -617,6 +630,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
           onBaselineCp2dChange={commitCp}
           onBaselineCp2dBatchChange={commitCpsBatch}
           onViewportContextMenu={props.onViewportContextMenu}
+          bezierSegToggleRequest={props.bezierSegToggleRequest}
           lastPick={null}
           evalMs={0}
           toastInfo={null}
@@ -675,7 +689,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                     {newCurveType === "bezier_hermite" ? (
                       <>
                         <div className="field-row">
-                          <span className="field-label">Segments (z) / r CPs</span>
+                          <span className="field-label">Segments (z, r)</span>
                           <div className="path-row" style={{ width: 132 }}>
                             <input
                               className="cad-input"
@@ -687,40 +701,16 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             <input
                               className="cad-input"
                               type="number"
-                              min={2}
-                              value={newNcp[1]}
-                              onChange={(e) => setNewNcp([newNcp[0], e.target.value])}
+                              min={1}
+                              value={newBezierSegsV}
+                              onChange={(e) => setNewBezierSegsV(e.target.value)}
                             />
                           </div>
                         </div>
-                        <div className="field-row">
-                          <span className="field-label">r Degree</span>
-                          <input
-                            className="cad-input"
-                            style={{ width: 132 }}
-                            type="number"
-                            min={1}
-                            max={Math.max(1, Math.min(intVal(newNcp[1], 2, 2) - 1, 3))}
-                            disabled={intVal(newNcp[1], 2, 2) <= 2}
-                            value={
-                              intVal(newNcp[1], 2, 2) <= 2
-                                ? "1"
-                                : String(
-                                    Math.min(
-                                      intVal(newDeg[1], 2, 1),
-                                      Math.min(intVal(newNcp[1], 2, 2) - 1, 3)
-                                    )
-                                  )
-                            }
-                            onChange={(e) => setNewDeg([newDeg[0], e.target.value])}
-                            title="Polynomial degree along r (1=linear, 2=quadratic, 3=cubic)"
-                          />
+                        <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                          Bi-cubic (deg 3×3). Right-click any boundary segment to switch Straight /
+                          Curve.
                         </div>
-                        {intVal(newNcp[1], 2, 2) <= 2 && (
-                          <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
-                            Linear for 2 r-CPs; increase r CPs to 3+ for quadratic/cubic.
-                          </div>
-                        )}
                       </>
                     ) : (
                       <>
@@ -864,7 +854,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                         {editCurveType === "bezier_hermite" ? (
                           <>
                             <div className="field-row">
-                              <span className="field-label">Segments (z) / r CPs</span>
+                              <span className="field-label">Segments (z, r)</span>
                               <div className="path-row" style={{ width: 132 }}>
                                 <input
                                   className="cad-input"
@@ -876,40 +866,20 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                                 <input
                                   className="cad-input"
                                   type="number"
-                                  min={2}
-                                  value={editNcp[1]}
-                                  onChange={(e) => setEditNcp([editNcp[0], e.target.value])}
+                                  min={1}
+                                  value={editBezierSegsV}
+                                  onChange={(e) => setEditBezierSegsV(e.target.value)}
                                 />
                               </div>
                             </div>
-                            <div className="field-row">
-                              <span className="field-label">r Degree</span>
-                              <input
-                                className="cad-input"
-                                style={{ width: 132 }}
-                                type="number"
-                                min={1}
-                                max={Math.max(1, Math.min(intVal(editNcp[1], 2, 2) - 1, 3))}
-                                disabled={intVal(editNcp[1], 2, 2) <= 2}
-                                value={
-                                  intVal(editNcp[1], 2, 2) <= 2
-                                    ? "1"
-                                    : String(
-                                        Math.min(
-                                          intVal(editDeg[1], 1, 1),
-                                          Math.min(intVal(editNcp[1], 2, 2) - 1, 3)
-                                        )
-                                      )
-                                }
-                                onChange={(e) => setEditDeg([editDeg[0], e.target.value])}
-                                title="Polynomial degree along r (1=linear, 2=quadratic, 3=cubic)"
-                              />
-                            </div>
-                            {intVal(editNcp[1], 2, 2) <= 2 && (
-                              <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
-                                Linear for 2 r-CPs; increase r CPs to 3+ for quadratic/cubic.
-                              </div>
-                            )}
+                            {activeBlock.curve_type === "bezier_hermite" &&
+                              ((activeBlock.degrees[1] ?? 1) !== 3 ||
+                                ((activeBlock.n_cp[1] ?? 2) - 1) % 3 !== 0) && (
+                                <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                                  Legacy linear span (deg_r = {activeBlock.degrees[1] ?? 1}); Update
+                                  or Re-init upgrades to Bi-Cubic Bézier.
+                                </div>
+                              )}
                           </>
                         ) : (
                           <>
@@ -1045,7 +1015,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                               ((editCurveType === "bezier_hermite"
                                 ? (activeBlock.n_cp[0] ?? 4) < 7
                                 : (activeBlock.n_cp[0] ?? 2) < 3) &&
-                                (activeBlock.n_cp[1] ?? 2) < 3)
+                                (editCurveType === "bezier_hermite" &&
+                                (activeBlock.degrees[1] ?? 1) === 3 &&
+                                ((activeBlock.n_cp[1] ?? 2) - 1) % 3 === 0
+                                  ? (activeBlock.n_cp[1] ?? 4) < 7
+                                  : (activeBlock.n_cp[1] ?? 2) < 3))
                             }
                             checked={layerEditMode === "delete"}
                             onClick={() =>

@@ -39,6 +39,7 @@ function buildTree(blocks: FFDBlockInfo[]): TreeNode[] {
 }
 
 function targetSummary(b: FFDBlockInfo): string {
+  if (b.container_only) return "Container Only";
   const parts: string[] = [];
   if (b.target_zones && b.target_zones.length > 0) {
     parts.push(b.target_zones.join(", "));

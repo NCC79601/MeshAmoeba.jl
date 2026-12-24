@@ -158,6 +158,7 @@ export interface FFDBlockInfo {
   target_zones?: string[];
   target_patches?: string[];
   curve_type?: "bspline" | "bezier_hermite";
+  container_only?: boolean;
 }
 
 export interface TipClearanceEntry {
@@ -177,6 +178,7 @@ export interface TurbomachineryInfo {
   shroud_tip_patches?: string[];
   shroud_tip_clearance?: number | null;
   tip_clearances?: TipClearanceEntry[];
+  swirl_preconditioning?: boolean;
 }
 
 export interface DesignVarItem {
@@ -558,6 +560,7 @@ export type SelectionItem =
 export type ViewportContextTarget =
   | { kind: "patch"; zoneIndex: number; patchName: string; point: Vec3; normal: Vec3; faceIndex: number }
   | { kind: "cp"; index: number }
+  | { kind: "bezier_segment"; axis: "u" | "v"; lineIdx: number; segIdx: number; isStraight: boolean }
   | { kind: "ref_geom"; name: string }
   | { kind: "obstacle"; index: number }
   | { kind: "empty" };
@@ -662,6 +665,7 @@ export interface SceneViewProps {
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
   onBaselineCpsBatchChange?: (updates: { cp_index: number; position: Vec3 }[]) => void;
   onViewportContextMenu?: (target: ViewportContextTarget, clientX: number, clientY: number) => void;
+  bezierSegToggleRequest?: { seq: number; axis: "u" | "v"; lineIdx: number; segIdx: number; straight: boolean } | null;
   lastPick: PickedSurfaceHit | null;
   evalMs: number;
   toastInfo: string | null;

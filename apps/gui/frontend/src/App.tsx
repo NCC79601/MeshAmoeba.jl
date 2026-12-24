@@ -101,6 +101,13 @@ export function App() {
   const [modalPath, setModalPath] = useState("");
   const [pathPickerNote, setPathPickerNote] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [bezierSegToggleReq, setBezierSegToggleReq] = useState<{
+    seq: number;
+    axis: "u" | "v";
+    lineIdx: number;
+    segIdx: number;
+    straight: boolean;
+  } | null>(null);
   const [dragTabIdx, setDragTabIdx] = useState<number | null>(null);
   const [dropTabIdx, setDropTabIdx] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -342,6 +349,12 @@ export function App() {
                 try {
                   const fullSurface = await api.fetchSurfaceMesh();
                   dispatch({ type: "SET_SURFACE", surface: fullSurface, fitCamera });
+                  try {
+                    const frame = await api.fetchDeformedFrame();
+                    dispatch({ type: "APPLY_MAG1", frame });
+                  } catch {
+                    // Ignore if no frame is available yet.
+                  }
                 } catch {
                   // Fall back to node surface below.
                 }
@@ -2449,6 +2462,7 @@ export function App() {
           onToggleShowNegativeCells={(show) => dispatch({ type: "SET_SHOW_NEGATIVE_CELLS", show })}
           onMaxNegativeCellsChange={(maxCells) => void handleMaxNegativeCellsChange(maxCells)}
           onViewportContextMenu={handleViewportContextMenu}
+          bezierSegToggleRequest={bezierSegToggleReq}
           onPickHit={(hit) => dispatch({ type: "SET_PICK", hit })}
           onClearPick={() => dispatch({ type: "SET_PICK", hit: null })}
           onUnitMode={(mode) => dispatch({ type: "SET_UNIT_MODE", mode })}
@@ -2553,6 +2567,7 @@ export function App() {
           onCameraChange={handleTabCameraChange}
           onFitView={handleFitView}
           onViewportContextMenu={handleViewportContextMenu}
+          bezierSegToggleRequest={bezierSegToggleReq}
           onFlowpathPatchesChange={handleFlowpathPatchesChange}
           onFfdAction={(b) => void handleFfdAction(b)}
           onNotify={notify}
@@ -3088,6 +3103,15 @@ export function App() {
           onDeleteDv={(name) => void handleDvAction({ action: "delete", name })}
           onEvaluateConstraints={handleEvaluateConstraints}
           onDeleteConstraint={(name) => void handleConstraintAction({ action: "delete", name })}
+          onToggleBezierSegmentStraight={(axis, lineIdx, segIdx, straight) =>
+            setBezierSegToggleReq((prev) => ({
+              seq: (prev?.seq ?? 0) + 1,
+              axis,
+              lineIdx,
+              segIdx,
+              straight
+            }))
+          }
           onShowAllSurfaces={showAllSurfaces}
           onSetToolMode={(mode) => dispatch({ type: "SET_TOOL_MODE", mode })}
         />

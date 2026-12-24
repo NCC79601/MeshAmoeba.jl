@@ -11,6 +11,7 @@ import {
   Input,
   SpinButton,
   Spinner,
+  Switch,
   ToggleButton,
   Tooltip
 } from "@fluentui/react-components";
@@ -272,6 +273,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
   const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
   const [newTargetPatches, setNewTargetPatches] = useState<string[]>([]);
+  const [newContainerOnly, setNewContainerOnly] = useState(false);
 
   // Active block editor state
   const [editNcp, setEditNcp] = useState<[number, number, number]>([2, 2, 2]);
@@ -285,6 +287,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
   const [editTargetZones, setEditTargetZones] = useState<string[]>([]);
   const [editTargetPatches, setEditTargetPatches] = useState<string[]>([]);
+  const [editContainerOnly, setEditContainerOnly] = useState(false);
 
   // Selected baseline CP readout
   const selectedCpIdx =
@@ -345,6 +348,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     );
     setEditTargetZones(activeBlock.target_zones ?? []);
     setEditTargetPatches(activeBlock.target_patches ?? []);
+    setEditContainerOnly(Boolean(activeBlock.container_only));
   }, [activeBlock]);
 
   useEffect(() => {
@@ -385,12 +389,14 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       degrees: degs,
       parent: newParent || "",
       nesting_mode: newParent ? newNesting : "root",
-      target_zones: [...newTargetZones],
-      target_patches: [...newTargetPatches]
+      container_only: newContainerOnly,
+      target_zones: newContainerOnly ? [] : [...newTargetZones],
+      target_patches: newContainerOnly ? [] : [...newTargetPatches]
     };
     confirmIfHighRes(newNcp, () => {
       props.onFfdAction(payload);
       setNewName("");
+      setNewContainerOnly(false);
       setNewTargetZones([]);
       setNewTargetPatches([]);
       setCreateOpen(false);
@@ -416,8 +422,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clamped_faces: parsedClamp,
       parent: editParent || "",
       nesting_mode: editParent ? editNesting : "root",
-      target_zones: [...editTargetZones],
-      target_patches: [...editTargetPatches]
+      container_only: editContainerOnly,
+      target_zones: editContainerOnly ? [] : [...editTargetZones],
+      target_patches: editContainerOnly ? [] : [...editTargetPatches]
     };
     confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
   };
@@ -706,8 +713,21 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         )}
                       </>
                     )}
+                    <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
+                      <span className="field-label">Container Only</span>
+                      <Switch
+                        aria-label="New Block Container Only"
+                        checked={newContainerOnly}
+                        onChange={(_, d) => setNewContainerOnly(d.checked)}
+                      />
+                    </div>
+                    {newContainerOnly && (
+                      <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                        Drives child FFD blocks only; no direct mesh vertices bound.
+                      </div>
+                    )}
                     {(app?.zones.length ?? 0) > 1 && (
-                      <div className="field-stack">
+                      <div className="field-stack" style={{ opacity: newContainerOnly ? 0.45 : 1 }}>
                         <span className="field-label">Target Zones (empty = all)</span>
                         <div className="bounds-check-list" style={{ maxHeight: 72 }}>
                           {(app?.zones ?? []).map((z) => (
@@ -715,6 +735,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                               key={`ntz-${z.zone_index}`}
                               size="medium"
                               label={z.name}
+                              disabled={newContainerOnly}
                               checked={newTargetZones.includes(z.name)}
                               onChange={(_, d) =>
                                 setNewTargetZones((prev) =>
@@ -727,7 +748,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       </div>
                     )}
                     {targetPatchOptions.length > 0 && (
-                      <div className="field-stack">
+                      <div className="field-stack" style={{ opacity: newContainerOnly ? 0.45 : 1 }}>
                         <span className="field-label">Target Patches (empty = auto)</span>
                         <div className="bounds-check-list" style={{ maxHeight: 112 }}>
                           {targetPatchOptions.map((opt) => (
@@ -735,6 +756,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                               key={`ntp-${opt.value}`}
                               size="medium"
                               label={opt.label}
+                              disabled={newContainerOnly}
                               checked={newTargetPatches.includes(opt.value)}
                               onChange={(_, d) =>
                                 setNewTargetPatches((prev) =>
@@ -797,6 +819,11 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                               </span>
                             </span>
                             <span className="tree-actions">
+                              {b.container_only && (
+                                <span className="role-pill" style={{ color: "var(--accent)" }}>
+                                  Container
+                                </span>
+                              )}
                               <span className="role-pill">{nestLabel}</span>
                               <span className="hint-text tabular-num">{b.n_cp.join("×")}</span>
                               <button
@@ -941,8 +968,25 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           </div>
                         )}
 
+                        <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
+                          <span className="field-label">Container Only</span>
+                          <Switch
+                            aria-label="Edit Block Container Only"
+                            checked={editContainerOnly}
+                            onChange={(_, d) => setEditContainerOnly(d.checked)}
+                          />
+                        </div>
+                        {editContainerOnly && (
+                          <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                            Drives child FFD blocks only; no direct mesh vertices bound.
+                          </div>
+                        )}
+
                         {(app?.zones.length ?? 0) > 1 && (
-                          <div className="field-stack">
+                          <div
+                            className="field-stack"
+                            style={{ opacity: editContainerOnly ? 0.45 : 1 }}
+                          >
                             <span className="field-label">Target Zones (empty = all)</span>
                             <div className="bounds-check-list" style={{ maxHeight: 72 }}>
                               {(app?.zones ?? []).map((z) => (
@@ -950,6 +994,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   key={`etz-${z.zone_index}`}
                                   size="medium"
                                   label={z.name}
+                                  disabled={editContainerOnly}
                                   checked={editTargetZones.includes(z.name)}
                                   onChange={(_, d) =>
                                     setEditTargetZones((prev) =>
@@ -963,7 +1008,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         )}
 
                         {targetPatchOptions.length > 0 && (
-                          <div className="field-stack">
+                          <div
+                            className="field-stack"
+                            style={{ opacity: editContainerOnly ? 0.45 : 1 }}
+                          >
                             <span className="field-label">Target Patches (empty = auto)</span>
                             <div className="bounds-check-list" style={{ maxHeight: 112 }}>
                               {targetPatchOptions.map((opt) => (
@@ -971,6 +1019,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   key={`etp-${opt.value}`}
                                   size="medium"
                                   label={opt.label}
+                                  disabled={editContainerOnly}
                                   checked={editTargetPatches.includes(opt.value)}
                                   onChange={(_, d) =>
                                     setEditTargetPatches((prev) =>
