@@ -2,7 +2,7 @@
     sample_ffd_boundary_curves(b::FFDBlockConfig, cp_flat::Matrix{Float64}; n_samples = nothing) -> Vector{Vector{Vector{Float64}}}
 
 Evaluate true B-spline boundary edge curves for a 2D (4 curves) or 3D (12 curves)
-control-point block using `ffd_axis_knots`, `eval_bspline_surface`, and
+control-point block using `clamped_uniform_knots`, `eval_bspline_surface`, and
 `eval_bspline_volume`. Uses adaptive span-proportional sampling when `n_samples === nothing`.
 """
 function sample_ffd_boundary_curves(
@@ -21,8 +21,8 @@ function sample_ffd_boundary_curves(
         ns_v = n_samples === nothing ? max(32, (nv - 1) * 16) : max(2, n_samples)
         ts_u = range(0.0, 1.0; length = ns_u)
         ts_v = range(0.0, 1.0; length = ns_v)
-        ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
-        kv = MeshAmoeba.ffd_axis_knots(nv, dv, b.curve_type)
+        ku = clamped_uniform_knots(nu, du)
+        kv = clamped_uniform_knots(nv, dv)
         cps = reshape(cp_flat, 2, nu, nv)
         for fixed_v in (0.0, 1.0)
             curve = Vector{Vector{Float64}}(undef, ns_u)
@@ -49,7 +49,7 @@ function sample_ffd_boundary_curves(
         (size(cp_flat, 1) == 3 && size(cp_flat, 2) == nu * nv * nw &&
          nu >= 2 && nv >= 2 && nw >= 2 &&
          1 <= du < nu && 1 <= dv < nv && 1 <= dw < nw) || return curves
-        ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
+        ku = clamped_uniform_knots(nu, du)
         kv = clamped_uniform_knots(nv, dv)
         kw = clamped_uniform_knots(nw, dw)
         degs = (du, dv, dw)

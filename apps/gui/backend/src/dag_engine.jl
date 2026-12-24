@@ -337,7 +337,6 @@ function _serialize_node_ffd_blocks(
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
-                "curve_type" => string(b.curve_type),
                 "container_only" => b.container_only,
                 "cp_coords0" => cp0, "cp_coords" => deepcopy(cp0), "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
@@ -390,7 +389,6 @@ function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
         "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
         "target_zones" => copy(b.target_zones),
         "target_patches" => copy(b.target_patches),
-        "curve_type" => string(b.curve_type),
         "container_only" => b.container_only
     )
     if b.control_points !== nothing
@@ -417,11 +415,9 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
                 for x in get(d, "target_zones", String[]) if !isempty(strip(String(x)))]
     tp = String[String(x)
                 for x in get(d, "target_patches", String[]) if !isempty(strip(String(x)))]
-    ct = Symbol(lowercase(strip(String(get(d, "curve_type", "bspline")))))
-    ct in (:bspline, :bezier_hermite) || (ct = :bspline)
     co = dim == 3 && Bool(get(d, "container_only", false))
     return FFDBlockConfig(
-        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp, ct, co)
+        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp, co)
 end
 
 function _copy_surface_cache(sc::SurfaceZoneCache)::SurfaceZoneCache

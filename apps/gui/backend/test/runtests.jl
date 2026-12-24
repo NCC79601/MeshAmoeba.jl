@@ -2859,17 +2859,16 @@ end
                 @test j_u2["node_status"] == "ready"
                 @test j_u2["node_statuses"]["dm_a"]["status"] == "outdated"
 
-                # Round 05: set_baseline_cps preserves target_zones/target_patches and curve_type
+                # Round 05: set_baseline_cps preserves target_zones/target_patches
                 j_b2_bz = JSON3.read(String(HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
                         "node_id" => "f2_a", "action" => "create_block",
-                        "name" => "merid_bz", "kind" => "meridional_2d", "dim" => 2,
-                        "n_cp" => [4, 2], "degrees" => [3, 1],
-                        "curve_type" => "bezier_hermite"
+                        "name" => "merid_bs", "kind" => "meridional_2d", "dim" => 2,
+                        "n_cp" => [4, 2], "degrees" => [3, 1]
                     ))).body))
-                bz_blk = only([b for b in j_b2_bz["ffd_blocks"] if b["name"] == "merid_bz"])
-                @test bz_blk["curve_type"] == "bezier_hermite"
+                bz_blk = only([b for b in j_b2_bz["ffd_blocks"] if b["name"] == "merid_bs"])
+                @test !haskey(bz_blk, "curve_type")
                 @test j_b2_bz["can_undo"] == true
 
                 # Multi-CP baseline edit via canonical set_baseline_cps action
@@ -2888,17 +2887,16 @@ end
                         ]
                     ))).body))
                 bz_after = only([b
-                                 for b in j_b2_mv["ffd_blocks"] if b["name"] == "merid_bz"])
+                                 for b in j_b2_mv["ffd_blocks"] if b["name"] == "merid_bs"])
                 @test bz_after["cp_coords0"][1][1] ≈ p0_1[1] - 0.01 atol = 1.0e-12
-                @test bz_after["curve_type"] == "bezier_hermite"
 
-                # Node-scoped Undo reverts only the last CP move (keeps merid_bz block!)
+                # Node-scoped Undo reverts only the last CP move (keeps merid_bs block!)
                 j_undo = JSON3.read(String(HTTP.post("$base/api/history/undo",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("node_id" => "f2_a"))).body))
-                @test any(b -> b["name"] == "merid_bz", j_undo["ffd_blocks"])
+                @test any(b -> b["name"] == "merid_bs", j_undo["ffd_blocks"])
                 bz_undone = only([b
-                                  for b in j_undo["ffd_blocks"] if b["name"] == "merid_bz"])
+                                  for b in j_undo["ffd_blocks"] if b["name"] == "merid_bs"])
                 @test bz_undone["cp_coords0"][1][1] ≈ p0_1[1] atol = 1.0e-12
                 @test j_undo["can_redo"] == true
 
@@ -3063,32 +3061,6 @@ end
                     Dict("action" => "delete_layer", "block_index" => 2,
                         "axis" => 1, "layer_index" => 1)
                 )
-                # 2D bezier_hermite de Casteljau insert_layer adds +3 CPs along axis 1
-                MeshAmoebaGUI.handle_ffd!(
-                    mz_st,
-                    Dict("action" => "create_block", "name" => "bz2",
-                        "kind" => "meridional_2d", "dim" => 2,
-                        "curve_type" => "bezier_hermite",
-                        "n_cp" => [4, 2], "degrees" => [3, 1],
-                        "bmin" => [-0.2, 0.0], "bmax" => [0.2, 0.5])
-                )
-                bz_idx = length(mz_st.config.ffd.blocks)
-                MeshAmoebaGUI.handle_ffd!(
-                    mz_st,
-                    Dict("action" => "insert_layer", "block_index" => bz_idx,
-                        "axis" => 1, "span_index" => 1, "t" => 0.5)
-                )
-                @test mz_st.config.ffd.blocks[bz_idx].n_cp == [7, 2]
-                MeshAmoebaGUI.handle_ffd!(
-                    mz_st,
-                    Dict("action" => "delete_layer", "block_index" => bz_idx,
-                        "axis" => 1, "layer_index" => 4)
-                )
-                @test mz_st.config.ffd.blocks[bz_idx].n_cp == [4, 2]
-                MeshAmoebaGUI.handle_ffd!(
-                    mz_st,
-                    Dict("action" => "delete_block", "block_index" => bz_idx)
-                )
 
                 # Round 07: transient WS preview_scale restores full deformation state losslessly
                 mz_st.cp_deltas_2d[:, 3] .= (0.04, 0.05)
@@ -3119,28 +3091,26 @@ end
                     close(srv_ps)
                 end
 
-                # Round 12: bi-cubic 2D Bezier (axis-2 insert/delete), container_only 3D, swirl_preconditioning
+                # Round 12/13: 2D B-spline insert/delete, container_only 3D, swirl_preconditioning
                 _gui_test_progress(
-                    1, 1, "Round 12 bi-cubic Bezier, container_only, swirl_preconditioning"
+                    1, 1, "Round 12/13 2D B-spline, container_only, swirl_preconditioning"
                 )
                 r12_st = MeshAmoebaGUI.GUIState()
                 MeshAmoebaGUI.load_case!(r12_st, cfg_path)
-                # 1. Bi-cubic 2D Bezier create, axis-2 insert (4 -> 7), delete (7 -> 4)
+                # 1. 2D B-spline create, axis-2 insert (4 -> 5), delete (5 -> 4), 2D container_only reject
                 MeshAmoebaGUI.handle_ffd!(
                     r12_st,
                     Dict(
                         "action" => "create_block",
-                        "name" => "bicubic_2d",
+                        "name" => "bspline_2d",
                         "kind" => "meridional_2d",
                         "dim" => 2,
-                        "n_cp" => [7, 4],
-                        "degrees" => [3, 3],
-                        "curve_type" => "bezier_hermite"
+                        "n_cp" => [5, 4],
+                        "degrees" => [3, 3]
                     )
                 )
                 b_bc = r12_st.config.ffd.blocks[end]
-                @test b_bc.curve_type === :bezier_hermite
-                @test b_bc.n_cp == [7, 4]
+                @test b_bc.n_cp == [5, 4]
                 @test b_bc.degrees == [3, 3]
                 @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
                     r12_st,
@@ -3160,18 +3130,18 @@ end
                         "t" => 0.5
                     )
                 )
-                @test r12_st.config.ffd.blocks[end].n_cp == [7, 7]
+                @test r12_st.config.ffd.blocks[end].n_cp == [5, 5]
                 MeshAmoebaGUI.handle_ffd!(
                     r12_st,
                     Dict(
                         "action" => "delete_layer",
                         "block_index" => length(r12_st.config.ffd.blocks),
                         "axis" => 2,
-                        "layer_index" => 4
+                        "layer_index" => 3
                     )
                 )
-                @test r12_st.config.ffd.blocks[end].n_cp == [7, 4]
-                # Verify boundary curves evaluate cleanly with 4 cubic curves
+                @test r12_st.config.ffd.blocks[end].n_cp == [5, 4]
+                # Verify boundary curves evaluate cleanly with 4 curves
                 sd_bc = MeshAmoebaGUI.state_dict(r12_st)
                 bc_entry = sd_bc["ffd_blocks"][end]
                 @test length(bc_entry["boundary_curves"]) == 4

@@ -990,7 +990,6 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
-                "curve_type" => string(b.curve_type),
                 "container_only" => b.container_only,
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
