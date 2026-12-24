@@ -50,12 +50,6 @@ const PUSHUP_MODE_OPTIONS = [
   { value: "unweighted", label: "Unweighted" }
 ];
 
-const ENDWALL_METRIC_OPTIONS = [
-  { value: "auto", label: "Auto" },
-  { value: "conformal", label: "Conformal" },
-  { value: "arc_length", label: "Arc-Length" }
-];
-
 function num(raw: string, fallback: number): number {
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : fallback;
@@ -644,66 +638,9 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
             onChange={(e) => setIw({ ...iw, error_tol: num(e.target.value, iw.error_tol) })}
           />
         </div>
-        <div className="field-row">
-          <span className="field-label">Endwall Follow (2D IDW)</span>
-          <Switch
-            checked={ew !== null && ew.mode === "idw_2d"}
-            onChange={(_, d) =>
-              setIw({
-                ...iw,
-                endwall_follow: d.checked
-                  ? {
-                      mode: "idw_2d",
-                      metric: "auto",
-                      local_rotation_2d: true,
-                      alpha_2d: 0.25,
-                      freeze_u_on_patches: [],
-                      freeze_theta_on_patches: []
-                    }
-                  : null
-              })
-            }
-          />
+        <div className="hint-text" style={{ marginBottom: 6 }}>
+          Endwall sliding is configured automatically via Surface Projection.
         </div>
-        {ew && ew.mode === "idw_2d" && (
-          <div style={{ paddingLeft: 8, borderLeft: "2px solid var(--cad-border)", marginBottom: 6 }}>
-            <div className="field-row">
-              <span className="field-label">Metric</span>
-              <FluentDropdown
-                ariaLabel="Endwall Metric"
-                style={{ width: 132 }}
-                value={ew.metric}
-                options={ENDWALL_METRIC_OPTIONS}
-                onChange={(v) =>
-                  setIw({
-                    ...iw,
-                    endwall_follow: { ...ew, metric: v as "auto" | "conformal" | "arc_length" }
-                  })
-                }
-              />
-            </div>
-            <div className="field-row">
-              <span className="field-label">2D Alpha</span>
-              <input
-                className="cad-input"
-                style={{ width: 132 }}
-                type="number"
-                step="0.05"
-                value={ew.alpha_2d}
-                onChange={(e) =>
-                  setIw({ ...iw, endwall_follow: { ...ew, alpha_2d: num(e.target.value, ew.alpha_2d) } })
-                }
-              />
-            </div>
-            <Checkbox
-              label="2D Local Rotation"
-              checked={ew.local_rotation_2d}
-              onChange={(_, d) =>
-                setIw({ ...iw, endwall_follow: { ...ew, local_rotation_2d: Boolean(d.checked) } })
-              }
-            />
-          </div>
-        )}
         <Button
           size="small"
           appearance="primary"
@@ -723,7 +660,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 error_tol: iw.error_tol,
                 pushup_mode: iw.pushup_mode,
                 n_chunks: iw.n_chunks,
-                ...(iw.endwall_follow ? { endwall_follow: iw.endwall_follow } : {})
+                ...(ew ? { endwall_follow: ew } : {})
               }
             })
           }

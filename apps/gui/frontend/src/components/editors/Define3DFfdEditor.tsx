@@ -1,11 +1,27 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Checkbox, Input, SpinButton, Spinner, ToggleButton, Tooltip } from "@fluentui/react-components";
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Input,
+  SpinButton,
+  Spinner,
+  ToggleButton,
+  Tooltip
+} from "@fluentui/react-components";
 import {
   Add16Regular,
   ArrowResetRegular,
   Delete16Regular,
+  Dismiss16Regular,
   Eye16Regular,
-  EyeOff16Regular
+  EyeOff16Regular,
+  LayerDiagonalAddRegular
 } from "@fluentui/react-icons";
 import type {
   AppStatePayload,
@@ -225,6 +241,28 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const hasZones = Boolean(app && app.zones.length > 0);
   const [createOpen, setCreateOpen] = useState(false);
+  const [layerEditMode, setLayerEditMode] = useState<"none" | "insert" | "delete">("none");
+  const [highResConfirm, setHighResConfirm] = useState<{
+    nCp: number[];
+    run: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    if (layerEditMode === "none") return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setLayerEditMode("none");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [layerEditMode]);
+
+  const confirmIfHighRes = (nCp: number[], run: () => void) => {
+    if (nCp.some((n) => n > 20)) {
+      setHighResConfirm({ nCp, run });
+    } else {
+      run();
+    }
+  };
 
   // Create form
   const [newName, setNewName] = useState("");
@@ -338,22 +376,25 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const handleCreate3DBlock = () => {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
-    props.onFfdAction({
+    const payload = {
       action: "create_block",
       name: newName.trim(),
       kind: "box",
       dim: 3,
-      n_cp: newNcp,
+      n_cp: [...newNcp],
       degrees: degs,
       parent: newParent || "",
       nesting_mode: newParent ? newNesting : "root",
-      target_zones: newTargetZones,
-      target_patches: newTargetPatches
+      target_zones: [...newTargetZones],
+      target_patches: [...newTargetPatches]
+    };
+    confirmIfHighRes(newNcp, () => {
+      props.onFfdAction(payload);
+      setNewName("");
+      setNewTargetZones([]);
+      setNewTargetPatches([]);
+      setCreateOpen(false);
     });
-    setNewName("");
-    setNewTargetZones([]);
-    setNewTargetPatches([]);
-    setCreateOpen(false);
   };
 
   const handleUpdateBlock = () => {
@@ -363,21 +404,22 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clampInt(parseInt(lo, 10), 0, 5),
       clampInt(parseInt(hi, 10), 0, 5)
     ]);
-    props.onFfdAction({
+    const payload = {
       action: "update_block",
       block_index: activeBlock.index,
       name: activeBlock.name,
       bmin: activeBlock.bmin,
       bmax: activeBlock.bmax,
       reset_box: false,
-      n_cp: editNcp,
+      n_cp: [...editNcp],
       degrees: degs,
       clamped_faces: parsedClamp,
       parent: editParent || "",
       nesting_mode: editParent ? editNesting : "root",
-      target_zones: editTargetZones,
-      target_patches: editTargetPatches
-    });
+      target_zones: [...editTargetZones],
+      target_patches: [...editTargetPatches]
+    };
+    confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
   };
 
   const block3dOptions = useMemo(
@@ -505,6 +547,26 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           ffd2dPreviews={ffd2dPreviews}
           cylindricalFrame={cylindricalFrame}
           isCurvilinearParamSpace={isCurvilinearParamSpace}
+          layerEditMode={layerEditMode}
+          onInsertLayer={(axis, spanIndex, t) => {
+            if (!activeBlock) return;
+            props.onFfdAction({
+              action: "insert_layer",
+              block_index: activeBlock.index,
+              axis,
+              span_index: spanIndex,
+              t
+            });
+          }}
+          onDeleteLayer={(axis, layerIndex) => {
+            if (!activeBlock) return;
+            props.onFfdAction({
+              action: "delete_layer",
+              block_index: activeBlock.index,
+              axis,
+              layer_index: layerIndex
+            });
+          }}
           onSelectCpIndices={props.onSelectCpIndices}
           onBaselineCpsBatchChange={props.onBaselineCpsBatchChange}
           sliceData={null}
@@ -579,14 +641,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             key={`n-ncp-${ax}`}
                             size="small"
                             min={2}
-                            max={20}
                             value={newNcp[ax]}
                             onChange={(_, d) => {
                               const next: [number, number, number] = [...newNcp];
                               next[ax] = clampInt(
                                 d.value ?? parseInt(d.displayValue ?? "2", 10),
                                 2,
-                                20
+                                999
                               );
                               setNewNcp(next);
                             }}
@@ -765,14 +826,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 key={`e-ncp-${ax}`}
                                 size="small"
                                 min={2}
-                                max={20}
                                 value={editNcp[ax]}
                                 onChange={(_, d) => {
                                   const next: [number, number, number] = [...editNcp];
                                   next[ax] = clampInt(
                                     d.value ?? parseInt(d.displayValue ?? "2", 10),
                                     2,
-                                    20
+                                    999
                                   );
                                   setEditNcp(next);
                                 }}
@@ -923,7 +983,52 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           </div>
                         )}
 
-                        <div className="field-row" style={{ marginTop: 6, marginBottom: 0, gap: 4 }}>
+                        <div className="field-row" style={{ marginTop: 6, marginBottom: 4, gap: 4 }}>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "insert" ? "primary" : "secondary"}
+                            icon={<LayerDiagonalAddRegular fontSize={16} />}
+                            style={{ flex: 1 }}
+                            disabled={busy}
+                            checked={layerEditMode === "insert"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "insert" ? "none" : "insert"))
+                            }
+                          >
+                            Insert Layer
+                          </ToggleButton>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "delete" ? "primary" : "secondary"}
+                            icon={<Delete16Regular />}
+                            style={{ flex: 1 }}
+                            disabled={busy || editNcp.every((n) => n < 3)}
+                            checked={layerEditMode === "delete"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "delete" ? "none" : "delete"))
+                            }
+                          >
+                            Delete Layer
+                          </ToggleButton>
+                          {layerEditMode !== "none" && (
+                            <Tooltip content="Exit layer edit mode (Esc)" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<Dismiss16Regular />}
+                                onClick={() => setLayerEditMode("none")}
+                              />
+                            </Tooltip>
+                          )}
+                        </div>
+                        {layerEditMode !== "none" && (
+                          <div className="hint-text" style={{ marginBottom: 6 }}>
+                            {layerEditMode === "insert"
+                              ? "Hover any lattice edge to preview a new slice, then click to insert. Press Esc or × to exit."
+                              : "Hover a layer slice or control point to highlight in red, then click to delete. Press Esc or × to exit."}
+                          </div>
+                        )}
+                        <div className="field-row" style={{ marginTop: 4, marginBottom: 0, gap: 4 }}>
                           <Button
                             size="small"
                             appearance="primary"
@@ -951,17 +1056,18 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   clampInt(parseInt(lo, 10), 0, 5),
                                   clampInt(parseInt(hi, 10), 0, 5)
                                 ]);
-                                props.onFfdAction({
+                                const payload = {
                                   action: "reinit_block",
                                   block_index: activeBlock.index,
-                                  n_cp: editNcp,
+                                  n_cp: [...editNcp],
                                   degrees: degs,
                                   clamped_faces: parsedClamp,
                                   parent: editParent || "",
                                   nesting_mode: editParent ? editNesting : "root",
-                                  target_zones: editTargetZones,
-                                  target_patches: editTargetPatches
-                                });
+                                  target_zones: [...editTargetZones],
+                                  target_patches: [...editTargetPatches]
+                                };
+                                confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
                               }}
                             >
                               Re-init
@@ -1227,6 +1333,40 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           )}
         </FloatingMicaRail>
       </div>
+
+      <Dialog
+        open={highResConfirm !== null}
+        onOpenChange={(_, data) => {
+          if (!data.open) setHighResConfirm(null);
+        }}
+      >
+        <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 420, width: "90vw" }}>
+          <DialogBody>
+            <DialogTitle>High Control-Point Resolution</DialogTitle>
+            <DialogContent>
+              {highResConfirm
+                ? `This FFD block uses (${highResConfirm.nCp.join(" × ")}) = ${highResConfirm.nCp.reduce((a, b) => a * b, 1)} control points (exceeds 20 on at least one axis). Large lattices can slow down embedding, rendering, and optimization. Continue?`
+                : ""}
+            </DialogContent>
+            <DialogActions>
+              <Button size="small" appearance="secondary" onClick={() => setHighResConfirm(null)}>
+                Cancel
+              </Button>
+              <Button
+                size="small"
+                appearance="primary"
+                onClick={() => {
+                  const fn = highResConfirm?.run;
+                  setHighResConfirm(null);
+                  fn?.();
+                }}
+              >
+                Continue
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
     </div>
   );
 }

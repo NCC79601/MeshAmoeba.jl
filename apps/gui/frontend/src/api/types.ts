@@ -493,9 +493,11 @@ export interface Mag2ZoneMeta {
   n_verts: number;
   n_tris: number;
   n_edges?: number;
+  n_feature_edges?: number;
   verts_byte_offset: number;
   tris_byte_offset: number;
   edges_byte_offset?: number;
+  feature_edges_byte_offset?: number;
   patches: Mag2PatchRange[];
 }
 
@@ -504,6 +506,7 @@ export interface Mag2ZoneMesh {
   positions: Float32Array;
   indices: Uint32Array;
   edgeIndices: Uint32Array;
+  featureEdgeIndices?: Uint32Array;
 }
 
 export interface Mag2SurfaceBundle {
@@ -609,6 +612,7 @@ export type WsClientMessage =
     }
   | { type: "eval_constraints"; seq: number }
   | { type: "eval_preview"; seq: number }
+  | { type: "preview_scale"; seq: number; scale: number; run_preview?: boolean }
   | { type: "reset"; seq: number };
 
 export interface SceneViewProps {
@@ -702,4 +706,7 @@ export interface SceneViewProps {
   brushSelect?: boolean;
   cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;
   isCurvilinearParamSpace?: boolean;
+  layerEditMode?: "none" | "insert" | "delete";
+  onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
+  onDeleteLayer?: (axis: number, layerIndex: number) => void;
 }

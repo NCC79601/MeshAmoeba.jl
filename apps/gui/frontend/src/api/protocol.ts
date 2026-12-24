@@ -92,6 +92,10 @@ export function parseMag2Surface(buffer: ArrayBuffer): Mag2SurfaceBundle {
       typeof meta.n_edges === "number" &&
       meta.n_edges > 0 &&
       typeof meta.edges_byte_offset === "number";
+    const hasFeatureEdges =
+      typeof meta.n_feature_edges === "number" &&
+      meta.n_feature_edges > 0 &&
+      typeof meta.feature_edges_byte_offset === "number";
     return {
       meta,
       positions: readFloat32Slice(
@@ -112,6 +116,14 @@ export function parseMag2Surface(buffer: ArrayBuffer): Mag2SurfaceBundle {
             meta.edges_byte_offset!,
             meta.n_edges! * 2,
             `MAG2 zone ${meta.zone_index} edges`
+          )
+        : new Uint32Array(0),
+      featureEdgeIndices: hasFeatureEdges
+        ? readUint32Slice(
+            buffer,
+            meta.feature_edges_byte_offset!,
+            meta.n_feature_edges! * 2,
+            `MAG2 zone ${meta.zone_index} feature edges`
           )
         : new Uint32Array(0)
     };

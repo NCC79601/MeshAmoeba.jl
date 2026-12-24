@@ -475,14 +475,22 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           globalSurfaceMode={props.globalSurfaceMode}
           surfaceModes={props.surfaceModes}
           hiddenKeys={props.hiddenKeys}
-          selectedPatches={highlightedPatches}
+          selectedPatches={listFocused ? highlightedPatches : []}
           xrayUnselectedOnSelect={listFocused && highlightedPatches.length > 0}
           brushSelect={true}
           activePatchSelection={listFocused ? activePatchSelection : null}
-          onEmptyViewportClick={() => setListFocused(false)}
+          onEmptyViewportClick={() => {
+            setListFocused(false);
+            setActiveSelection([]);
+            setSelectionAnchor(null);
+            props.onSelectPatch(null);
+          }}
           onSelectPatch={(sel) => {
             if (!sel) {
               setListFocused(false);
+              setActiveSelection([]);
+              setSelectionAnchor(null);
+              props.onSelectPatch(null);
             } else {
               setListFocused(true);
               const ref = { zoneIndex: sel.zoneIndex, name: sel.patchName };
@@ -495,6 +503,9 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
             if (!additive) {
               if (patches.length === 0) {
                 setListFocused(false);
+                setActiveSelection([]);
+                setSelectionAnchor(null);
+                props.onSelectPatch(null);
                 return;
               }
               setListFocused(true);
@@ -529,7 +540,7 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
           }}
           toolMode={props.toolMode}
           selection={
-            activePatchSelection
+            listFocused && activePatchSelection
               ? {
                   kind: "patch",
                   zoneIndex: activePatchSelection.zoneIndex,

@@ -194,5 +194,51 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
     lHdr = makeLegacy(lOff, lOff + verts.byteLength);
     const lParsed = parseMag2Surface(buildFrame(MAGIC_MAG2, lHdr, legacyPayload));
     expect(lParsed.zones[0].edgeIndices).toHaveLength(0);
+    expect(lParsed.zones[0].featureEdgeIndices).toHaveLength(0);
+  });
+
+  it("decodes MAG2 featureEdgeIndices when present", () => {
+    const verts = new Float32Array([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
+    const tris = new Uint32Array([0, 1, 2, 0, 2, 3]);
+    const edges = new Uint32Array([0, 1, 1, 2, 2, 3, 3, 0]);
+    const fedges = new Uint32Array([0, 1, 2, 3]);
+    const payload = new Uint8Array(
+      verts.byteLength + tris.byteLength + edges.byteLength + fedges.byteLength
+    );
+    payload.set(new Uint8Array(verts.buffer), 0);
+    payload.set(new Uint8Array(tris.buffer), verts.byteLength);
+    payload.set(new Uint8Array(edges.buffer), verts.byteLength + tris.byteLength);
+    payload.set(
+      new Uint8Array(fedges.buffer),
+      verts.byteLength + tris.byteLength + edges.byteLength
+    );
+    const makeHeader = (vOff: number, tOff: number, eOff: number, feOff: number) => ({
+      zones: [
+        {
+          zone_index: 1,
+          name: "fe_zone",
+          n_verts: 4,
+          n_tris: 2,
+          n_edges: 4,
+          n_feature_edges: 2,
+          verts_byte_offset: vOff,
+          tris_byte_offset: tOff,
+          edges_byte_offset: eOff,
+          feature_edges_byte_offset: feOff,
+          patches: [{ name: "wall", role: "moving", tri_start: 0, tri_count: 2, edge_start: 0, edge_count: 4 }]
+        }
+      ]
+    });
+    let off = alignedPayloadOffset(encoder.encode(JSON.stringify(makeHeader(100, 100, 100, 100))).byteLength);
+    const feBase = (b: number) => [b, b + verts.byteLength, b + verts.byteLength + tris.byteLength, b + verts.byteLength + tris.byteLength + edges.byteLength] as const;
+    let [vO, tO, eO, fO] = feBase(off);
+    let hdr = makeHeader(vO, tO, eO, fO);
+    off = alignedPayloadOffset(encoder.encode(JSON.stringify(hdr)).byteLength);
+    [vO, tO, eO, fO] = feBase(off);
+    hdr = makeHeader(vO, tO, eO, fO);
+
+    const parsed = parseMag2Surface(buildFrame(MAGIC_MAG2, hdr, payload));
+    expect(parsed.zones[0].meta.n_feature_edges).toBe(2);
+    expect(parsed.zones[0].featureEdgeIndices).toEqual(fedges);
   });
 });

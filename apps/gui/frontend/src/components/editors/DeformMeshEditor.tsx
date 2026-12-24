@@ -8,6 +8,7 @@ import {
   MenuList,
   MenuPopover,
   MenuTrigger,
+  Slider,
   Spinner,
   Switch,
   ToggleButton,
@@ -20,6 +21,7 @@ import {
   ChevronDown12Regular,
   Eye16Regular,
   FolderOpen16Regular,
+  Pause16Filled,
   Play16Filled,
   Save16Regular
 } from "@fluentui/react-icons";
@@ -149,6 +151,8 @@ export interface DeformMeshEditorProps {
   }) => Promise<boolean>;
   onToggleLiveConstraints: (enabled: boolean) => void;
   onEvaluateConstraints: () => void;
+  onPreviewScale?: (scale: number) => void;
+  onPreviewScaleAsync?: (scale: number) => Promise<void>;
   onSelect: (sel: SelectionItem) => void;
   onUpdateConfigSection: (body: {
     section:
@@ -212,7 +216,92 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const [runningVolume, setRunningVolume] = useState(false);
   const [flowpath, setFlowpath] = useState<FlowpathResponse | null>(null);
   const [alignMeridionalTrigger, setAlignMeridionalTrigger] = useState(0);
+  const [animTotalFrames, setAnimTotalFrames] = useState("24");
+  const totalAnimFrames = Math.max(2, Math.min(240, parseInt(animTotalFrames, 10) || 24));
+  const [animFrame, setAnimFrame] = useState(24);
+  const [animPlaying, setAnimPlaying] = useState(false);
+  const [animMode, setAnimMode] = useState<"loop" | "pingpong">("pingpong");
+  const [animTargetFps, setAnimTargetFps] = useState("15");
+  const animDirRef = useRef<1 | -1>(1);
+  const animFrameRef = useRef(24);
+  animFrameRef.current = animFrame;
+  const lastCommittedFrameRef = useRef<number>(24);
+  const onPreviewScaleRef = useRef(props.onPreviewScale);
+  onPreviewScaleRef.current = props.onPreviewScale;
+  const onPreviewScaleAsyncRef = useRef(props.onPreviewScaleAsync);
+  onPreviewScaleAsyncRef.current = props.onPreviewScaleAsync;
   const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    setAnimFrame((prev) => Math.max(0, Math.min(totalAnimFrames, prev)));
+  }, [totalAnimFrames]);
+
+  useEffect(() => {
+    if (!animPlaying) return;
+    let cancelled = false;
+    let sleepTimer: number | null = null;
+    const targetFps = Math.max(1, Math.min(60, parseFloat(animTargetFps) || 15));
+    const targetMs = 1000 / targetFps;
+
+    const runLoop = async () => {
+      let cur = animFrameRef.current;
+      while (!cancelled) {
+        const frameStart = performance.now();
+        let next = cur;
+        if (animMode === "loop") {
+          next = cur + 1;
+          if (next > totalAnimFrames) next = 0;
+        } else {
+          next = cur + animDirRef.current;
+          if (next >= totalAnimFrames) {
+            next = totalAnimFrames;
+            animDirRef.current = -1;
+          } else if (next <= 0) {
+            next = 0;
+            animDirRef.current = 1;
+          }
+        }
+        cur = next;
+        animFrameRef.current = next;
+        lastCommittedFrameRef.current = next;
+        setAnimFrame(next);
+        const scale = totalAnimFrames > 0 ? next / totalAnimFrames : 1;
+        if (onPreviewScaleAsyncRef.current) {
+          await onPreviewScaleAsyncRef.current(scale);
+        } else {
+          onPreviewScaleRef.current?.(scale);
+        }
+        if (cancelled) break;
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        if (cancelled) break;
+        const elapsed = performance.now() - frameStart;
+        const waitMs = targetMs - elapsed;
+        if (waitMs > 1) {
+          await new Promise<void>((resolve) => {
+            sleepTimer = window.setTimeout(() => {
+              sleepTimer = null;
+              resolve();
+            }, waitMs);
+          });
+        }
+      }
+    };
+
+    void runLoop();
+    return () => {
+      cancelled = true;
+      if (sleepTimer !== null) {
+        window.clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+    };
+  }, [animPlaying, animMode, totalAnimFrames, animTargetFps]);
+
+  useEffect(() => {
+    return () => {
+      onPreviewScaleRef.current?.(1.0);
+    };
+  }, []);
 
   useEffect(() => {
     if (!busy) setRunningVolume(false);
@@ -262,11 +351,12 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
       const live = props.liveBlockCpCoords[b.index - 1];
       const src = live && live.length === b.cp_coords0.length ? live : b.cp_coords;
       const cpFlat = src.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const nuBlock = b.n_cp[0] ?? 2;
       const curves = sample2DBlockBoundaryCurves(
         cpFlat,
-        [b.n_cp[0] ?? 2, b.n_cp[1] ?? 2],
+        [nuBlock, b.n_cp[1] ?? 2],
         [b.degrees[0] ?? 1, b.degrees[1] ?? 1],
-        20,
+        Math.max(64, (nuBlock - 1) * 16),
         b.curve_type ?? "bspline"
       ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
       return {
@@ -786,6 +876,120 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                     ))}
                   </div>
                 )}
+              </FloatingMicaCard>
+
+              <FloatingMicaCard
+                title="Deformation Animation"
+                defaultOpen={false}
+                statusPill={
+                  <span className={animPlaying ? "status-badge ok" : "status-badge"}>
+                    {`${animFrame}/${totalAnimFrames}`}
+                  </span>
+                }
+              >
+                <div className="field-stack" style={{ gap: 4, marginBottom: 8 }}>
+                  <div className="field-row" style={{ marginBottom: 0 }}>
+                    <span className="field-label">Frame</span>
+                    <span className="field-label tabular-num" style={{ fontWeight: 600 }}>
+                      {animFrame} / {totalAnimFrames}
+                    </span>
+                  </div>
+                  <div
+                    onPointerUp={() => {
+                      const f = animFrameRef.current;
+                      if (f !== lastCommittedFrameRef.current) {
+                        lastCommittedFrameRef.current = f;
+                        props.onPreviewScale?.(totalAnimFrames > 0 ? f / totalAnimFrames : 1);
+                      }
+                    }}
+                    onKeyUp={() => {
+                      const f = animFrameRef.current;
+                      if (f !== lastCommittedFrameRef.current) {
+                        lastCommittedFrameRef.current = f;
+                        props.onPreviewScale?.(totalAnimFrames > 0 ? f / totalAnimFrames : 1);
+                      }
+                    }}
+                  >
+                    <Slider
+                      style={{ width: "100%" }}
+                      min={0}
+                      max={totalAnimFrames}
+                      step={1}
+                      value={animFrame}
+                      onChange={(_, d) => {
+                        const next = Number.isFinite(d.value)
+                          ? Math.max(0, Math.min(totalAnimFrames, Math.round(d.value)))
+                          : totalAnimFrames;
+                        setAnimPlaying(false);
+                        animFrameRef.current = next;
+                        setAnimFrame(next);
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="field-row" style={{ gap: 6, marginBottom: 8 }}>
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    className="fluent-cta-btn"
+                    style={{ flex: 1 }}
+                    icon={animPlaying ? <Pause16Filled /> : <Play16Filled />}
+                    disabled={!props.onPreviewScale && !props.onPreviewScaleAsync}
+                    onClick={() => setAnimPlaying((p) => !p)}
+                  >
+                    {animPlaying ? "Pause" : "Play"}
+                  </Button>
+                  <ToggleButton
+                    size="small"
+                    appearance="subtle"
+                    checked={animMode === "pingpong"}
+                    onClick={() =>
+                      setAnimMode((m) => (m === "pingpong" ? "loop" : "pingpong"))
+                    }
+                  >
+                    {animMode === "pingpong" ? "Ping-Pong" : "Loop"}
+                  </ToggleButton>
+                  <Button
+                    size="small"
+                    appearance="secondary"
+                    icon={<ArrowResetRegular fontSize={16} />}
+                    onClick={() => {
+                      setAnimPlaying(false);
+                      animDirRef.current = 1;
+                      animFrameRef.current = totalAnimFrames;
+                      lastCommittedFrameRef.current = totalAnimFrames;
+                      setAnimFrame(totalAnimFrames);
+                      props.onPreviewScale?.(1.0);
+                    }}
+                    title="Restore final frame"
+                  >
+                    End
+                  </Button>
+                </div>
+                <div className="field-row" style={{ marginBottom: 0, gap: 8 }}>
+                  <div className="field-stack" style={{ flex: 1, gap: 2 }}>
+                    <span className="field-label">Frames</span>
+                    <Input
+                      size="small"
+                      type="number"
+                      min={2}
+                      max={240}
+                      value={animTotalFrames}
+                      onChange={(_, d) => setAnimTotalFrames(d.value)}
+                    />
+                  </div>
+                  <div className="field-stack" style={{ flex: 1, gap: 2 }}>
+                    <span className="field-label">Target FPS</span>
+                    <Input
+                      size="small"
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={animTargetFps}
+                      onChange={(_, d) => setAnimTargetFps(d.value)}
+                    />
+                  </div>
+                </div>
               </FloatingMicaCard>
 
               <FloatingMicaCard title="Design Variables" defaultOpen={true}>

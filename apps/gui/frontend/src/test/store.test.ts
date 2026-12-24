@@ -19,6 +19,8 @@ import { getRoleSwatchColor } from "../theme/cadTheme";
 import { validateConnection } from "../workflow/dagValidation";
 import {
   applyGroupTransform,
+  computeFullCircleRotateAngle,
+  installXYPlaneVisibilityGuard,
   pruneReverseTranslateHandles,
   upgradeRotateRingsToFullCircles
 } from "../viewport/FFDGizmo";
@@ -28,7 +30,9 @@ import {
   getPatchColorHex,
   slerpDirection
 } from "../viewport/SceneView";
+import { VIEWCUBE_GEOM, rollAlignedUpCW } from "../viewport/ViewCube";
 import {
+  deform2DMeridionalCurve,
   evalClampedUniformBSplineCurve,
   piecewiseCubicBezierKnots,
   sample2DBlockBoundaryCurves,
@@ -1018,5 +1022,157 @@ describe("Round 05 bezier_hermite knots and full-circle rotate gizmo", () => {
         }
       }
     }
+  });
+});
+
+describe("Round 07 ViewCube geometry and 2D root-only validation", () => {
+  it("uses exact regular-hexagon corner bevel geometry and rolls aligned face up 90 deg CW", () => {
+    const { S, C, K } = VIEWCUBE_GEOM;
+    expect(S).toBe(1.0);
+    // Regular hexagon requires S - C === C - K identically.
+    expect(S - C).toBeCloseTo(C - K, 12);
+    // Prominent corner bevel chamfer (>= 0.25).
+    expect(S - C).toBeGreaterThanOrEqual(0.25);
+
+    // Looking along -Z from +Z with up=+Y, tilting camera up to -X rolls the scene 90 deg CW.
+    const rolled = rollAlignedUpCW([0, 0, 1], [0, 1, 0]);
+    expect(rolled[0]).toBeCloseTo(-1, 10);
+    expect(rolled[1]).toBeCloseTo(0, 10);
+    expect(rolled[2]).toBeCloseTo(0, 10);
+  });
+
+  it("removes XY plane handle only when requested in 2D translate gizmo pruning", () => {
+    const makeFakeHelper = () => {
+      const gizmoT = new THREE.Group();
+      const pickerT = new THREE.Group();
+      for (const name of ["X", "Y", "Z", "XY", "XYZ"]) {
+        const gm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+        gm.name = name;
+        gizmoT.add(gm);
+        const pm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+        pm.name = name;
+        pickerT.add(pm);
+      }
+      const helper = Object.assign(new THREE.Object3D(), {
+        isTransformControlsGizmo: true,
+        gizmo: { translate: gizmoT },
+        picker: { translate: pickerT }
+      });
+      return { helper, gizmoT, pickerT };
+    };
+
+    const h3d = makeFakeHelper();
+    pruneReverseTranslateHandles(h3d.helper, false);
+    expect(h3d.gizmoT.children.some((c) => c.name === "XYZ")).toBe(false);
+    expect(h3d.gizmoT.children.some((c) => c.name === "XY")).toBe(true);
+    expect(h3d.pickerT.children.some((c) => c.name === "XY")).toBe(true);
+
+    const h2d = makeFakeHelper();
+    pruneReverseTranslateHandles(h2d.helper, true);
+    expect(h2d.gizmoT.children.some((c) => c.name === "XYZ")).toBe(false);
+    expect(h2d.gizmoT.children.some((c) => c.name === "XY")).toBe(false);
+    expect(h2d.pickerT.children.some((c) => c.name === "XY")).toBe(false);
+    expect(h2d.gizmoT.children.some((c) => c.name === "X")).toBe(true);
+    expect(h2d.gizmoT.children.some((c) => c.name === "Y")).toBe(true);
+  });
+
+  it("rejects ffd -> define_2d_ffd connections under the 2D root-only rule", () => {
+    const f3 = {
+      id: "f3",
+      type: "define_3d_ffd" as const,
+      position: { x: 0, y: 0 },
+      data: { label: "3D FFD", nodeType: "define_3d_ffd" as const, phase: "3B" as const }
+    };
+    const f2 = {
+      id: "f2",
+      type: "define_2d_ffd" as const,
+      position: { x: 240, y: 0 },
+      data: { label: "2D FFD", nodeType: "define_2d_ffd" as const, phase: "3B" as const }
+    };
+    const res = validateConnection([f3, f2], [], {
+      source: "f3",
+      sourceHandle: "ffd-out",
+      target: "f2",
+      targetHandle: "ffd-in"
+    });
+    expect(res.valid).toBe(false);
+  });
+});
+
+describe("Round 08 Instant Fix #2 helpers", () => {
+  it("deforms 2D meridional curves identically at zero delta and tracks 2D FFD translations", () => {
+    const cp0 = [
+      [0, 0.05], [0.5, 0.05], [1, 0.05],
+      [0, 0.10], [0.5, 0.10], [1, 0.10]
+    ];
+    const pts: [number, number][] = [[0.2, 0.06], [0.5, 0.075], [0.8, 0.09]];
+    const same = deform2DMeridionalCurve(pts, cp0, cp0, [3, 2], [2, 1], "bspline");
+    expect(same).toEqual(pts);
+
+    const cpLive = cp0.map(([z, r]) => [z + 0.12, r + 0.04]);
+    const moved = deform2DMeridionalCurve(pts, cp0, cpLive, [3, 2], [2, 1], "bspline");
+    for (let i = 0; i < pts.length; i += 1) {
+      expect(moved[i][0]).toBeCloseTo(pts[i][0] + 0.12, 6);
+      expect(moved[i][1]).toBeCloseTo(pts[i][1] + 0.04, 6);
+    }
+  });
+
+  it("dynamically hides/shows the XY plane handle via installXYPlaneVisibilityGuard", () => {
+    const gizmoT = new THREE.Group();
+    const pickerT = new THREE.Group();
+    for (const grp of [gizmoT, pickerT]) {
+      const xy = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+      xy.name = "XY";
+      grp.add(xy);
+    }
+    const helper = Object.assign(new THREE.Object3D(), {
+      isTransformControlsGizmo: true,
+      gizmo: { translate: gizmoT },
+      picker: { translate: pickerT }
+    });
+    let show = false;
+    expect(installXYPlaneVisibilityGuard(helper, () => show)).toBe(2);
+    gizmoT.updateMatrixWorld(true);
+    pickerT.updateMatrixWorld(true);
+    expect(gizmoT.children[0].visible).toBe(false);
+    expect(pickerT.children[0].visible).toBe(false);
+
+    show = true;
+    gizmoT.children[0].visible = true;
+    gizmoT.children[0].scale.set(0.03, 0.03, 0.03);
+    gizmoT.updateMatrixWorld(true);
+    expect(gizmoT.children[0].visible).toBe(true);
+    expect(gizmoT.children[0].scale.x).toBeCloseTo(0.03, 8);
+  });
+
+  it("produces consistent CCW angle sign on opposite sides of a full-circle rotate ring", () => {
+    const axis = new THREE.Vector3(0, 0, 1);
+    const center = new THREE.Vector3(0, 0, 0);
+    const camDir = new THREE.Vector3(0, 0, -1);
+    const rayAt = (x: number, y: number) =>
+      new THREE.Ray(new THREE.Vector3(x, y, 5), new THREE.Vector3(0, 0, -1));
+
+    // +X side dragging +Y => CCW (+theta)
+    const angRight = computeFullCircleRotateAngle(
+      axis,
+      center,
+      camDir,
+      rayAt(1, 0),
+      rayAt(1, 0.5),
+      new THREE.Vector3(1, 0, 0)
+    );
+    // -X side dragging -Y => ALSO CCW (+theta)
+    const angLeft = computeFullCircleRotateAngle(
+      axis,
+      center,
+      camDir,
+      rayAt(-1, 0),
+      rayAt(-1, -0.5),
+      new THREE.Vector3(-1, 0, 0)
+    );
+    expect(angRight).not.toBeNull();
+    expect(angLeft).not.toBeNull();
+    expect(angRight!).toBeGreaterThan(0);
+    expect(angLeft!).toBeCloseTo(angRight!, 10);
   });
 });

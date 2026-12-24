@@ -2635,3 +2635,34 @@ button:disabled {
   color: var(--cad-accent);
   font-weight: 600;
 }
+
+.wf-edge-hovered .react-flow__edge-path {
+  filter: drop-shadow(0 0 4px rgba(37, 99, 235, 0.55));
+}
+
+.wf-edge-selected .react-flow__edge-path {
+  filter: drop-shadow(0 0 6px rgba(37, 99, 235, 0.75));
+}
+
+.wf-batch-bar {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cad-border-strong);
+  box-shadow: var(--cad-hud-shadow);
+}
+
+.wf-batch-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cad-accent);
+  padding: 0 2px;
+  white-space: nowrap;
+}

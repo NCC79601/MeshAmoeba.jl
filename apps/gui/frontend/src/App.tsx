@@ -2457,6 +2457,10 @@ export function App() {
             if (enabled && state.constraintsStale) wsRef.current?.sendEvalConstraints();
           }}
           onEvaluateConstraints={handleEvaluateConstraints}
+          onPreviewScale={(scale) => wsRef.current?.sendPreviewScale(scale)}
+          onPreviewScaleAsync={(scale) =>
+            wsRef.current ? wsRef.current.sendPreviewScaleAndWait(scale, true) : Promise.resolve()
+          }
           onSelect={(sel) => dispatch({ type: "SET_SELECTION", selection: sel })}
           onUpdateConfigSection={(b) => void handleUpdateConfigSection(b)}
           onRunVolume={() => void handleRunVolume()}

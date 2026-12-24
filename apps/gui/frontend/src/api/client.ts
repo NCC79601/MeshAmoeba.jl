@@ -390,6 +390,7 @@ export class DeformSocketClient {
   private seq = 0;
   private pendingMessage: WsClientMessage | null = null;
   private rafId: number | null = null;
+  private frameWaiters: Array<{ seq: number; resolve: () => void; timer: number }> = [];
   private readonly callbacks: DeformSocketCallbacks;
 
   constructor(callbacks: DeformSocketCallbacks) {
@@ -408,6 +409,7 @@ export class DeformSocketClient {
       this.reconnectTimer = null;
     }
     this.cancelPending();
+    this.resolveAllFrameWaiters();
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -529,6 +531,50 @@ export class DeformSocketClient {
     return seq;
   }
 
+  sendPreviewScale(scale: number, runPreview = true): number {
+    this.cancelPending();
+    const seq = this.nextSeq();
+    const clamped = Number.isFinite(scale) ? Math.max(0, Math.min(1, scale)) : 1;
+    this.sendNow({ type: "preview_scale", seq, scale: clamped, run_preview: runPreview });
+    return seq;
+  }
+
+  sendPreviewScaleAndWait(scale: number, runPreview = true, timeoutMs = 15000): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    const seq = this.sendPreviewScale(scale, runPreview);
+    return new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.frameWaiters = this.frameWaiters.filter((w) => w.seq !== seq);
+        resolve();
+      }, timeoutMs);
+      this.frameWaiters.push({ seq, resolve, timer });
+    });
+  }
+
+  private resolveFrameWaitersUpTo(ackSeq: number): void {
+    const keep: Array<{ seq: number; resolve: () => void; timer: number }> = [];
+    for (const w of this.frameWaiters) {
+      if (w.seq <= ackSeq) {
+        window.clearTimeout(w.timer);
+        w.resolve();
+      } else {
+        keep.push(w);
+      }
+    }
+    this.frameWaiters = keep;
+  }
+
+  private resolveAllFrameWaiters(): void {
+    const all = this.frameWaiters;
+    this.frameWaiters = [];
+    for (const w of all) {
+      window.clearTimeout(w.timer);
+      w.resolve();
+    }
+  }
+
   sendReset(): number {
     this.cancelPending();
     const seq = this.nextSeq();
@@ -584,6 +630,7 @@ export class DeformSocketClient {
       if (ev.data instanceof ArrayBuffer) {
         try {
           const frame = parseMag1Frame(ev.data);
+          this.resolveFrameWaitersUpTo(frame.header.seq);
           this.callbacks.onFrame(frame);
         } catch (err) {
           this.callbacks.onError(err instanceof Error ? err.message : String(err));
@@ -592,6 +639,7 @@ export class DeformSocketClient {
         try {
           const parsed = JSON.parse(ev.data) as { ok?: boolean; error?: string };
           if (parsed.ok === false && parsed.error) {
+            this.resolveAllFrameWaiters();
             this.callbacks.onError(parsed.error);
           }
         } catch {
@@ -601,11 +649,13 @@ export class DeformSocketClient {
     };
 
     ws.onerror = () => {
+      this.resolveAllFrameWaiters();
       this.callbacks.onStatus("disconnected");
     };
 
     ws.onclose = () => {
       this.ws = null;
+      this.resolveAllFrameWaiters();
       this.callbacks.onStatus("disconnected");
       if (!this.closedByUser) {
         const delay = this.retryDelayMs;

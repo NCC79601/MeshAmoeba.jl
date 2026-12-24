@@ -487,3 +487,109 @@ export function computeMeshMidPitchDeg(
   const deg = (Math.atan2(sumS, sumC) * 180) / Math.PI;
   return ((deg % 360) + 360) % 360;
 }
+
+/**
+ * Invert a 2D physical point `(z, r)` into parameter coordinates `(u, v) in [0, 1]^2`
+ * on a clamped tensor-product B-spline (or piecewise cubic Bezier) surface using a
+ * coarse grid seed followed by damped 2x2 Newton iterations.
+ */
+export function invert2DBSplinePoint(
+  z: number,
+  r: number,
+  cpCoords: number[][],
+  nCp: number[],
+  degrees: number[],
+  curveType: CurveType = "bspline"
+): [number, number] {
+  const nu = nCp[0] ?? 2;
+  const nv = nCp[1] ?? 2;
+  const su = Math.max(12, nu * 2);
+  const sv = Math.max(4, nv * 2);
+  let bestU = 0.5;
+  let bestV = 0.5;
+  let bestD2 = Infinity;
+  for (let ju = 0; ju <= su; ju += 1) {
+    const u = ju / su;
+    for (let jv = 0; jv <= sv; jv += 1) {
+      const v = jv / sv;
+      const { pos } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees, curveType);
+      const dz = pos[0] - z;
+      const dr = pos[1] - r;
+      const d2 = dz * dz + dr * dr;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestU = u;
+        bestV = v;
+      }
+    }
+  }
+  let u = bestU;
+  let v = bestV;
+  for (let it = 0; it < 12; it += 1) {
+    const { pos, du, dv } = eval2DBSplineSurface(u, v, cpCoords, nCp, degrees, curveType);
+    const fz = pos[0] - z;
+    const fr = pos[1] - r;
+    if (fz * fz + fr * fr < 1e-20) break;
+    const det = du[0] * dv[1] - du[1] * dv[0];
+    if (Math.abs(det) < 1e-18) break;
+    const stepU = (dv[1] * fz - dv[0] * fr) / det;
+    const stepV = (-du[1] * fz + du[0] * fr) / det;
+    let alpha = 1.0;
+    const curD2 = fz * fz + fr * fr;
+    let nextU = Math.max(0, Math.min(1, u - stepU));
+    let nextV = Math.max(0, Math.min(1, v - stepV));
+    for (let ls = 0; ls < 6; ls += 1) {
+      nextU = Math.max(0, Math.min(1, u - alpha * stepU));
+      nextV = Math.max(0, Math.min(1, v - alpha * stepV));
+      const { pos: np } = eval2DBSplineSurface(nextU, nextV, cpCoords, nCp, degrees, curveType);
+      const nd2 = (np[0] - z) ** 2 + (np[1] - r) ** 2;
+      if (nd2 < curD2) break;
+      alpha *= 0.5;
+    }
+    const move = Math.hypot(nextU - u, nextV - v);
+    u = nextU;
+    v = nextV;
+    if (move < 1e-10) break;
+  }
+  return [u, v];
+}
+
+/**
+ * Push a 2D meridional polyline `[z, r][]` through the deformation from `cpCoords0` to
+ * `cpCoordsLive`, preserving exterior offset vectors smoothly for points outside `[0, 1]^2`.
+ */
+export function deform2DMeridionalCurve(
+  pts: [number, number][],
+  cpCoords0: number[][],
+  cpCoordsLive: number[][],
+  nCp: number[],
+  degrees: number[],
+  curveType: CurveType = "bspline"
+): [number, number][] {
+  if (
+    pts.length === 0 ||
+    cpCoords0.length === 0 ||
+    cpCoords0.length !== cpCoordsLive.length
+  ) {
+    return pts;
+  }
+  let maxDelta = 0;
+  for (let i = 0; i < cpCoords0.length; i += 1) {
+    const a = cpCoords0[i];
+    const b = cpCoordsLive[i];
+    const dz = Math.abs((b[0] ?? 0) - (a[0] ?? 0));
+    const dr = Math.abs((b[1] ?? 0) - (a[1] ?? 0));
+    if (dz > maxDelta) maxDelta = dz;
+    if (dr > maxDelta) maxDelta = dr;
+  }
+  if (maxDelta < 1e-12) return pts;
+
+  return pts.map(([z, r]) => {
+    const [u, v] = invert2DBSplinePoint(z, r, cpCoords0, nCp, degrees, curveType);
+    const { pos: p0 } = eval2DBSplineSurface(u, v, cpCoords0, nCp, degrees, curveType);
+    const { pos: p1 } = eval2DBSplineSurface(u, v, cpCoordsLive, nCp, degrees, curveType);
+    const offZ = z - p0[0];
+    const offR = r - p0[1];
+    return [p1[0] + offZ, Math.max(0, p1[1] + offR)];
+  });
+}

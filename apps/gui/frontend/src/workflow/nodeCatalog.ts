@@ -94,13 +94,10 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Define 2D Meridional FFD",
     category: "Parameterization",
     phase: "3B",
-    description: "Author 2D (z, r) meridional B-spline control grids over projected flowpath geometry.",
+    description: "Author root-level 2D (z, r) meridional B-spline control grids over projected flowpath geometry.",
     keywords: ["2d ffd", "meridional", "flowpath", "hub", "shroud", "bspline", "turbomachinery"],
-    inputs: [
-      { id: "mesh-in", label: "Mesh", kind: "mesh" },
-      { id: "ffd-in", label: "Parent FFD", kind: "ffd" }
-    ],
-    outputs: [{ id: "ffd-out", label: "FFD", kind: "ffd" }]
+    inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
+    outputs: [{ id: "ffd-out", label: "2D FFD", kind: "ffd" }]
   },
   {
     kind: "define_3d_ffd",

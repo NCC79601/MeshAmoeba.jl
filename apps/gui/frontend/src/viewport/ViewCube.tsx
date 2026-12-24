@@ -18,10 +18,51 @@ interface CubeRegion {
   verts: Vec3[];
 }
 
-// 45-degree chamfered cube (S=1.0, C=0.66, K=0.44) -> 6 octagonal faces, 12 rectangular edge chamfers, 8 coplanar corner facets.
-const S = 1.0;
-const C = 0.66;
-const K = 0.44;
+// Exact regular-hexagon corner chamfered cube (S - C == C - K == 0.28) with prominent bevels.
+export const VIEWCUBE_GEOM = { S: 1.0, C: 0.72, K: 0.44 } as const;
+const S = VIEWCUBE_GEOM.S;
+const C = VIEWCUBE_GEOM.C;
+const K = VIEWCUBE_GEOM.K;
+
+function computeConvexHull2D(pts: Array<[number, number]>): Array<[number, number]> {
+  if (pts.length <= 3) return pts;
+  const sorted = pts.slice().sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const cross = (o: [number, number], a: [number, number], b: [number, number]) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: Array<[number, number]> = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Array<[number, number]> = [];
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/**
+ * Rotate a camera `up` vector by `dir x up` (CCW camera roll) so the viewed scene
+ * rolls 90 degrees clockwise when looking along `-dir` (matches CAD ViewCube roll arrows).
+ */
+export function rollAlignedUpCW(dir: Vec3, currentUp: Vec3): Vec3 {
+  const n = normalize3(dir);
+  const d = dot3(currentUp, n);
+  const u: Vec3 = normalize3([
+    currentUp[0] - d * n[0],
+    currentUp[1] - d * n[1],
+    currentUp[2] - d * n[2]
+  ]);
+  return normalize3(cross3(n, u));
+}
 
 function normalize3(v: Vec3): Vec3 {
   const len = Math.hypot(v[0], v[1], v[2]) || 1;
@@ -223,7 +264,12 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
     return () => window.cancelAnimationFrame(raf);
   }, [camera]);
 
-  const drawItems = useMemo<DrawItem[]>(() => {
+  const { items: drawItems, backTriadNodes, frontTriadNodes, hullClipPath } = useMemo<{
+    items: DrawItem[];
+    backTriadNodes: JSX.Element[];
+    frontTriadNodes: JSX.Element[];
+    hullClipPath: string;
+  }>(() => {
     const qInv = qInvRef.current;
     if (camera) {
       qInv.copy(camera.quaternion).invert();
@@ -237,23 +283,24 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
     };
 
     const isLight = theme === "light";
-    const strokeColor = isLight ? "rgba(71, 85, 105, 0.34)" : "rgba(148, 163, 184, 0.32)";
-    const textColor = isLight ? "#1e293b" : "#f1f5f9";
-    const hoverFill = isLight ? "rgba(37, 99, 235, 0.88)" : "rgba(56, 189, 248, 0.88)";
+    const strokeColor = isLight ? "rgba(51, 65, 85, 0.56)" : "rgba(203, 213, 225, 0.48)";
+    const textColor = isLight ? "#0f172a" : "#f8fafc";
+    const hoverFill = isLight ? "rgba(37, 99, 235, 0.78)" : "rgba(56, 189, 248, 0.78)";
 
     const fillFor = (shade: number, kind: CubeRegion["kind"], active: boolean) => {
       if (active) return hoverFill;
       if (isLight) {
-        const base = kind === "face" ? 242 : kind === "edge" ? 224 : 210;
-        const tone = Math.round(base - (1 - shade) * 32);
-        return `rgba(${tone}, ${Math.min(255, tone + 2)}, ${Math.min(255, tone + 7)}, 0.9)`;
+        const base = kind === "face" ? 236 : kind === "edge" ? 214 : 194;
+        const tone = Math.round(base - (1 - shade) * 36);
+        return `rgba(${tone}, ${Math.min(255, tone + 2)}, ${Math.min(255, tone + 8)}, 0.58)`;
       }
-      const base = kind === "face" ? 58 : kind === "edge" ? 46 : 38;
-      const tone = Math.round(base + shade * 30);
-      return `rgba(${tone}, ${tone + 6}, ${tone + 15}, 0.88)`;
+      const base = kind === "face" ? 62 : kind === "edge" ? 46 : 34;
+      const tone = Math.round(base + shade * 38);
+      return `rgba(${tone}, ${tone + 8}, ${tone + 18}, 0.56)`;
     };
 
     const items: DrawItem[] = [];
+    const hullPts: Array<[number, number]> = [];
 
     for (const region of CUBE_REGIONS) {
       v.set(region.normal[0], region.normal[1], region.normal[2]).applyQuaternion(qInv);
@@ -268,6 +315,7 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
         centerX += p[0];
         centerY += p[1];
         avgZ += p[2];
+        hullPts.push([p[0], p[1]]);
       }
       const invN = 1 / projected.length;
       centerX *= invN;
@@ -301,12 +349,25 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
                   : region.upHint;
               onSelectView(region.dir, snappedUp);
             }}
+            onDoubleClick={(ev) => {
+              ev.stopPropagation();
+              if (region.kind !== "face" || !camera) return;
+              const camDir = new THREE.Vector3(0, 0, 1).applyQuaternion(camera.quaternion);
+              const alignDot = camDir.x * region.dir[0] + camDir.y * region.dir[1] + camDir.z * region.dir[2];
+              if (alignDot > 0.94) {
+                const upVec = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+                const curUp: Vec3 = [upVec.x, upVec.y, upVec.z];
+                onSelectView(region.dir, rollAlignedUpCW(region.dir, curUp));
+              } else {
+                onSelectView(region.dir, region.upHint);
+              }
+            }}
           >
             <polygon
               points={pointsAttr}
               fill={fillFor(shade, region.kind, isHover)}
               stroke={strokeColor}
-              strokeWidth={region.kind === "face" ? 0.95 : 0.65}
+              strokeWidth={region.kind === "face" ? 1.15 : 0.85}
               strokeLinejoin="round"
             />
             {showLabel && (
@@ -331,21 +392,20 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
     }
 
     const originP = project(TRIAD_ORIGIN);
-    items.push({
-      key: "triad:origin",
-      depth: originP[2],
-      kind: "origin",
-      node: (
-        <circle
-          key="triad:origin"
-          cx={originP[0]}
-          cy={originP[1]}
-          r={2.5}
-          fill={isLight ? "#334155" : "#cbd5e1"}
-          style={{ pointerEvents: "none" }}
-        />
-      )
-    });
+    const backTriad: JSX.Element[] = [];
+    const frontTriad: JSX.Element[] = [];
+    const originDot = (
+      <circle
+        key="triad:origin"
+        cx={originP[0]}
+        cy={originP[1]}
+        r={2.5}
+        fill={isLight ? "#334155" : "#cbd5e1"}
+        style={{ pointerEvents: "none" }}
+      />
+    );
+    if (originP[2] < 0) backTriad.push(originDot);
+    else frontTriad.push(originDot);
 
     for (const ax of AXIS_DEFS) {
       const tip3: Vec3 = [
@@ -361,41 +421,65 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
       const tipP = project(tip3);
       const lblP = project(lbl3);
       const color = isLight ? ax.colorLight : ax.colorDark;
-      const midZ = (originP[2] + tipP[2]) * 0.5;
-      items.push({
-        key: `triad:${ax.label}`,
-        depth: midZ,
-        kind: "axis",
-        node: (
-          <g key={`triad:${ax.label}`} style={{ pointerEvents: "none" }}>
-            <line
-              x1={originP[0]}
-              y1={originP[1]}
-              x2={tipP[0]}
-              y2={tipP[1]}
-              stroke={color}
-              strokeWidth={2.0}
-              strokeLinecap="round"
-            />
-            <text
-              x={lblP[0]}
-              y={lblP[1]}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fill={color}
-              fontSize={9.2}
-              fontWeight={700}
-              style={{ fontFamily: "var(--cad-font-sans, system-ui, sans-serif)" }}
-            >
-              {ax.label}
-            </text>
-          </g>
-        )
-      });
+      const z0 = originP[2];
+      const z1 = tipP[2];
+
+      const mkSeg = (key: string, x1: number, y1: number, x2: number, y2: number) => (
+        <line
+          key={key}
+          x1={x1}
+          y1={y1}
+          x2={x2}
+          y2={y2}
+          stroke={color}
+          strokeWidth={2.0}
+          strokeLinecap="round"
+        />
+      );
+
+      if (z0 < 0 && z1 < 0) {
+        backTriad.push(mkSeg(`triad:line:${ax.label}`, originP[0], originP[1], tipP[0], tipP[1]));
+      } else if (z0 >= 0 && z1 >= 0) {
+        frontTriad.push(mkSeg(`triad:line:${ax.label}`, originP[0], originP[1], tipP[0], tipP[1]));
+      } else {
+        const t = -z0 / (z1 - z0);
+        const mx = originP[0] + t * (tipP[0] - originP[0]);
+        const my = originP[1] + t * (tipP[1] - originP[1]);
+        if (z0 < 0) {
+          backTriad.push(mkSeg(`triad:line:${ax.label}:b`, originP[0], originP[1], mx, my));
+          frontTriad.push(mkSeg(`triad:line:${ax.label}:f`, mx, my, tipP[0], tipP[1]));
+        } else {
+          frontTriad.push(mkSeg(`triad:line:${ax.label}:f`, originP[0], originP[1], mx, my));
+          backTriad.push(mkSeg(`triad:line:${ax.label}:b`, mx, my, tipP[0], tipP[1]));
+        }
+      }
+
+      const lblNode = (
+        <text
+          key={`triad:lbl:${ax.label}`}
+          x={lblP[0]}
+          y={lblP[1]}
+          textAnchor="middle"
+          dominantBaseline="central"
+          fill={color}
+          fontSize={9.2}
+          fontWeight={700}
+          style={{ fontFamily: "var(--cad-font-sans, system-ui, sans-serif)" }}
+        >
+          {ax.label}
+        </text>
+      );
+      if (lblP[2] < 0) backTriad.push(lblNode);
+      else frontTriad.push(lblNode);
     }
 
     items.sort((a, b) => a.depth - b.depth);
-    return items;
+    const hull = computeConvexHull2D(hullPts);
+    const hullClipPath =
+      hull.length >= 3
+        ? `polygon(${hull.map((p) => `${p[0].toFixed(1)}px ${p[1].toFixed(1)}px`).join(", ")})`
+        : "none";
+    return { items, backTriadNodes: backTriad, frontTriadNodes: frontTriad, hullClipPath };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     camera,
@@ -408,6 +492,8 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
     lastQuatRef.current[3]
   ]);
 
+  const isLightMode = theme === "light";
+  const cubeItems = drawItems.filter((d) => d.kind === "region");
   return (
     <div
       className="view-cube-widget"
@@ -423,8 +509,50 @@ export function ViewCube({ camera, theme, onSelectView }: ViewCubeProps) {
         userSelect: "none"
       }}
     >
-      <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} style={{ overflow: "visible" }}>
-        {drawItems.map((item) => item.node)}
+      {/* Layer 0: back-half RGB triad occluded & blurred by the Acrylic cube */}
+      <svg
+        width={SIZE}
+        height={SIZE}
+        viewBox={`0 0 ${SIZE} ${SIZE}`}
+        aria-hidden="true"
+        style={{ position: "absolute", inset: 0, overflow: "visible", pointerEvents: "none" }}
+      >
+        <g>{backTriadNodes}</g>
+      </svg>
+      {/* Layer 1: frosted Acrylic backdrop clipped strictly to the cube silhouette */}
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          inset: 0,
+          clipPath: hullClipPath,
+          WebkitClipPath: hullClipPath,
+          backdropFilter: "blur(5px) saturate(150%)",
+          WebkitBackdropFilter: "blur(5px) saturate(150%)",
+          background: isLightMode ? "rgba(241, 245, 249, 0.16)" : "rgba(15, 23, 42, 0.22)",
+          pointerEvents: "none"
+        }}
+      />
+      {/* Layer 2: frosted cube faces + unoccluded front-half RGB triad */}
+      <svg
+        width={SIZE}
+        height={SIZE}
+        viewBox={`0 0 ${SIZE} ${SIZE}`}
+        style={{ position: "relative", overflow: "visible" }}
+      >
+        <defs>
+          <filter id="vc-cube-shadow" x="-30%" y="-30%" width="160%" height="160%">
+            <feDropShadow
+              dx="0"
+              dy="4"
+              stdDeviation="4.5"
+              floodColor={isLightMode ? "#0f172a" : "#000000"}
+              floodOpacity={isLightMode ? 0.22 : 0.46}
+            />
+          </filter>
+        </defs>
+        <g filter="url(#vc-cube-shadow)">{cubeItems.map((item) => item.node)}</g>
+        <g>{frontTriadNodes}</g>
       </svg>
     </div>
   );
