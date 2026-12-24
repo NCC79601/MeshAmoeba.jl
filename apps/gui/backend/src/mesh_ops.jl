@@ -389,7 +389,14 @@ function _propagate_patch_renames(
             tc.tip_clearance, tc.tip_clearance_profile,
             _remap_dedup(tc.endwall_patches, rename_map),
             tc.mixing_plane_uv,
-            _remap_dedup(tc.mixing_plane_patches, rename_map)
+            _remap_dedup(tc.mixing_plane_patches, rename_map),
+            _remap_dedup(tc.hub_tip_patches, rename_map),
+            tc.hub_tip_clearance,
+            _remap_dedup(tc.shroud_tip_patches, rename_map),
+            tc.shroud_tip_clearance,
+            [TipClearanceConfig(e.endwall, e.clearance, _remap_dedup(e.patches, rename_map))
+             for e in tc.tip_clearances],
+            tc.swirl_preconditioning
         )
         FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), new_tc)
     else

@@ -908,6 +908,7 @@ function _turbomachinery_dict(cfg::DeformationConfig)
                    "clearance" => e.clearance,
                    "patches" => copy(e.patches)
                ) for e in tc.tip_clearances] : Dict{String, Any}[]
+    swirl_pc = hasproperty(tc, :swirl_preconditioning) ? tc.swirl_preconditioning : false
     return Dict{String, Any}(
         "tip_clearance" => tc.tip_clearance,
         "tip_clearance_profile" => copy(tc.tip_clearance_profile),
@@ -918,7 +919,8 @@ function _turbomachinery_dict(cfg::DeformationConfig)
         "hub_tip_clearance" => ht_c,
         "shroud_tip_patches" => st_p,
         "shroud_tip_clearance" => st_c,
-        "tip_clearances" => tc_list
+        "tip_clearances" => tc_list,
+        "swirl_preconditioning" => swirl_pc
     )
 end
 
@@ -989,6 +991,7 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
                 "curve_type" => string(b.curve_type),
+                "container_only" => b.container_only,
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )

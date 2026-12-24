@@ -130,6 +130,7 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
     block_pts = Vector{Vector{Float64}}[]
     dP2_cl = nothing
     use_composite = false
+    swirl_fields = nothing
     sm = sess.pipeline.surf_map!
     has_2d_delta = sm.ffd_2d !== nothing && size(st.cp_deltas_2d, 2) > 0
     if sm.ffd_tree !== nothing || sm.ffd_2d !== nothing
@@ -164,7 +165,8 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
                 sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
                 sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
-                sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx
+                sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
+                sm.swirl_preconditioning
             )
             tmp_sm, P0_all
         else
@@ -209,6 +211,13 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
             dP2_cl = m2
             use_composite = eval_sm.coord_sys isa CylindricalCoordSystem && any(!iszero, m2)
         end
+        use_swirl = eval_sm.swirl_preconditioning &&
+                    eval_sm.coord_sys isa CylindricalCoordSystem &&
+                    eval_sm.ffd_tree !== nothing
+        swirl_fields = use_swirl ?
+                       Vector{Union{Nothing, SwirlField{Float64}}}(nothing, length(X_surfs)) :
+                       nothing
+        X_surf0s = use_swirl ? [z.X_surf0 for z in sess.pipeline.zones] : nothing
         if use_composite
             # Stage 1: reference axial passage surface deformation (dP_2d = nothing).
             # Skip when 3D CP displacements are identically zero so baseline stays bit-exact
@@ -216,13 +225,16 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
             if eval_sm.ffd_tree !== nothing && any(!iszero, dP)
                 dP_stage1 = copy(dP)
                 MeshAmoeba._apply_session_cp_and_surface!(
-                    X_surfs_mid, eval_sm, dP_stage1, nothing
+                    X_surfs_mid, eval_sm, dP_stage1, nothing;
+                    X_surf0s = X_surf0s, swirl_fields_out = swirl_fields
                 )
                 dP .= dP_stage1
             end
             for iz in eachindex(X_surfs)
                 copyto!(X_surfs[iz], X_surfs_mid[iz])
                 need_world_xsurfs || continue
+                sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
+                sf !== nothing && apply_swirl_transform!(X_surfs[iz], sf; sign = 1.0)
                 b2i = iz <= length(eval_sm.zone_2d_block_idx) ?
                       eval_sm.zone_2d_block_idx[iz] : 1
                 dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, eval_sm.ffd_2d, b2i)
@@ -239,12 +251,20 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 Tuple{Vector{Matrix{Float64}}, typeof(eval_sm), Matrix{Float64},
                     Matrix{Float64}}
             )
-                MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP, dP_2d)
+                MeshAmoeba._apply_session_cp_and_surface!(
+                    X_surfs_mid, eval_sm, dP, dP_2d;
+                    X_surf0s = X_surf0s, swirl_fields_out = swirl_fields
+                )
             elseif eval_sm.ffd_tree !== nothing || eval_sm.has_ffd
-                MeshAmoeba._apply_session_cp_and_surface!(X_surfs, eval_sm, dP)
+                MeshAmoeba._apply_session_cp_and_surface!(
+                    X_surfs_mid, eval_sm, dP;
+                    X_surf0s = X_surf0s, swirl_fields_out = swirl_fields
+                )
             end
             for iz in eachindex(X_surfs)
-                copyto!(X_surfs_mid[iz], X_surfs[iz])
+                copyto!(X_surfs[iz], X_surfs_mid[iz])
+                sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
+                sf !== nothing && apply_swirl_transform!(X_surfs[iz], sf; sign = 1.0)
             end
         elseif eval_sm.ffd_2d !== nothing && dP2_cl !== nothing
             # Standalone non-cylindrical 2D FFD with zero design variables.
@@ -353,11 +373,11 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
             push!(block_pts, _mat_to_pts(_block_base_cp_flat(b)))
         end
     end
-    return X_surfs, X_surfs_mid, dP2_cl, use_composite, cp_pts, block_pts
+    return X_surfs, X_surfs_mid, dP2_cl, use_composite, cp_pts, block_pts, swirl_fields
 end
 
 function _compute_deformed_surfaces(st::GUIState)
-    X_surfs, _, _, _, cp_pts, block_pts = _compute_deformed_surfaces_staged(st)
+    X_surfs, _, _, _, cp_pts, block_pts, _ = _compute_deformed_surfaces_staged(st)
     return X_surfs, cp_pts, block_pts
 end
 
@@ -369,7 +389,7 @@ function _eval_surface_fast_unlocked!(
     need_xs = need_world_xsurfs &&
               (st.config !== nothing && !isempty(st.config.constraints))
     X_surfs, X_surfs_mid, dP2_cl, use_composite,
-    cp_pts, block_pts = _compute_deformed_surfaces_staged(
+    cp_pts, block_pts, swirl_fields = _compute_deformed_surfaces_staged(
         st; need_world_xsurfs = need_xs
     )
     if sess.ffd_tree !== nothing
@@ -397,14 +417,18 @@ function _eval_surface_fast_unlocked!(
         if run_preview && st.preview_idwarp
             _eval_surface_idwarp_preview!(st, X_surfs_mid)
         end
-        # Stage 2: push forward ALL surface vertices (Blade, Hub, Shroud, Periodic,
-        # Inlet, Outlet, Internal) through the same smooth ambient 2D diffeomorphism.
+        # Stage 2: restore mean swirl (if enabled) before pushing forward ALL surface
+        # vertices (Blade, Hub, Shroud, Periodic, Inlet, Outlet, Internal) through the
+        # smooth ambient 2D cylindrical flowpath mapping.
         for iz in eachindex(st.surfaces)
             sc = st.surfaces[iz]
+            sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
+            sf !== nothing && apply_swirl_transform!(sc.verts, sf; sign = 1.0)
             b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
             dP2_blk = MeshAmoeba._slice_dP2(dP2_cl, sm.ffd_2d, b2i)
             ffd2d_blk = sm.ffd_2d.nodes[b2i].block
-            is_base = X_surfs_mid[iz] == sess.pipeline.zones[iz].X_surf0
+            is_base = (X_surfs_mid[iz] == sess.pipeline.zones[iz].X_surf0) &&
+                      (sf === nothing)
             bemb = iz <= length(st.surf_2d_embs) ? st.surf_2d_embs[iz] : nothing
             apply_meridional_2d_map!(
                 sc.verts, ffd2d_blk, dP2_blk, sm.coord_sys;
@@ -412,32 +436,56 @@ function _eval_surface_fast_unlocked!(
             )
         end
     else
+        do_swirl_preview = run_preview && st.preview_idwarp && st.session !== nothing &&
+                           !all_zero && swirl_fields !== nothing &&
+                           any(!isnothing, swirl_fields)
         for iz in eachindex(st.surfaces)
             sc = st.surfaces[iz]
-            if all_zero || !st.preview_idwarp
-                if all_zero
-                    copyto!(sc.verts, sc.verts0)
-                else
-                    @inbounds for k in eachindex(sc.surf_map_indices)
-                        if sc.surf_map_indices[k] == 0
-                            sc.verts[1, k] = sc.verts0[1, k]
-                            sc.verts[2, k] = sc.verts0[2, k]
-                            sc.verts[3, k] = sc.verts0[3, k]
+            sf = do_swirl_preview ? swirl_fields[iz] : nothing
+            if do_swirl_preview && sf !== nothing
+                copyto!(sc.verts, sc.verts0)
+                Xs = X_surfs_mid[iz]
+                @inbounds for k in eachindex(sc.surf_map_indices)
+                    si = sc.surf_map_indices[k]
+                    if si > 0
+                        sc.verts[1, k] = Xs[1, si]
+                        sc.verts[2, k] = Xs[2, si]
+                        sc.verts[3, k] = Xs[3, si]
+                    end
+                end
+            else
+                if all_zero || !st.preview_idwarp
+                    if all_zero
+                        copyto!(sc.verts, sc.verts0)
+                    else
+                        @inbounds for k in eachindex(sc.surf_map_indices)
+                            if sc.surf_map_indices[k] == 0
+                                sc.verts[1, k] = sc.verts0[1, k]
+                                sc.verts[2, k] = sc.verts0[2, k]
+                                sc.verts[3, k] = sc.verts0[3, k]
+                            end
                         end
                     end
                 end
-            end
-            Xs = X_surfs[iz]
-            @inbounds for k in eachindex(sc.surf_map_indices)
-                si = sc.surf_map_indices[k]
-                if si > 0
-                    sc.verts[1, k] = Xs[1, si]
-                    sc.verts[2, k] = Xs[2, si]
-                    sc.verts[3, k] = Xs[3, si]
+                Xs = X_surfs[iz]
+                @inbounds for k in eachindex(sc.surf_map_indices)
+                    si = sc.surf_map_indices[k]
+                    if si > 0
+                        sc.verts[1, k] = Xs[1, si]
+                        sc.verts[2, k] = Xs[2, si]
+                        sc.verts[3, k] = Xs[3, si]
+                    end
                 end
             end
         end
-        if run_preview && st.preview_idwarp && st.session !== nothing && !all_zero
+        if do_swirl_preview
+            _eval_surface_idwarp_preview!(st, X_surfs_mid)
+            for iz in eachindex(st.surfaces)
+                sf = swirl_fields[iz]
+                sf !== nothing &&
+                    apply_swirl_transform!(st.surfaces[iz].verts, sf; sign = 1.0)
+            end
+        elseif run_preview && st.preview_idwarp && st.session !== nothing && !all_zero
             _eval_surface_idwarp_preview!(st, X_surfs)
         end
     end

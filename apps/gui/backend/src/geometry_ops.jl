@@ -18,11 +18,11 @@ function sample_ffd_boundary_curves(
         (size(cp_flat, 1) == 2 && size(cp_flat, 2) == nu * nv &&
          nu >= 2 && nv >= 2 && 1 <= du < nu && 1 <= dv < nv) || return curves
         ns_u = n_samples === nothing ? max(64, (nu - 1) * 16) : max(2, n_samples)
-        ns_v = n_samples === nothing ? max(24, (nv - 1) * 12) : max(2, n_samples)
+        ns_v = n_samples === nothing ? max(32, (nv - 1) * 16) : max(2, n_samples)
         ts_u = range(0.0, 1.0; length = ns_u)
         ts_v = range(0.0, 1.0; length = ns_v)
         ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
-        kv = clamped_uniform_knots(nv, dv)
+        kv = MeshAmoeba.ffd_axis_knots(nv, dv, b.curve_type)
         cps = reshape(cp_flat, 2, nu, nv)
         for fixed_v in (0.0, 1.0)
             curve = Vector{Vector{Float64}}(undef, ns_u)

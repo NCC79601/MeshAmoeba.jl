@@ -338,6 +338,7 @@ function _serialize_node_ffd_blocks(
                 "target_zones" => copy(b.target_zones),
                 "target_patches" => copy(b.target_patches),
                 "curve_type" => string(b.curve_type),
+                "container_only" => b.container_only,
                 "cp_coords0" => cp0, "cp_coords" => deepcopy(cp0), "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
@@ -389,7 +390,8 @@ function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
         "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
         "target_zones" => copy(b.target_zones),
         "target_patches" => copy(b.target_patches),
-        "curve_type" => string(b.curve_type)
+        "curve_type" => string(b.curve_type),
+        "container_only" => b.container_only
     )
     if b.control_points !== nothing
         d["control_points_flat"] = vec(b.control_points)
@@ -417,8 +419,9 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
                 for x in get(d, "target_patches", String[]) if !isempty(strip(String(x)))]
     ct = Symbol(lowercase(strip(String(get(d, "curve_type", "bspline")))))
     ct in (:bspline, :bezier_hermite) || (ct = :bspline)
+    co = dim == 3 && Bool(get(d, "container_only", false))
     return FFDBlockConfig(
-        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp, ct)
+        String(d["name"]), kind, dim, bmin, bmax, ncp, degs, cf, cp_arr, tz, tp, ct, co)
 end
 
 function _copy_surface_cache(sc::SurfaceZoneCache)::SurfaceZoneCache
@@ -1660,6 +1663,8 @@ function _evaluate_node!(st::GUIState, nid::String)
             rec.stage_config = full_cfg
             _apply_patch_role_overrides!(rec)
             full_cfg = rec.stage_config
+            saved_cp3 = copy(st.cp_deltas)
+            saved_cp2 = copy(st.cp_deltas_2d)
             _install_session!(st, full_cfg, ""; preserve_alpha = true,
                 preserve_baselines = false)
             if any(rec.stage_zone_transformed) &&
@@ -1673,6 +1678,18 @@ function _evaluate_node!(st::GUIState, nid::String)
                 _rebuild_session_with_coords!(
                     st, [copy(m) for m in rec.stage_baseline_coords]
                 )
+            end
+            restored_cp = false
+            if size(st.cp_deltas) == size(saved_cp3) && any(!iszero, saved_cp3)
+                copyto!(st.cp_deltas, saved_cp3)
+                restored_cp = true
+            end
+            if size(st.cp_deltas_2d) == size(saved_cp2) && any(!iszero, saved_cp2)
+                copyto!(st.cp_deltas_2d, saved_cp2)
+                restored_cp = true
+            end
+            if restored_cp
+                eval_surface_and_constraints!(st; run_preview = true)
             end
             rec.stage_ffd_blocks = _ffd_blocks_dict(st)
             rec.stage_cp_coords = deepcopy(st.cp_coords)
@@ -2000,8 +2017,9 @@ function _parse_turbo_spec_dict(td::AbstractDict)::TurbomachineryConfig
             push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
         end
     end
+    swirl_pc = Bool(get(td, "swirl_preconditioning", false))
     return TurbomachineryConfig(
-        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
+        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c, tc_entries, swirl_pc
     )
 end
 

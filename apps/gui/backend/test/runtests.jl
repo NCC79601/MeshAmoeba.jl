@@ -3118,6 +3118,153 @@ end
                 finally
                     close(srv_ps)
                 end
+
+                # Round 12: bi-cubic 2D Bezier (axis-2 insert/delete), container_only 3D, swirl_preconditioning
+                _gui_test_progress(
+                    1, 1, "Round 12 bi-cubic Bezier, container_only, swirl_preconditioning"
+                )
+                r12_st = MeshAmoebaGUI.GUIState()
+                MeshAmoebaGUI.load_case!(r12_st, cfg_path)
+                # 1. Bi-cubic 2D Bezier create, axis-2 insert (4 -> 7), delete (7 -> 4)
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "create_block",
+                        "name" => "bicubic_2d",
+                        "kind" => "meridional_2d",
+                        "dim" => 2,
+                        "n_cp" => [7, 4],
+                        "degrees" => [3, 3],
+                        "curve_type" => "bezier_hermite"
+                    )
+                )
+                b_bc = r12_st.config.ffd.blocks[end]
+                @test b_bc.curve_type === :bezier_hermite
+                @test b_bc.n_cp == [7, 4]
+                @test b_bc.degrees == [3, 3]
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "update_block",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "container_only" => true
+                    )
+                )
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "insert_layer",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "axis" => 2,
+                        "span_index" => 1,
+                        "t" => 0.5
+                    )
+                )
+                @test r12_st.config.ffd.blocks[end].n_cp == [7, 7]
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "delete_layer",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "axis" => 2,
+                        "layer_index" => 4
+                    )
+                )
+                @test r12_st.config.ffd.blocks[end].n_cp == [7, 4]
+                # Verify boundary curves evaluate cleanly with 4 cubic curves
+                sd_bc = MeshAmoebaGUI.state_dict(r12_st)
+                bc_entry = sd_bc["ffd_blocks"][end]
+                @test length(bc_entry["boundary_curves"]) == 4
+
+                # 2. Container-only 3D FFD create, serialize, and preserve across baseline CP move
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "create_block",
+                        "name" => "parent_container",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "container_only" => true
+                    )
+                )
+                co_idx = length(r12_st.config.ffd.blocks)
+                @test r12_st.config.ffd.blocks[co_idx].container_only == true
+                @test MeshAmoebaGUI.state_dict(r12_st)["ffd_blocks"][co_idx]["container_only"] ==
+                      true
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "set_baseline_cp",
+                        "block_index" => co_idx,
+                        "cp_index" => 1,
+                        "position" => [
+                            r12_st.config.ffd.blocks[co_idx].bmin[1] - 0.01,
+                            r12_st.config.ffd.blocks[co_idx].bmin[2],
+                            r12_st.config.ffd.blocks[co_idx].bmin[3]
+                        ]
+                    )
+                )
+                @test r12_st.config.ffd.blocks[co_idx].container_only == true
+
+                # 3. Turbomachinery swirl_preconditioning round-trip & cp_deltas preservation
+                r12_st.cp_deltas .= 0.0
+                r12_st.cp_deltas_2d .= 0.0
+                size(r12_st.cp_deltas, 2) >= 1 && (r12_st.cp_deltas[1, 1] = 0.002)
+                size(r12_st.cp_deltas_2d, 2) >= 1 && (r12_st.cp_deltas_2d[2, 1] = 0.003)
+                d3_r12 = copy(r12_st.cp_deltas)
+                d2_r12 = copy(r12_st.cp_deltas_2d)
+                r12_st.last_quality = [Dict{String, Any}("name" => "dummy")]
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "set_turbomachinery",
+                        "enabled" => true,
+                        "endwall_patches" => String[],
+                        "swirl_preconditioning" => true
+                    )
+                )
+                @test r12_st.config.ffd.turbomachinery.swirl_preconditioning == true
+                @test MeshAmoebaGUI.state_dict(r12_st)["turbomachinery"]["swirl_preconditioning"] ==
+                      true
+                @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == true
+                @test r12_st.cp_deltas == d3_r12
+                @test r12_st.cp_deltas_2d == d2_r12
+                @test r12_st.volume_stale == true
+
+                # 4. Node-graph set_turbomachinery -> update_node!(deform_mesh) preserves cp_deltas
+                if haskey(r12_st.node_records, "surface_projection_1") &&
+                   haskey(r12_st.node_records, "deform_mesh_1")
+                    MeshAmoebaGUI.handle_node_action!(
+                        r12_st,
+                        "surface_projection_1",
+                        Dict(
+                            "action" => "set_turbomachinery",
+                            "enabled" => true,
+                            "endwall_patches" => String[],
+                            "swirl_preconditioning" => false
+                        )
+                    )
+                    MeshAmoebaGUI.update_node!(r12_st, "deform_mesh_1")
+                    @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == false
+                    @test r12_st.cp_deltas == d3_r12
+                    @test r12_st.cp_deltas_2d == d2_r12
+                    MeshAmoebaGUI.handle_node_action!(
+                        r12_st,
+                        "surface_projection_1",
+                        Dict(
+                            "action" => "set_turbomachinery",
+                            "enabled" => true,
+                            "endwall_patches" => String[],
+                            "swirl_preconditioning" => true
+                        )
+                    )
+                    MeshAmoebaGUI.update_node!(r12_st, "deform_mesh_1")
+                    @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == true
+                    @test r12_st.cp_deltas == d3_r12
+                    @test r12_st.cp_deltas_2d == d2_r12
+                end
             finally
                 close(server)
             end
