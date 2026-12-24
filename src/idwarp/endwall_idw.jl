@@ -179,6 +179,42 @@ function _build_curve_tangent(
     return tn > floatmin(T) ? t / tn : SVector{2, T}(one(T), zero(T))
 end
 
+function _boundary_ring_arclength_weights(
+        indices::Vector{Int},
+        sigma0::Vector{T},
+        theta0::Vector{T},
+        fallback_w::T
+)::Vector{T} where {T <: AbstractFloat}
+    m = length(indices)
+    m == 0 && return T[]
+    w = Vector{T}(undef, m)
+    if m == 1
+        w[1] = fallback_w
+        return w
+    end
+    @inbounds for a in 1:m
+        ia = indices[a]
+        sa = sigma0[ia]
+        ta = theta0[ia]
+        d1 = typemax(T)
+        d2 = typemax(T)
+        for b in 1:m
+            b == a && continue
+            ib = indices[b]
+            d = hypot(sigma0[ib] - sa, theta0[ib] - ta)
+            if d < d1
+                d2 = d1
+                d1 = d
+            elseif d < d2
+                d2 = d
+            end
+        end
+        avg_d = m >= 3 ? T(0.5) * (d1 + d2) : d1
+        w[a] = max(avg_d, fallback_w)
+    end
+    return w
+end
+
 """
     EndwallIDWState(curve0, u0, theta0, blade_src_indices, fixed_src_indices; kwargs...)
 
@@ -231,14 +267,15 @@ function EndwallIDWState(
     end
     mean_w = nb > 0 ? max(sum(blade_w) / T(nb), floatmin(T)) : one(T)
     blade_t0 = [_build_curve_tangent(q_blade, k, closed_blade_loop) for k in 1:nb]
-    fixed_w = fill(mean_w, length(fixed_src_indices))
-    fu_w = fill(mean_w, length(freeze_u_indices))
-    ft_w = fill(mean_w, length(freeze_theta_indices))
+    fixed_w = _boundary_ring_arclength_weights(fixed_src_indices, sigma0, theta0, mean_w)
+    fu_w = _boundary_ring_arclength_weights(freeze_u_indices, sigma0, theta0, mean_w)
+    ft_w = _boundary_ring_arclength_weights(freeze_theta_indices, sigma0, theta0, mean_w)
 
-    # Characteristic length from source points in (σ, θ) metric.
+    # Characteristic length from all active source points (blade + fixed + frozen rings) in (σ, θ) metric.
+    ring_idxs = unique(vcat(fixed_src_indices, freeze_u_indices, freeze_theta_indices))
     src_pts = hcat(q_blade,
-        isempty(fixed_src_indices) ? zeros(T, 2, 0) :
-        vcat(transpose(sigma0[fixed_src_indices]), transpose(theta0[fixed_src_indices])))
+        isempty(ring_idxs) ? zeros(T, 2, 0) :
+        vcat(transpose(sigma0[ring_idxs]), transpose(theta0[ring_idxs])))
     L_def = size(src_pts, 2) >= 2 ? compute_l_def(src_pts; factor = one(T)) : one(T)
 
     sym = pitch_theta > zero(T) ?

@@ -471,6 +471,13 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
     end
 
     parent_name = _optional_string(item, "parent", "")
+    if dim == 2 && !isempty(parent_name)
+        throw(
+            ConfigError(
+            "2D meridional FFD block `$name` must be a root block and cannot specify a `parent` (`$parent_name`)."
+        )
+        )
+    end
     default_mode = isempty(parent_name) ? :root : :param_space
     mode = Symbol(lowercase(_optional_string(item, "nesting_mode", string(default_mode))))
     mode in _VALID_COUPLING_MODES ||

@@ -287,6 +287,8 @@ struct _SpanwiseEndwallMap{T <: AbstractFloat}
     blade_touches_shroud::Bool
     mov_local::Vector{Int}
     s_norm::Vector{T}
+    n_off::Vector{T}
+    t_off::Vector{T}
     hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
     shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
     block_idx_2d::Int
@@ -305,10 +307,36 @@ function _SpanwiseEndwallMap(
         hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
         shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}}
 ) where {T <: AbstractFloat}
+    n = length(mov_local)
     return _SpanwiseEndwallMap{T}(
         cs, has_hub, has_shroud, hub_curve, shroud_curve,
         tip_clearance, zero(T), blade_touches_shroud,
-        mov_local, s_norm, hub_cp_emb, shroud_cp_emb, 1
+        mov_local, s_norm, zeros(T, n), zeros(T, n),
+        hub_cp_emb, shroud_cp_emb, 1
+    )
+end
+
+function _SpanwiseEndwallMap{T}(
+        cs::CylindricalCoordSystem,
+        has_hub::Bool,
+        has_shroud::Bool,
+        hub_curve::MeridionalCurve{T},
+        shroud_curve::MeridionalCurve{T},
+        tip_clearance::T,
+        hub_tip_clearance::T,
+        blade_touches_shroud::Bool,
+        mov_local::Vector{Int},
+        s_norm::Vector{T},
+        hub_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        shroud_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        block_idx_2d::Int
+) where {T <: AbstractFloat}
+    n = length(mov_local)
+    return _SpanwiseEndwallMap{T}(
+        cs, has_hub, has_shroud, hub_curve, shroud_curve,
+        tip_clearance, hub_tip_clearance, blade_touches_shroud,
+        mov_local, s_norm, zeros(T, n), zeros(T, n),
+        hub_cp_emb, shroud_cp_emb, block_idx_2d
     )
 end
 
@@ -319,15 +347,18 @@ struct _AutoEndwallSlide{T <: AbstractFloat}
     endwall_local_indices::Vector{Int}
     is_blade_junction::Vector{Bool}
     is_fixed::Vector{Bool}
+    is_mp_ring::Vector{Bool}
     blade_pos_in_ew::Vector{Int}
     state::EndwallIDWState{T}
     u_init::Vector{T}
     theta_init::Vector{T}
     block_idx_2d::Int
     driver_local_indices::Vector{Int}
+    z_off::Vector{T}
+    r_off::Vector{T}
 end
 
-# Backward-compatible 11-argument constructor (shared blade-junction drivers).
+# Backward-compatible 11-argument constructor (shared blade-junction drivers, no mp ring).
 function _AutoEndwallSlide{T}(
         cs::CylindricalCoordSystem,
         curve0::MeridionalCurve{T},
@@ -341,10 +372,61 @@ function _AutoEndwallSlide{T}(
         theta_init::Vector{T},
         block_idx_2d::Int
 ) where {T <: AbstractFloat}
+    n = length(endwall_local_indices)
     drv = Int[endwall_local_indices[p] for p in blade_pos_in_ew]
     return _AutoEndwallSlide{T}(
         cs, curve0, curve_cp_emb, endwall_local_indices, is_blade_junction,
-        is_fixed, blade_pos_in_ew, state, u_init, theta_init, block_idx_2d, drv
+        is_fixed, falses(n), blade_pos_in_ew,
+        state, u_init, theta_init, block_idx_2d, drv, zeros(T, n), zeros(T, n)
+    )
+end
+
+# Backward-compatible 12-argument constructor (no mp ring).
+function _AutoEndwallSlide{T}(
+        cs::CylindricalCoordSystem,
+        curve0::MeridionalCurve{T},
+        curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        endwall_local_indices::Vector{Int},
+        is_blade_junction::Vector{Bool},
+        is_fixed::Vector{Bool},
+        blade_pos_in_ew::Vector{Int},
+        state::EndwallIDWState{T},
+        u_init::Vector{T},
+        theta_init::Vector{T},
+        block_idx_2d::Int,
+        driver_local_indices::Vector{Int}
+) where {T <: AbstractFloat}
+    n = length(endwall_local_indices)
+    return _AutoEndwallSlide{T}(
+        cs, curve0, curve_cp_emb, endwall_local_indices, is_blade_junction,
+        is_fixed, falses(n), blade_pos_in_ew,
+        state, u_init, theta_init, block_idx_2d, driver_local_indices,
+        zeros(T, n), zeros(T, n)
+    )
+end
+
+# Backward-compatible 13-argument constructor (zero curve-fit offsets).
+function _AutoEndwallSlide{T}(
+        cs::CylindricalCoordSystem,
+        curve0::MeridionalCurve{T},
+        curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        endwall_local_indices::Vector{Int},
+        is_blade_junction::Vector{Bool},
+        is_fixed::Vector{Bool},
+        is_mp_ring::Vector{Bool},
+        blade_pos_in_ew::Vector{Int},
+        state::EndwallIDWState{T},
+        u_init::Vector{T},
+        theta_init::Vector{T},
+        block_idx_2d::Int,
+        driver_local_indices::Vector{Int}
+) where {T <: AbstractFloat}
+    n = length(endwall_local_indices)
+    return _AutoEndwallSlide{T}(
+        cs, curve0, curve_cp_emb, endwall_local_indices, is_blade_junction,
+        is_fixed, is_mp_ring, blade_pos_in_ew,
+        state, u_init, theta_init, block_idx_2d, driver_local_indices,
+        zeros(T, n), zeros(T, n)
     )
 end
 
@@ -358,6 +440,63 @@ struct _AutoAxisymmetricBoundary{T <: AbstractFloat}
     sin_theta::Vector{T}
     on_axis::Vector{Bool}
     block_idx_2d::Int
+    is_mixing_plane::Bool
+    hub_ring_loc::Vector{Int}
+    hub_ring_t0::Vector{T}
+    shroud_ring_loc::Vector{Int}
+    shroud_ring_t0::Vector{T}
+    pitch::T
+    u_is_hub_to_shroud::Bool
+    z_off::Vector{T}
+    r_off::Vector{T}
+end
+
+# Backward-compatible 9-argument constructor (no mixing-plane free-theta sliding).
+function _AutoAxisymmetricBoundary{T}(
+        cs::CylindricalCoordSystem,
+        curve0::MeridionalCurve{T},
+        curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        local_indices::Vector{Int},
+        u_init::Vector{T},
+        cos_theta::Vector{T},
+        sin_theta::Vector{T},
+        on_axis::Vector{Bool},
+        block_idx_2d::Int
+) where {T <: AbstractFloat}
+    n = length(local_indices)
+    return _AutoAxisymmetricBoundary{T}(
+        cs, curve0, curve_cp_emb, local_indices, u_init, cos_theta, sin_theta,
+        on_axis, block_idx_2d, false, Int[], T[], Int[], T[], zero(T), true,
+        zeros(T, n), zeros(T, n)
+    )
+end
+
+# Backward-compatible 16-argument constructor (zero curve-fit offsets).
+function _AutoAxisymmetricBoundary{T}(
+        cs::CylindricalCoordSystem,
+        curve0::MeridionalCurve{T},
+        curve_cp_emb::Union{Nothing, FFDBlockEmbedding{2, T}},
+        local_indices::Vector{Int},
+        u_init::Vector{T},
+        cos_theta::Vector{T},
+        sin_theta::Vector{T},
+        on_axis::Vector{Bool},
+        block_idx_2d::Int,
+        is_mixing_plane::Bool,
+        hub_ring_loc::Vector{Int},
+        hub_ring_t0::Vector{T},
+        shroud_ring_loc::Vector{Int},
+        shroud_ring_t0::Vector{T},
+        pitch::T,
+        u_is_hub_to_shroud::Bool
+) where {T <: AbstractFloat}
+    n = length(local_indices)
+    return _AutoAxisymmetricBoundary{T}(
+        cs, curve0, curve_cp_emb, local_indices, u_init, cos_theta, sin_theta,
+        on_axis, block_idx_2d, is_mixing_plane, hub_ring_loc, hub_ring_t0,
+        shroud_ring_loc, shroud_ring_t0, pitch, u_is_hub_to_shroud,
+        zeros(T, n), zeros(T, n)
+    )
 end
 
 function _select_zone_2d_block_idx(
@@ -407,6 +546,75 @@ function _select_zone_2d_block_idx(
         return best_i
     end
     return 1
+end
+
+function _order_blade_junction_loop(
+        zone::UnstructuredZone{Float64},
+        s2v::Vector{Int},
+        ew_local::Vector{Int},
+        blade_pos::Vector{Int},
+        u0::Vector{Float64},
+        t0::Vector{Float64}
+)::Vector{Int}
+    length(blade_pos) < 3 && return blade_pos
+    v_to_bp = Dict{Int, Int}()
+    for p in blade_pos
+        v_to_bp[s2v[ew_local[p]]] = p
+    end
+    adj = Dict{Int, Vector{Int}}()
+    for (_, pt) in zone.patches
+        fo = pt.face_offsets
+        fn = pt.face_nodes
+        @inbounds for f in 1:(length(fo) - 1)
+            a1, a2 = fo[f], fo[f + 1] - 1
+            nf = a2 - a1 + 1
+            for j in 0:(nf - 1)
+                p1 = get(v_to_bp, fn[a1 + j], 0)
+                p2 = get(v_to_bp, fn[a1 + mod(j + 1, nf)], 0)
+                if p1 > 0 && p2 > 0 && p1 != p2
+                    n1 = get!(adj, p1, Int[])
+                    p2 in n1 || push!(n1, p2)
+                    n2 = get!(adj, p2, Int[])
+                    p1 in n2 || push!(n2, p1)
+                end
+            end
+        end
+    end
+    visited = Set{Int}()
+    ordered = Int[]
+    sizehint!(ordered, length(blade_pos))
+    for start in blade_pos
+        start in visited && continue
+        cur = start
+        prev = 0
+        while !(cur in visited)
+            push!(visited, cur)
+            push!(ordered, cur)
+            nxt = 0
+            for nb in get(adj, cur, Int[])
+                if nb != prev && !(nb in visited)
+                    nxt = nb
+                    break
+                end
+            end
+            nxt == 0 && break
+            prev = cur
+            cur = nxt
+        end
+    end
+    if length(ordered) == length(blade_pos)
+        return ordered
+    end
+    # Fallback to polar-angle sort around (u, theta) centroid if edge walk missed vertices.
+    u_c = sum(u0[k] for k in blade_pos) / length(blade_pos)
+    t_ref = t0[blade_pos[1]]
+    t_uw = Float64[t_ref + atan(sin(t0[k] - t_ref), cos(t0[k] - t_ref)) for k in blade_pos]
+    t_c = sum(t_uw) / length(t_uw)
+    order = sortperm(
+        eachindex(blade_pos);
+        by = j -> atan(t_uw[j] - t_c, u0[blade_pos[j]] - u_c)
+    )
+    return blade_pos[order]
 end
 
 function _extract_endwall_groups(
@@ -485,6 +693,14 @@ function _build_zone_endwall_maps(
     ew_candidates = _resolve_zone_patch_names(zone, tc.endwall_patches)
     ew_here = String[p for p in ew_candidates if !(p in explicit_ew_patches)]
     isempty(ew_here) && return (span_map, slides)
+    explicit_mp_specs = String[]
+    for sc in cfg.surface_constraints
+        sc.kind === :mixing_plane && append!(explicit_mp_specs, sc.patch_names)
+    end
+    exp_mp_patches = Set{String}(_resolve_zone_patch_names(zone, explicit_mp_specs))
+    mp_here = String[p
+                     for p in _resolve_zone_patch_names(zone, tc.mixing_plane_patches)
+                     if !(p in exp_mp_patches)]
 
     groups = _extract_endwall_groups(zone, cs, ew_here)
     isempty(groups) && return (span_map, slides)
@@ -591,8 +807,15 @@ function _build_zone_endwall_maps(
         has_free_ew = any(p -> get(role_by_name, p, :free) in (:free, :moving), pnames)
         u0 = Vector{Float64}(undef, length(ew_local))
         t0 = Vector{Float64}(undef, length(ew_local))
+        z_off_ew = Vector{Float64}(undef, length(ew_local))
+        r_off_ew = Vector{Float64}(undef, length(ew_local))
         is_bj = falses(length(ew_local))
         is_fx = falses(length(ew_local))
+        is_mp = falses(length(ew_local))
+        mp_vol_set = Set{Int}()
+        for mpn in mp_here
+            haskey(zone.patches, mpn) && union!(mp_vol_set, zone.patches[mpn].face_nodes)
+        end
         for (k, si) in enumerate(ew_local)
             vi = s2v[si]
             x = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si])
@@ -604,10 +827,18 @@ function _build_zone_endwall_maps(
             u0[k] = project_meridional_param(
                 curve.cps, curve.degree, curve.knots, qz, qr
             )
+            pt0_ew = _eval_bspline_curve(
+                Val(2), curve.cps, u0[k], curve.degree, curve.knots
+            )
+            z_off_ew[k] = qz - pt0_ew[1]
+            r_off_ew[k] = qr - pt0_ew[2]
             t0[k] = atan(c2, c1)
             if si in mov_local_set
                 push!(blade_pos, k)
                 is_bj[k] = true
+            elseif vi in mp_vol_set
+                # Mixing-plane endwall ring locks meridional station u while sliding freely in theta.
+                is_mp[k] = true
             elseif vi in other_vol_set || any(
                 p -> get(role_by_name, p, :free) === :fixed &&
                      vi in zone.patches[p].face_nodes,
@@ -619,37 +850,34 @@ function _build_zone_endwall_maps(
         end
         if has_free_ew && !isempty(blade_pos) &&
            length(blade_pos) + length(fixed_pos) < length(ew_local)
-            # Order blade-junction vertices around their (u, theta) centroid for tangents.
+            # Order blade-junction vertices along connected mesh edges for smooth tangents.
             if length(blade_pos) >= 3
-                u_c = sum(u0[k] for k in blade_pos) / length(blade_pos)
-                t_ref = t0[blade_pos[1]]
-                t_uw = Float64[t_ref + atan(sin(t0[k] - t_ref), cos(t0[k] - t_ref))
-                               for k in blade_pos]
-                t_c = sum(t_uw) / length(t_uw)
-                order = sortperm(
-                    eachindex(blade_pos);
-                    by = j -> atan(t_uw[j] - t_c, u0[blade_pos[j]] - u_c)
+                blade_pos = _order_blade_junction_loop(
+                    zone, s2v, ew_local, blade_pos, u0, t0
                 )
-                blade_pos = blade_pos[order]
             end
             # Unwrap theta relative to first blade junction node so blade loop is continuous.
             t_ref = t0[blade_pos[1]]
             for k in eachindex(t0)
                 t0[k] = t_ref + atan(sin(t0[k] - t_ref), cos(t0[k] - t_ref))
             end
+            mp_pos = findall(is_mp)
             ew_state = EndwallIDWState(
                 curve, u0, t0, blade_pos, fixed_pos;
+                freeze_u_indices = mp_pos,
                 pitch_theta = pitch_theta,
                 window_periods = 2,
                 closed_blade_loop = length(blade_pos) >= 3
             )
             c_emb = ffd2_blk === nothing ? nothing :
                     embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
+            drv_bj = Int[ew_local[p] for p in blade_pos]
             push!(
                 slides,
                 _AutoEndwallSlide{Float64}(
                     cs, curve, c_emb, ew_local, collect(is_bj), collect(is_fx),
-                    blade_pos, ew_state, u0, t0, block_idx_2d
+                    collect(is_mp), blade_pos, ew_state, u0, t0, block_idx_2d, drv_bj,
+                    z_off_ew, r_off_ew
                 )
             )
         elseif has_free_ew && isempty(blade_pos) && !isempty(mov_local) &&
@@ -721,25 +949,62 @@ function _build_zone_endwall_maps(
                         )
                         t_all[n_ew + k] = atan(c2, c1)
                     end
+                    sort_perm = sortperm(
+                        drv_pos; by = p -> u_all[p]
+                    )
+                    drv_pos = drv_pos[sort_perm]
+                    tip_drv = tip_drv[sort_perm]
                     t_ref = t_all[drv_pos[1]]
                     for k in eachindex(t_all)
                         t_all[k] = t_ref +
                                    atan(sin(t_all[k] - t_ref), cos(t_all[k] - t_ref))
                     end
+                    mp_pos = findall(is_mp)
                     ew_state = EndwallIDWState(
                         curve, u_all, t_all, drv_pos, fixed_pos;
+                        freeze_u_indices = mp_pos,
                         pitch_theta = pitch_theta,
                         window_periods = 2,
                         local_rotation_2d = false,
                         closed_blade_loop = false
                     )
+                    if !isempty(ew_state.blade_weights) &&
+                       minimum(ew_state.blade_weights) > 0.0 &&
+                       maximum(ew_state.blade_weights) / minimum(ew_state.blade_weights) >
+                       100.0
+                        bw = _boundary_ring_arclength_weights(
+                            ew_state.blade_src_indices,
+                            ew_state.sigma0,
+                            ew_state.theta0,
+                            floatmin(Float64)
+                        )
+                        ew_state.blade_weights .= bw
+                        mean_bw = max(sum(bw) / length(bw), floatmin(Float64))
+                        if !isempty(ew_state.fixed_src_indices)
+                            ew_state.fixed_weights .= _boundary_ring_arclength_weights(
+                                ew_state.fixed_src_indices,
+                                ew_state.sigma0,
+                                ew_state.theta0,
+                                mean_bw
+                            )
+                        end
+                        if !isempty(ew_state.freeze_u_indices)
+                            ew_state.freeze_u_weights .= _boundary_ring_arclength_weights(
+                                ew_state.freeze_u_indices,
+                                ew_state.sigma0,
+                                ew_state.theta0,
+                                mean_bw
+                            )
+                        end
+                    end
                     c_emb = ffd2_blk === nothing ? nothing :
                             embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
                     push!(
                         slides,
                         _AutoEndwallSlide{Float64}(
                             cs, curve, c_emb, ew_local, collect(is_bj), collect(is_fx),
-                            drv_pos, ew_state, u_all, t_all, block_idx_2d, tip_drv
+                            collect(is_mp), drv_pos, ew_state, u_all, t_all,
+                            block_idx_2d, tip_drv, z_off_ew, r_off_ew
                         )
                     )
                 end
@@ -756,6 +1021,8 @@ function _build_zone_endwall_maps(
         δ_tip = (has_shroud && !blade_touches_shroud) ? δ_tip_zone : 0.0
         δ_hub = has_hub ? δ_hub_zone : 0.0
         s_norm = Vector{Float64}(undef, length(mov_local))
+        n_off = zeros(Float64, length(mov_local))
+        t_off = zeros(Float64, length(mov_local))
         for (j, si) in enumerate(mov_local)
             vi = s2v[si]
             d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
@@ -763,64 +1030,79 @@ function _build_zone_endwall_maps(
             qr = hypot(dot(d, e1), dot(d, e2))
             q = SVector{2, Float64}(qz, qr)
             if has_hub && has_shroud
-                if vi in hub_vol_set && δ_hub == 0.0
-                    s_norm[j] = 0.0
+                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                ph, th, _ = _eval_bspline_curve_ders(
+                    Val(2), hc.cps, uh, hc.degree, hc.knots
+                )
+                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                ps, ts, _ = _eval_bspline_curve_ders(
+                    Val(2), sc.cps, us, sc.degree, sc.knots
+                )
+                span_vec = ps - ph
+                nh_raw = SVector{2, Float64}(-th[2], th[1])
+                nh_len = norm(nh_raw)
+                nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
+                dot(nh, span_vec) < 0.0 && (nh = -nh)
+                ns_raw = SVector{2, Float64}(-ts[2], ts[1])
+                ns_len = norm(ns_raw)
+                ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
+                dot(ns, -span_vec) < 0.0 && (ns = -ns)
+                ph_eff = ph + δ_hub * nh
+                ps_eff = ps + δ_tip * ns
+                d_eff = ps_eff - ph_eff
+                d_len = norm(d_eff)
+                e_s0 = d_len > 1.0e-15 ? d_eff / d_len : SVector{2, Float64}(0.0, 1.0)
+                e_t0 = SVector{2, Float64}(-e_s0[2], e_s0[1])
+                sn_val = if vi in hub_vol_set && δ_hub == 0.0
+                    0.0
                 elseif vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
-                    s_norm[j] = 1.0
+                    1.0
                 else
-                    uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
-                    ph, th, _ = _eval_bspline_curve_ders(
-                        Val(2), hc.cps, uh, hc.degree, hc.knots
-                    )
-                    us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
-                    ps, ts, _ = _eval_bspline_curve_ders(
-                        Val(2), sc.cps, us, sc.degree, sc.knots
-                    )
-                    span_vec = ps - ph
-                    nh_raw = SVector{2, Float64}(-th[2], th[1])
-                    nh_len = norm(nh_raw)
-                    nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
-                    dot(nh, span_vec) < 0.0 && (nh = -nh)
-                    ns_raw = SVector{2, Float64}(-ts[2], ts[1])
-                    ns_len = norm(ns_raw)
-                    ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
-                    dot(ns, -span_vec) < 0.0 && (ns = -ns)
-                    ph_eff = ph + δ_hub * nh
-                    ps_eff = ps + δ_tip * ns
-                    d_eff = ps_eff - ph_eff
                     denom2 = dot(d_eff, d_eff)
-                    s_norm[j] = denom2 > 1.0e-24 ? dot(q - ph_eff, d_eff) / denom2 : 0.5
+                    denom2 > 1.0e-24 ? dot(q - ph_eff, d_eff) / denom2 : 0.5
                 end
+                s_norm[j] = sn_val
+                p_span0 = (1.0 - sn_val) * ph_eff + sn_val * ps_eff
+                r0_vec = q - p_span0
+                n_off[j] = dot(r0_vec, e_s0)
+                t_off[j] = dot(r0_vec, e_t0)
             elseif has_hub
-                if vi in hub_vol_set && δ_hub == 0.0
-                    s_norm[j] = 0.0
-                else
-                    uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
-                    ph, th, _ = _eval_bspline_curve_ders(
-                        Val(2), hc.cps, uh, hc.degree, hc.knots
-                    )
-                    nh_raw = SVector{2, Float64}(-th[2], th[1])
-                    nh_len = norm(nh_raw)
-                    nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
-                    dot(nh, q - ph) < 0.0 && (nh = -nh)
-                    ph_eff = ph + δ_hub * nh
-                    s_norm[j] = dot(q - ph_eff, nh)
-                end
+                uh = project_meridional_param(hc.cps, hc.degree, hc.knots, qz, qr)
+                ph, th, _ = _eval_bspline_curve_ders(
+                    Val(2), hc.cps, uh, hc.degree, hc.knots
+                )
+                nh_raw = SVector{2, Float64}(-th[2], th[1])
+                nh_len = norm(nh_raw)
+                nh = nh_len > 1.0e-15 ? nh_raw / nh_len : SVector{2, Float64}(0.0, 1.0)
+                dot(nh, q - ph) < 0.0 && (nh = -nh)
+                ph_eff = ph + δ_hub * nh
+                sn_val = (vi in hub_vol_set && δ_hub == 0.0) ? 0.0 : dot(q - ph_eff, nh)
+                s_norm[j] = sn_val
+                p_span0 = ph_eff + sn_val * nh
+                e_s0 = nh
+                e_t0 = SVector{2, Float64}(-e_s0[2], e_s0[1])
+                r0_vec = q - p_span0
+                n_off[j] = dot(r0_vec, e_s0)
+                t_off[j] = dot(r0_vec, e_t0)
             else
-                if vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0
-                    s_norm[j] = 0.0
-                else
-                    us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
-                    ps, ts, _ = _eval_bspline_curve_ders(
-                        Val(2), sc.cps, us, sc.degree, sc.knots
-                    )
-                    ns_raw = SVector{2, Float64}(-ts[2], ts[1])
-                    ns_len = norm(ns_raw)
-                    ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
-                    dot(ns, q - ps) < 0.0 && (ns = -ns)
-                    ps_eff = ps + δ_tip * ns
-                    s_norm[j] = dot(q - ps_eff, ns)
-                end
+                us = project_meridional_param(sc.cps, sc.degree, sc.knots, qz, qr)
+                ps, ts, _ = _eval_bspline_curve_ders(
+                    Val(2), sc.cps, us, sc.degree, sc.knots
+                )
+                ns_raw = SVector{2, Float64}(-ts[2], ts[1])
+                ns_len = norm(ns_raw)
+                ns = ns_len > 1.0e-15 ? ns_raw / ns_len : SVector{2, Float64}(0.0, -1.0)
+                dot(ns, q - ps) < 0.0 && (ns = -ns)
+                ps_eff = ps + δ_tip * ns
+                sn_val = (vi in shroud_vol_set && blade_touches_shroud && δ_tip == 0.0) ?
+                         0.0 : dot(q - ps_eff, ns)
+                s_norm[j] = sn_val
+                p_span0 = ps_eff + sn_val * ns
+                e_s0 = ns
+                e_t0 = SVector{2, Float64}(-e_s0[2], e_s0[1])
+                r0_vec = q - p_span0
+                n_off[j] = dot(r0_vec, e_s0)
+                t_off[j] = dot(r0_vec, e_t0)
             end
         end
         h_emb = (has_hub && ffd2_blk !== nothing) ?
@@ -829,7 +1111,7 @@ function _build_zone_endwall_maps(
                 embed_points(ffd2_blk, copy(sc.cps); check_residual = false) : nothing
         span_map = _SpanwiseEndwallMap{Float64}(
             cs, has_hub, has_shroud, hc, sc, δ_tip, δ_hub, blade_touches_shroud,
-            copy(mov_local), s_norm, h_emb, s_emb, block_idx_2d
+            copy(mov_local), s_norm, n_off, t_off, h_emb, s_emb, block_idx_2d
         )
     end
     return (span_map, slides)
@@ -856,6 +1138,8 @@ function _make_axisym_boundary(
     cos_t = Vector{Float64}(undef, n_loc)
     sin_t = Vector{Float64}(undef, n_loc)
     on_axis = Vector{Bool}(undef, n_loc)
+    z_off = Vector{Float64}(undef, n_loc)
+    r_off = Vector{Float64}(undef, n_loc)
     tol2 = 1.0e-24
     @inbounds for (k, si) in enumerate(local_idx)
         d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) - origin
@@ -875,11 +1159,15 @@ function _make_axisym_boundary(
             sin_t[k] = c2 / qr
         end
         u0[k] = project_meridional_param(curve.cps, curve.degree, curve.knots, qz, qr)
+        pt0 = _eval_bspline_curve(Val(2), curve.cps, u0[k], curve.degree, curve.knots)
+        z_off[k] = qz - pt0[1]
+        r_off[k] = qr - pt0[2]
     end
     c_emb = ffd2_blk === nothing ? nothing :
             embed_points(ffd2_blk, copy(curve.cps); check_residual = false)
     return _AutoAxisymmetricBoundary{Float64}(
-        cs, curve, c_emb, local_idx, u0, cos_t, sin_t, on_axis, block_idx_2d
+        cs, curve, c_emb, local_idx, u0, cos_t, sin_t, on_axis, block_idx_2d,
+        false, Int[], Float64[], Int[], Float64[], 0.0, true, z_off, r_off
     )
 end
 
@@ -980,15 +1268,75 @@ function _build_zone_axisym_boundaries(
     end
 
     # 2. Explicit axisymmetric inlet/outlet / mixing-plane boundaries.
+    zc_mp = zc !== nothing ? zc :
+    begin
+        zidx = findfirst(z -> z.name == zone.name, cfg.mesh.zones)
+        zidx === nothing ? nothing : cfg.mesh.zones[zidx]
+    end
+    pitch_mp = (zc_mp !== nothing && zc_mp.periodicity isa RotationalPeriodicityConfig) ?
+               (2.0 * π / zc_mp.periodicity.n_blades) : 0.0
     for pname in mp_here
         vol_idx = sort!(unique(zone.patches[pname].face_nodes))
         local_idx = Int[v2s[vi] for vi in vol_idx if haskey(v2s, vi)]
-        bnd = _make_axisym_boundary(
+        bnd0 = _make_axisym_boundary(
             cs, origin, e1, e2, e3, ffd2_blk, zone.coords, X_surf0,
             vol_idx, local_idx, "$(zone.name)_$(pname)";
             block_idx_2d = block_idx_2d
         )
-        bnd !== nothing && push!(bnds, bnd)
+        bnd0 === nothing && continue
+        # Collect hub/shroud mixing-plane rings from zone slides for clean free-theta absorption.
+        loc_set = Set{Int}(local_idx)
+        h_loc = Int[]
+        h_t0 = Float64[]
+        s_loc = Int[]
+        s_t0 = Float64[]
+        for sl in slides
+            r_mean = 0.0
+            n_r = 0
+            ring_pairs = Tuple{Float64, Int}[]
+            for i in eachindex(sl.endwall_local_indices)
+                si = sl.endwall_local_indices[i]
+                (si in loc_set && sl.is_mp_ring[i]) || continue
+                d = SVector{3, Float64}(X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]) -
+                    origin
+                r_mean += hypot(dot(d, e1), dot(d, e2))
+                n_r += 1
+                push!(ring_pairs, (atan(dot(d, e2), dot(d, e1)), si))
+            end
+            isempty(ring_pairs) && continue
+            sort!(ring_pairs; by = first)
+            if isempty(h_loc)
+                for (t_v, si) in ring_pairs
+                    push!(h_t0, t_v)
+                    push!(h_loc, si)
+                end
+            else
+                # Ensure lower-radius ring is hub and higher-radius ring is shroud.
+                d0 = SVector{3, Float64}(
+                    X_surf0[1, h_loc[1]], X_surf0[2, h_loc[1]], X_surf0[3, h_loc[1]]
+                ) - origin
+                r_prev = hypot(dot(d0, e1), dot(d0, e2))
+                if (r_mean / n_r) < r_prev
+                    s_loc, s_t0 = h_loc, h_t0
+                    h_loc = Int[p[2] for p in ring_pairs]
+                    h_t0 = Float64[p[1] for p in ring_pairs]
+                else
+                    for (t_v, si) in ring_pairs
+                        push!(s_t0, t_v)
+                        push!(s_loc, si)
+                    end
+                end
+            end
+        end
+        p_u0 = eval_meridional_curve(bnd0.curve0, 0.0)
+        p_u1 = eval_meridional_curve(bnd0.curve0, 1.0)
+        u_h2s = p_u1[2] >= p_u0[2]
+        bnd = _AutoAxisymmetricBoundary{Float64}(
+            bnd0.cs, bnd0.curve0, bnd0.curve_cp_emb, bnd0.local_indices, bnd0.u_init,
+            bnd0.cos_theta, bnd0.sin_theta, bnd0.on_axis, bnd0.block_idx_2d,
+            true, h_loc, h_t0, s_loc, s_t0, pitch_mp, u_h2s, bnd0.z_off, bnd0.r_off
+        )
+        push!(bnds, bnd)
     end
     return bnds
 end

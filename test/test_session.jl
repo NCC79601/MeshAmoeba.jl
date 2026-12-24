@@ -1682,9 +1682,14 @@ end
         ps_sl = eval_meridional_curve(sc_sl, us_sl)
         d_sl = ps_sl - ph_sl
         sn_sl = dot(q_sl - ph_sl, d_sl) / dot(d_sl, d_sl)
+        p_span_sl = (1.0 - sn_sl) * ph_sl + sn_sl * ps_sl
+        e_s_sl = d_sl / norm(d_sl)
+        e_t_sl = SVector(-e_s_sl[2], e_s_sl[1])
+        r0_sl = q_sl - p_span_sl
         Xs_sl = reshape([q_sl[2], 0.0, q_sl[1]], 3, 1)
         smap_sl = MeshAmoeba._SpanwiseEndwallMap{Float64}(
-            cs, true, true, hc_sl, sc_sl, 0.0, 0.0, true, [1], [sn_sl], nothing, nothing, 1
+            cs, true, true, hc_sl, sc_sl, 0.0, 0.0, true, [1], [sn_sl],
+            [dot(r0_sl, e_s_sl)], [dot(r0_sl, e_t_sl)], nothing, nothing, 1
         )
         MeshAmoeba._apply_spanwise_endwall_map!(Xs_sl, smap_sl, nothing)
         @test Xs_sl[3, 1] ≈ q_sl[1] atol = 1.0e-12
@@ -1789,6 +1794,27 @@ end
             )
             @test all(isfinite, X_vols[1])
             @test maximum(abs, X_vols[1] .- sc.pipeline.zones[1].X_vol0) > 0.05
+
+            # Round 07: exterior polar-rotation F_2D / F_2D^-1 round-trip
+            cs_c = sc.pipeline.surf_map!.coord_sys
+            ffd2_c = sc.ffd_2d.nodes[1].block
+            x_ext0 = SVector{3, Float64}(0.5, 2.35, 0.0)
+            xw_ext = eval_meridional_2d_point(ffd2_c, d2_c, cs_c, x_ext0)
+            xr_ext = invert_meridional_2d_point(ffd2_c, d2_c, cs_c, xw_ext)
+            @test norm(xr_ext - x_ext0) < 1.0e-11
+            xw_ext2 = eval_meridional_2d_point(ffd2_c, d2_c, cs_c, xr_ext)
+            @test norm(xw_ext2 - xw_ext) < 1.0e-11
+
+            # Round 07: 2D meridional FFD blocks must be root-only (no parent allowed).
+            cfg_2d_par = joinpath(tmp, "bad_2d_parent.yml")
+            write(
+                cfg_2d_par,
+                replace(
+                    read(cfg_c, String),
+                    "    - name: merid\n      type: box\n      dim: 2" => "    - name: merid\n      type: box\n      dim: 2\n      parent: b3"
+                )
+            )
+            @test_throws ConfigError load_config(cfg_2d_par)
         end
     end
 end

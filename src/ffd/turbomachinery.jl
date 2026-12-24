@@ -502,6 +502,79 @@ function _build_deformed_ffd2d(
     )
 end
 
+@inline function _polar_rot_2d(M::SMatrix{2, 2, T, 4})::SMatrix{2, 2, T, 4} where {T}
+    α = M[1, 1] + M[2, 2]
+    β = M[2, 1] - M[1, 2]
+    s = hypot(α, β)
+    s <= T(1.0e-15) && return SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+    c = α / s
+    sn = β / s
+    return SMatrix{2, 2, T, 4}(c, sn, -sn, c)
+end
+
+@inline function _polish_boundary_param(
+        ffd::BSplineFFD{2, T}, q::SVector{2, T}, xi::SVector{2, T}
+)::SVector{2, T} where {T <: AbstractFloat}
+    eps_b = T(1.0e-11)
+    u_b = xi[1] <= eps_b || xi[1] >= one(T) - eps_b
+    v_b = xi[2] <= eps_b || xi[2] >= one(T) - eps_b
+    ((v_b && !u_b) || (u_b && !v_b)) || return xi
+    ax = v_b ? 1 : 2
+    t_val = xi[ax]
+    fixed_val = v_b ? (xi[2] <= eps_b ? zero(T) : one(T)) :
+                (xi[1] <= eps_b ? zero(T) : one(T))
+    # Solve (p(t) - q) · p'(t) = 0 along the boundary curve so closest-point projection is exact.
+    @inbounds for _ in 1:8
+        xi_c = ax == 1 ? SVector{2, T}(t_val, fixed_val) : SVector{2, T}(fixed_val, t_val)
+        p, J = _eval_ffd_val_and_jac(ffd, xi_c)
+        tan = SVector{2, T}(J[1, ax], J[2, ax])
+        dt_den = dot(tan, tan)
+        dt_den <= T(1.0e-24) && break
+        r_vec = p - q
+        g = dot(r_vec, tan)
+        dt = -g / dt_den
+        t_next = clamp(t_val + dt, zero(T), one(T))
+        abs(t_next - t_val) <= T(1.0e-14) && return ax == 1 ?
+               SVector{2, T}(t_next, fixed_val) :
+               SVector{2, T}(fixed_val, t_next)
+        t_val = t_next
+    end
+    return ax == 1 ? SVector{2, T}(t_val, fixed_val) : SVector{2, T}(fixed_val, t_val)
+end
+
+@inline function _exterior_rot_2d(
+        ffd0::BSplineFFD{2, T},
+        ffd1::BSplineFFD{2, T},
+        xi::SVector{2, T}
+)::Tuple{SVector{2, T}, SVector{2, T}, SMatrix{2, 2, T, 4}} where {T <: AbstractFloat}
+    p0, J0 = _eval_ffd_val_and_jac(ffd0, xi)
+    p1, J1 = _eval_ffd_val_and_jac(ffd1, xi)
+    eps_b = T(1.0e-11)
+    u_b = xi[1] <= eps_b || xi[1] >= one(T) - eps_b
+    v_b = xi[2] <= eps_b || xi[2] >= one(T) - eps_b
+    R = if (v_b && !u_b) || (u_b && !v_b)
+        col = v_b ? 1 : 2
+        t0 = SVector{2, T}(J0[1, col], J0[2, col])
+        t1 = SVector{2, T}(J1[1, col], J1[2, col])
+        l0 = norm(t0)
+        l1 = norm(t1)
+        if l0 > T(1.0e-15) && l1 > T(1.0e-15)
+            u0 = t0 / l0
+            u1 = t1 / l1
+            c = dot(u0, u1)
+            sn = u0[1] * u1[2] - u0[2] * u1[1]
+            SMatrix{2, 2, T, 4}(c, sn, -sn, c)
+        else
+            SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+        end
+    else
+        det0 = _mat_det(J0)
+        abs(det0) > T(1.0e-24) ? _polar_rot_2d(J1 * inv(J0)) :
+        SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+    end
+    return p0, p1, R
+end
+
 """
     eval_meridional_2d_point(ffd2d, dP_2d, cs, x; seed_tree, seed_pts, seed_xis, seed_xi, tol, max_iter) -> SVector{3, T}
 
@@ -543,15 +616,22 @@ function eval_meridional_2d_point(
     r2 = c1 * c1 + c2 * c2
     on_axis = r2 <= axis_tol * axis_tol
     r = on_axis ? zero(T) : sqrt(r2)
-    xi, _ = invert_ffd_point(
+    xi, res = invert_ffd_point(
         ffd2d, SVector{2, T}(z, r);
         seed_tree = st, seed_pts = sp, seed_xis = sx,
         seed_xi = seed_xi, tol = tol, max_iter = max_iter
     )
-    p0 = _eval_ffd_val(ffd2d, xi)
-    p1 = _eval_ffd_val(def_blk, xi)
-    z_new = z + (p1[1] - p0[1])
-    r_new = max(zero(T), r + (p1[2] - p0[2]))
+    if res <= T(max(10.0 * tol, 1.0e-10))
+        p1 = _eval_ffd_val(def_blk, xi)
+        z_new = p1[1]
+        r_new = max(zero(T), p1[2])
+    else
+        xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+        p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+        q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+        z_new = q_new[1]
+        r_new = max(zero(T), q_new[2])
+    end
     if on_axis
         return origin + z_new * e3
     end
@@ -604,15 +684,43 @@ function invert_meridional_2d_point(
         seed_tree = st, seed_pts = sp, seed_xis = sx,
         seed_xi = seed_xi, tol = tol, max_iter = max_iter
     )
-    p0 = _eval_ffd_val(ffd2d, xi)
-    p1 = _eval_ffd_val(def_blk, xi)
     if res <= T(max(10.0 * tol, 1.0e-10))
+        p0 = _eval_ffd_val(ffd2d, xi)
         z_ref = p0[1]
         r_ref = max(zero(T), p0[2])
     else
-        # Point lies outside the deformed FFD image; preserve displacement offset cleanly.
-        z_ref = zt - (p1[1] - p0[1])
-        r_ref = max(zero(T), rt - (p1[2] - p0[2]))
+        # Exact boundary-normal polar-rotation exterior inverse with fixed-point polish
+        # so curved exterior boundaries satisfy F_2D(F_2D^-1(q_w)) == q_w to `tol`.
+        q_target = SVector{2, T}(zt, rt)
+        xi = _polish_boundary_param(def_blk, q_target, xi)
+        p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+        q_ref = p0 + R' * (q_target - p1)
+        st_ref, sp_ref, sx_ref = _build_coarse_seed_tree(ffd2d)
+        xi_ref = xi
+        t_tol = T(tol)
+        ext_tol = T(max(10.0 * tol, 1.0e-10))
+        for _ in 1:12
+            xi_r, res_r = invert_ffd_point(
+                ffd2d, q_ref;
+                seed_tree = st_ref, seed_pts = sp_ref, seed_xis = sx_ref,
+                seed_xi = xi_ref, tol = t_tol, max_iter = max_iter
+            )
+            if res_r <= ext_tol
+                xi_ref = xi_r
+                q_fwd = _eval_ffd_val(def_blk, xi_r)
+                R_cur = R
+            else
+                xi_r = _polish_boundary_param(ffd2d, q_ref, xi_r)
+                xi_ref = xi_r
+                p0_r, p1_r, R_cur = _exterior_rot_2d(ffd2d, def_blk, xi_r)
+                q_fwd = p1_r + R_cur * (q_ref - p0_r)
+            end
+            err = q_target - q_fwd
+            norm(err) <= t_tol && break
+            q_ref = q_ref + R_cur' * err
+        end
+        z_ref = q_ref[1]
+        r_ref = max(zero(T), q_ref[2])
     end
     if on_axis
         return origin + z_ref * e3
@@ -679,6 +787,7 @@ function apply_meridional_2d_map!(
     seed_tree, seed_pts, seed_xis = use_warm ? (nothing, nothing, nothing) :
                                     _build_coarse_seed_tree(ffd2d)
     t_tol = T(tol)
+    ext_tol = T(max(10.0 * tol, 1.0e-10))
     if threaded && Threads.nthreads() > 1 && n_pts >= 64
         Threads.@threads :static for j in 1:n_pts
             @inbounds begin
@@ -692,15 +801,22 @@ function apply_meridional_2d_map!(
                 r = on_axis ? zero(T) : sqrt(r2)
                 sxi = use_warm ?
                       SVector{2, T}(base_emb.params[1, j], base_emb.params[2, j]) : nothing
-                xi, _ = invert_ffd_point(
+                xi, res = invert_ffd_point(
                     ffd2d, SVector{2, T}(z, r);
                     seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
                     seed_xi = sxi, tol = t_tol, max_iter = max_iter
                 )
-                p0 = _eval_ffd_val(ffd2d, xi)
-                p1 = _eval_ffd_val(def_blk, xi)
-                z_new = z + (p1[1] - p0[1])
-                r_new = max(zero(T), r + (p1[2] - p0[2]))
+                if res <= ext_tol
+                    p1 = _eval_ffd_val(def_blk, xi)
+                    z_new = p1[1]
+                    r_new = max(zero(T), p1[2])
+                else
+                    xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+                    p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+                    q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+                    z_new = q_new[1]
+                    r_new = max(zero(T), q_new[2])
+                end
                 xn = on_axis ? (origin + z_new * e3) :
                      (origin + z_new * e3 + (r_new / r) * (c1 * e1 + c2 * e2))
                 X[1, j] = xn[1]
@@ -720,15 +836,22 @@ function apply_meridional_2d_map!(
             r = on_axis ? zero(T) : sqrt(r2)
             sxi = use_warm ? SVector{2, T}(base_emb.params[1, j], base_emb.params[2, j]) :
                   nothing
-            xi, _ = invert_ffd_point(
+            xi, res = invert_ffd_point(
                 ffd2d, SVector{2, T}(z, r);
                 seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
                 seed_xi = sxi, tol = t_tol, max_iter = max_iter
             )
-            p0 = _eval_ffd_val(ffd2d, xi)
-            p1 = _eval_ffd_val(def_blk, xi)
-            z_new = z + (p1[1] - p0[1])
-            r_new = max(zero(T), r + (p1[2] - p0[2]))
+            if res <= ext_tol
+                p1 = _eval_ffd_val(def_blk, xi)
+                z_new = p1[1]
+                r_new = max(zero(T), p1[2])
+            else
+                xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+                p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+                q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+                z_new = q_new[1]
+                r_new = max(zero(T), q_new[2])
+            end
             xn = on_axis ? (origin + z_new * e3) :
                  (origin + z_new * e3 + (r_new / r) * (c1 * e1 + c2 * e2))
             X[1, j] = xn[1]

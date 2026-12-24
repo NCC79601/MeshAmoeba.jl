@@ -310,38 +310,10 @@ function _apply_spanwise_endwall_map!(
         r_cur = r2 > zero(Te) ? sqrt(r2) : zero(Te)
         r_cur <= tol && continue
         sn = Te(smap.s_norm[j])
+        n_off = Te(smap.n_off[j])
+        t_off = Te(smap.t_off[j])
         inv_r = one(Te) / r_cur
         e_r = inv_r * (c1 * e1 + c2 * e2)
-        # Exact junction snapping onto the deformed meridional curve eliminates root/shroud gap.
-        if smap.has_hub && δ_hub == zero(Te) && sn == zero(Te)
-            uh = project_meridional_param(
-                h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
-            )
-            pt_h = _eval_bspline_curve(
-                Val(2), h_cps, uh, smap.hub_curve.degree, smap.hub_curve.knots
-            )
-            r_new = max(zero(Te), pt_h[2])
-            xn = origin + pt_h[1] * e3 + r_new * e_r
-            Xs[1, si] = xn[1]
-            Xs[2, si] = xn[2]
-            Xs[3, si] = xn[3]
-            continue
-        elseif smap.has_shroud && smap.blade_touches_shroud && δ_tip == zero(Te) &&
-               ((smap.has_hub && sn == one(Te)) || (!smap.has_hub && sn == zero(Te)))
-            us = project_meridional_param(
-                s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
-            )
-            pt_s = _eval_bspline_curve(
-                Val(2), s_cps, us, smap.shroud_curve.degree, smap.shroud_curve.knots
-            )
-            r_new = max(zero(Te), pt_s[2])
-            xn = origin + pt_s[1] * e3 + r_new * e_r
-            Xs[1, si] = xn[1]
-            Xs[2, si] = xn[2]
-            Xs[3, si] = xn[3]
-            continue
-        end
-        q = SVector{2, Te}(qz, r_cur)
         pt_new = if smap.has_hub && smap.has_shroud
             uh = project_meridional_param(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
@@ -371,7 +343,8 @@ function _apply_spanwise_endwall_map!(
             d_eff = ps_eff - ph_eff
             d_len = sqrt(dot(d_eff, d_eff))
             e_s = d_len > Te(1.0e-15) ? d_eff / d_len : SVector{2, Te}(zero(Te), one(Te))
-            q - dot(q - p_span, e_s) * e_s
+            e_t = SVector{2, Te}(-e_s[2], e_s[1])
+            p_span + n_off * e_s + t_off * e_t
         elseif smap.has_hub
             uh = project_meridional_param(
                 h_cps, smap.hub_curve.degree, smap.hub_curve.knots, qz, r_cur
@@ -382,10 +355,12 @@ function _apply_spanwise_endwall_map!(
             nh_raw = SVector{2, Te}(-th[2], th[1])
             nh_len = sqrt(dot(nh_raw, nh_raw))
             nh = nh_len > Te(1.0e-15) ? nh_raw / nh_len : SVector{2, Te}(zero(Te), one(Te))
-            dot(nh, q - ph) < zero(Te) && (nh = -nh)
+            dot(nh, SVector{2, Te}(qz, r_cur) - ph) < zero(Te) && (nh = -nh)
             ph_eff = ph + δ_hub * nh
-            p_target = ph_eff + sn * nh
-            q - dot(q - p_target, nh) * nh
+            p_span = ph_eff + sn * nh
+            e_s = nh
+            e_t = SVector{2, Te}(-e_s[2], e_s[1])
+            p_span + n_off * e_s + t_off * e_t
         else
             us = project_meridional_param(
                 s_cps, smap.shroud_curve.degree, smap.shroud_curve.knots, qz, r_cur
@@ -397,10 +372,12 @@ function _apply_spanwise_endwall_map!(
             ns_len = sqrt(dot(ns_raw, ns_raw))
             ns = ns_len > Te(1.0e-15) ? ns_raw / ns_len :
                  SVector{2, Te}(zero(Te), -one(Te))
-            dot(ns, q - ps) < zero(Te) && (ns = -ns)
+            dot(ns, SVector{2, Te}(qz, r_cur) - ps) < zero(Te) && (ns = -ns)
             ps_eff = ps + δ_tip * ns
-            p_target = ps_eff + sn * ns
-            q - dot(q - p_target, ns) * ns
+            p_span = ps_eff + sn * ns
+            e_s = ns
+            e_t = SVector{2, Te}(-e_s[2], e_s[1])
+            p_span + n_off * e_s + t_off * e_t
         end
         z_new = pt_new[1]
         r_new = max(zero(Te), pt_new[2])
@@ -410,6 +387,104 @@ function _apply_spanwise_endwall_map!(
         Xs[3, si] = xn[3]
     end
     return nothing
+end
+
+@inline function _wrap_angle_diff(a::Te, b::Te)::Te where {Te}
+    d = a - b
+    return atan(sin(d), cos(d))
+end
+
+@inline function _ring_dtheta_at(
+        Xs::AbstractMatrix{Te},
+        origin::SVector{3, Te},
+        e1::SVector{3, Te},
+        e2::SVector{3, Te},
+        si::Int,
+        t0::T
+)::Te where {T <: AbstractFloat, Te}
+    d = @inbounds SVector{3, Te}(Xs[1, si], Xs[2, si], Xs[3, si]) - origin
+    t1 = atan(dot(d, e2), dot(d, e1))
+    return _wrap_angle_diff(t1, Te(t0))
+end
+
+@inline function _interp_periodic_dtheta_live(
+        Xs::AbstractMatrix{Te},
+        origin::SVector{3, Te},
+        e1::SVector{3, Te},
+        e2::SVector{3, Te},
+        theta::Te,
+        ring_loc::Vector{Int},
+        t0_ring::Vector{T},
+        pitch::T
+)::Te where {T <: AbstractFloat, Te}
+    n = length(t0_ring)
+    n == 0 && return zero(Te)
+    n == 1 && return _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[1], t0_ring[1])
+    best_i = 1
+    best_d = typemax(Te)
+    use_p = pitch > zero(T)
+    p_te = Te(pitch)
+    @inbounds for i in 1:n
+        diff = _wrap_angle_diff(theta, Te(t0_ring[i]))
+        if use_p
+            k = round(diff / p_te)
+            diff = diff - k * p_te
+        end
+        ad = abs(diff)
+        if ad < best_d
+            best_d = ad
+            best_i = i
+        end
+    end
+    # Linear blend with the closer adjacent ring neighbor without heap allocation.
+    d_best = _wrap_angle_diff(theta, Te(t0_ring[best_i]))
+    if use_p
+        d_best = d_best - round(d_best / p_te) * p_te
+    end
+    @inbounds if best_i == 1 && best_i < n
+        d2 = _wrap_angle_diff(Te(t0_ring[2]), Te(t0_ring[1]))
+        if abs(d2) > Te(1.0e-15)
+            w = clamp(d_best / d2, zero(Te), one(Te))
+            dt1 = _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[1], t0_ring[1])
+            dt2 = _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[2], t0_ring[2])
+            return (one(Te) - w) * dt1 + w * dt2
+        end
+    elseif best_i == n && n > 1
+        d2 = _wrap_angle_diff(Te(t0_ring[n]), Te(t0_ring[n - 1]))
+        if abs(d2) > Te(1.0e-15)
+            w = clamp((d_best + d2) / d2, zero(Te), one(Te))
+            dt1 = _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[n - 1], t0_ring[n - 1])
+            dt2 = _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[n], t0_ring[n])
+            return (one(Te) - w) * dt1 + w * dt2
+        end
+    elseif 1 < best_i < n
+        if d_best >= zero(Te)
+            d2 = _wrap_angle_diff(Te(t0_ring[best_i + 1]), Te(t0_ring[best_i]))
+            if abs(d2) > Te(1.0e-15)
+                w = clamp(d_best / d2, zero(Te), one(Te))
+                dt1 = _ring_dtheta_at(
+                    Xs, origin, e1, e2, ring_loc[best_i], t0_ring[best_i]
+                )
+                dt2 = _ring_dtheta_at(
+                    Xs, origin, e1, e2, ring_loc[best_i + 1], t0_ring[best_i + 1]
+                )
+                return (one(Te) - w) * dt1 + w * dt2
+            end
+        else
+            d2 = _wrap_angle_diff(Te(t0_ring[best_i]), Te(t0_ring[best_i - 1]))
+            if abs(d2) > Te(1.0e-15)
+                w = clamp((d_best + d2) / d2, zero(Te), one(Te))
+                dt1 = _ring_dtheta_at(
+                    Xs, origin, e1, e2, ring_loc[best_i - 1], t0_ring[best_i - 1]
+                )
+                dt2 = _ring_dtheta_at(
+                    Xs, origin, e1, e2, ring_loc[best_i], t0_ring[best_i]
+                )
+                return (one(Te) - w) * dt1 + w * dt2
+            end
+        end
+    end
+    return @inbounds _ring_dtheta_at(Xs, origin, e1, e2, ring_loc[best_i], t0_ring[best_i])
 end
 
 function _apply_axisym_boundary!(
@@ -428,14 +503,37 @@ function _apply_axisym_boundary!(
     knots = bnd.curve0.knots
     loc_idx = bnd.local_indices
     Tc = eltype(cps)
+    has_h = bnd.is_mixing_plane && !isempty(bnd.hub_ring_loc)
+    has_s = bnd.is_mixing_plane && !isempty(bnd.shroud_ring_loc)
     @inbounds for k in eachindex(loc_idx)
         si = loc_idx[k]
         uk = convert(Tc, bnd.u_init[k])
         pt_zr = _eval_bspline_curve(Val(2), cps, uk, deg, knots)
-        z_val = Te(pt_zr[1])
-        r_val = max(zero(Te), Te(pt_zr[2]))
+        # Precomputed baseline curve-fit offset prevents 2D-FFD double counting and BL slam.
+        z_val = Te(pt_zr[1]) + Te(bnd.z_off[k])
+        r_val = max(zero(Te), Te(pt_zr[2]) + Te(bnd.r_off[k]))
         xn = if bnd.on_axis[k]
             origin + z_val * e3
+        elseif has_h || has_s
+            th0 = atan(Te(bnd.sin_theta[k]), Te(bnd.cos_theta[k]))
+            dth_h = has_h ?
+                    _interp_periodic_dtheta_live(
+                Xs, origin, e1, e2, th0, bnd.hub_ring_loc, bnd.hub_ring_t0, bnd.pitch
+            ) : zero(Te)
+            dth_s = has_s ?
+                    _interp_periodic_dtheta_live(
+                Xs, origin, e1, e2, th0, bnd.shroud_ring_loc, bnd.shroud_ring_t0, bnd.pitch
+            ) : zero(Te)
+            s_bl = if has_h && has_s
+                bnd.u_is_hub_to_shroud ? Te(bnd.u_init[k]) : (one(Te) - Te(bnd.u_init[k]))
+            elseif has_s
+                one(Te)
+            else
+                zero(Te)
+            end
+            dth = (one(Te) - s_bl) * dth_h + s_bl * dth_s
+            ct, st = cos(th0 + dth), sin(th0 + dth)
+            origin + z_val * e3 + r_val * (ct * e1 + st * e2)
         else
             origin + z_val * e3 +
             r_val * (Te(bnd.cos_theta[k]) * e1 + Te(bnd.sin_theta[k]) * e2)
@@ -498,21 +596,19 @@ function _apply_auto_endwall_slide!(
     @inbounds for i in 1:n_ew
         slide.is_blade_junction[i] && continue
         si = ew_idx[i]
-        # Keep boundary-ring vertices (e.g. Hub/Inlet or Hub/Outlet) on the deformed
-        # meridional curve at their fixed initial (u, theta) instead of stranding them.
-        if slide.is_fixed[i]
-            dP2 === nothing && continue
-            pt_zr = _eval_bspline_curve(Val(2), cps, Te(slide.u_init[i]), deg, knots)
-            ct, st = cos(Te(slide.theta_init[i])), sin(Te(slide.theta_init[i]))
-            xn = origin + pt_zr[1] * e3 + max(zero(Te), pt_zr[2]) * (ct * e1 + st * e2)
-            Xs[1, si] = xn[1]
-            Xs[2, si] = xn[2]
-            Xs[3, si] = xn[3]
-            continue
-        end
-        pt_zr = _eval_bspline_curve(Val(2), cps, u_out[i], deg, knots)
-        ct, st = cos(t_out[i]), sin(t_out[i])
-        xn = origin + pt_zr[1] * e3 + max(zero(Te), pt_zr[2]) * (ct * e1 + st * e2)
+        (slide.is_fixed[i] && dP2 === nothing) && continue
+        u_fix = Te(slide.u_init[i])
+        u_free = u_out[i]
+        u_eval = ifelse(slide.is_fixed[i] || slide.is_mp_ring[i], u_fix, u_free)
+        t_fix = Te(slide.theta_init[i])
+        t_free = t_out[i]
+        t_eval = ifelse(slide.is_fixed[i], t_fix, t_free)
+        pt_zr = _eval_bspline_curve(Val(2), cps, u_eval, deg, knots)
+        # Precomputed baseline curve-fit offset prevents 2D-FFD double counting and BL slam.
+        z_new = pt_zr[1] + Te(slide.z_off[i])
+        r_new = max(zero(Te), pt_zr[2] + Te(slide.r_off[i]))
+        ct, st = cos(t_eval), sin(t_eval)
+        xn = origin + z_new * e3 + r_new * (ct * e1 + st * e2)
         Xs[1, si] = xn[1]
         Xs[2, si] = xn[2]
         Xs[3, si] = xn[3]
