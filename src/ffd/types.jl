@@ -87,12 +87,10 @@ Return a zero-copy `Dim x n_cp_total` view (via `reshape`) over `ffd.control_poi
 end
 
 """
-    create_box_ffd(name, bmin, bmax, n_cp; degrees, clamped_faces, curve_type) -> BSplineFFD{Dim, T}
+    create_box_ffd(name, bmin, bmax, n_cp; degrees, clamped_faces) -> BSplineFFD{Dim, T}
 
 Construct a uniform axis-aligned tensor-product `BSplineFFD{Dim, T}` spanning `[bmin, bmax]`
-with `n_cp` control points per axis. Setting `curve_type = :bezier_hermite` on a 2D block
-builds a piecewise cubic Bézier / Hermite knot vector along axis 1 (`degrees[1] == 3`,
-`n_cp[1] >= 4`, `(n_cp[1] - 1) % 3 == 0`).
+with `n_cp` control points per axis using clamped uniform knot vectors.
 """
 function create_box_ffd(
         name::AbstractString,
@@ -100,22 +98,8 @@ function create_box_ffd(
         bmax::SVector{Dim, T},
         n_cp::NTuple{Dim, Int};
         degrees::NTuple{Dim, Int} = ntuple(d -> min(3, n_cp[d] - 1), Val(Dim)),
-        clamped_faces::NTuple{Dim, Tuple{Int, Int}} = ntuple(_ -> (0, 0), Val(Dim)),
-        curve_type::Symbol = :bspline
+        clamped_faces::NTuple{Dim, Tuple{Int, Int}} = ntuple(_ -> (0, 0), Val(Dim))
 )::BSplineFFD{Dim, T} where {Dim, T <: AbstractFloat}
-    curve_type in (:bspline, :bezier_hermite) || throw(
-        ArgumentError("Unsupported `curve_type`: `:$curve_type` (expected `:bspline` or `:bezier_hermite`).")
-    )
-    if curve_type === :bezier_hermite
-        Dim == 2 || throw(
-            ArgumentError("`curve_type = :bezier_hermite` is only supported for 2D FFD blocks.")
-        )
-        (degrees[1] == 3 && n_cp[1] >= 4 && (n_cp[1] - 1) % 3 == 0) || throw(
-            ArgumentError(
-            "`curve_type = :bezier_hermite` requires `degrees[1] == 3`, `n_cp[1] >= 4`, and `(n_cp[1] - 1) % 3 == 0`."
-        )
-        )
-    end
     for d in 1:Dim
         bmax[d] > bmin[d] ||
             throw(ArgumentError("`bmax[$d]` must exceed `bmin[$d]` in `create_box_ffd`."))
@@ -123,7 +107,7 @@ function create_box_ffd(
             throw(ArgumentError("`n_cp[$d]` must be >= 2 in `create_box_ffd`."))
     end
     knots = ntuple(
-        d -> T.(ffd_axis_knots(n_cp[d], degrees[d], curve_type)),
+        d -> T.(clamped_uniform_knots(n_cp[d], degrees[d])),
         Val(Dim)
     )
     cps = Array{T}(undef, Dim, n_cp...)

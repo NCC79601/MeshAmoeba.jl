@@ -93,6 +93,19 @@ using StaticArrays
         @test isapprox(det(J_cyl), 1.0; atol = 1e-12)
     end
 
+    @testset "Upstream duct continuity (no underflow cliff)" begin
+        sf_tight = build_swirl_field(X_ref, X_def, src_idx, cs)
+        max_step = 0.0
+        for z in range(-0.050, 0.0; step = 0.002)
+            step_val = abs(
+                eval_swirl_dtheta(sf_tight, z, 0.10) -
+                eval_swirl_dtheta(sf_tight, z - 0.002, 0.10)
+            )
+            max_step = max(max_step, step_val)
+        end
+        @test max_step < 0.05
+    end
+
     @testset "Far-field decay & zero-swirl identity" begin
         @test abs(eval_swirl_dtheta(sf, 10.0, 0.10)) < 1e-12
         sf0 = build_swirl_field(X_ref, X_ref, src_idx, cs)
@@ -102,7 +115,7 @@ using StaticArrays
         @test X_id == X_ref
     end
 
-    @testset "Enzyme Forward & Reverse AD vs Central FD" begin
+    @testset "Enzyme Forward & Reverse AD vs Central FD (inside & upstream)" begin
         function swirl_obj(x::Vector{Float64}, sf_in::SwirlField{Float64})::Float64
             X = reshape(copy(x), 3, :)
             apply_swirl_transform!(X, sf_in; sign = 1.0)
@@ -112,7 +125,9 @@ using StaticArrays
             end
             return s
         end
-        x_pt = vec(X_ref[:, 1:4])
+        # Mix strictly interior blade points and upstream duct points (avoid exact z_min/r_min C^1 seam for FD)
+        X_mix = hcat(X_ref[:, [5, 8]], [0.095 -0.02; 0.02 0.098; -0.020 -0.035])
+        x_pt = vec(X_mix)
         dx = [0.1, -0.2, 0.05, -0.1, 0.15, -0.04, 0.08, 0.03, -0.07, -0.05, 0.11, 0.02]
         eps_fd = 1e-6
         fd_jvp = (swirl_obj(x_pt .+ eps_fd .* dx, sf) -

@@ -31,11 +31,10 @@ struct FFDBlockConfig
     control_points::Union{Nothing, Array{Float64}}
     target_zones::Vector{String}
     target_patches::Vector{String}
-    curve_type::Symbol
     container_only::Bool
 end
 
-# Backward-compatible 9-argument constructor (defaults empty target filters, :bspline, container_only=false).
+# Backward-compatible 9-argument constructor (defaults empty target filters, container_only=false).
 function FFDBlockConfig(
         name::String,
         kind::Symbol,
@@ -49,11 +48,11 @@ function FFDBlockConfig(
 )
     return FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        String[], String[], :bspline, false
+        String[], String[], false
     )
 end
 
-# Backward-compatible 11-argument constructor (defaults curve_type = :bspline, container_only=false).
+# Backward-compatible 11-argument constructor (defaults container_only=false).
 function FFDBlockConfig(
         name::String,
         kind::Symbol,
@@ -69,28 +68,7 @@ function FFDBlockConfig(
 )
     return FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        target_zones, target_patches, :bspline, false
-    )
-end
-
-# Backward-compatible 12-argument constructor (defaults container_only=false).
-function FFDBlockConfig(
-        name::String,
-        kind::Symbol,
-        dim::Int,
-        bmin::Vector{Float64},
-        bmax::Vector{Float64},
-        n_cp::Vector{Int},
-        degrees::Vector{Int},
-        clamped_faces::Vector{Tuple{Int, Int}},
-        control_points::Union{Nothing, Array{Float64}},
-        target_zones::Vector{String},
-        target_patches::Vector{String},
-        curve_type::Symbol
-)
-    return FFDBlockConfig(
-        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        target_zones, target_patches, curve_type, false
+        target_zones, target_patches, false
     )
 end
 
@@ -100,36 +78,33 @@ function Base.:(==)(a::FFDBlockConfig, b::FFDBlockConfig)
            a.degrees == b.degrees && a.clamped_faces == b.clamped_faces &&
            a.control_points == b.control_points &&
            a.target_zones == b.target_zones && a.target_patches == b.target_patches &&
-           a.curve_type === b.curve_type && a.container_only == b.container_only
+           a.container_only == b.container_only
 end
 
 function Base.hash(a::FFDBlockConfig, h::UInt)
     return hash(
         a.container_only,
         hash(
-            a.curve_type,
+            a.target_patches,
             hash(
-                a.target_patches,
+                a.target_zones,
                 hash(
-                    a.target_zones,
+                    a.control_points,
                     hash(
-                        a.control_points,
+                        a.clamped_faces,
                         hash(
-                            a.clamped_faces,
+                            a.degrees,
                             hash(
-                                a.degrees,
+                                a.n_cp,
                                 hash(
-                                    a.n_cp,
+                                    a.bmax,
                                     hash(
-                                        a.bmax,
+                                        a.bmin,
                                         hash(
-                                            a.bmin,
+                                            a.dim,
                                             hash(
-                                                a.dim,
-                                                hash(
-                                                    a.kind,
-                                                    hash(a.name, hash(:FFDBlockConfig, h))
-                                                )
+                                                a.kind,
+                                                hash(a.name, hash(:FFDBlockConfig, h))
                                             )
                                         )
                                     )
@@ -266,6 +241,7 @@ const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
     "control_points", "parent", "nesting_mode", "target_zones", "target_patches",
+    # Legacy optional key ignored; all FFD blocks use B-splines.
     "curve_type", "container_only"
 ])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
@@ -575,32 +551,9 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
         )
         )
     end
-    curve_type = Symbol(lowercase(_optional_string(item, "curve_type", "bspline")))
-    curve_type in (:bspline, :bezier_hermite) || throw(
-        ConfigError(
-        "Invalid `curve_type` (`:$curve_type`) in `$ctx` (expected `bspline` or `bezier_hermite`)."
-    )
-    )
-    if curve_type === :bezier_hermite
-        dim == 2 || throw(
-            ConfigError("Block `$name`: `curve_type: bezier_hermite` is only supported for 2D FFD blocks.")
-        )
-        (degs[1] == 3 && n_cp[1] >= 4 && (n_cp[1] - 1) % 3 == 0) || throw(
-            ConfigError(
-            "Block `$name`: `curve_type: bezier_hermite` requires `degrees[1] == 3`, `n_cp[1] >= 4`, and `(n_cp[1] - 1) % 3 == 0`."
-        )
-        )
-        bicubic_v = degs[2] == 3 && n_cp[2] >= 4 && (n_cp[2] - 1) % 3 == 0
-        legacy_v = 1 <= degs[2] < n_cp[2]
-        (bicubic_v || legacy_v) || throw(
-            ConfigError(
-            "Block `$name`: `curve_type: bezier_hermite` has invalid axis-2 degree/control-point count."
-        )
-        )
-    end
     blk = FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr,
-        target_zones, target_patches, curve_type, container_only
+        target_zones, target_patches, container_only
     )
     cpl = NestedCouplingConfig(name, parent_name, mode)
     return blk, cpl

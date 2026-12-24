@@ -171,7 +171,6 @@ function _ffd_to_dict(ffd::FFDConfig)::Dict{String, Any}
         end
         !isempty(b.target_zones) && (d["target_zones"] = copy(b.target_zones))
         !isempty(b.target_patches) && (d["target_patches"] = copy(b.target_patches))
-        b.curve_type !== :bspline && (d["curve_type"] = string(b.curve_type))
         b.container_only && (d["container_only"] = true)
         push!(blocks, d)
     end

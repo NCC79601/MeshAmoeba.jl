@@ -40,17 +40,12 @@ function _build_ffd_block(b::FFDBlockConfig)
         degs = (b.degrees[1], b.degrees[2])
         ncp = (b.n_cp[1], b.n_cp[2])
         if b.kind === :control_points
-            knots = ntuple(
-                d -> ffd_axis_knots(ncp[d], degs[d], b.curve_type), 2
-            )
+            knots = ntuple(d -> clamped_uniform_knots(ncp[d], degs[d]), 2)
             return BSplineFFD{2, Float64}(b.name, degs, knots, copy(b.control_points), cf)
         end
         bmin = SVector{2, Float64}(b.bmin[1], b.bmin[2])
         bmax = SVector{2, Float64}(b.bmax[1], b.bmax[2])
-        return create_box_ffd(
-            b.name, bmin, bmax, ncp;
-            degrees = degs, clamped_faces = cf, curve_type = b.curve_type
-        )
+        return create_box_ffd(b.name, bmin, bmax, ncp; degrees = degs, clamped_faces = cf)
     end
 end
 

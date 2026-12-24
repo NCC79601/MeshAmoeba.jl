@@ -20,10 +20,15 @@ struct SwirlField{T <: AbstractFloat}
     dtheta_src::Vector{T}
     inv_hz2::T
     inv_hr2::T
+    z_min::T
+    z_max::T
+    r_min::T
+    r_max::T
+    inv_Ldec2::T
 end
 
 """
-    build_swirl_field(X_ref, X_def, src_indices, cs; hz = nothing, hr = nothing, anchor_indices = Int[]) -> SwirlField
+    build_swirl_field(X_ref, X_def, src_indices, cs; hz = nothing, hr = nothing, L_decay = nothing, anchor_indices = Int[]) -> SwirlField
 
 Construct a [`SwirlField`](@ref) from baseline coordinates `X_ref` and deformed
 coordinates `X_def` over moving blade surface indices `src_indices` in cylindrical
@@ -31,7 +36,9 @@ coordinate system `cs`.
 
 Optional `anchor_indices` append stationary (`Δθ = 0`) samples to pin non-axisymmetric
 fixed boundaries. When bandwidths `hz` or `hr` are omitted, they scale automatically to
-~6% of the blade meridional axial/radial extent.
+~2.5% of the blade meridional axial/radial extent. Outside the blade `(z, r)` bounding
+box, the field decays smoothly with Gaussian envelope length `L_decay` (default ~80% of
+the larger meridional span), avoiding numerical underflow cliffs in upstream/downstream ducts.
 """
 function build_swirl_field(
         X_ref::AbstractMatrix{T},
@@ -40,6 +47,7 @@ function build_swirl_field(
         cs::CylindricalCoordSystem;
         hz::Union{Nothing, Real} = nothing,
         hr::Union{Nothing, Real} = nothing,
+        L_decay::Union{Nothing, Real} = nothing,
         anchor_indices::AbstractVector{Int} = Int[]
 )::SwirlField{Te} where {T <: AbstractFloat, Te}
     origin = SVector{3, Te}(Te(cs.origin[1]), Te(cs.origin[2]), Te(cs.origin[3]))
@@ -99,42 +107,65 @@ function build_swirl_field(
         dtheta_src[k] = zero(Te)
     end
 
-    z_span = n_src > 0 ? max(z_max - z_min, zero(Te)) : zero(Te)
-    r_span = n_src > 0 ? max(r_max - r_min, zero(Te)) : zero(Te)
-    hz_val = hz === nothing ? max(Te(0.06) * z_span, Te(1.0e-4)) :
+    z_min_s = n_src > 0 ? z_min : zero(Te)
+    z_max_s = n_src > 0 ? z_max : zero(Te)
+    r_min_s = n_src > 0 ? r_min : zero(Te)
+    r_max_s = n_src > 0 ? r_max : zero(Te)
+    z_span = max(z_max_s - z_min_s, zero(Te))
+    r_span = max(r_max_s - r_min_s, zero(Te))
+    hz_val = hz === nothing ? max(Te(0.025) * z_span, Te(1.0e-4)) :
              max(Te(hz), Te(1.0e-12))
-    hr_val = hr === nothing ? max(Te(0.065) * r_span, Te(1.0e-4)) :
+    hr_val = hr === nothing ? max(Te(0.025) * r_span, Te(1.0e-4)) :
              max(Te(hr), Te(1.0e-12))
+    L_dec = L_decay === nothing ? max(Te(0.8) * max(z_span, r_span), Te(1.0e-3)) :
+            Te(L_decay)
+    inv_Ldec2 = isfinite(L_dec) && L_dec > zero(Te) ? inv(L_dec * L_dec) : zero(Te)
 
     return SwirlField{Te}(
         origin, e1, e2, e3, z_src, r_src, dtheta_src,
-        inv(hz_val * hz_val), inv(hr_val * hr_val)
+        inv(hz_val * hz_val), inv(hr_val * hr_val),
+        z_min_s, z_max_s, r_min_s, r_max_s, inv_Ldec2
     )
 end
 
 """
     eval_swirl_dtheta(sf::SwirlField{Te}, qz::Te, qr::Te) -> Te
 
-Evaluate the smooth Gaussian-averaged circumferential swirl angle `Δθ(qz, qr)` (radians)
-at meridional point `(qz, qr)`. Decays smoothly toward `0` far from the blade sources.
+Evaluate the smooth, log-sum-exp stabilized Gaussian-averaged circumferential swirl angle
+`Δθ(qz, qr)` (radians) at meridional point `(qz, qr)`, multiplied by a `C¹` exterior decay
+envelope outside the blade `(z, r)` bounding box. Decays smoothly toward `0` far from the
+blade sources without underflow cliffs.
 """
 @inline function eval_swirl_dtheta(
         sf::SwirlField{Te}, qz::Te, qr::Te
 )::Te where {Te}
     isempty(sf.z_src) && return zero(Te)
-    num = zero(Te)
-    den = zero(Te)
     half = Te(0.5)
     inv_hz2 = sf.inv_hz2
     inv_hr2 = sf.inv_hr2
+    max_arg = -Te(Inf)
     @inbounds for k in eachindex(sf.z_src)
         dz = qz - sf.z_src[k]
         dr = qr - sf.r_src[k]
-        w = exp(-half * (dz * dz * inv_hz2 + dr * dr * inv_hr2))
+        arg = -half * (dz * dz * inv_hz2 + dr * dr * inv_hr2)
+        arg > max_arg && (max_arg = arg)
+    end
+    num = zero(Te)
+    den = zero(Te)
+    @inbounds for k in eachindex(sf.z_src)
+        dz = qz - sf.z_src[k]
+        dr = qr - sf.r_src[k]
+        w = exp(-half * (dz * dz * inv_hz2 + dr * dr * inv_hr2) - max_arg)
         num += w * sf.dtheta_src[k]
         den += w
     end
-    return num / (den + Te(1.0e-12))
+    val = num / den
+    if sf.inv_Ldec2 > zero(Te)
+        dz_out = max(zero(Te), max(sf.z_min - qz, qz - sf.z_max))
+        dr_out = max(zero(Te), max(sf.r_min - qr, qr - sf.r_max))
+        val *= exp(-half * (dz_out * dz_out + dr_out * dr_out) * sf.inv_Ldec2)
+    end
+    return val
 end
 
 """

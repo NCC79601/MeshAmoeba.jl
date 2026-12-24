@@ -51,15 +51,6 @@ function piecewise_cubic_bezier_knots(n_cp::Int)::Vector{Float64}
     return knots
 end
 
-@inline function ffd_axis_knots(
-        n_cp::Int, degree::Int, curve_type::Symbol
-)::Vector{Float64}
-    if curve_type === :bezier_hermite && degree == 3 && n_cp >= 4 && (n_cp - 1) % 3 == 0
-        return piecewise_cubic_bezier_knots(n_cp)
-    end
-    return clamped_uniform_knots(n_cp, degree)
-end
-
 """
     find_span(n_cp::Int, degree::Int, u::T, knots::AbstractVector{T}) -> Int
 
