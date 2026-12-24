@@ -330,5 +330,22 @@ using MeshAmoeba
         dX = zeros(Float64, 2, 1)
         eval_ffd_displacement!(dX, dP, emb_mid)
         @test dX[:, 1] ≈ [0.04, -0.02] atol = 1.0e-12
+
+        # Bi-cubic 2D Bezier (cubic along both u and v)
+        ffd_bc = create_box_ffd(
+            "merid_bc", SVector(0.0, 0.1), SVector(1.0, 0.5), (7, 4);
+            degrees = (3, 3), curve_type = :bezier_hermite
+        )
+        @test ffd_bc.knots[1] ≈ piecewise_cubic_bezier_knots(7)
+        @test ffd_bc.knots[2] ≈ piecewise_cubic_bezier_knots(4)
+        # Shift only v-handle j=2 along all columns and verify cubic Bernstein weighting at v=0.5 (3/8).
+        dP_bc = zeros(Float64, 2, n_cp_total(ffd_bc))
+        for i in 1:7
+            dP_bc[1, 7 + i] = 0.08
+        end
+        emb_bc = embed_points(ffd_bc, [0.5; 0.3;;])
+        dX_bc = zeros(Float64, 2, 1)
+        eval_ffd_displacement!(dX_bc, dP_bc, emb_bc)
+        @test isapprox(dX_bc[1, 1], 0.08 * 0.375; atol = 1.0e-12)
     end
 end

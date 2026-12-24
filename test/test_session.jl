@@ -1815,6 +1815,38 @@ end
                 )
             )
             @test_throws ConfigError load_config(cfg_2d_par)
+
+            # Round 12: container_only 3D parent binds zero direct vertices while driving child block
+            cfg_co = joinpath(tmp, "container_only_3d.yml")
+            write(
+                cfg_co,
+                """
+                metadata: { name: container_only_3d, schema_version: 1 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cyl_cube.cgns, unit: m }
+                  patches:
+                    bottom: { role: fixed }
+                    top: { role: moving }
+                    front: { role: free }
+                    back: { role: free }
+                    left: { role: free }
+                    right: { role: free }
+                ffd:
+                  blocks:
+                    - { name: parent_c, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], container_only: true }
+                    - { name: child_b, type: box, dim: 3, parent: parent_c, nesting_mode: param_space, min: [-0.1, -0.1, -0.1], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1] }
+                """
+            )
+            sco = build_session(cfg_co; method = :tree, threaded = false)
+            @test sco.pipeline.surf_map!.zone_pt_embs[1][1] === nothing
+            @test sco.pipeline.surf_map!.zone_pt_embs[1][2] !== nothing
+            X_co = [copy(sco.pipeline.zones[1].X_vol0)]
+            dP_co = zeros(Float64, 3, 16)
+            dP_co[1, 1:8] .= 0.05
+            deform_session_composite!(X_co, sco, Float64[]; cp_deltas_3d = dP_co)
+            @test maximum(abs, X_co[1][1, :] .- sco.pipeline.zones[1].X_vol0[1, :]) > 0.03
         end
     end
 end

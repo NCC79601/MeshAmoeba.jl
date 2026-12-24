@@ -69,6 +69,7 @@ include("idwarp/evaluate.jl")
 include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
 include("idwarp/endwall_idw.jl")
+include("idwarp/swirl.jl")
 
 # 8. Differentiable geometric constraints
 include("constraints/types.jl")
@@ -309,6 +310,10 @@ export AbstractRotationExtractor,
        EndwallIDWState,
        EndwallIDWWorkspace,
        eval_endwall_idw!,
+       SwirlField,
+       build_swirl_field,
+       eval_swirl_dtheta,
+       apply_swirl_transform!,
        EndwallFollowConfig,
        IDWarpConfig,
        parse_idwarp_config,

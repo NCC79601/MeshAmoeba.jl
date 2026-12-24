@@ -132,6 +132,7 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}}
     axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
     zone_2d_block_idx::Vector{Int}
+    swirl_preconditioning::Bool
 end
 
 # DV-free geometry kernel struct so Enzyme compiles `_apply_geom_only!` once per
@@ -160,6 +161,7 @@ struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
     endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}}
     axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
     zone_2d_block_idx::Vector{Int}
+    swirl_preconditioning::Bool
 end
 
 const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
@@ -171,11 +173,12 @@ const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionG
         sm.ffd_2d, sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
         sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
         sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
-        sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx
+        sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
+        sm.swirl_preconditioning
     )
 end
 
-# Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1).
+# Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1 and swirl off).
 function _SessionSurfMap(
         has_ffd::Bool,
         P0::Matrix{T},
@@ -207,7 +210,43 @@ function _SessionSurfMap(
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, z2_idx
+        axisym_boundaries, z2_idx, false
+    )
+end
+
+# Backward-compatible 24-argument constructor (defaults `swirl_preconditioning = false`).
+function _SessionSurfMap(
+        has_ffd::Bool,
+        P0::Matrix{T},
+        cp_offsets::Vector{Int},
+        n_cps::Vector{NTuple{3, Int}},
+        clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}},
+        dvs::D,
+        surf_constraints::S,
+        ffd_tree::F3,
+        zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        ffd_2d::F2,
+        zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        coord_sys::CS,
+        mov_locals::Vector{Vector{Int}},
+        P0_2d::Matrix{T},
+        n_cp_2d::NTuple{2, Int},
+        clamped_2d::NTuple{2, Tuple{Int, Int}},
+        meridional_parents_3d::Vector{Int},
+        child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        has_2d_parent::Bool,
+        spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}},
+        endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}},
+        axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}},
+        zone_2d_block_idx::Vector{Int}
+) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    return _SessionSurfMap{T, D, S, F3, F2, CS}(
+        has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
+        ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
+        mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
+        child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
+        axisym_boundaries, zone_2d_block_idx, false
     )
 end
 
@@ -661,7 +700,9 @@ function _apply_session_cp_and_surface!(
         X_surfs::AbstractVector{<:AbstractMatrix},
         sm::_SessionSurfGeom{T},
         dP::AbstractMatrix,
-        dP_2d_in = nothing
+        dP_2d_in = nothing;
+        X_surf0s::Union{Nothing, AbstractVector{<:AbstractMatrix}} = nothing,
+        swirl_fields_out::Union{Nothing, AbstractVector} = nothing
 ) where {T <: AbstractFloat}
     Te = eltype(dP)
     # 1. Optional live 2D meridional CP deltas (4-arg call from GUI or 2D+3D workflows).
@@ -763,6 +804,19 @@ function _apply_session_cp_and_surface!(
             _apply_spanwise_endwall_map!(
                 X_surfs[iz], smap, _slice_dP2(dP2_cl, sm.ffd_2d, smap.block_idx_2d)
             )
+        end
+        if swirl_fields_out !== nothing && X_surf0s !== nothing &&
+           sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem
+            @inbounds for iz in eachindex(sm.mov_locals)
+                ml = sm.mov_locals[iz]
+                isempty(ml) && continue
+                sf = build_swirl_field(X_surf0s[iz], X_surfs[iz], ml, sm.coord_sys)
+                any(!iszero, sf.dtheta_src) || continue
+                swirl_fields_out[iz] = sf
+                apply_swirl_transform!(
+                    X_surfs[iz], sf; sign = -one(Te), node_indices = ml
+                )
+            end
         end
         @inbounds for iz in eachindex(sm.endwall_slides)
             for slide in sm.endwall_slides[iz]
@@ -1150,6 +1204,8 @@ function build_session(
     clamped_2d = ffd_2d === nothing ? ((0, 0), (0, 0)) : ffd_2d.nodes[1].clamped_faces
 
     has_ffd = (ffd_tree !== nothing || ffd_2d !== nothing) && !isempty(dvs_tup)
+    swirl_precond = cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing &&
+                    cfg.ffd.turbomachinery.swirl_preconditioning
     # Always populate CP metadata whenever any FFD block exists so direct 4-arg
     # `_apply_session_cp_and_surface!` works cleanly even on zero-DV sessions.
     surf_map = if ffd_tree !== nothing
@@ -1177,7 +1233,8 @@ function build_session(
             ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
+            swirl_precond
         )
     elseif ffd_2d !== nothing
         node2 = ffd_2d.nodes[1]
@@ -1192,7 +1249,8 @@ function build_session(
             dvs_tup, scs_tup, nothing, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
+            swirl_precond
         )
     else
         _SessionSurfMap(
@@ -1201,7 +1259,8 @@ function build_session(
             zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
-            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx
+            spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
+            swirl_precond
         )
     end
 
@@ -1270,6 +1329,15 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
         ArgumentError("`alpha` length ($(length(alpha))) must equal `session.n_dv` ($(session.n_dv)).")
     )
     X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
+    sm = session.pipeline.surf_map!
+    if sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem &&
+       sm.ffd_tree !== nothing
+        deform_session_composite!(X_vols, session, alpha)
+        for iz in eachindex(session.mesh.zones)
+            copyto!(session.mesh.zones[iz].coords, X_vols[iz])
+        end
+        return session.mesh
+    end
     deform!(X_vols, session.pipeline, alpha)
     for iz in eachindex(session.mesh.zones)
         apply_session_post_volume!(X_vols[iz], session, iz)
@@ -1287,8 +1355,8 @@ single-stage IDWarp whenever the clamped 2D displacement is identically zero or 
 are non-cylindrical.
 
 Stage 1 deforms surfaces and runs IDWarp strictly inside the clean reference axial passage
-(`dP_2d = nothing`). Stage 2 pushes forward every volume vertex through the smooth ambient
-2D meridional diffeomorphism `F_2D`, guaranteeing zero periodic/endwall penetration. Stage 3
+(`dP_2d = nothing`). Stage 2 pushes forward every volume vertex through the synchronized
+2D cylindrical flowpath mapping `F_2D`, guaranteeing zero periodic/endwall penetration. Stage 3
 applies any remaining `post_volume_constraints`.
 """
 function deform_session_composite!(
@@ -1358,6 +1426,11 @@ function deform_session_composite!(
     method = session.pipeline.method
     threaded = session.pipeline.threaded
 
+    use_swirl = sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem &&
+                sm.ffd_tree !== nothing
+    swirl_fields = use_swirl ? Vector{Union{Nothing, SwirlField{T}}}(nothing, nz) : nothing
+    X_surf0s = use_swirl ? [z.X_surf0 for z in zones] : nothing
+
     if !use_composite
         X_surfs = [copy(z.X_surf0) for z in zones]
         if sm.ffd_tree !== nothing || sm.has_ffd
@@ -1368,11 +1441,15 @@ function deform_session_composite!(
                 @views tmp[1:2, :] .= dP2
                 tmp
             end : copy(dP3)
-            _apply_session_cp_and_surface!(X_surfs, sm, dP_eff)
+            _apply_session_cp_and_surface!(
+                X_surfs, sm, dP_eff;
+                X_surf0s = X_surf0s, swirl_fields_out = swirl_fields
+            )
         end
         for iz in 1:nz
             stage = zones[iz]
-            if X_surfs[iz] == stage.X_surf0
+            sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
+            if X_surfs[iz] == stage.X_surf0 && sf === nothing
                 copyto!(X_vols[iz], stage.X_vol0)
             else
                 deform_volume_idwarp!(
@@ -1380,6 +1457,7 @@ function deform_session_composite!(
                     stage.topo, stage.conn, stage.extractor, stage.state;
                     method = method, threaded = threaded
                 )
+                sf !== nothing && apply_swirl_transform!(X_vols[iz], sf; sign = one(T))
             end
             apply_session_post_volume!(X_vols[iz], session, iz)
         end
@@ -1392,11 +1470,15 @@ function deform_session_composite!(
     X_surfs_mid = [copy(z.X_surf0) for z in zones]
     if sm.ffd_tree !== nothing && any(!iszero, dP3)
         dP3_work = copy(dP3)
-        _apply_session_cp_and_surface!(X_surfs_mid, sm, dP3_work, nothing)
+        _apply_session_cp_and_surface!(
+            X_surfs_mid, sm, dP3_work, nothing;
+            X_surf0s = X_surf0s, swirl_fields_out = swirl_fields
+        )
     end
     for iz in 1:nz
         stage = zones[iz]
-        is_base = X_surfs_mid[iz] == stage.X_surf0
+        sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
+        is_base = X_surfs_mid[iz] == stage.X_surf0 && sf === nothing
         if is_base
             copyto!(X_vols[iz], stage.X_vol0)
         else
@@ -1405,8 +1487,9 @@ function deform_session_composite!(
                 stage.topo, stage.conn, stage.extractor, stage.state;
                 method = method, threaded = threaded
             )
+            sf !== nothing && apply_swirl_transform!(X_vols[iz], sf; sign = one(T))
         end
-        # Stage 2: Smooth ambient 2D meridional diffeomorphism over the entire volume.
+        # Stage 2: Synchronized 2D cylindrical flowpath mapping over the entire volume.
         b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
         dP2_blk = _slice_dP2(dP2, sm.ffd_2d, b2i)
         ffd2d_blk = sm.ffd_2d.nodes[b2i].block

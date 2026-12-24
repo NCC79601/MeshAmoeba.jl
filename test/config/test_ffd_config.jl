@@ -253,4 +253,51 @@ using MeshAmoeba
         @test fcfg_leg.turbomachinery.shroud_tip_clearance == 0.0004
         @test fcfg_leg.turbomachinery.shroud_tip_patches == ["Blade"]
     end
+
+    @testset "Bi-Cubic 2D Bezier, Legacy Compat & Container-Only 3D" begin
+        yml_bc = """
+        blocks:
+          - name: merid_bc
+            type: meridional_2d
+            dim: 2
+            min: [0.0, 0.1]
+            max: [1.0, 0.5]
+            n_cp: [7, 4]
+            degrees: [3, 3]
+            curve_type: bezier_hermite
+          - name: merid_leg
+            type: meridional_2d
+            dim: 2
+            min: [0.0, 0.1]
+            max: [1.0, 0.5]
+            n_cp: [7, 2]
+            degrees: [3, 1]
+            curve_type: bezier_hermite
+          - name: wing_container
+            type: box
+            dim: 3
+            min: [-1.0, -1.0, -1.0]
+            max: [1.0, 1.0, 1.0]
+            n_cp: [2, 2, 2]
+            degrees: [1, 1, 1]
+            container_only: true
+        """
+        fcfg = parse_ffd_config(YAML.load(yml_bc))
+        @test fcfg.blocks[1].curve_type === :bezier_hermite
+        @test fcfg.blocks[1].n_cp == [7, 4]
+        @test fcfg.blocks[1].degrees == [3, 3]
+        @test fcfg.blocks[2].degrees == [3, 1]
+        @test fcfg.blocks[3].container_only == true
+        d_ffd = MeshAmoeba._ffd_to_dict(fcfg)
+        @test d_ffd["blocks"][3]["container_only"] == true
+        @test !haskey(d_ffd["blocks"][1], "container_only")
+
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict(
+            "name" => "bad_2d_co", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5],
+            "n_cp" => [2, 2], "degrees" => [1, 1], "container_only" => true
+        )])
+        )
+    end
 end

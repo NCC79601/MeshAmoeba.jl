@@ -172,6 +172,7 @@ function _ffd_to_dict(ffd::FFDConfig)::Dict{String, Any}
         !isempty(b.target_zones) && (d["target_zones"] = copy(b.target_zones))
         !isempty(b.target_patches) && (d["target_patches"] = copy(b.target_patches))
         b.curve_type !== :bspline && (d["curve_type"] = string(b.curve_type))
+        b.container_only && (d["container_only"] = true)
         push!(blocks, d)
     end
     return Dict{String, Any}("blocks" => blocks)
@@ -200,6 +201,7 @@ function _turbo_to_dict(tc::TurbomachineryConfig)::Dict{String, Any}
                                    "patches" => copy(e.patches)
                                ) for e in tc.tip_clearances]
     end
+    tc.swirl_preconditioning && (d["swirl_preconditioning"] = true)
     return d
 end
 

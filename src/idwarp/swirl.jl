@@ -1,0 +1,180 @@
+"""
+    SwirlField{T <: AbstractFloat}
+
+Smooth, volume-preserving (`det J == 1`) axisymmetric circumferential swirl field
+`Δθ(z, r)` built from a blade's reference and deformed surface coordinates using a
+Gaussian kernel in meridional `(z, r)` coordinates.
+
+When enabled (`swirl_preconditioning = true`) on rotational-periodic turbomachinery
+zones, removing `Δθ(z, r)` before endwall sliding and volume deformation allows periodic
+passages to rotate smoothly with large tangential blade sweep, leaving only the small
+relative shape residual for inverse-distance interpolation.
+"""
+struct SwirlField{T <: AbstractFloat}
+    origin::SVector{3, T}
+    e1::SVector{3, T}
+    e2::SVector{3, T}
+    e3::SVector{3, T}
+    z_src::Vector{T}
+    r_src::Vector{T}
+    dtheta_src::Vector{T}
+    inv_hz2::T
+    inv_hr2::T
+end
+
+"""
+    build_swirl_field(X_ref, X_def, src_indices, cs; hz = nothing, hr = nothing, anchor_indices = Int[]) -> SwirlField
+
+Construct a [`SwirlField`](@ref) from baseline coordinates `X_ref` and deformed
+coordinates `X_def` over moving blade surface indices `src_indices` in cylindrical
+coordinate system `cs`.
+
+Optional `anchor_indices` append stationary (`Δθ = 0`) samples to pin non-axisymmetric
+fixed boundaries. When bandwidths `hz` or `hr` are omitted, they scale automatically to
+~6% of the blade meridional axial/radial extent.
+"""
+function build_swirl_field(
+        X_ref::AbstractMatrix{T},
+        X_def::AbstractMatrix{Te},
+        src_indices::AbstractVector{Int},
+        cs::CylindricalCoordSystem;
+        hz::Union{Nothing, Real} = nothing,
+        hr::Union{Nothing, Real} = nothing,
+        anchor_indices::AbstractVector{Int} = Int[]
+)::SwirlField{Te} where {T <: AbstractFloat, Te}
+    origin = SVector{3, Te}(Te(cs.origin[1]), Te(cs.origin[2]), Te(cs.origin[3]))
+    e1f, e2f, e3f = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    e1 = SVector{3, Te}(Te(e1f[1]), Te(e1f[2]), Te(e1f[3]))
+    e2 = SVector{3, Te}(Te(e2f[1]), Te(e2f[2]), Te(e2f[3]))
+    e3 = SVector{3, Te}(Te(e3f[1]), Te(e3f[2]), Te(e3f[3]))
+
+    n_src = length(src_indices)
+    n_anc = length(anchor_indices)
+    n_tot = n_src + n_anc
+    z_src = Vector{Te}(undef, n_tot)
+    r_src = Vector{Te}(undef, n_tot)
+    dtheta_src = zeros(Te, n_tot)
+
+    tol2 = Te(1.0e-24)
+    z_min = Te(Inf)
+    z_max = Te(-Inf)
+    r_min = Te(Inf)
+    r_max = Te(-Inf)
+
+    @inbounds for (k, si) in enumerate(src_indices)
+        x0 = SVector{3, Te}(Te(X_ref[1, si]), Te(X_ref[2, si]), Te(X_ref[3, si])) - origin
+        x1 = SVector{3, Te}(X_def[1, si], X_def[2, si], X_def[3, si]) - origin
+        z0 = dot(x0, e3)
+        c10 = dot(x0, e1)
+        c20 = dot(x0, e2)
+        r20 = c10 * c10 + c20 * c20
+        r0 = r20 > zero(Te) ? sqrt(r20) : zero(Te)
+        z_src[k] = z0
+        r_src[k] = r0
+        z0 < z_min && (z_min = z0)
+        z0 > z_max && (z_max = z0)
+        r0 < r_min && (r_min = r0)
+        r0 > r_max && (r_max = r0)
+
+        c11 = dot(x1, e1)
+        c21 = dot(x1, e2)
+        r21 = c11 * c11 + c21 * c21
+        if r20 > tol2 && r21 > tol2
+            t0 = atan(c20, c10)
+            t1 = atan(c21, c11)
+            dt = t1 - t0
+            dtheta_src[k] = atan(sin(dt), cos(dt))
+        end
+    end
+
+    @inbounds for (m, si) in enumerate(anchor_indices)
+        k = n_src + m
+        x0 = SVector{3, Te}(Te(X_ref[1, si]), Te(X_ref[2, si]), Te(X_ref[3, si])) - origin
+        z0 = dot(x0, e3)
+        c10 = dot(x0, e1)
+        c20 = dot(x0, e2)
+        r20 = c10 * c10 + c20 * c20
+        z_src[k] = z0
+        r_src[k] = r20 > zero(Te) ? sqrt(r20) : zero(Te)
+        dtheta_src[k] = zero(Te)
+    end
+
+    z_span = n_src > 0 ? max(z_max - z_min, zero(Te)) : zero(Te)
+    r_span = n_src > 0 ? max(r_max - r_min, zero(Te)) : zero(Te)
+    hz_val = hz === nothing ? max(Te(0.06) * z_span, Te(1.0e-4)) :
+             max(Te(hz), Te(1.0e-12))
+    hr_val = hr === nothing ? max(Te(0.065) * r_span, Te(1.0e-4)) :
+             max(Te(hr), Te(1.0e-12))
+
+    return SwirlField{Te}(
+        origin, e1, e2, e3, z_src, r_src, dtheta_src,
+        inv(hz_val * hz_val), inv(hr_val * hr_val)
+    )
+end
+
+"""
+    eval_swirl_dtheta(sf::SwirlField{Te}, qz::Te, qr::Te) -> Te
+
+Evaluate the smooth Gaussian-averaged circumferential swirl angle `Δθ(qz, qr)` (radians)
+at meridional point `(qz, qr)`. Decays smoothly toward `0` far from the blade sources.
+"""
+@inline function eval_swirl_dtheta(
+        sf::SwirlField{Te}, qz::Te, qr::Te
+)::Te where {Te}
+    isempty(sf.z_src) && return zero(Te)
+    num = zero(Te)
+    den = zero(Te)
+    half = Te(0.5)
+    inv_hz2 = sf.inv_hz2
+    inv_hr2 = sf.inv_hr2
+    @inbounds for k in eachindex(sf.z_src)
+        dz = qz - sf.z_src[k]
+        dr = qr - sf.r_src[k]
+        w = exp(-half * (dz * dz * inv_hz2 + dr * dr * inv_hr2))
+        num += w * sf.dtheta_src[k]
+        den += w
+    end
+    return num / (den + Te(1.0e-12))
+end
+
+"""
+    apply_swirl_transform!(X, sf::SwirlField; sign = 1, node_indices = nothing) -> nothing
+
+Rotate vertices in `X` around the cylindrical axis of `sf` by `sign * eval_swirl_dtheta(sf, z, r)`,
+preserving `(z, r)` coordinates and cell volumes identically. Pass `sign = -1` to remove
+mean swirl before volume deformation and `sign = +1` to restore it afterward.
+"""
+function apply_swirl_transform!(
+        X::AbstractMatrix{Te},
+        sf::SwirlField{Te};
+        sign::Te = one(Te),
+        node_indices::Union{Nothing, AbstractVector{Int}} = nothing
+) where {Te}
+    isempty(sf.z_src) && return nothing
+    origin = sf.origin
+    e1 = sf.e1
+    e2 = sf.e2
+    e3 = sf.e3
+    tol2 = Te(1.0e-24)
+    inds = node_indices === nothing ? axes(X, 2) : node_indices
+    @inbounds for j in inds
+        x = SVector{3, Te}(X[1, j], X[2, j], X[3, j])
+        d = x - origin
+        c1 = dot(d, e1)
+        c2 = dot(d, e2)
+        r2 = c1 * c1 + c2 * c2
+        r2 <= tol2 && continue
+        qz = dot(d, e3)
+        qr = sqrt(r2)
+        ang = sign * eval_swirl_dtheta(sf, qz, qr)
+        ca = cos(ang)
+        sa = sin(ang)
+        nc1 = c1 * ca - c2 * sa
+        nc2 = c1 * sa + c2 * ca
+        xn = origin + qz * e3 + nc1 * e1 + nc2 * e2
+        X[1, j] = xn[1]
+        X[2, j] = xn[2]
+        X[3, j] = xn[3]
+    end
+    return nothing
+end

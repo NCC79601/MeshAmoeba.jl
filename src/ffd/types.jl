@@ -123,7 +123,7 @@ function create_box_ffd(
             throw(ArgumentError("`n_cp[$d]` must be >= 2 in `create_box_ffd`."))
     end
     knots = ntuple(
-        d -> T.(ffd_axis_knots(n_cp[d], degrees[d], d == 1 ? curve_type : :bspline)),
+        d -> T.(ffd_axis_knots(n_cp[d], degrees[d], curve_type)),
         Val(Dim)
     )
     cps = Array{T}(undef, Dim, n_cp...)

@@ -41,7 +41,7 @@ function _build_ffd_block(b::FFDBlockConfig)
         ncp = (b.n_cp[1], b.n_cp[2])
         if b.kind === :control_points
             knots = ntuple(
-                d -> ffd_axis_knots(ncp[d], degs[d], d == 1 ? b.curve_type : :bspline), 2
+                d -> ffd_axis_knots(ncp[d], degs[d], b.curve_type), 2
             )
             return BSplineFFD{2, Float64}(b.name, degs, knots, copy(b.control_points), cf)
         end
@@ -1488,18 +1488,23 @@ function _build_zone_3d_embeddings(
     par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     isempty(mov_local) && return (pt_embs, par_embs)
 
-    # Build optional per-block explicit target zone/patch filters.
+    # Build optional per-block explicit target zone/patch filters and container-only flags.
     b3_cfgs = ffd_cfg === nothing ? FFDBlockConfig[] :
               FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
+    is_container = length(b3_cfgs) == nb ? Bool[b.container_only for b in b3_cfgs] :
+                   falses(nb)
     has_explicit_filter = length(b3_cfgs) == nb &&
-                          any(b -> !isempty(b.target_zones) || !isempty(b.target_patches),
-        b3_cfgs)
+                          any(
+        b -> !isempty(b.target_zones) || !isempty(b.target_patches) || b.container_only,
+        b3_cfgs
+    )
     if has_explicit_filter && zone !== nothing && s2v !== nothing
-        # Restrict each vertex to blocks whose target_zones/target_patches match.
+        # Restrict each vertex to non-container blocks whose target_zones/target_patches match.
         block_zone_ok = Bool[isempty(b.target_zones) || (zone.name in b.target_zones)
                              for b in b3_cfgs]
         block_patch_sets = Vector{Union{Nothing, Set{Int}}}(nothing, nb)
         for nid in 1:nb
+            is_container[nid] && continue
             b = b3_cfgs[nid]
             if !isempty(b.target_patches)
                 pnames = _resolve_zone_patch_names(zone, b.target_patches)
@@ -1522,6 +1527,7 @@ function _build_zone_3d_embeddings(
             best_vol = Inf
             best_explicit = false
             for nid in 1:nb
+                is_container[nid] && continue
                 block_zone_ok[nid] || continue
                 pset = block_patch_sets[nid]
                 is_exp = !isempty(b3_cfgs[nid].target_zones) || pset !== nothing
@@ -1569,6 +1575,7 @@ function _build_zone_3d_embeddings(
     end
 
     if nb == 1
+        is_container[1] && return (pt_embs, par_embs)
         Xm0 = X_surf0[:, mov_local]
         pt_embs[1] = embed_points(
             nodes[1].block, Xm0; point_indices = mov_local, check_residual = false
@@ -1578,7 +1585,13 @@ function _build_zone_3d_embeddings(
 
     depths = _nested_3d_depths(ffd_tree)
     boxes = [_node_aabb_3d(n) for n in nodes]
-    root_id = ffd_tree.eval_order[1]
+    fallback_nid = 0
+    for nid in ffd_tree.eval_order
+        if !is_container[nid]
+            fallback_nid = nid
+            break
+        end
+    end
     assigned = [Int[] for _ in 1:nb]
     for si in mov_local
         x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
@@ -1586,6 +1599,7 @@ function _build_zone_3d_embeddings(
         best_depth = -1
         best_vol = Inf
         for nid in 1:nb
+            is_container[nid] && continue
             bmin, bmax, vol = boxes[nid]
             inside = (bmin[1] <= x1 <= bmax[1]) &&
                      (bmin[2] <= x2 <= bmax[2]) &&
@@ -1597,7 +1611,8 @@ function _build_zone_3d_embeddings(
                 best_vol = vol
             end
         end
-        push!(assigned[best_nid == 0 ? root_id : best_nid], si)
+        target_nid = best_nid == 0 ? fallback_nid : best_nid
+        target_nid > 0 && push!(assigned[target_nid], si)
     end
 
     for nid in 1:nb

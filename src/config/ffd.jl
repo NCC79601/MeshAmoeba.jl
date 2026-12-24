@@ -32,9 +32,10 @@ struct FFDBlockConfig
     target_zones::Vector{String}
     target_patches::Vector{String}
     curve_type::Symbol
+    container_only::Bool
 end
 
-# Backward-compatible 9-argument constructor (defaults empty target filters and :bspline).
+# Backward-compatible 9-argument constructor (defaults empty target filters, :bspline, container_only=false).
 function FFDBlockConfig(
         name::String,
         kind::Symbol,
@@ -48,11 +49,11 @@ function FFDBlockConfig(
 )
     return FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        String[], String[], :bspline
+        String[], String[], :bspline, false
     )
 end
 
-# Backward-compatible 11-argument constructor (defaults curve_type = :bspline).
+# Backward-compatible 11-argument constructor (defaults curve_type = :bspline, container_only=false).
 function FFDBlockConfig(
         name::String,
         kind::Symbol,
@@ -68,7 +69,28 @@ function FFDBlockConfig(
 )
     return FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        target_zones, target_patches, :bspline
+        target_zones, target_patches, :bspline, false
+    )
+end
+
+# Backward-compatible 12-argument constructor (defaults container_only=false).
+function FFDBlockConfig(
+        name::String,
+        kind::Symbol,
+        dim::Int,
+        bmin::Vector{Float64},
+        bmax::Vector{Float64},
+        n_cp::Vector{Int},
+        degrees::Vector{Int},
+        clamped_faces::Vector{Tuple{Int, Int}},
+        control_points::Union{Nothing, Array{Float64}},
+        target_zones::Vector{String},
+        target_patches::Vector{String},
+        curve_type::Symbol
+)
+    return FFDBlockConfig(
+        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
+        target_zones, target_patches, curve_type, false
     )
 end
 
@@ -78,33 +100,36 @@ function Base.:(==)(a::FFDBlockConfig, b::FFDBlockConfig)
            a.degrees == b.degrees && a.clamped_faces == b.clamped_faces &&
            a.control_points == b.control_points &&
            a.target_zones == b.target_zones && a.target_patches == b.target_patches &&
-           a.curve_type === b.curve_type
+           a.curve_type === b.curve_type && a.container_only == b.container_only
 end
 
 function Base.hash(a::FFDBlockConfig, h::UInt)
     return hash(
-        a.curve_type,
+        a.container_only,
         hash(
-            a.target_patches,
+            a.curve_type,
             hash(
-                a.target_zones,
+                a.target_patches,
                 hash(
-                    a.control_points,
+                    a.target_zones,
                     hash(
-                        a.clamped_faces,
+                        a.control_points,
                         hash(
-                            a.degrees,
+                            a.clamped_faces,
                             hash(
-                                a.n_cp,
+                                a.degrees,
                                 hash(
-                                    a.bmax,
+                                    a.n_cp,
                                     hash(
-                                        a.bmin,
+                                        a.bmax,
                                         hash(
-                                            a.dim,
+                                            a.bmin,
                                             hash(
-                                                a.kind,
-                                                hash(a.name, hash(:FFDBlockConfig, h))
+                                                a.dim,
+                                                hash(
+                                                    a.kind,
+                                                    hash(a.name, hash(:FFDBlockConfig, h))
+                                                )
                                             )
                                         )
                                     )
@@ -169,6 +194,7 @@ struct TurbomachineryConfig
     shroud_tip_patches::Vector{String}
     shroud_tip_clearance::Union{Nothing, Float64}
     tip_clearances::Vector{TipClearanceConfig}
+    swirl_preconditioning::Bool
 end
 
 # Backward-compatible 5-argument constructor.
@@ -182,7 +208,7 @@ function TurbomachineryConfig(
     return TurbomachineryConfig(
         tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
         mixing_plane_patches, String[], nothing, String[], nothing,
-        TipClearanceConfig[]
+        TipClearanceConfig[], false
     )
 end
 
@@ -201,7 +227,27 @@ function TurbomachineryConfig(
     return TurbomachineryConfig(
         tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
         mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
-        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[]
+        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[], false
+    )
+end
+
+# Backward-compatible 10-argument constructor.
+function TurbomachineryConfig(
+        tip_clearance::Union{Nothing, Float64},
+        tip_clearance_profile::Vector{Float64},
+        endwall_patches::Vector{String},
+        mixing_plane_uv::Matrix{Float64},
+        mixing_plane_patches::Vector{String},
+        hub_tip_patches::Vector{String},
+        hub_tip_clearance::Union{Nothing, Float64},
+        shroud_tip_patches::Vector{String},
+        shroud_tip_clearance::Union{Nothing, Float64},
+        tip_clearances::Vector{TipClearanceConfig}
+)
+    return TurbomachineryConfig(
+        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
+        mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
+        shroud_tip_patches, shroud_tip_clearance, tip_clearances, false
     )
 end
 
@@ -220,7 +266,7 @@ const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
     "control_points", "parent", "nesting_mode", "target_zones", "target_patches",
-    "curve_type"
+    "curve_type", "container_only"
 ])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
@@ -330,7 +376,7 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
         "mixing_plane_uv", "mixing_plane_patches",
         "hub_tip_patches", "hub_tip_clearance",
         "shroud_tip_patches", "shroud_tip_clearance",
-        "tip_clearances"
+        "tip_clearances", "swirl_preconditioning"
     ])
     raw isa AbstractDict || throw(ConfigError("Expected mapping for `turbomachinery`."))
     _reject_unknown_keys(raw, allowed, "turbomachinery")
@@ -412,8 +458,17 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
             push!(tc_entries, TipClearanceConfig(ew_sym, cl_val, p_list))
         end
     end
+    swirl_precond = if haskey(raw, "swirl_preconditioning") &&
+                       raw["swirl_preconditioning"] !== nothing
+        raw["swirl_preconditioning"] isa Bool || throw(
+            ConfigError("Expected boolean for `turbomachinery.swirl_preconditioning`.")
+        )
+        raw["swirl_preconditioning"]::Bool
+    else
+        false
+    end
     return TurbomachineryConfig(
-        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
+        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries, swirl_precond
     )
 end
 
@@ -505,6 +560,21 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
     target_patches = haskey(item, "target_patches") && item["target_patches"] !== nothing ?
                      _parse_string_vec(item["target_patches"], "$ctx.target_patches") :
                      String[]
+    container_only = if haskey(item, "container_only") && item["container_only"] !== nothing
+        item["container_only"] isa Bool || throw(
+            ConfigError("Expected boolean for `$ctx.container_only`.")
+        )
+        item["container_only"]::Bool
+    else
+        false
+    end
+    if container_only && dim != 3
+        throw(
+            ConfigError(
+            "Block `$name`: `container_only: true` is only supported for 3D FFD blocks."
+        )
+        )
+    end
     curve_type = Symbol(lowercase(_optional_string(item, "curve_type", "bspline")))
     curve_type in (:bspline, :bezier_hermite) || throw(
         ConfigError(
@@ -520,10 +590,17 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
             "Block `$name`: `curve_type: bezier_hermite` requires `degrees[1] == 3`, `n_cp[1] >= 4`, and `(n_cp[1] - 1) % 3 == 0`."
         )
         )
+        bicubic_v = degs[2] == 3 && n_cp[2] >= 4 && (n_cp[2] - 1) % 3 == 0
+        legacy_v = 1 <= degs[2] < n_cp[2]
+        (bicubic_v || legacy_v) || throw(
+            ConfigError(
+            "Block `$name`: `curve_type: bezier_hermite` has invalid axis-2 degree/control-point count."
+        )
+        )
     end
     blk = FFDBlockConfig(
         name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr,
-        target_zones, target_patches, curve_type
+        target_zones, target_patches, curve_type, container_only
     )
     cpl = NestedCouplingConfig(name, parent_name, mode)
     return blk, cpl
