@@ -448,6 +448,268 @@ end
 Apply an FFD authoring mutation purely in memory using cached stage `surfaces`, avoiding
 CGNS disk reads and full `DeformationSession` / k-d tree rebuilds on every drag commit.
 """
+function _insert_ffd_layer_block(
+        blk::FFDBlockConfig, axis::Int, span_index::Int, t::Float64
+)::FFDBlockConfig
+    dim = blk.dim
+    (1 <= axis <= dim) ||
+        throw(ArgumentError("`axis` ($axis) out of range 1:$dim."))
+    (0.0 < t < 1.0) || throw(ArgumentError("`t` must lie strictly inside (0, 1)."))
+    ncp = copy(blk.n_cp)
+    degs = copy(blk.degrees)
+    cf = copy(blk.clamped_faces)
+    flat0 = copy(_block_base_cp_flat(blk))
+    if dim == 2 && blk.curve_type === :bezier_hermite && axis == 1
+        nu, nv = ncp[1], ncp[2]
+        n_seg = div(nu - 1, 3)
+        seg = clamp(span_index, 1, n_seg)
+        if span_index > n_seg && span_index <= nu - 1
+            seg = clamp(div(span_index - 1, 3) + 1, 1, n_seg)
+        end
+        a = 3 * (seg - 1) + 1
+        new_nu = nu + 3
+        old_arr = reshape(flat0, 2, nu, nv)
+        new_arr = Array{Float64, 3}(undef, 2, new_nu, nv)
+        s1 = 1.0 - t
+        for j in 1:nv
+            for i in 1:a
+                new_arr[1, i, j] = old_arr[1, i, j]
+                new_arr[2, i, j] = old_arr[2, i, j]
+            end
+            for d in 1:2
+                p0 = old_arr[d, a, j]
+                p1 = old_arr[d, a + 1, j]
+                p2 = old_arr[d, a + 2, j]
+                p3 = old_arr[d, a + 3, j]
+                q0 = s1 * p0 + t * p1
+                q1 = s1 * p1 + t * p2
+                q2 = s1 * p2 + t * p3
+                r0 = s1 * q0 + t * q1
+                r1 = s1 * q1 + t * q2
+                m = s1 * r0 + t * r1
+                new_arr[d, a + 1, j] = q0
+                new_arr[d, a + 2, j] = r0
+                new_arr[d, a + 3, j] = m
+                new_arr[d, a + 4, j] = r1
+                new_arr[d, a + 5, j] = q2
+            end
+            for i in (a + 3):nu
+                new_arr[1, i + 3, j] = old_arr[1, i, j]
+                new_arr[2, i + 3, j] = old_arr[2, i, j]
+            end
+        end
+        ncp[1] = new_nu
+        flat_n = reshape(new_arr, 2, new_nu * nv)
+        nbmin = Float64[minimum(@view flat_n[d, :]) for d in 1:2]
+        nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:2]
+        return FFDBlockConfig(
+            blk.name, :control_points, 2, nbmin, nbmax, ncp, degs, cf, new_arr,
+            copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
+        )
+    end
+    n_ax = ncp[axis]
+    (1 <= span_index <= n_ax - 1) ||
+        throw(ArgumentError("`span_index` ($span_index) outside 1:$(n_ax - 1)."))
+    new_n = n_ax + 1
+    new_ncp = copy(ncp)
+    new_ncp[axis] = new_n
+    old_arr = reshape(flat0, dim, ncp...)
+    new_arr = Array{Float64}(undef, dim, new_ncp...)
+    s1 = 1.0 - t
+    if dim == 2
+        if axis == 1
+            for j in 1:ncp[2]
+                for i in 1:span_index
+                    new_arr[:, i, j] .= old_arr[:, i, j]
+                end
+                new_arr[:, span_index + 1, j] .= s1 .* old_arr[:, span_index, j] .+
+                                                 t .* old_arr[:, span_index + 1, j]
+                for i in (span_index + 1):n_ax
+                    new_arr[:, i + 1, j] .= old_arr[:, i, j]
+                end
+            end
+        else
+            for i in 1:ncp[1]
+                for j in 1:span_index
+                    new_arr[:, i, j] .= old_arr[:, i, j]
+                end
+                new_arr[:, i, span_index + 1] .= s1 .* old_arr[:, i, span_index] .+
+                                                 t .* old_arr[:, i, span_index + 1]
+                for j in (span_index + 1):n_ax
+                    new_arr[:, i, j + 1] .= old_arr[:, i, j]
+                end
+            end
+        end
+    else
+        if axis == 1
+            for k in 1:ncp[3], j in 1:ncp[2]
+
+                for i in 1:span_index
+                    new_arr[:, i, j, k] .= old_arr[:, i, j, k]
+                end
+                new_arr[:, span_index + 1, j, k] .= s1 .* old_arr[:, span_index, j, k] .+
+                                                    t .* old_arr[:, span_index + 1, j, k]
+                for i in (span_index + 1):n_ax
+                    new_arr[:, i + 1, j, k] .= old_arr[:, i, j, k]
+                end
+            end
+        elseif axis == 2
+            for k in 1:ncp[3], i in 1:ncp[1]
+
+                for j in 1:span_index
+                    new_arr[:, i, j, k] .= old_arr[:, i, j, k]
+                end
+                new_arr[:, i, span_index + 1, k] .= s1 .* old_arr[:, i, span_index, k] .+
+                                                    t .* old_arr[:, i, span_index + 1, k]
+                for j in (span_index + 1):n_ax
+                    new_arr[:, i, j + 1, k] .= old_arr[:, i, j, k]
+                end
+            end
+        else
+            for j in 1:ncp[2], i in 1:ncp[1]
+
+                for k in 1:span_index
+                    new_arr[:, i, j, k] .= old_arr[:, i, j, k]
+                end
+                new_arr[:, i, j, span_index + 1] .= s1 .* old_arr[:, i, j, span_index] .+
+                                                    t .* old_arr[:, i, j, span_index + 1]
+                for k in (span_index + 1):n_ax
+                    new_arr[:, i, j, k + 1] .= old_arr[:, i, j, k]
+                end
+            end
+        end
+    end
+    flat_n = reshape(new_arr, dim, prod(new_ncp))
+    nbmin = Float64[minimum(@view flat_n[d, :]) for d in 1:dim]
+    nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:dim]
+    return FFDBlockConfig(
+        blk.name, :control_points, dim, nbmin, nbmax, new_ncp, degs, cf, new_arr,
+        copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
+    )
+end
+
+function _delete_ffd_layer_block(
+        blk::FFDBlockConfig, axis::Int, layer_index::Int
+)::FFDBlockConfig
+    dim = blk.dim
+    (1 <= axis <= dim) ||
+        throw(ArgumentError("`axis` ($axis) out of range 1:$dim."))
+    ncp = copy(blk.n_cp)
+    degs = copy(blk.degrees)
+    cf = copy(blk.clamped_faces)
+    flat0 = copy(_block_base_cp_flat(blk))
+    if dim == 2 && blk.curve_type === :bezier_hermite && axis == 1
+        nu, nv = ncp[1], ncp[2]
+        nu >= 7 || throw(
+            ArgumentError("Cannot delete a segment: `bezier_hermite` requires at least 2 segments (n_cp[1] >= 7).")
+        )
+        anchor = if 4 <= layer_index <= nu - 3 && (layer_index - 1) % 3 == 0
+            layer_index
+        else
+            a = 3 * round(Int, (clamp(layer_index, 4, nu - 3) - 1) / 3) + 1
+            clamp(a, 4, nu - 3)
+        end
+        new_nu = nu - 3
+        old_arr = reshape(flat0, 2, nu, nv)
+        new_arr = Array{Float64, 3}(undef, 2, new_nu, nv)
+        for j in 1:nv
+            for i in 1:(anchor - 2)
+                new_arr[:, i, j] .= old_arr[:, i, j]
+            end
+            for i in (anchor + 2):nu
+                new_arr[:, i - 3, j] .= old_arr[:, i, j]
+            end
+        end
+        ncp[1] = new_nu
+        c0 = min(cf[1][1], new_nu - 1)
+        c1 = min(cf[1][2], new_nu - 1 - c0)
+        cf[1] = (c0, c1)
+        flat_n = reshape(new_arr, 2, new_nu * nv)
+        nbmin = Float64[minimum(@view flat_n[d, :]) for d in 1:2]
+        nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:2]
+        return FFDBlockConfig(
+            blk.name, :control_points, 2, nbmin, nbmax, ncp, degs, cf, new_arr,
+            copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
+        )
+    end
+    n_ax = ncp[axis]
+    n_ax >= 3 || throw(
+        ArgumentError("Cannot delete layer on axis $axis: requires at least 3 control points (got $n_ax).")
+    )
+    (1 <= layer_index <= n_ax) ||
+        throw(ArgumentError("`layer_index` ($layer_index) outside 1:$n_ax."))
+    new_n = n_ax - 1
+    new_ncp = copy(ncp)
+    new_ncp[axis] = new_n
+    degs[axis] = min(degs[axis], new_n - 1)
+    c0, c1 = cf[axis]
+    c0 = min(c0, new_n - 1)
+    c1 = min(c1, new_n - 1 - c0)
+    cf[axis] = (c0, c1)
+    old_arr = reshape(flat0, dim, ncp...)
+    new_arr = Array{Float64}(undef, dim, new_ncp...)
+    if dim == 2
+        if axis == 1
+            for j in 1:ncp[2]
+                oi = 1
+                for i in 1:n_ax
+                    i == layer_index && continue
+                    new_arr[:, oi, j] .= old_arr[:, i, j]
+                    oi += 1
+                end
+            end
+        else
+            for i in 1:ncp[1]
+                oj = 1
+                for j in 1:n_ax
+                    j == layer_index && continue
+                    new_arr[:, i, oj] .= old_arr[:, i, j]
+                    oj += 1
+                end
+            end
+        end
+    else
+        if axis == 1
+            for k in 1:ncp[3], j in 1:ncp[2]
+
+                oi = 1
+                for i in 1:n_ax
+                    i == layer_index && continue
+                    new_arr[:, oi, j, k] .= old_arr[:, i, j, k]
+                    oi += 1
+                end
+            end
+        elseif axis == 2
+            for k in 1:ncp[3], i in 1:ncp[1]
+
+                oj = 1
+                for j in 1:n_ax
+                    j == layer_index && continue
+                    new_arr[:, i, oj, k] .= old_arr[:, i, j, k]
+                    oj += 1
+                end
+            end
+        else
+            for j in 1:ncp[2], i in 1:ncp[1]
+
+                ok = 1
+                for k in 1:n_ax
+                    k == layer_index && continue
+                    new_arr[:, i, j, ok] .= old_arr[:, i, j, k]
+                    ok += 1
+                end
+            end
+        end
+    end
+    flat_n = reshape(new_arr, dim, prod(new_ncp))
+    nbmin = Float64[minimum(@view flat_n[d, :]) for d in 1:dim]
+    nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:dim]
+    return FFDBlockConfig(
+        blk.name, :control_points, dim, nbmin, nbmax, new_ncp, degs, cf, new_arr,
+        copy(blk.target_zones), copy(blk.target_patches), blk.curve_type
+    )
+end
+
 function _mutate_ffd_config(
         cfg::DeformationConfig,
         surfaces::Vector{SurfaceZoneCache},
@@ -504,6 +766,11 @@ function _mutate_ffd_config(
          all(d -> bmin[d] < bmax[d], 1:dim)) ||
             throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
         parent_name = String(strip(String(get(body, "parent", ""))))
+        if dim == 2 && !isempty(parent_name)
+            throw(
+                ArgumentError("2D meridional FFD block `$bname` must be a root block and cannot specify a parent (`$parent_name`).")
+            )
+        end
         mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
             isempty(parent_name) ? "root" : "param_space")))))
         mode in (:root, :param_space, :physical_additive) ||
@@ -614,6 +881,11 @@ function _mutate_ffd_config(
                   cpls[c_idx]
         parent_in = haskey(body, "parent") ? String(strip(String(body["parent"]))) :
                     old_cpl.parent_name
+        if dim == 2 && !isempty(parent_in)
+            throw(
+                ArgumentError("2D meridional FFD block `$new_name` must be a root block and cannot specify a parent (`$parent_in`).")
+            )
+        end
         mode_in = haskey(body, "nesting_mode") ?
                   Symbol(lowercase(strip(String(body["nesting_mode"])))) :
                   old_cpl.mode
@@ -641,6 +913,29 @@ function _mutate_ffd_config(
         )
         )
         return ffd_cfg
+    elseif action == "insert_layer"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to edit."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        blks = copy(cfg.ffd.blocks)
+        axis = Int(get(body, "axis", 1))
+        span_idx = Int(get(body, "span_index", 1))
+        t_val = Float64(get(body, "t", 0.5))
+        blks[bidx] = _insert_ffd_layer_block(blks[bidx], axis, span_idx, t_val)
+        return FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+    elseif action == "delete_layer"
+        (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD block to edit."))
+        bidx = Int(get(body, "block_index", 1))
+        (1 <= bidx <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($bidx) out of range."))
+        blks = copy(cfg.ffd.blocks)
+        axis = Int(get(body, "axis", 1))
+        layer_idx = Int(get(body, "layer_index", 2))
+        blks[bidx] = _delete_ffd_layer_block(blks[bidx], axis, layer_idx)
+        return FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
     elseif action == "set_baseline_cp"
         (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
             throw(ArgumentError("No active FFD block to edit."))
@@ -849,6 +1144,11 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
              all(d -> bmin[d] < bmax[d], 1:dim)) ||
                 throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
             parent_name = String(strip(String(get(body, "parent", ""))))
+            if dim == 2 && !isempty(parent_name)
+                throw(
+                    ArgumentError("2D meridional FFD block `$bname` must be a root block and cannot specify a parent (`$parent_name`).")
+                )
+            end
             mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
                 isempty(parent_name) ? "root" : "param_space")))))
             mode in (:root, :param_space, :physical_additive) ||
@@ -961,6 +1261,11 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                       cpls[c_idx]
             parent_in = haskey(body, "parent") ? String(strip(String(body["parent"]))) :
                         old_cpl.parent_name
+            if dim == 2 && !isempty(parent_in)
+                throw(
+                    ArgumentError("2D meridional FFD block `$new_name` must be a root block and cannot specify a parent (`$parent_in`).")
+                )
+            end
             mode_in = haskey(body, "nesting_mode") ?
                       Symbol(lowercase(strip(String(body["nesting_mode"])))) :
                       old_cpl.mode
@@ -984,6 +1289,39 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 same_ncp ? cfg.design_variables : DesignVarConfig[],
                 same_ncp ? cfg.surface_constraints : SurfaceConstraintConfig[],
                 cfg.idwarp, cfg.constraints
+            )
+            return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
+        elseif action == "insert_layer"
+            (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+                throw(ArgumentError("No active FFD block to edit."))
+            bidx = Int(get(body, "block_index", 1))
+            (1 <= bidx <= length(cfg.ffd.blocks)) ||
+                throw(ArgumentError("`block_index` ($bidx) out of range."))
+            blks = copy(cfg.ffd.blocks)
+            axis = Int(get(body, "axis", 1))
+            span_idx = Int(get(body, "span_index", 1))
+            t_val = Float64(get(body, "t", 0.5))
+            blks[bidx] = _insert_ffd_layer_block(blks[bidx], axis, span_idx, t_val)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            new_cfg = DeformationConfig(
+                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+                DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
+            )
+            return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
+        elseif action == "delete_layer"
+            (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+                throw(ArgumentError("No active FFD block to edit."))
+            bidx = Int(get(body, "block_index", 1))
+            (1 <= bidx <= length(cfg.ffd.blocks)) ||
+                throw(ArgumentError("`block_index` ($bidx) out of range."))
+            blks = copy(cfg.ffd.blocks)
+            axis = Int(get(body, "axis", 1))
+            layer_idx = Int(get(body, "layer_index", 2))
+            blks[bidx] = _delete_ffd_layer_block(blks[bidx], axis, layer_idx)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            new_cfg = DeformationConfig(
+                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
+                DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
             )
             return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
         elseif action == "set_baseline_cp"

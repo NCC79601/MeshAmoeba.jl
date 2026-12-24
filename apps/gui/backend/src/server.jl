@@ -547,6 +547,27 @@ function _handle_ws_deform(st::GUIState, ws)
                     eval_constraints_only!(st)
                 elseif mtype == "eval_preview"
                     eval_surface_and_constraints!(st; run_preview = true)
+                elseif mtype == "preview_scale"
+                    sc = Float64(get(data, "scale", 1.0))
+                    (isfinite(sc) && 0.0 <= sc <= 1.0) ||
+                        throw(ArgumentError("`scale` must be finite and in [0, 1]."))
+                    a_saved = copy(st.alpha)
+                    d3_saved = copy(st.cp_deltas)
+                    d2_saved = copy(st.cp_deltas_2d)
+                    cs_saved = st.constraints_stale
+                    vs_saved = st.volume_stale
+                    try
+                        st.alpha .*= sc
+                        st.cp_deltas .*= sc
+                        st.cp_deltas_2d .*= sc
+                        eval_surface_fast!(st; run_preview = run_prev)
+                    finally
+                        copyto!(st.alpha, a_saved)
+                        copyto!(st.cp_deltas, d3_saved)
+                        copyto!(st.cp_deltas_2d, d2_saved)
+                        st.constraints_stale = cs_saved
+                        st.volume_stale = vs_saved
+                    end
                 elseif mtype == "reset"
                     push_deform_undo_snapshot!(st)
                     fill!(st.alpha, 0.0)

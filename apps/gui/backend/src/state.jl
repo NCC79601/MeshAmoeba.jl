@@ -7,6 +7,23 @@ mutable struct SurfaceZoneCache
     vol_indices::Vector{Int}
     surf_map_indices::Vector{Int}
     patches::Vector{Dict{String, Any}}
+    feature_edges::Matrix{Int}
+end
+
+function SurfaceZoneCache(
+        name::String,
+        verts0::Matrix{Float64},
+        verts::Matrix{Float64},
+        tris::Matrix{Int},
+        edges::Matrix{Int},
+        vol_indices::Vector{Int},
+        surf_map_indices::Vector{Int},
+        patches::Vector{Dict{String, Any}}
+)
+    return SurfaceZoneCache(
+        name, verts0, verts, tris, edges, vol_indices, surf_map_indices, patches,
+        zeros(Int, 2, 0)
+    )
 end
 
 struct ObstacleCache
@@ -311,6 +328,172 @@ end
     return nothing
 end
 
+function _collect_cgns_bar2_edges!(
+        edges_list::Vector{NTuple{2, Int}},
+        seen_edges::Set{Tuple{Int, Int}},
+        mesh_file::AbstractString,
+        cgns_zone::AbstractString,
+        node_to_local::Dict{Int, Int}
+)
+    p_abs = abspath(mesh_file)
+    isfile(p_abs) || return nothing
+    try
+        MeshAmoeba._with_hdf5_cgns(p_abs) do file
+            _, zone_pairs = MeshAmoeba._find_cgns_base_and_zones(file)
+            target_grp = nothing
+            if !isempty(cgns_zone)
+                for (zname, zgrp) in zone_pairs
+                    if zname == cgns_zone
+                        target_grp = zgrp
+                        break
+                    end
+                end
+            end
+            target_grp === nothing && !isempty(zone_pairs) &&
+                (target_grp = zone_pairs[1].second)
+            target_grp === nothing && return nothing
+            for key in keys(target_grp)
+                child = target_grp[key]
+                child isa MeshAmoeba.HDF5.Group || continue
+                MeshAmoeba._read_cgns_label(child) == "Elements_t" || continue
+                sec_meta = read(child[" data"])
+                etype = UInt8(sec_meta[1])
+                if etype == UInt8(3) # BAR_2
+                    conn = Int.(vec(read(child["ElementConnectivity"][" data"])))
+                    for i in 1:2:(length(conn) - 1)
+                        la = get(node_to_local, conn[i], 0)
+                        lb = get(node_to_local, conn[i + 1], 0)
+                        (la > 0 && lb > 0 && la != lb) &&
+                            _push_unique_edge!(edges_list, seen_edges, la, lb)
+                    end
+                elseif etype == MeshAmoeba.CGNS_MIXED
+                    erange = Int.(vec(read(child["ElementRange"][" data"])))
+                    n_elems = erange[2] - erange[1] + 1
+                    conn = Int.(vec(read(child["ElementConnectivity"][" data"])))
+                    has_off = haskey(child, "ElementStartOffset")
+                    offs = has_off ?
+                           Int.(vec(read(child["ElementStartOffset"][" data"]))) : Int[]
+                    use_off = has_off &&
+                              MeshAmoeba._is_valid_mixed_offsets(offs, n_elems, length(conn))
+                    idx = 1
+                    for k in 1:n_elems
+                        pos = use_off ? (offs[k] + 1) : idx
+                        pos <= length(conn) || break
+                        ecode = UInt8(conn[pos])
+                        nv = MeshAmoeba._is_volume_element(ecode) ||
+                             MeshAmoeba._is_surface_element(ecode) ?
+                             MeshAmoeba.cgns_num_nodes(ecode) :
+                             MeshAmoeba._auxiliary_num_nodes(ecode)
+                        if ecode == UInt8(3) && pos + 2 <= length(conn)
+                            la = get(node_to_local, conn[pos + 1], 0)
+                            lb = get(node_to_local, conn[pos + 2], 0)
+                            (la > 0 && lb > 0 && la != lb) &&
+                                _push_unique_edge!(edges_list, seen_edges, la, lb)
+                        end
+                        idx = pos + 1 + nv
+                    end
+                end
+            end
+        end
+    catch
+        # Gracefully skip auxiliary BAR_2 extraction if file cannot be reopened as CGNS.
+    end
+    return nothing
+end
+
+function _extract_raw_patch_boundary_edges!(
+        edges_list::Vector{NTuple{2, Int}},
+        seen_edges::Set{Tuple{Int, Int}},
+        zone::UnstructuredZone{Float64},
+        node_to_local::Dict{Int, Int}
+)
+    # Collect unsplit edges per patch: an edge is a feature edge if shared by >= 2 distinct
+    # patches or if it appears only once inside its owning patch (open patch perimeter).
+    edge_patch = Dict{Tuple{Int, Int}, Int}()
+    edge_count = Dict{Tuple{Int, Int}, Int}()
+    for (pi, pname) in enumerate(sort!(collect(keys(zone.patches))))
+        patch = zone.patches[pname]
+        seen_in_patch = Dict{Tuple{Int, Int}, Int}()
+        for f in 1:n_faces(patch)
+            fv = patch_face_vertices(patch, f)
+            nf = length(fv)
+            nf >= 3 || continue
+            for k in 1:nf
+                a = fv[k]
+                b = fv[k == nf ? 1 : k + 1]
+                key = a < b ? (a, b) : (b, a)
+                seen_in_patch[key] = get(seen_in_patch, key, 0) + 1
+            end
+        end
+        for (key, cnt) in seen_in_patch
+            edge_count[key] = get(edge_count, key, 0) + cnt
+            prev_p = get(edge_patch, key, 0)
+            if prev_p == 0
+                edge_patch[key] = pi
+            elseif prev_p != pi
+                edge_patch[key] = -1
+            end
+        end
+    end
+    for (key, owner) in edge_patch
+        if owner == -1 || get(edge_count, key, 0) == 1
+            la = get(node_to_local, key[1], 0)
+            lb = get(node_to_local, key[2], 0)
+            (la > 0 && lb > 0 && la != lb) &&
+                _push_unique_edge!(edges_list, seen_edges, la, lb)
+        end
+    end
+    return nothing
+end
+
+function _extract_raw_feature_edges(
+        zc::MeshZoneConfig,
+        zone::UnstructuredZone{Float64},
+        node_to_local::Dict{Int, Int}
+)::Matrix{Int}
+    edges_list = NTuple{2, Int}[]
+    seen_edges = Set{Tuple{Int, Int}}()
+    p_abs = abspath(zc.mesh_file)
+    got_raw = false
+    if isfile(p_abs)
+        try
+            raw_mesh = read_mesh(
+                CGNSReader(), p_abs; unit_scale = zc.unit_scale, check_conformal = false
+            )
+            raw_zone = nothing
+            if !isempty(zc.cgns_zone)
+                for rz in raw_mesh.zones
+                    if rz.name == zc.cgns_zone
+                        raw_zone = rz
+                        break
+                    end
+                end
+            end
+            raw_zone === nothing && !isempty(raw_mesh.zones) &&
+                (raw_zone = raw_mesh.zones[1])
+            if raw_zone !== nothing && size(raw_zone.coords, 2) == size(zone.coords, 2)
+                _extract_raw_patch_boundary_edges!(
+                    edges_list, seen_edges, raw_zone, node_to_local
+                )
+                got_raw = true
+            end
+        catch
+            got_raw = false
+        end
+        _collect_cgns_bar2_edges!(
+            edges_list, seen_edges, p_abs, zc.cgns_zone, node_to_local
+        )
+    end
+    if !got_raw || isempty(edges_list)
+        _extract_raw_patch_boundary_edges!(edges_list, seen_edges, zone, node_to_local)
+    end
+    fe = Matrix{Int}(undef, 2, length(edges_list))
+    @inbounds for (e, ed) in enumerate(edges_list)
+        fe[1, e], fe[2, e] = ed
+    end
+    return fe
+end
+
 function _extract_all_zone_surface(
         zone::UnstructuredZone{Float64},
         zc::MeshZoneConfig,
@@ -387,9 +570,10 @@ function _extract_all_zone_surface(
     @inbounds for (e, ed) in enumerate(edges_list)
         edges[1, e], edges[2, e] = ed
     end
+    feature_edges = _extract_raw_feature_edges(zc, zone, node_to_local)
     return SurfaceZoneCache(
         zone.name, verts0, copy(verts0), tris, edges, vol_indices, surf_map_indices,
-        patches_meta
+        patches_meta, feature_edges
     )
 end
 

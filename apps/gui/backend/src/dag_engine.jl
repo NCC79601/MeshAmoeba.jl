@@ -424,7 +424,8 @@ end
 function _copy_surface_cache(sc::SurfaceZoneCache)::SurfaceZoneCache
     return SurfaceZoneCache(
         sc.name, copy(sc.verts0), copy(sc.verts0), copy(sc.tris), copy(sc.edges),
-        copy(sc.vol_indices), copy(sc.surf_map_indices), deepcopy(sc.patches)
+        copy(sc.vol_indices), copy(sc.surf_map_indices), deepcopy(sc.patches),
+        copy(sc.feature_edges)
     )
 end
 
@@ -2007,7 +2008,7 @@ end
 const _FFD_NODE_ACTIONS = Set{String}([
     "create_block", "create_default", "update", "update_box", "update_block",
     "reinit_block", "set_baseline_cp", "set_baseline_cps", "delete_block", "delete",
-    "set_turbomachinery", "reset_cps"
+    "set_turbomachinery", "reset_cps", "insert_layer", "delete_layer"
 ])
 
 function _ensure_node_stage_ready!(st::GUIState, nid::AbstractString)

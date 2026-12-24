@@ -1,17 +1,15 @@
 """
-    sample_ffd_boundary_curves(b::FFDBlockConfig, cp_flat::Matrix{Float64}; n_samples::Int = (b.dim == 2 ? 25 : 17)) -> Vector{Vector{Vector{Float64}}}
+    sample_ffd_boundary_curves(b::FFDBlockConfig, cp_flat::Matrix{Float64}; n_samples = nothing) -> Vector{Vector{Vector{Float64}}}
 
 Evaluate true B-spline boundary edge curves for a 2D (4 curves) or 3D (12 curves)
-control-point block using `clamped_uniform_knots`, `eval_bspline_surface`, and
-`eval_bspline_volume`.
+control-point block using `ffd_axis_knots`, `eval_bspline_surface`, and
+`eval_bspline_volume`. Uses adaptive span-proportional sampling when `n_samples === nothing`.
 """
 function sample_ffd_boundary_curves(
         b::FFDBlockConfig,
         cp_flat::Matrix{Float64};
-        n_samples::Int = (b.dim == 2 ? 25 : 17)
+        n_samples::Union{Nothing, Int} = nothing
 )::Vector{Vector{Vector{Float64}}}
-    ns = max(2, n_samples)
-    ts = range(0.0, 1.0; length = ns)
     curves = Vector{Vector{Float64}}[]
     if b.dim == 2
         length(b.n_cp) >= 2 && length(b.degrees) >= 2 || return curves
@@ -19,26 +17,32 @@ function sample_ffd_boundary_curves(
         du, dv = b.degrees[1], b.degrees[2]
         (size(cp_flat, 1) == 2 && size(cp_flat, 2) == nu * nv &&
          nu >= 2 && nv >= 2 && 1 <= du < nu && 1 <= dv < nv) || return curves
+        ns_u = n_samples === nothing ? max(64, (nu - 1) * 16) : max(2, n_samples)
+        ns_v = n_samples === nothing ? max(24, (nv - 1) * 12) : max(2, n_samples)
+        ts_u = range(0.0, 1.0; length = ns_u)
+        ts_v = range(0.0, 1.0; length = ns_v)
         ku = MeshAmoeba.ffd_axis_knots(nu, du, b.curve_type)
         kv = clamped_uniform_knots(nv, dv)
         cps = reshape(cp_flat, 2, nu, nv)
         for fixed_v in (0.0, 1.0)
-            curve = Vector{Vector{Float64}}(undef, ns)
-            for (k, u) in enumerate(ts)
+            curve = Vector{Vector{Float64}}(undef, ns_u)
+            for (k, u) in enumerate(ts_u)
                 p = eval_bspline_surface(cps, Float64(u), fixed_v, du, dv, ku, kv)
                 curve[k] = Float64[p[1], p[2]]
             end
             push!(curves, curve)
         end
         for fixed_u in (0.0, 1.0)
-            curve = Vector{Vector{Float64}}(undef, ns)
-            for (k, v) in enumerate(ts)
+            curve = Vector{Vector{Float64}}(undef, ns_v)
+            for (k, v) in enumerate(ts_v)
                 p = eval_bspline_surface(cps, fixed_u, Float64(v), du, dv, ku, kv)
                 curve[k] = Float64[p[1], p[2]]
             end
             push!(curves, curve)
         end
     elseif b.dim == 3
+        ns = n_samples === nothing ? 25 : max(2, n_samples)
+        ts = range(0.0, 1.0; length = ns)
         length(b.n_cp) >= 3 && length(b.degrees) >= 3 || return curves
         nu, nv, nw = b.n_cp[1], b.n_cp[2], b.n_cp[3]
         du, dv, dw = b.degrees[1], b.degrees[2], b.degrees[3]

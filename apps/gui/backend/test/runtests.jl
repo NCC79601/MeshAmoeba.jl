@@ -1311,14 +1311,14 @@ end
                 cp3 = copy(MeshAmoebaGUI._block_base_cp_flat(b3))
                 curves3_flat = sample_ffd_boundary_curves(b3, cp3)
                 @test length(curves3_flat) == 12
-                @test length(curves3_flat[1]) == 17
+                @test length(curves3_flat[1]) == 25
                 # Move middle CP in u (i=2, j=1, k=1 -> linear idx 2) upward in y
                 cp3[2, 2] += 1.0
                 curves3_bent = sample_ffd_boundary_curves(b3, cp3)
-                # At u = 0.5 (sample index 9), quadratic B-spline with middle CP +1.0 bends to +0.5
-                @test curves3_bent[1][9][2] ≈ curves3_flat[1][9][2] + 0.5 atol = 1.0e-12
+                # At u = 0.5 (sample index 13 of 25), quadratic B-spline with middle CP +1.0 bends to +0.5
+                @test curves3_bent[1][13][2] ≈ curves3_flat[1][13][2] + 0.5 atol = 1.0e-12
                 # Verify curve stays smooth (strictly below the +1.0 linear control-polygon peak)
-                @test curves3_bent[1][9][2] < curves3_flat[1][9][2] + 0.9
+                @test curves3_bent[1][13][2] < curves3_flat[1][13][2] + 0.9
 
                 b2 = FFDBlockConfig(
                     "b2_curve", :meridional_2d, 2, [0.0, 0.0], [2.0, 1.0],
@@ -1327,10 +1327,13 @@ end
                 cp2 = copy(MeshAmoebaGUI._block_base_cp_flat(b2))
                 curves2_flat = sample_ffd_boundary_curves(b2, cp2)
                 @test length(curves2_flat) == 4
-                @test length(curves2_flat[1]) == 25
+                @test length(curves2_flat[1]) == 64
                 cp2[2, 2] += 0.8
                 curves2_bent = sample_ffd_boundary_curves(b2, cp2)
-                @test curves2_bent[1][13][2] ≈ curves2_flat[1][13][2] + 0.4 atol = 1.0e-12
+                # Even sample count (64): peak at u=0.5 lies midway between samples 32 and 33.
+                mid_y = 0.5 * (curves2_bent[1][32][2] + curves2_bent[1][33][2])
+                mid_y0 = 0.5 * (curves2_flat[1][32][2] + curves2_flat[1][33][2])
+                @test mid_y ≈ mid_y0 + 0.4 atol = 1.0e-3
 
                 # Check state_dict ffd_blocks emits boundary_curves
                 @test haskey(j_add_blk["ffd_blocks"][end], "boundary_curves")
@@ -3025,6 +3028,96 @@ end
                 )
                 disp_cp5 = mz_st.cp_block_coords[2][5]
                 @test sqrt(sum(abs2, disp_cp5 .- target_world)) < 1.0e-12
+
+                # Round 07: 2D root-only guard on create_block and update_block
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "create_block", "name" => "bad_m2",
+                        "kind" => "meridional_2d", "dim" => 2,
+                        "n_cp" => [3, 2], "degrees" => [2, 1],
+                        "parent" => "b3")
+                )
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "update_block", "block_index" => 1,
+                        "parent" => "b3")
+                )
+
+                # Round 07: insert_layer & delete_layer (B-spline 3D + Bezier 2D)
+                b3_ncp0 = copy(mz_st.config.ffd.blocks[2].n_cp)
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "insert_layer", "block_index" => 2,
+                        "axis" => 1, "span_index" => 1, "t" => 0.5)
+                )
+                @test mz_st.config.ffd.blocks[2].n_cp ==
+                      [b3_ncp0[1] + 1, b3_ncp0[2], b3_ncp0[3]]
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_layer", "block_index" => 2,
+                        "axis" => 1, "layer_index" => 2)
+                )
+                @test mz_st.config.ffd.blocks[2].n_cp == b3_ncp0
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_layer", "block_index" => 2,
+                        "axis" => 1, "layer_index" => 1)
+                )
+                # 2D bezier_hermite de Casteljau insert_layer adds +3 CPs along axis 1
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "create_block", "name" => "bz2",
+                        "kind" => "meridional_2d", "dim" => 2,
+                        "curve_type" => "bezier_hermite",
+                        "n_cp" => [4, 2], "degrees" => [3, 1],
+                        "bmin" => [-0.2, 0.0], "bmax" => [0.2, 0.5])
+                )
+                bz_idx = length(mz_st.config.ffd.blocks)
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "insert_layer", "block_index" => bz_idx,
+                        "axis" => 1, "span_index" => 1, "t" => 0.5)
+                )
+                @test mz_st.config.ffd.blocks[bz_idx].n_cp == [7, 2]
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_layer", "block_index" => bz_idx,
+                        "axis" => 1, "layer_index" => 4)
+                )
+                @test mz_st.config.ffd.blocks[bz_idx].n_cp == [4, 2]
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_block", "block_index" => bz_idx)
+                )
+
+                # Round 07: transient WS preview_scale restores full deformation state losslessly
+                mz_st.cp_deltas_2d[:, 3] .= (0.04, 0.05)
+                d2_saved = copy(mz_st.cp_deltas_2d)
+                d3_saved = copy(mz_st.cp_deltas)
+                port_ps = 18096
+                srv_ps = MeshAmoebaGUI.start_server(
+                    mz_st; host = "127.0.0.1", port = port_ps, dist_dir = dist_dir
+                )
+                try
+                    HTTP.WebSockets.open("ws://127.0.0.1:$port_ps/ws/deform") do ws
+                        HTTP.WebSockets.send(
+                            ws,
+                            JSON3.write(Dict(
+                                "type" => "preview_scale", "seq" => 99,
+                                "scale" => 0.5, "run_preview" => false
+                            ))
+                        )
+                        raw = HTTP.WebSockets.receive(ws)
+                        @test raw isa Vector{UInt8}
+                        m_ps, h_ps, _ = unpack_mag_frame(raw)
+                        @test m_ps == 0x4D414731
+                        @test h_ps["seq"] == 99
+                    end
+                    @test mz_st.cp_deltas_2d == d2_saved
+                    @test mz_st.cp_deltas == d3_saved
+                finally
+                    close(srv_ps)
+                end
             finally
                 close(server)
             end
