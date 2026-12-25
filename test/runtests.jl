@@ -36,6 +36,7 @@ const _FAST_SUITES = (
     ("IDWarp: Forward Evaluators & Symmetry", "idwarp/test_evaluate.jl"),
     ("IDWarp: Pure-Algebraic 2D Endwall IDW", "idwarp/test_endwall_idw.jl"),
     ("IDWarp: Swirl Pre-Conditioning & AD", "idwarp/test_swirl.jl"),
+    ("IDWarp: Conformal Target-Matrix Smoothing", "idwarp/test_conformal_tm_smooth.jl"),
     ("Config: IDWarp & Endwall YAML Schema", "config/test_idwarp_config.jl"),
     ("IDWarp: Showcase Volume Deformation Smoke", "idwarp/test_showcase_idwarp.jl"),
     ("IDWarp: Tapeless Condensed-Tree Adjoint", "idwarp/test_adjoint.jl"),

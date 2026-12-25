@@ -134,6 +134,7 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     zone_2d_block_idx::Vector{Int}
     swirl_preconditioning::Bool
     swirl_decay_zones::Vector{Bool}
+    tm_specs::Vector{Union{Nothing, _ZoneTMSmoothSpec}}
 end
 
 # DV-free geometry kernel struct so Enzyme compiles `_apply_geom_only!` once per
@@ -164,6 +165,7 @@ struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
     zone_2d_block_idx::Vector{Int}
     swirl_preconditioning::Bool
     swirl_decay_zones::Vector{Bool}
+    tm_specs::Vector{Union{Nothing, _ZoneTMSmoothSpec}}
 end
 
 const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
@@ -176,7 +178,7 @@ const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionG
         sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
         sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
         sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
-        sm.swirl_preconditioning, sm.swirl_decay_zones
+        sm.swirl_preconditioning, sm.swirl_decay_zones, sm.tm_specs
     )
 end
 
@@ -213,7 +215,7 @@ function _SessionSurfMap(
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, z2_idx, false, sd_zones
+        axisym_boundaries, z2_idx, false, sd_zones, Union{Nothing, _ZoneTMSmoothSpec}[]
     )
 end
 
@@ -250,7 +252,8 @@ function _SessionSurfMap(
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, zone_2d_block_idx, false, sd_zones
+        axisym_boundaries, zone_2d_block_idx, false, sd_zones, Union{
+            Nothing, _ZoneTMSmoothSpec}[]
     )
 end
 
@@ -288,7 +291,47 @@ function _SessionSurfMap(
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, sd_zones
+        axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, sd_zones,
+        Union{Nothing, _ZoneTMSmoothSpec}[]
+    )
+end
+
+# Backward-compatible 26-argument constructor (defaults `tm_specs` to empty).
+function _SessionSurfMap(
+        has_ffd::Bool,
+        P0::Matrix{T},
+        cp_offsets::Vector{Int},
+        n_cps::Vector{NTuple{3, Int}},
+        clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}},
+        dvs::D,
+        surf_constraints::S,
+        ffd_tree::F3,
+        zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        ffd_2d::F2,
+        zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        coord_sys::CS,
+        mov_locals::Vector{Vector{Int}},
+        P0_2d::Matrix{T},
+        n_cp_2d::NTuple{2, Int},
+        clamped_2d::NTuple{2, Tuple{Int, Int}},
+        meridional_parents_3d::Vector{Int},
+        child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        has_2d_parent::Bool,
+        spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}},
+        endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}},
+        axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}},
+        zone_2d_block_idx::Vector{Int},
+        swirl_preconditioning::Bool,
+        swirl_decay_zones::Vector{Bool}
+) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    return _SessionSurfMap{T, D, S, F3, F2, CS}(
+        has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
+        ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
+        mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
+        child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
+        axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, swirl_decay_zones,
+        Union{Nothing, _ZoneTMSmoothSpec}[]
     )
 end
 
@@ -1117,6 +1160,7 @@ function build_session(
     endwall_slides = Vector{Vector{_AutoEndwallSlide{Float64}}}(undef, n_z)
     axisym_boundaries = Vector{Vector{_AutoAxisymmetricBoundary{Float64}}}(undef, n_z)
     swirl_decay_zones = fill(false, n_z)
+    tm_specs = Vector{Union{Nothing, _ZoneTMSmoothSpec}}(nothing, n_z)
 
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
@@ -1136,7 +1180,7 @@ function build_session(
                                     zone, cfg.ffd.turbomachinery.mixing_plane_patches
                                 )
                             if !(p in exp_mp_here) &&
-                                   get(role_by_name, p, :free) !== :internal] : String[]
+            get(role_by_name, p, :free) !== :internal] : String[]
         ew_set_z = Set{String}(ew_patches)
         mp_set_z = Set{String}(mp_patches)
         swirl_decay_zones[iz] = any(
@@ -1183,6 +1227,9 @@ function build_session(
         axisym_boundaries[iz] = _build_zone_axisym_boundaries(
             cfg, zone, stage.X_surf0, v2s, ffd_2d, mp_patches;
             zc = zc, mov_local = mov_local, slides = slides, block_idx_2d = b2_idx
+        )
+        tm_specs[iz] = _build_zone_tm_smooth_spec(
+            cfg.mesh, zc, zone, ew_patches, mp_patches, stage.topo.symmetry
         )
     end
 
@@ -1290,7 +1337,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond, swirl_decay_zones
+            swirl_precond, swirl_decay_zones, tm_specs
         )
     elseif ffd_2d !== nothing
         node2 = ffd_2d.nodes[1]
@@ -1306,7 +1353,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond, swirl_decay_zones
+            swirl_precond, swirl_decay_zones, tm_specs
         )
     else
         _SessionSurfMap(
@@ -1316,7 +1363,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond, swirl_decay_zones
+            swirl_precond, swirl_decay_zones, tm_specs
         )
     end
 
@@ -1400,6 +1447,50 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
         copyto!(session.mesh.zones[iz].coords, X_vols[iz])
     end
     return session.mesh
+end
+
+function _maybe_smooth_zone_conformal_tm!(
+        X_vol::AbstractMatrix{T},
+        zone::UnstructuredZone{T},
+        X_vol0::AbstractMatrix{T},
+        sm,
+        iz::Int,
+        dP2_blk;
+        has_2d_delta::Bool = false,
+        threaded::Bool = true
+)::Bool where {T <: AbstractFloat}
+    sm.ffd_2d === nothing && return false
+    sm.coord_sys isa CylindricalCoordSystem || return false
+    iz <= length(sm.tm_specs) || return false
+    spec = sm.tm_specs[iz]
+    spec === nothing && return false
+    cached = spec.cache[]
+    cached === :disabled && return false
+    b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+    blk0 = sm.ffd_2d.nodes[b2i].block
+    blk1 = (dP2_blk !== nothing && any(!iszero, dP2_blk)) ?
+           _build_deformed_ffd2d(blk0, dP2_blk) : blk0
+    smoother = cached
+    if smoother === nothing
+        smoother = build_conformal_tm_smoother(
+            zone, X_vol0, blk0, sm.coord_sys,
+            spec.blade_verts, spec.hub_verts, spec.shroud_verts;
+            fixed_verts = spec.fixed_verts,
+            inlet_verts = spec.inlet_verts,
+            outlet_verts = spec.outlet_verts,
+            per_pairs = spec.per_pairs,
+            n_blades = spec.n_blades,
+            threaded = threaded
+        )
+        if smoother === nothing
+            spec.cache[] = :disabled
+            return false
+        end
+        spec.cache[] = smoother
+    end
+    return smooth_conformal_tm!(
+        X_vol, smoother, blk1; has_2d_delta = has_2d_delta, threaded = threaded
+    )
 end
 
 """
@@ -1514,6 +1605,10 @@ function deform_session_composite!(
                     method = method, threaded = threaded
                 )
                 sf !== nothing && apply_swirl_transform!(X_vols[iz], sf; sign = one(T))
+                _maybe_smooth_zone_conformal_tm!(
+                    X_vols[iz], session.mesh.zones[iz], stage.X_vol0, sm, iz, nothing;
+                    has_2d_delta = false, threaded = threaded
+                )
             end
             apply_session_post_volume!(X_vols[iz], session, iz)
         end
@@ -1555,6 +1650,13 @@ function deform_session_composite!(
             X_vols[iz], ffd2d_blk, dP2_blk, sm.coord_sys;
             base_emb = bemb, is_baseline = is_base, threaded = threaded
         )
+        has_2d_here = any(!iszero, dP2_blk)
+        if !is_base || has_2d_here
+            _maybe_smooth_zone_conformal_tm!(
+                X_vols[iz], session.mesh.zones[iz], stage.X_vol0, sm, iz, dP2_blk;
+                has_2d_delta = has_2d_here, threaded = threaded
+            )
+        end
         # Stage 3: Post-volume constraints (empty when auto endwalls are embedded).
         apply_session_post_volume!(X_vols[iz], session, iz)
     end

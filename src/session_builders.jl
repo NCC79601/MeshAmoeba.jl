@@ -1809,6 +1809,114 @@ function _extract_zone_idwarp_surface(
     return s2v, v2s, x_surf0, tris, quads, mov_local
 end
 
+function _build_zone_tm_smooth_spec(
+        mc::MeshConfig,
+        zc::MeshZoneConfig,
+        zone::UnstructuredZone{Float64},
+        ew_patches::AbstractVector{String},
+        mp_patches::AbstractVector{String},
+        symmetry
+)::Union{Nothing, _ZoneTMSmoothSpec}
+    mc.coordinate_system isa CylindricalCoordSystem || return nothing
+    cs = mc.coordinate_system::CylindricalCoordSystem
+    orig = SVector{3, Float64}(cs.origin)
+    e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
+
+    ew_set = Set{String}(_resolve_zone_patch_names(zone, collect(String, ew_patches)))
+    mp_set = Set{String}(_resolve_zone_patch_names(zone, collect(String, mp_patches)))
+
+    blade_set = Set{Int}()
+    fixed_set = Set{Int}()
+    ew_patch_infos = Tuple{String, Vector{Int}, Float64}[]
+    mp_set_verts = Set{Int}()
+    per_pairs = Tuple{Vector{Int}, Vector{Int}}[]
+    visited_per = Set{String}()
+
+    for p in zc.patches
+        haskey(zone.patches, p.name) || continue
+        patch = zone.patches[p.name]
+        if p.name in ew_set
+            pverts = sort!(unique(patch.face_nodes))
+            isempty(pverts) && continue
+            rsum = 0.0
+            for v in pverts
+                rsum += _cf_to_cyl(node_coord(zone, v), orig, e1, e2, e3)[2]
+            end
+            push!(ew_patch_infos, (p.name, pverts, rsum / length(pverts)))
+        elseif p.name in mp_set
+            for v in patch.face_nodes
+                push!(mp_set_verts, v)
+            end
+        elseif p.role === :moving
+            for v in patch.face_nodes
+                push!(blade_set, v)
+            end
+        elseif p.role === :fixed
+            for v in patch.face_nodes
+                push!(fixed_set, v)
+            end
+        elseif p.role === :periodic && !(p.name in visited_per) && !isempty(p.partner) &&
+               haskey(zone.patches, p.partner)
+            push!(visited_per, p.name)
+            push!(visited_per, p.partner)
+            push!(
+                per_pairs,
+                (sort!(unique(patch.face_nodes)),
+                    sort!(unique(zone.patches[p.partner].face_nodes)))
+            )
+        end
+    end
+
+    isempty(blade_set) && return nothing
+    length(ew_patch_infos) >= 2 || return nothing
+
+    hub_set = Set{Int}()
+    shroud_set = Set{Int}()
+    if length(ew_patch_infos) == 2
+        # Deterministic tie-breaking when Hub and Shroud share equal mean radius
+        ord = sortperm(ew_patch_infos; by = info -> (info[3], info[1]))
+        for v in ew_patch_infos[ord[1]][2]
+            push!(hub_set, v)
+        end
+        for v in ew_patch_infos[ord[2]][2]
+            push!(shroud_set, v)
+        end
+    else
+        mean_r_ew = sum(info[3] for info in ew_patch_infos) / length(ew_patch_infos)
+        for (_, pverts, mr) in ew_patch_infos
+            target = mr <= mean_r_ew ? hub_set : shroud_set
+            for v in pverts
+                push!(target, v)
+            end
+        end
+        if isempty(hub_set) || isempty(shroud_set)
+            ord = sortperm(ew_patch_infos; by = info -> (info[3], info[1]))
+            empty!(hub_set)
+            empty!(shroud_set)
+            for v in ew_patch_infos[ord[1]][2]
+                push!(hub_set, v)
+            end
+            for k in 2:length(ord), v in ew_patch_infos[ord[k]][2]
+
+                push!(shroud_set, v)
+            end
+        end
+    end
+    (isempty(hub_set) || isempty(shroud_set)) && return nothing
+
+    blade_verts = sort!(collect(blade_set))
+    fixed_verts = sort!(collect(fixed_set))
+    hub_verts = sort!(collect(hub_set))
+    shroud_verts = sort!(collect(shroud_set))
+    inlet_verts = sort!(collect(mp_set_verts))
+    n_blades = symmetry isa RotationalPeriodicity ? symmetry.n_blades : 0
+
+    return _ZoneTMSmoothSpec(
+        blade_verts, fixed_verts, hub_verts, shroud_verts, inlet_verts, Int[],
+        per_pairs, n_blades
+    )
+end
+
 function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
         iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor,

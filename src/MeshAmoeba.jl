@@ -10,7 +10,7 @@ using CGNS_jll: CGNS_jll
 using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: I, cross, det, dot, norm, svd, svdvals
+using LinearAlgebra: I, Symmetric, axpy!, cross, det, dot, eigen, norm, rmul!, svd, svdvals
 using SparseArrays: SparseMatrixCSC, sparse
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
@@ -70,6 +70,9 @@ include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
 include("idwarp/endwall_idw.jl")
 include("idwarp/swirl.jl")
+include("idwarp/conformal_chart.jl")
+include("idwarp/conformal_tm_topology.jl")
+include("idwarp/conformal_tm_smooth.jl")
 
 # 8. Differentiable geometric constraints
 include("constraints/types.jl")
@@ -314,6 +317,13 @@ export AbstractRotationExtractor,
        build_swirl_field,
        eval_swirl_dtheta,
        apply_swirl_transform!,
+       ConformalFlowpathChart,
+       build_conformal_flowpath_chart,
+       ConformalTMSmoother,
+       build_conformal_tm_smoother,
+       regularized_det,
+       target_matrix_mean_ratio,
+       smooth_conformal_tm!,
        EndwallFollowConfig,
        IDWarpConfig,
        parse_idwarp_config,
