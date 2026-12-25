@@ -185,8 +185,8 @@ See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) and
 - Enable `normalize_ks: true` on dense-mesh `obstacle_containment` entries to subtract
   `log(15 * m * n) / ks_rho` from `KS_clear`; see
   [Geometric Constraints](geometric_constraints.md).
-- For turbomachinery domains using `meridional_2d` nesting, tip clearance, and conformal
-  2D endwall following, see [FFD Parameterization](ffd_parameterization.md) and
+- For turbomachinery domains using `meridional_2d` nesting, tip clearance preservation, and
+  unified flowpath deformation, see [FFD Parameterization](ffd_parameterization.md) and
   [IDWarp & Reverse AD](idwarp_adjoint.md).
 - For interactive 3D mesh inspection, FFD gizmo editing, live constraint telemetry, and
   perturbation stress tests, see the decoupled Web GUI quick start in `apps/gui/README.md`

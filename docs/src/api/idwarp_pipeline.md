@@ -15,10 +15,14 @@ Pages = [
     "idwarp/evaluate.jl",
     "idwarp/pushdown.jl",
     "idwarp/adjoint.jl",
-    "idwarp/endwall_idw.jl",
+    "idwarp/flowpath_plan.jl",
+    "idwarp/flowpath_eval.jl",
     "pipeline.jl",
-    "session_builders.jl",
-    "session.jl"
+    "session/types.jl",
+    "session/constraints_builder.jl",
+    "session/builders.jl",
+    "session/evaluate.jl",
+    "session/adjoint.jl"
 ]
 Order = [:module, :type, :constant, :function, :macro]
 ```

@@ -141,7 +141,6 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   const [endwallSearch, setEndwallSearch] = useState("");
   const [mixingPatches, setMixingPatches] = useState<string[]>([]);
   const [mixingSearch, setMixingSearch] = useState("");
-  const [swirlPreconditioning, setSwirlPreconditioning] = useState(false);
   const [pickTarget, setPickTarget] = useState<PickTarget>(null);
 
   const [scOpen, setScOpen] = useState(false);
@@ -214,7 +213,6 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
     setClearanceRows(rows);
     setEndwallPatches(t ? [...t.endwall_patches] : []);
     setMixingPatches(t ? [...t.mixing_plane_patches] : []);
-    setSwirlPreconditioning(Boolean(t?.swirl_preconditioning));
   }, [app?.turbomachinery]);
 
   const handleToolModeChange = (mode: ToolMode) => {
@@ -291,8 +289,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
       shroud_tip_clearance: firstShroud ? firstShroud.clearance : null,
       endwall_patches: endwallPatches,
       mixing_plane_patches: mixingPatches,
-      mixing_plane_uv: app?.turbomachinery?.mixing_plane_uv ?? [],
-      swirl_preconditioning: swirlPreconditioning
+      mixing_plane_uv: app?.turbomachinery?.mixing_plane_uv ?? []
     });
   };
 
@@ -694,22 +691,6 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
                       setSearch: setMixingSearch,
                       target: "mixing"
                     })}
-
-                    <div
-                      className="field-row"
-                      style={{ marginTop: 10, marginBottom: 2, alignItems: "center" }}
-                    >
-                      <span className="field-label">Swirl Pre-Conditioning</span>
-                      <Switch
-                        aria-label="Swirl Pre-Conditioning"
-                        checked={swirlPreconditioning}
-                        onChange={(_, d) => setSwirlPreconditioning(d.checked)}
-                      />
-                    </div>
-                    <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
-                      Optional circumferential pre-conditioning for large tangential blade sweep
-                      (default off).
-                    </div>
                   </>
                 )}
 

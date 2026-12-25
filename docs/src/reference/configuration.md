@@ -31,7 +31,7 @@ workflows.
     `endwall_projection`, `mixing_plane`).
   - `idwarp`: inverse-distance weighted volume mesh deformation settings
     (`rotation_extractor`, `a_exp`, `b_exp`, `alpha`, `l_def_factor`, `leaf_size`,
-    `error_tol`, `pushup_mode`, `n_chunks`, and optional `endwall_follow`).
+    `error_tol`, `pushup_mode`, `n_chunks`, and legacy parse-tolerant `endwall_follow`).
   - `constraints`: optional geometric constraints evaluated on deformed surface patches
     (`thickness_0d`, `thickness_1d`, `thickness_2d`, `gauss_volume`,
     `hexa_partial_volume`, `surface_area`, `menger_curvature_sq`,
@@ -145,13 +145,10 @@ idwarp:
   error_tol: 1.0e-3
   pushup_mode: area_weighted     # or unweighted
   n_chunks: auto                 # integer chunk count or auto (0)
+  # Deprecated parse-tolerant no-op kept for backward compatibility with older configs.
+  # Cylindrical/turbomachinery zones now use the unified FlowpathPlan pipeline.
   endwall_follow:
-    mode: idw_2d                 # or none
-    metric: auto                 # auto, conformal, or arc_length
-    local_rotation_2d: true
-    alpha_2d: 0.20
-    freeze_u_on_patches: [inlet, outlet]
-    freeze_theta_on_patches: [inlet, outlet]
+    mode: none                   # ignored (parse-tolerant legacy key)
 
 constraints:
   - name: wing_thickness_grid

@@ -126,24 +126,27 @@ reverse pass can be invoked monolithically via `deform_vjp!` or split into
 `volume_vjp!` and `surface_vjp!` to inject external surface adjoints such as wall-distance
 sensitivities.
 
-## Conformal 2D Endwall IDW
+## Unified Flowpath Chart & `evaluate_mesh!`
 
-For turbomachinery hub and shroud patches that must follow deformed meridional profiles
-without leaving the surface, `EndwallIDWState` and `eval_endwall_idw!` perform a
-pure-algebraic 2D IDW deformation in intrinsic surface coordinates $(\sigma, \theta)$:
+For cylindrical and turbomachinery domains, `FlowpathPlan` and `FlowpathState` unify
+meridional 2D FFD, pure-3D blade deformation, GUI preview, volume evaluation, and Enzyme
+forward/reverse differentiation inside a single feed-forward kernel (`evaluate_mesh!`):
 
-- **Metric Choice**: `conformal` uses $d\sigma = ds_m / r$ (preserving blade-to-blade angles
-  and local element aspect ratios); `arc_length` uses $d\sigma = ds_m / r_{\mathrm{ref}}$.
-  The default `auto` mode selects `conformal` and falls back to `arc_length` when
-  $\min(r) \le \mathrm{axis\_tol}$.
-- **Monotone Mapping**: conversions between meridional parameter $u$ and metric coordinate
-  $\sigma$ use Fritsch–Carlson monotone piecewise cubic Hermite interpolants ($C^1$,
-  strictly monotone, zero overshoot).
-- **Local 2D Rotations**: when `local_rotation_2d = true`, blade boundary tangents define
-  closed-form $SO(2)$ rotations (`rotation_2d_between_tangents`) that preserve mesh
-  orthogonality around leading and trailing edges.
-- **Boundary Freezing**: `freeze_u_on_patches` and `freeze_theta_on_patches` clamp axial or
-  azimuthal coordinates independently on inlet/outlet patches while allowing tangential
-  sliding.
+- **Stage A (Ambient Flowpath Chart $G_\alpha$)**: maps reference coordinates
+  $(u_0, h_0, \theta_0)$ through the deformed 2D meridional B-spline, a local shroud-normal
+  $C^1$ strictly monotone Hermite remap $h_{\mathrm{eff}}(h_0)$ (preserving exact tip gap
+  and hub $y^+$ spacing), and a pre-factored $(8 \times 4)$ $H^1$-regularized bicubic
+  B-spline angular field $\psi(\hat{u}_0, h_0)$ fitted to blade azimuthal residuals.
+- **Stage B (Blade-Only Condensed-Tree IDWarp)**: evaluates a `Blade`-only condensed k-d
+  tree in metric flowpath coordinates with `TranslationalPeriodicity` and precomputed
+  `Const` dual-wall damping scales $(s_u, s_h)$ that vanish on endwalls and inlet/outlet
+  boundaries for exact watertight locking.
+- **Stream-Surface Separation**: On flowpath and tip/hub-clearance blade rows
+  (`has_2d_ffd`, `has_tip_gap`, or `has_hub_gap`), the 2D meridional FFD and `h_eff`
+  govern spanwise `(z, r)` deformation while the 3D FFD drives constant-span
+  stream-surface `(u, θ)` motion (`dh_b = 0`), preventing Cartesian tangential blade
+  drags from injecting parasitic radial shear into thin tip gaps or endwall boundary layers.
+- **Exact Parity**: GUI surface preview, full volume deformation, constraint evaluation,
+  and Enzyme AD invoke the exact same `evaluate_mesh!` kernel.
 
 See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) for complete signatures.
