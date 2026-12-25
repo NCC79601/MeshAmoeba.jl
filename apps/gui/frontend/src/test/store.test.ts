@@ -1219,4 +1219,50 @@ describe("Round 08 Instant Fix #2 helpers", () => {
     expect(angRight!).toBeGreaterThan(0);
     expect(angLeft!).toBeCloseTo(angRight!, 10);
   });
+
+  it("restores deformed liveCoords when APPLY_MAG1 follows SET_SURFACE", () => {
+    const baseZone = {
+      meta: {
+        zone_index: 1,
+        name: "R1",
+        n_verts: 2,
+        n_tris: 0,
+        n_edges: 0,
+        verts_byte_offset: 0,
+        tris_byte_offset: 0,
+        patches: []
+      },
+      positions: new Float32Array([0, 0, 0, 1, 0, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([]),
+      edges: new Uint32Array([]),
+      edgeIndices: new Uint32Array([]),
+      patchTriRanges: [],
+      patchVertIndices: {}
+    };
+    const st1 = guiReducer(initialStoreState, {
+      type: "SET_SURFACE",
+      surface: { zones: [baseZone] }
+    });
+    expect(Array.from(st1.liveCoords[1])).toEqual([0, 0, 0, 1, 0, 0]);
+    const deformed = new Float32Array([0.1, 0.2, 0.3, 1.1, 0.2, 0.3]);
+    const st2 = guiReducer(st1, {
+      type: "APPLY_MAG1",
+      frame: {
+        header: {
+          seq: 1,
+          alpha: [],
+          zones: [],
+          constraints: [],
+          any_violated: false,
+          constraints_stale: false,
+          eval_ms: 1.0,
+          cp_coords: []
+        },
+        zoneCoords: new Map([[1, deformed]])
+      }
+    });
+    expect(st2.liveCoords[1][0]).toBeCloseTo(0.1, 6);
+    expect(st2.liveCoords[1][3]).toBeCloseTo(1.1, 6);
+  });
 });

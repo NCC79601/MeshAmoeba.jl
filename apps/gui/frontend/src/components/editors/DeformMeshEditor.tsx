@@ -826,53 +826,77 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                     className="quality-zone-list"
                     style={app.volume_stale ? { opacity: 0.58 } : undefined}
                   >
-                    {app.last_quality.map((q) => (
-                      <div key={q.zone_index} className="quality-zone-card">
-                        <div className="quality-zone-head">
-                          <span className="quality-zone-name" title={q.name}>
-                            {q.name}
-                          </span>
-                          <span
-                            className={`status-badge ${
-                              app.volume_stale ? "warn" : q.n_inverted > 0 ? "err" : "ok"
-                            }`}
-                          >
-                            {q.n_inverted > 0
-                              ? app.volume_stale
-                                ? `${q.n_inverted} Inverted (Outdated)`
-                                : `${q.n_inverted} Inverted`
-                              : app.volume_stale
-                                ? "Valid (Outdated)"
-                                : "Valid"}
-                          </span>
+                    {app.last_quality.map((q) => {
+                      const negSjCount =
+                        q.n_negative_jacobian ?? (q.min_scaled_jacobian <= 0 ? 1 : 0);
+                      const hasNegSj = negSjCount > 0 || q.min_scaled_jacobian <= 0;
+                      const badgeCls = app.volume_stale
+                        ? "warn"
+                        : q.n_inverted > 0
+                          ? "err"
+                          : hasNegSj
+                            ? "warn"
+                            : "ok";
+                      const badgeBase =
+                        q.n_inverted > 0
+                          ? `${q.n_inverted} Inverted`
+                          : hasNegSj
+                            ? `${negSjCount} Neg. SJ`
+                            : "Valid";
+                      const sjColor =
+                        q.min_scaled_jacobian <= 0 || q.n_inverted > 0
+                          ? "var(--cad-err)"
+                          : q.min_scaled_jacobian < 0.1
+                            ? "var(--cad-warn)"
+                            : "var(--cad-ok)";
+                      return (
+                        <div key={q.zone_index} className="quality-zone-card">
+                          <div className="quality-zone-head">
+                            <span className="quality-zone-name" title={q.name}>
+                              {q.name}
+                            </span>
+                            <span className={`status-badge ${badgeCls}`}>
+                              {app.volume_stale ? `${badgeBase} (Outdated)` : badgeBase}
+                            </span>
+                          </div>
+                          <div className="kv-grid">
+                            <span className="kv-k">Min Scaled Jacobian</span>
+                            <span
+                              className="kv-v"
+                              style={{
+                                color: sjColor,
+                                fontWeight: 600
+                              }}
+                            >
+                              {q.min_scaled_jacobian.toFixed(4)}
+                            </span>
+                            <span className="kv-k">Min Volume</span>
+                            <span className="kv-v">{formatVol(q.min_volume)}</span>
+                            <span className="kv-k">Min Dihedral Angle</span>
+                            <span className="kv-v">{q.min_angle_deg.toFixed(1)}°</span>
+                            <span className="kv-k">Inverted Cells</span>
+                            <span
+                              className="kv-v"
+                              style={{ color: q.n_inverted > 0 ? "var(--cad-err)" : "inherit" }}
+                            >
+                              {q.n_inverted}
+                            </span>
+                            <span className="kv-k">Neg. SJ Cells</span>
+                            <span
+                              className="kv-v"
+                              style={{
+                                color:
+                                  (q.n_negative_jacobian ?? 0) > 0 ? "var(--cad-err)" : "inherit"
+                              }}
+                            >
+                              {q.n_negative_jacobian ?? 0}
+                            </span>
+                            <span className="kv-k">Evaluation Time</span>
+                            <span className="kv-v">{q.eval_ms.toFixed(1)} ms</span>
+                          </div>
                         </div>
-                        <div className="kv-grid">
-                          <span className="kv-k">Min Scaled Jacobian</span>
-                          <span
-                            className="kv-v"
-                            style={{
-                              color: q.n_inverted > 0 ? "var(--cad-err)" : "var(--cad-ok)",
-                              fontWeight: 600
-                            }}
-                          >
-                            {q.min_scaled_jacobian.toFixed(4)}
-                          </span>
-                          <span className="kv-k">Min Volume</span>
-                          <span className="kv-v">{formatVol(q.min_volume)}</span>
-                          <span className="kv-k">Min Dihedral Angle</span>
-                          <span className="kv-v">{q.min_angle_deg.toFixed(1)}°</span>
-                          <span className="kv-k">Inverted Cells</span>
-                          <span
-                            className="kv-v"
-                            style={{ color: q.n_inverted > 0 ? "var(--cad-err)" : "inherit" }}
-                          >
-                            {q.n_inverted}
-                          </span>
-                          <span className="kv-k">Evaluation Time</span>
-                          <span className="kv-v">{q.eval_ms.toFixed(1)} ms</span>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </FloatingMicaCard>

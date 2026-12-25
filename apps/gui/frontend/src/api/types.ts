@@ -255,6 +255,7 @@ export interface ZoneQualityItem {
   min_volume: number;
   min_angle_deg: number;
   n_inverted: number;
+  n_negative_jacobian?: number;
   eval_ms: number;
 }
 

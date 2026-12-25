@@ -196,6 +196,12 @@ export function App() {
       dispatch({ type: "CLEAR_OBSTACLES" });
       const surface = await api.fetchSurfaceMesh();
       dispatch({ type: "SET_SURFACE", surface, fitCamera });
+      try {
+        const frame = await api.fetchDeformedFrame();
+        dispatch({ type: "APPLY_MAG1", frame });
+      } catch {
+        // Keep baseline surface when no deformed frame is available yet.
+      }
       for (const idx of obstacleIndices) {
         const obs = await api.fetchObstacleMesh(idx);
         dispatch({ type: "SET_OBSTACLE", index: idx, mesh: obs });
