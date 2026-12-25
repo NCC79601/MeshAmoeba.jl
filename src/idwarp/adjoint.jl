@@ -256,7 +256,9 @@ function EnzymeRules.forward(
     db_s = b_surf isa Const ? nothing : b_surf.dval
     dM_t = M_tree isa Const ? nothing : M_tree.dval
     db_t = b_tree isa Const ? nothing : b_tree.dval
-    want_p = EnzymeRules.needs_primal(config)
+    # Always write primal `X_out.val`: downstream nonlinear stages (e.g. `sincos` in
+    # `_flowpath_stage_a_range!`) read this mutated buffer even under `Forward` without `WithPrimal`.
+    want_p = true
     want_s = !(X_vol_out isa Const)
     nc = _tree_chunk_count(n_vol, threaded.val, n_chunks.val)
 
@@ -391,6 +393,214 @@ function EnzymeRules.reverse(
             mt_bufs === nothing ? nothing : mt_bufs[c],
             bt_bufs === nothing ? nothing : bt_bufs[c],
             den, topo.val, v_lo, v_hi
+        )
+    end
+    for c in 1:nc
+        xs_bufs !== nothing && (dX_s .+= xs_bufs[c])
+        ms_bufs !== nothing && (dM_s .+= ms_bufs[c])
+        bs_bufs !== nothing && (db_s .+= bs_bufs[c])
+        mt_bufs !== nothing && (dM_t .+= mt_bufs[c])
+        bt_bufs !== nothing && (db_t .+= bt_bufs[c])
+    end
+    return ret
+end
+
+function _eval_rev_subset_chunk!(
+        dX_out::AbstractMatrix{T},
+        X_vol0::AbstractMatrix{T},
+        dX_surf, dM_surf, db_surf, dM_tree, db_tree,
+        den::Vector{T},
+        topo::IDWarpTopology{Dim, T},
+        node_indices::AbstractVector{Int},
+        k_lo::Int, k_hi::Int
+) where {Dim, T <: AbstractFloat}
+    v2s = topo.vol_to_surf_idx
+    zv = zero(SVector{Dim, T})
+    @inbounds for k in k_lo:k_hi
+        gx = _load_col_sv(dX_out, k, Val(Dim))
+        _store_col_sv!(dX_out, k, zv)
+        gx == zv && continue
+        v = node_indices[k]
+        s_idx = v2s[v]
+        if s_idx > 0
+            if dX_surf !== nothing
+                for d in 1:Dim
+                    dX_surf[d, s_idx] += gx[d]
+                end
+            end
+        else
+            x0 = _load_col_sv(X_vol0, v, Val(Dim))
+            _eval_node_tree_rev!(x0, gx, den[k], dM_surf, db_surf, dM_tree, db_tree, topo)
+        end
+    end
+    return nothing
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfigWidth{1},
+        ::Const{typeof(_eval_idwarp_tree_subset_kernel!)},
+        ::Type{RT},
+        X_out::Annotation{<:AbstractMatrix{T}},
+        X_vol0::Const{<:AbstractMatrix{T}},
+        X_surf::Annotation{<:AbstractMatrix{T}},
+        M_surf::Annotation,
+        b_surf::Annotation,
+        M_tree::Annotation,
+        b_tree::Annotation,
+        topo::Const{<:IDWarpTopology{Dim, T}},
+        node_indices::Const{<:AbstractVector{Int}},
+        threaded::Const{Bool},
+        n_chunks::Const{Int}
+) where {RT, Dim, T <: AbstractFloat}
+    n_sub = length(node_indices.val)
+    n_sub == 0 && return nothing
+    v2s = topo.val.vol_to_surf_idx
+    dX_s = X_surf isa Const ? nothing : X_surf.dval
+    dM_s = M_surf isa Const ? nothing : M_surf.dval
+    db_s = b_surf isa Const ? nothing : b_surf.dval
+    dM_t = M_tree isa Const ? nothing : M_tree.dval
+    db_t = b_tree isa Const ? nothing : b_tree.dval
+    # Always write primal `X_out.val`: downstream nonlinear stages (e.g. `sincos` in
+    # `_flowpath_stage_a_range!`) read this mutated buffer even under `Forward` without `WithPrimal`.
+    want_p = true
+    want_s = !(X_out isa Const)
+    nc = _tree_chunk_count(n_sub, threaded.val, n_chunks.val)
+
+    run_range = (k_lo, k_hi) -> @inbounds for k in k_lo:k_hi
+        v = node_indices.val[k]
+        s_idx = v2s[v]
+        if s_idx > 0
+            want_p &&
+                _store_col_sv!(X_out.val, k, _load_col_sv(X_surf.val, s_idx, Val(Dim)))
+            want_s && _store_col_sv!(
+                X_out.dval, k,
+                dX_s === nothing ? zero(SVector{Dim, T}) :
+                _load_col_sv(dX_s, s_idx, Val(Dim))
+            )
+        else
+            x0 = _load_col_sv(X_vol0.val, v, Val(Dim))
+            xp, dxp, _ = _eval_node_tree_fwd(
+                x0, M_surf.val, b_surf.val, M_tree.val, b_tree.val,
+                dM_s, db_s, dM_t, db_t, topo.val
+            )
+            want_p && _store_col_sv!(X_out.val, k, xp)
+            want_s && _store_col_sv!(X_out.dval, k, dxp)
+        end
+    end
+
+    if nc > 1
+        Threads.@threads :static for c in 1:nc
+            run_range(div((c - 1) * n_sub, nc) + 1, div(c * n_sub, nc))
+        end
+    else
+        run_range(1, n_sub)
+    end
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_eval_idwarp_tree_subset_kernel!)},
+        ::Type{RT},
+        X_out::Annotation{<:AbstractMatrix{T}},
+        X_vol0::Const{<:AbstractMatrix{T}},
+        X_surf::Annotation{<:AbstractMatrix{T}},
+        M_surf::Annotation,
+        b_surf::Annotation,
+        M_tree::Annotation,
+        b_tree::Annotation,
+        topo::Const{<:IDWarpTopology{Dim, T}},
+        node_indices::Const{<:AbstractVector{Int}},
+        threaded::Const{Bool},
+        n_chunks::Const{Int}
+) where {RT, Dim, T <: AbstractFloat}
+    n_sub = length(node_indices.val)
+    den = Vector{T}(undef, n_sub)
+    n_sub == 0 && return EnzymeRules.AugmentedReturn(nothing, nothing, den)
+    v2s = topo.val.vol_to_surf_idx
+    nc = _tree_chunk_count(n_sub, threaded.val, n_chunks.val)
+
+    run_range = (k_lo, k_hi) -> @inbounds for k in k_lo:k_hi
+        v = node_indices.val[k]
+        s_idx = v2s[v]
+        if s_idx > 0
+            _store_col_sv!(X_out.val, k, _load_col_sv(X_surf.val, s_idx, Val(Dim)))
+            den[k] = zero(T)
+        else
+            x0 = _load_col_sv(X_vol0.val, v, Val(Dim))
+            xp, _, dv = _eval_node_tree_fwd(
+                x0, M_surf.val, b_surf.val, M_tree.val, b_tree.val,
+                nothing, nothing, nothing, nothing, topo.val
+            )
+            _store_col_sv!(X_out.val, k, xp)
+            den[k] = dv
+        end
+    end
+
+    if nc > 1
+        Threads.@threads :static for c in 1:nc
+            run_range(div((c - 1) * n_sub, nc) + 1, div(c * n_sub, nc))
+        end
+    else
+        run_range(1, n_sub)
+    end
+    return EnzymeRules.AugmentedReturn(nothing, nothing, den)
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_eval_idwarp_tree_subset_kernel!)},
+        ::Type{RT},
+        den::Vector{T},
+        X_out::Annotation{<:AbstractMatrix{T}},
+        X_vol0::Const{<:AbstractMatrix{T}},
+        X_surf::Annotation{<:AbstractMatrix{T}},
+        M_surf::Annotation,
+        b_surf::Annotation,
+        M_tree::Annotation,
+        b_tree::Annotation,
+        topo::Const{<:IDWarpTopology{Dim, T}},
+        node_indices::Const{<:AbstractVector{Int}},
+        threaded::Const{Bool},
+        n_chunks::Const{Int}
+) where {RT, Dim, T <: AbstractFloat}
+    ret = (nothing, nothing, nothing, nothing, nothing,
+        nothing, nothing, nothing, nothing, nothing, nothing)
+    (X_out isa Const) && return ret
+    n_sub = length(node_indices.val)
+    n_sub == 0 && return ret
+    dX_s = X_surf isa Const ? nothing : X_surf.dval
+    dM_s = M_surf isa Const ? nothing : M_surf.dval
+    db_s = b_surf isa Const ? nothing : b_surf.dval
+    dM_t = M_tree isa Const ? nothing : M_tree.dval
+    db_t = b_tree isa Const ? nothing : b_tree.dval
+    nc = _tree_chunk_count(n_sub, threaded.val, n_chunks.val)
+
+    if nc == 1
+        _eval_rev_subset_chunk!(
+            X_out.dval, X_vol0.val, dX_s, dM_s, db_s, dM_t, db_t,
+            den, topo.val, node_indices.val, 1, n_sub
+        )
+        return ret
+    end
+
+    xs_bufs = dX_s === nothing ? nothing : [zeros(T, size(dX_s)) for _ in 1:nc]
+    ms_bufs = dM_s === nothing ? nothing : [zero(dM_s) for _ in 1:nc]
+    bs_bufs = db_s === nothing ? nothing : [zero(db_s) for _ in 1:nc]
+    mt_bufs = dM_t === nothing ? nothing : [zero(dM_t) for _ in 1:nc]
+    bt_bufs = db_t === nothing ? nothing : [zero(db_t) for _ in 1:nc]
+
+    Threads.@threads :static for c in 1:nc
+        k_lo = div((c - 1) * n_sub, nc) + 1
+        k_hi = div(c * n_sub, nc)
+        _eval_rev_subset_chunk!(
+            X_out.dval, X_vol0.val,
+            xs_bufs === nothing ? nothing : xs_bufs[c],
+            ms_bufs === nothing ? nothing : ms_bufs[c],
+            bs_bufs === nothing ? nothing : bs_bufs[c],
+            mt_bufs === nothing ? nothing : mt_bufs[c],
+            bt_bufs === nothing ? nothing : bt_bufs[c],
+            den, topo.val, node_indices.val, k_lo, k_hi
         )
     end
     for c in 1:nc

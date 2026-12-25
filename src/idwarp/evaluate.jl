@@ -252,6 +252,69 @@ function _eval_idwarp_tree_kernel!(
     return nothing
 end
 
+function _eval_tree_subset_range!(
+        X_out::AbstractMatrix{T},
+        X_vol0::AbstractMatrix{T},
+        X_surf::AbstractMatrix{T},
+        M_surf::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_surf::AbstractVector{SVector{Dim, T}},
+        M_tree::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_tree::AbstractVector{SVector{Dim, T}},
+        topo::IDWarpTopology{Dim, T},
+        node_indices::AbstractVector{Int},
+        k_start::Int,
+        k_end::Int
+) where {Dim, T <: AbstractFloat, D2}
+    v2s = topo.vol_to_surf_idx
+    @inbounds for k in k_start:k_end
+        v = node_indices[k]
+        s_idx = v2s[v]
+        if s_idx > 0
+            xs = _load_col_sv(X_surf, s_idx, Val(Dim))
+            _store_col_sv!(X_out, k, xs)
+        else
+            x0 = _load_col_sv(X_vol0, v, Val(Dim))
+            x_new = _eval_node_tree(x0, M_surf, b_surf, M_tree, b_tree, topo)
+            _store_col_sv!(X_out, k, x_new)
+        end
+    end
+    return nothing
+end
+
+function _eval_idwarp_tree_subset_kernel!(
+        X_out::AbstractMatrix{T},
+        X_vol0::AbstractMatrix{T},
+        X_surf::AbstractMatrix{T},
+        M_surf::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_surf::AbstractVector{SVector{Dim, T}},
+        M_tree::AbstractVector{SMatrix{Dim, Dim, T, D2}},
+        b_tree::AbstractVector{SVector{Dim, T}},
+        topo::IDWarpTopology{Dim, T},
+        node_indices::AbstractVector{Int},
+        threaded::Bool,
+        n_chunks::Int
+) where {Dim, T <: AbstractFloat, D2}
+    n_sub = length(node_indices)
+    n_sub == 0 && return nothing
+    if threaded && Threads.nthreads() > 1 && n_sub >= 64
+        nc = n_chunks > 0 ? min(n_chunks, n_sub) : min(Threads.nthreads(), n_sub)
+        Threads.@threads :static for c in 1:nc
+            k_lo = div((c - 1) * n_sub, nc) + 1
+            k_hi = div(c * n_sub, nc)
+            _eval_tree_subset_range!(
+                X_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
+                topo, node_indices, k_lo, k_hi
+            )
+        end
+    else
+        _eval_tree_subset_range!(
+            X_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree,
+            topo, node_indices, 1, n_sub
+        )
+    end
+    return nothing
+end
+
 """
     eval_idwarp_tree!(X_vol_out, X_vol0, X_surf, M_surf, b_surf, M_tree, b_tree, topo; threaded = true, n_chunks = topo.n_chunks)
 

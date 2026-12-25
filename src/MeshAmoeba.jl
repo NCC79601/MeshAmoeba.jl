@@ -10,7 +10,8 @@ using CGNS_jll: CGNS_jll
 using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: I, Symmetric, axpy!, cross, det, dot, eigen, norm, rmul!, svd, svdvals
+using LinearAlgebra: I, Symmetric, axpy!, cross, det, dot, eigen, mul!, norm, rmul!, svd,
+                     svdvals
 using SparseArrays: SparseMatrixCSC, sparse
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
@@ -58,8 +59,9 @@ include("ffd/evaluate.jl")
 include("ffd/design_vars.jl")
 include("ffd/planar_constraints.jl")
 include("ffd/turbomachinery.jl")
+include("ffd/meridional_2d_ad.jl")
 
-# 7. Inverse-distance volume mesh deformation and 2D endwall surface following
+# 7. Inverse-distance volume mesh deformation and unified flowpath mapping
 include("idwarp/types.jl")
 include("idwarp/weights.jl")
 include("idwarp/symmetry.jl")
@@ -68,11 +70,8 @@ include("idwarp/condensed_tree.jl")
 include("idwarp/evaluate.jl")
 include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
-include("idwarp/endwall_idw.jl")
-include("idwarp/swirl.jl")
-include("idwarp/conformal_chart.jl")
-include("idwarp/conformal_tm_topology.jl")
-include("idwarp/conformal_tm_smooth.jl")
+include("idwarp/flowpath_plan.jl")
+include("idwarp/flowpath_eval.jl")
 
 # 8. Differentiable geometric constraints
 include("constraints/types.jl")
@@ -90,8 +89,11 @@ include("mesh/quality_diagnostics.jl")
 
 # 9. Solver-agnostic single- and multi-zone deformation pipeline and session API
 include("pipeline.jl")
-include("session_builders.jl")
-include("session.jl")
+include("session/types.jl")
+include("session/constraints_builder.jl")
+include("session/builders.jl")
+include("session/evaluate.jl")
+include("session/adjoint.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -314,20 +316,11 @@ export AbstractRotationExtractor,
        deform_volume_idwarp!,
        group_rotate_numerator_adj,
        pushdown_condensed_tree!,
-       EndwallIDWState,
-       EndwallIDWWorkspace,
-       eval_endwall_idw!,
-       SwirlField,
-       build_swirl_field,
-       eval_swirl_dtheta,
-       apply_swirl_transform!,
-       ConformalFlowpathChart,
-       build_conformal_flowpath_chart,
-       ConformalTMSmoother,
-       build_conformal_tm_smoother,
-       regularized_det,
-       target_matrix_mean_ratio,
-       smooth_conformal_tm!,
+       FlowpathPlan,
+       FlowpathState,
+       build_flowpath_plan,
+       update_flowpath_state!,
+       evaluate_mesh!,
        EndwallFollowConfig,
        IDWarpConfig,
        parse_idwarp_config,

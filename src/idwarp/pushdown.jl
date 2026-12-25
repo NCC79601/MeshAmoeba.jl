@@ -327,3 +327,53 @@ function EnzymeRules.reverse(
     end
     return (nothing, nothing, nothing, nothing, nothing)
 end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfigWidth{1},
+        ::Const{typeof(_pushup_single!)},
+        ::Type{RT},
+        d_tree::Annotation,
+        d_surf::Annotation,
+        topo::Const{<:IDWarpTopology}
+) where {RT}
+    # Always write primal `d_tree.val` so downstream stages reading the mutated buffer
+    # see valid primal values even under `Forward` without `WithPrimal`.
+    _pushup_single!(d_tree.val, d_surf.val, topo.val)
+    if !(d_tree isa Const)
+        if d_surf isa Const
+            fill!(d_tree.dval, zero(eltype(d_tree.dval)))
+        else
+            _pushup_single!(d_tree.dval, d_surf.dval, topo.val)
+        end
+    end
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_pushup_single!)},
+        ::Type{RT},
+        d_tree::Annotation,
+        d_surf::Annotation,
+        topo::Const{<:IDWarpTopology}
+) where {RT}
+    _pushup_single!(d_tree.val, d_surf.val, topo.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_pushup_single!)},
+        ::Type{RT},
+        tape,
+        d_tree::Annotation,
+        d_surf::Annotation,
+        topo::Const{<:IDWarpTopology}
+) where {RT}
+    _pushdown_single!(
+        d_surf isa Const ? nothing : d_surf.dval,
+        d_tree isa Const ? nothing : d_tree.dval,
+        topo.val
+    )
+    return (nothing, nothing, nothing)
+end
