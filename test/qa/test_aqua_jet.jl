@@ -160,15 +160,26 @@ using MeshAmoeba
             X_out_jet, x_s_jet, x_s_jet, st_jet.M_surf, st_jet.b_surf,
             st_jet.M_tree, st_jet.b_tree, topo_jet; threaded = false
         )
-        mc_ew = MeridionalCurve([0.0 0.5 1.0; 0.2 0.25 0.3]; degree = 2)
-        ew_st = EndwallIDWState(
-            mc_ew, [0.1, 0.5, 0.9, 0.5], [0.0, 0.0, 0.0, 0.1], [2], [1, 3]
+        # Flowpath plan/state evaluation hot kernel
+        fp_x = [0.2 0.2 0.4 0.4 0.2 0.2 0.4 0.4;
+                0.0 0.05 0.0 0.1 0.0 0.05 0.0 0.1;
+                0.0 0.0 0.0 0.0 0.4 0.4 0.4 0.4]
+        fp_cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        fp_zone = UnstructuredZone("z_jet", fp_x, UInt8[], Int[], Int[1],
+            Dict("hub" => BoundaryPatch("hub", UInt8[CGNS_QUAD_4], [1, 2, 6, 5], [1, 5]),
+                "shroud" =>
+                    BoundaryPatch("shroud", UInt8[CGNS_QUAD_4], [3, 4, 8, 7], [1, 5]),
+                "blade" => BoundaryPatch("blade", UInt8[CGNS_QUAD_4], [1, 3, 7, 5], [1, 5])))
+        fp_plan = build_flowpath_plan(
+            fp_zone, fp_x, nothing, fp_cs;
+            blade_verts = [1, 3, 5, 7],
+            hub_verts = [1, 2, 5, 6],
+            shroud_verts = [3, 4, 7, 8]
         )
-        ew_ws = EndwallIDWWorkspace(ew_st)
-        u_out_jet = zeros(4)
-        th_out_jet = zeros(4)
-        JET.@test_opt eval_endwall_idw!(
-            u_out_jet, th_out_jet, [0.01], [0.02], ew_st, ew_ws
+        fp_state = FlowpathState(fp_plan)
+        fp_out = copy(fp_x)
+        JET.@test_opt target_modules = (MeshAmoeba,) evaluate_mesh!(
+            fp_out, fp_plan, fp_state, 1:size(fp_x, 2); threaded = false
         )
 
         # Geometric constraint hot kernels

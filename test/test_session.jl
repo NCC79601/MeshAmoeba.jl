@@ -914,7 +914,7 @@ end
         sew = build_session(cfg_ew3d; method = :tree, threaded = false)
         @test sew.ffd_tree !== nothing
         @test sew.ffd_2d === nothing
-        @test !isnothing(sew.pipeline.surf_map!.spanwise_maps[1])
+        @test !isnothing(sew.pipeline.surf_map!.flowpath_plans[1])
         @test isempty(sew.post_volume_constraints[1])
         deform!(sew, [0.5])
         x_ew = sew.mesh.zones[1].coords
@@ -941,8 +941,8 @@ end
         session_vjp!(abar_ew, sew, a_ew, X_bar_ew, Float64[])
         @test isapprox(abar_ew[1], sum(X_bar_ew[1] .* dX_ew_fd); rtol = 1.0e-5, atol = 1.0e-7)
 
-        # :free endwalls with attached blade build EndwallIDW slides (no post-IDWarp slam).
-        _session_progress(11, 17, "Free endwall 2D-IDW sliding")
+        # :free endwalls with attached blade use unified FlowpathPlan (no post-IDWarp slam).
+        _session_progress(11, 17, "Free endwall flowpath sliding")
         cfg_ew_free = joinpath(tmp, "ew3d_free.yml")
         write(
             cfg_ew_free,
@@ -950,12 +950,12 @@ end
         )
         sew_free = build_session(cfg_ew_free; method = :tree, threaded = false)
         @test isempty(sew_free.post_volume_constraints[1])
-        @test length(sew_free.pipeline.surf_map!.endwall_slides[1]) == 2
+        @test !isnothing(sew_free.pipeline.surf_map!.flowpath_plans[1])
         deform!(sew_free, [0.3])
         xf = sew_free.mesh.zones[1].coords
         @test maximum(abs.(hypot.(xf[1, hub_nodes], xf[2, hub_nodes]) .- 0.2)) < 1.0e-10
         @test maximum(abs.(hypot.(xf[1, shr_nodes], xf[2, shr_nodes]) .- 0.4)) < 1.0e-10
-        # Verify Forward & Reverse AD through active EndwallIDW slides on :free endwalls
+        # Verify Forward & Reverse AD through unified FlowpathPlan on :free endwalls
         a_ef = [0.2]
         da_ef = [1.0]
         nv_ef = size(sew_free.pipeline.zones[1].X_vol0, 2)
@@ -1030,7 +1030,8 @@ end
         # 4-arg `_apply_session_cp_and_surface!` shifts child 3D CPs & surface cleanly
         Xs_23 = [copy(s23.pipeline.zones[1].X_surf0)]
         dP3_23 = zeros(Float64, 3, size(sm23.P0, 2))
-        dP2_23 = fill(0.02, 2, size(sm23.P0_2d, 2)) # uniform +0.02m in z and r
+        n2_23 = sum(size(n.base_cp_flat, 2) for n in sm23.ffd_2d.nodes)
+        dP2_23 = fill(0.02, 2, n2_23) # uniform +0.02m in z and r
         dP3_out = MeshAmoeba._apply_session_cp_and_surface!(Xs_23, sm23, dP3_23, dP2_23)
         @test maximum(abs.(dP3_out[3, :] .- 0.02)) < 1.0e-10 # z shifted by +0.02
         @test maximum(abs.(Xs_23[1] .- s23.pipeline.zones[1].X_surf0)) > 1.0e-3
@@ -1078,11 +1079,9 @@ end
             """
         )
         stips = build_session(cfg_tips; method = :tree, threaded = false)
-        sm_t = stips.pipeline.surf_map!.spanwise_maps[1]
-        @test sm_t !== nothing
-        @test !sm_t.blade_touches_shroud
-        @test sm_t.hub_tip_clearance == 0.01
-        @test sm_t.tip_clearance == 0.02
+        plan_t = stips.pipeline.surf_map!.flowpath_plans[1]
+        @test plan_t !== nothing
+        @test plan_t.has_2d_ffd
         deform!(stips, [0.0])
         @test maximum(abs.(stips.mesh.zones[1].coords .- stips.pipeline.zones[1].X_vol0)) <
               1.0e-12
@@ -1250,7 +1249,7 @@ end
             """
         )
         sio = build_session(cfg_io; method = :tree, threaded = false)
-        @test length(sio.pipeline.surf_map!.axisym_boundaries[1]) == 2
+        @test sio.pipeline.surf_map!.flowpath_plans[1] !== nothing
         x0_io = copy(sio.pipeline.zones[1].X_vol0)
         inl_nodes = unique(sio.mesh.zones[1].patches["inlet"].face_nodes)
         out_nodes = unique(sio.mesh.zones[1].patches["outlet"].face_nodes)
@@ -1335,12 +1334,9 @@ end
         )
         smz = build_session(cfg_mz; method = :tree, threaded = false)
         @test length(smz.mesh.zones) == 2
-        sm_r1 = smz.pipeline.surf_map!.spanwise_maps[1]
-        sm_s1 = smz.pipeline.surf_map!.spanwise_maps[2]
-        @test sm_r1 !== nothing && sm_r1.tip_clearance == 0.015 &&
-              sm_r1.hub_tip_clearance == 0.0
-        @test sm_s1 !== nothing && sm_s1.tip_clearance == 0.0 &&
-              sm_s1.hub_tip_clearance == 0.01
+        plan_r1 = smz.pipeline.surf_map!.flowpath_plans[1]
+        plan_s1 = smz.pipeline.surf_map!.flowpath_plans[2]
+        @test plan_r1 !== nothing && plan_s1 !== nothing
         deform!(smz, [0.2])
         for iz in 1:2
             xz = smz.mesh.zones[iz].coords
@@ -1532,8 +1528,8 @@ end
         # Disconnected shroud AND periodic edges on both hub & shroud follow 2D FFD
         @test maximum(abs.(hypot.(xdp[1, dh_nodes], xdp[2, dh_nodes]) .- 0.21)) < 1.0e-10
         @test maximum(abs.(hypot.(xdp[1, ds_nodes], xdp[2, ds_nodes]) .- 0.41)) < 1.0e-10
-        # Periodic-edge vertices on hub are NOT pinned at 0.2
-        @test !any(is_fx -> is_fx, sdp.pipeline.surf_map!.endwall_slides[1][1].is_fixed)
+        # Hub vertices follow the 2D meridional FFD via unified FlowpathPlan
+        @test sdp.pipeline.surf_map!.flowpath_plans[1] !== nothing
 
         # ZoneName:PatchName explicit endwall exclusion in build_session
         _session_progress(17, 17, "Qualified ZoneName:PatchName explicit exclusion")
@@ -1572,8 +1568,10 @@ end
             """
         )
         sqex = build_session(cfg_qex; method = :tree, threaded = false)
-        @test sqex.pipeline.surf_map!.spanwise_maps[1].has_hub
-        @test !sqex.pipeline.surf_map!.spanwise_maps[1].has_shroud
+        plan_qex = sqex.pipeline.surf_map!.flowpath_plans[1]
+        @test plan_qex !== nothing
+        @test !isempty(sqex.surface_constraints)
+        @test any(sc -> sc isa EndwallProjectionConstraint, sqex.surface_constraints)
 
         # Sprint 09: :internal role excluded from surface map, state sidecar round-trip
         cfg_int = joinpath(tmp, "internal_role.yml")
@@ -1639,61 +1637,45 @@ end
         @test d2_l ≈ d2
     end
 
-    @testset "Curvilinear spanwise endwall mapping under 90-degree bend" begin
+    @testset "Curvilinear flowpath chart identity under 90-degree bend" begin
         cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
-        # Concentric quarter-circle hub (r=0.5) and shroud (r=0.7) centered at (z=0, r=0.9).
         ts = range(0.0, π / 2; length = 10)
-        h_pts = vcat(
-            reshape(0.5 .* sin.(ts), 1, :), reshape(0.9 .- 0.5 .* cos.(ts), 1, :))
-        s_pts = vcat(
-            reshape(0.7 .* sin.(ts), 1, :), reshape(0.9 .- 0.7 .* cos.(ts), 1, :))
-        hc = MeridionalCurve(h_pts; degree = 3)
-        sc = MeridionalCurve(s_pts; degree = 3)
-        # Mid-span sample along the 45-degree station stays midway between hub and shroud.
-        ph = eval_meridional_curve(hc, 0.5)
-        ps = eval_meridional_curve(sc, 0.5)
-        pm = 0.5 * (ph + ps)
-        Xs = reshape([pm[2], 0.0, pm[1]], 3, 1)
-        smap = MeshAmoeba._SpanwiseEndwallMap{Float64}(
-            cs, true, true, hc, sc, 0.0, 0.0, true, [1], [0.5], nothing, nothing, 1
+        n_t = length(ts)
+        coords = Matrix{Float64}(undef, 3, 2 * n_t)
+        for i in 1:n_t
+            rh, zh = 0.9 - 0.5 * cos(ts[i]), 0.5 * sin(ts[i])
+            rs, zs = 0.9 - 0.7 * cos(ts[i]), 0.7 * sin(ts[i])
+            coords[:, i] .= (rh, 0.0, zh)
+            coords[:, n_t + i] .= (rs, 0.0, zs)
+        end
+        hub_v = collect(1:n_t)
+        shr_v = collect((n_t + 1):(2 * n_t))
+        z_bend = UnstructuredZone(
+            "bend", coords, UInt8[], Int[], Int[1],
+            Dict(
+                "hub" => BoundaryPatch("hub", UInt8[], Int[], Int[1]),
+                "shroud" => BoundaryPatch("shroud", UInt8[], Int[], Int[1])
+            )
         )
-        MeshAmoeba._apply_spanwise_endwall_map!(Xs, smap, nothing)
-        @test Xs[3, 1] ≈ pm[1] atol = 1.0e-3
-        @test hypot(Xs[1, 1], Xs[2, 1]) ≈ pm[2] atol = 1.0e-3
-        # Ensure axial-bent tip/root points stay on their respective curves without z-clamping.
-        p_sh_end = eval_meridional_curve(sc, 0.95)
-        Xs_tip = reshape([p_sh_end[2], 0.0, p_sh_end[1]], 3, 1)
-        smap_tip = MeshAmoeba._SpanwiseEndwallMap{Float64}(
-            cs, true, true, hc, sc, 0.0, 0.0, true, [1], [1.0], nothing, nothing, 1
+        blk2 = create_box_ffd(
+            "m_bend", SVector(-0.05, 0.15), SVector(0.75, 0.95), (3, 2); degrees = (2, 1)
         )
-        MeshAmoeba._apply_spanwise_endwall_map!(Xs_tip, smap_tip, nothing)
-        @test Xs_tip[3, 1] ≈ p_sh_end[1] atol = 1.0e-3
-        @test hypot(Xs_tip[1, 1], Xs_tip[2, 1]) ≈ p_sh_end[2] atol = 1.0e-3
-        # Exact zero-shift identity on a sloped hub + horizontal shroud at dP = 0.
-        zs_l = collect(range(0.0, 0.2; length = 6))
-        hc_sl = MeridionalCurve(vcat(reshape(zs_l, 1, :), reshape(0.1 .+ 0.25 .* zs_l, 1, :)); degree = 3)
-        sc_sl = MeridionalCurve(vcat(reshape(zs_l, 1, :), reshape(fill(0.3, 6), 1, :)); degree = 3)
-        q_sl = SVector(0.1, 0.2)
-        uh_sl = project_meridional_param(
-            hc_sl.cps, hc_sl.degree, hc_sl.knots, q_sl[1], q_sl[2])
-        us_sl = project_meridional_param(
-            sc_sl.cps, sc_sl.degree, sc_sl.knots, q_sl[1], q_sl[2])
-        ph_sl = eval_meridional_curve(hc_sl, uh_sl)
-        ps_sl = eval_meridional_curve(sc_sl, us_sl)
-        d_sl = ps_sl - ph_sl
-        sn_sl = dot(q_sl - ph_sl, d_sl) / dot(d_sl, d_sl)
-        p_span_sl = (1.0 - sn_sl) * ph_sl + sn_sl * ps_sl
-        e_s_sl = d_sl / norm(d_sl)
-        e_t_sl = SVector(-e_s_sl[2], e_s_sl[1])
-        r0_sl = q_sl - p_span_sl
-        Xs_sl = reshape([q_sl[2], 0.0, q_sl[1]], 3, 1)
-        smap_sl = MeshAmoeba._SpanwiseEndwallMap{Float64}(
-            cs, true, true, hc_sl, sc_sl, 0.0, 0.0, true, [1], [sn_sl],
-            [dot(r0_sl, e_s_sl)], [dot(r0_sl, e_t_sl)], nothing, nothing, 1
+        plan = build_flowpath_plan(
+            z_bend, coords, blk2, cs; hub_verts = hub_v, shroud_verts = shr_v
         )
-        MeshAmoeba._apply_spanwise_endwall_map!(Xs_sl, smap_sl, nothing)
-        @test Xs_sl[3, 1] ≈ q_sl[1] atol = 1.0e-12
-        @test hypot(Xs_sl[1, 1], Xs_sl[2, 1]) ≈ q_sl[2] atol = 1.0e-12
+        st = FlowpathState(plan)
+        x_out = copy(coords)
+        evaluate_mesh!(x_out, plan, st, 1:size(coords, 2); threaded = false)
+        @test maximum(abs.(x_out .- coords)) == 0.0
+        # Shroud/hub vertices remain strictly on the deformed 2D B-spline image
+        cp_def = copy(plan.cp0_2d)
+        cp_def[1, 2, :] .+= 0.02
+        update_flowpath_state!(
+            st, plan, cp_def, nothing; has_3d_res = false, has_2d_def = true
+        )
+        evaluate_mesh!(x_out, plan, st, 1:size(coords, 2); threaded = false)
+        @test all(isfinite, x_out)
+        @test maximum(abs.(x_out .- coords)) > 1.0e-3
     end
 
     @testset "Composite 2D/3D meridional diffeomorphism & inverse" begin

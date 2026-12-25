@@ -320,7 +320,7 @@ end
                 )
                 st_hex = GUIState()
                 st_hex.session = DeformationSession(
-                    st.config, DeformableMesh([z_hex]), st.session.ref_geom,
+                    st.config, DeformableMesh([z_hex]), st.session.ref_registry,
                     nothing, st.session.design_vars, st.session.surface_constraints,
                     st.session.pipeline, st.session.constraints,
                     st.session.constraint_zone_ids, st.session.constraint_local_maps,
@@ -3254,7 +3254,8 @@ end
                 @test r12_st.config.ffd.turbomachinery.swirl_preconditioning == true
                 @test MeshAmoebaGUI.state_dict(r12_st)["turbomachinery"]["swirl_preconditioning"] ==
                       true
-                @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == true
+                @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
+                      length(r12_st.config.mesh.zones)
                 @test r12_st.cp_deltas == d3_r12
                 @test r12_st.cp_deltas_2d == d2_r12
                 @test r12_st.volume_stale == true
@@ -3287,7 +3288,8 @@ end
                         )
                     )
                     MeshAmoebaGUI.update_node!(r12_st, "deform_mesh_1")
-                    @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == true
+                    @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
+                          length(r12_st.config.mesh.zones)
                     @test r12_st.cp_deltas == d3_r12
                     @test r12_st.cp_deltas_2d == d2_r12
                 end
@@ -3326,7 +3328,7 @@ end
                       Symbol(r14_new_role)
                 @test r12_st.cp_deltas == d3_r14
                 @test r12_st.cp_deltas_2d == d2_r14
-                @test length(r12_st.session.pipeline.surf_map!.swirl_decay_zones) ==
+                @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
                       length(r12_st.config.mesh.zones)
                 if any(!iszero, d3_r14) || any(!iszero, d2_r14)
                     @test r12_st.surfaces[1].verts != r12_st.surfaces[1].verts0 ||

@@ -125,58 +125,61 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         end
     end
     old_sm = sess.pipeline.surf_map!
-    spanwise_maps = Vector{Union{Nothing, MeshAmoeba._SpanwiseEndwallMap{Float64}}}(
-        undef, n_z
-    )
-    endwall_slides = Vector{Vector{MeshAmoeba._AutoEndwallSlide{Float64}}}(undef, n_z)
-    axisym_boundaries = Vector{Vector{MeshAmoeba._AutoAxisymmetricBoundary{Float64}}}(
-        undef, n_z
-    )
-    tm_specs = Vector{Union{Nothing, MeshAmoeba._ZoneTMSmoothSpec}}(nothing, n_z)
+    zone_3d_block_ids = MeshAmoeba._build_zone_3d_block_ids(old_sm.ffd_tree, zone_pt_embs)
+    flowpath_plans = Vector{Union{Nothing, FlowpathPlan{Float64}}}(nothing, n_z)
+    flowpath_states = Vector{Union{Nothing, FlowpathState{Float64}}}(nothing, n_z)
+    zone_blade_surf_locals = [Int[] for _ in 1:n_z]
     for iz in 1:n_z
-        b2_idx = zone_2d_block_idx[iz]
-        sm_iz, sl_iz = MeshAmoeba._build_zone_endwall_maps(
-            cfg, cfg.mesh.zones[iz], sess.mesh.zones[iz], stages[iz].X_surf0,
-            zone_s2v[iz], zone_v2s[iz], mov_locals[iz], old_sm.ffd_2d;
-            block_idx_2d = b2_idx
-        )
-        spanwise_maps[iz] = sm_iz
-        endwall_slides[iz] = sl_iz
-        axisym_boundaries[iz] = MeshAmoeba._build_zone_axisym_boundaries(
-            cfg, sess.mesh.zones[iz], stages[iz].X_surf0, zone_v2s[iz],
-            old_sm.ffd_2d, mp_patches;
-            zc = cfg.mesh.zones[iz], mov_local = mov_locals[iz], slides = sl_iz,
-            block_idx_2d = b2_idx
-        )
-        tm_specs[iz] = MeshAmoeba._build_zone_tm_smooth_spec(
-            cfg.mesh, cfg.mesh.zones[iz], sess.mesh.zones[iz],
-            ew_patches, mp_patches, stages[iz].topo.symmetry
-        )
+        zc = cfg.mesh.zones[iz]
+        zone = sess.mesh.zones[iz]
+        n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
+                   zc.periodicity.n_blades : 0
+        if cfg.mesh.coordinate_system isa CylindricalCoordSystem &&
+           (old_sm.ffd_2d !== nothing || !isempty(ew_patches) ||
+            (n_blades > 0 && !isempty(mov_locals[iz])))
+            cs_cyl = cfg.mesh.coordinate_system::CylindricalCoordSystem
+            blade_pnames, blade_v, hub_v, shr_v,
+            io_v = MeshAmoeba._classify_flowpath_patches(
+                zone, zc, ew_patches, mp_patches, cs_cyl
+            )
+            b2_idx = zone_2d_block_idx[iz]
+            blk2_here = old_sm.ffd_2d === nothing ? nothing :
+                        old_sm.ffd_2d.nodes[b2_idx].block
+            plan = build_flowpath_plan(
+                zone, stages[iz].X_vol0, blk2_here, cs_cyl;
+                blade_verts = blade_v,
+                blade_patch_names = blade_pnames,
+                hub_verts = hub_v,
+                shroud_verts = shr_v,
+                inlet_verts = io_v,
+                outlet_verts = Int[],
+                n_blades = n_blades,
+                idw_options = iw_opts
+            )
+            flowpath_plans[iz] = plan
+            flowpath_states[iz] = FlowpathState(plan)
+            zone_blade_surf_locals[iz] = Int[zone_v2s[iz][v] for v in blade_v]
+        end
     end
-    has_auto_ew = any(!isnothing, spanwise_maps) || any(!isempty, endwall_slides)
-    _, post_vol_ew = has_auto_ew ?
-                     (MeshAmoeba.AbstractBoundaryConstraint[],
-        [MeshAmoeba.EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]) :
-                     MeshAmoeba._build_auto_endwall_constraints(cfg, sess.mesh, zone_v2s)
+    post_vol_ew = [MeshAmoeba.EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]
     new_sm = MeshAmoeba._SessionSurfMap(
         old_sm.has_ffd, old_sm.P0, old_sm.cp_offsets, old_sm.n_cps,
         old_sm.clamped_faces, old_sm.dvs, old_sm.surf_constraints, old_sm.ffd_tree,
         zone_pt_embs, zone_par_embs, old_sm.ffd_2d, zone_embs_2d,
-        old_sm.coord_sys, mov_locals,
-        old_sm.P0_2d, old_sm.n_cp_2d, old_sm.clamped_2d, old_sm.meridional_parents_3d,
-        old_sm.child3d_par_embs_2d, old_sm.has_2d_parent, spanwise_maps,
-        endwall_slides, axisym_boundaries, zone_2d_block_idx,
-        old_sm.swirl_preconditioning, old_sm.swirl_decay_zones, tm_specs
+        old_sm.coord_sys, mov_locals, old_sm.meridional_parents_3d,
+        old_sm.child3d_par_embs_2d, old_sm.has_2d_parent, zone_2d_block_idx,
+        zone_3d_block_ids, flowpath_plans, flowpath_states,
+        zone_blade_surf_locals, zone_s2v
     )
     pipe = DeformationPipeline(
         new_sm, Tuple(stages);
         method = sess.pipeline.method, threaded = sess.pipeline.threaded
     )
     cset, c_zids, c_lmaps = MeshAmoeba._build_session_constraints(
-        cfg, sess.mesh, zone_v2s, sess.ref_geom, sess.pipeline.threaded
+        cfg, sess.mesh, zone_v2s, sess.ref_registry, sess.pipeline.threaded
     )
     st.session = DeformationSession(
-        cfg, sess.mesh, sess.ref_geom, sess.ffd_tree, sess.design_vars,
+        cfg, sess.mesh, sess.ref_registry, sess.ffd_tree, sess.design_vars,
         sess.surface_constraints, pipe, cset, c_zids, c_lmaps, zone_s2v,
         sess.n_dv, n_total_outputs(cset), sess.ffd_2d, post_vol_ew
     )
