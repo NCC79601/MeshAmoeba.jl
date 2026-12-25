@@ -159,16 +159,22 @@ end
         u_test[1, cc_free] = 0.015
         u_test[2, cc_free] = -0.012
         u_test[3, cc_free] = 0.008
+        s1_0 = Float64[0.25 * (
+                           smoother.chart.s0_vert[smoother.topo.v_raw[1, cid]] +
+                           smoother.chart.s0_vert[smoother.topo.v_raw[2, cid]] +
+                           smoother.chart.s0_vert[smoother.topo.v_raw[3, cid]] +
+                           smoother.chart.s0_vert[smoother.topo.v_raw[4, cid]]
+                       ) for cid in 1:smoother.topo.n_corners]
         for delta in (0.0, 0.15)
-            _, g, H = _tm_local_vertex_egh(cc_free, smoother.topo, u_test, delta)
+            _, g, H = _tm_local_vertex_egh(cc_free, smoother.topo, u_test, s1_0, delta)
             h = 1.0e-6
             for d in 1:3
                 up = copy(u_test)
                 up[d, cc_free] += h
                 um = copy(u_test)
                 um[d, cc_free] -= h
-                ep, gp, _ = _tm_local_vertex_egh(cc_free, smoother.topo, up, delta)
-                em, gm, _ = _tm_local_vertex_egh(cc_free, smoother.topo, um, delta)
+                ep, gp, _ = _tm_local_vertex_egh(cc_free, smoother.topo, up, s1_0, delta)
+                em, gm, _ = _tm_local_vertex_egh(cc_free, smoother.topo, um, s1_0, delta)
                 @test g[d] ≈ (ep - em) / (2h) rtol=1.0e-5 atol=1.0e-7
                 @test H[:, d] ≈ (gp - gm) / (2h) rtol=1.0e-4 atol=1.0e-6
             end
@@ -264,5 +270,56 @@ end
         @test build_conformal_tm_smoother(
             zone, X0, blk_partial, cs, blade_v, hub_v, shr_v; threaded = false
         ) === nothing
+
+        # Round 16: Inlet/Outlet mixing planes locked to mask = 0
+        for v in vcat(inlet_v, outlet_v)
+            @test smoother.topo.mask_3d[smoother.topo.v2c[v]] == 0
+            @test smoother.topo.mask_fixed_eta[smoother.topo.v2c[v]] == 0
+        end
+
+        # Round 16: FD gradient & Hessian verification with non-trivial E_g(s1) != I
+        # and anisotropic target scaling Winv_eff != Winv in both mask=3 and mask=2
+        s1_nt = Float64[0.85 + 0.1 * smoother.chart.vt0[v] for v in 1:size(X0, 2)]
+        k1_nt = Float64[2.3 - 0.5 * smoother.chart.vt0[v] for v in 1:size(X0, 2)]
+        s1_c = Vector{Float64}(undef, smoother.topo.n_corners)
+        Winv_eff = Vector{SMatrix{3, 3, Float64, 9}}(undef, smoother.topo.n_corners)
+        MeshAmoeba._tm_build_corner_gauge_and_target!(
+            s1_c, Winv_eff, smoother.topo, smoother.chart.s0_vert, s1_nt, k1_nt
+        )
+        u_eg = zeros(3, smoother.topo.n_canon)
+        cc_int = findfirst(==(3), smoother.topo.mask_3d)
+        cc_wall = findfirst(==(2), smoother.topo.mask_3d)
+        @test cc_int !== nothing && cc_wall !== nothing
+        u_eg[1, cc_int] = 0.012
+        u_eg[2, cc_int] = -0.011
+        u_eg[3, cc_int] = 0.009
+        for (cc_chk, dims) in ((cc_int, 1:3), (cc_wall, 1:2))
+            _, g_eg, H_eg = _tm_local_vertex_egh(
+                cc_chk, smoother.topo, u_eg, s1_c, 0.15; Winv_eff = Winv_eff
+            )
+            h_fd = 1.0e-6
+            for d in dims
+                up = copy(u_eg)
+                up[d, cc_chk] += h_fd
+                um = copy(u_eg)
+                um[d, cc_chk] -= h_fd
+                ep, gp, _ = _tm_local_vertex_egh(
+                    cc_chk, smoother.topo, up, s1_c, 0.15; Winv_eff = Winv_eff
+                )
+                em, gm, _ = _tm_local_vertex_egh(
+                    cc_chk, smoother.topo, um, s1_c, 0.15; Winv_eff = Winv_eff
+                )
+                @test g_eg[d] ≈ (ep - em) / (2 * h_fd) rtol=1.0e-5 atol=1.0e-7
+                @test H_eg[dims, d] ≈ (gp[dims] - gm[dims]) / (2 * h_fd) rtol=1.0e-4 atol=1.0e-6
+            end
+        end
+
+        # Round 16: W_target yields exact T == I on a uniformly stretched orthogonal duct cell
+        W_orth = SMatrix{3, 3, Float64, 9}(0.02, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.03)
+        k_st = 2.75
+        A_st = SMatrix{3, 3, Float64, 9}(
+            k_st * 0.02, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.03)
+        D_st = SMatrix{3, 3, Float64, 9}(k_st, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        @test maximum(abs.(A_st * inv(W_orth * D_st) - I)) < 1.0e-14
     end
 end

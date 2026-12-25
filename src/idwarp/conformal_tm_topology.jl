@@ -58,6 +58,41 @@ Evaluate the 3D target-matrix mean-ratio distortion metric
     return sum(abs2, M) / (T(3) * chi^(T(2) / T(3)))
 end
 
+@inline function _tm_apply_eg_left(
+        s::T, M::SMatrix{3, 3, T, 9}
+)::SMatrix{3, 3, T, 9} where {T <: AbstractFloat}
+    # Left-multiply by unimodular gauge matrix E_g(s) = [1 0 -s; 0 1 0; 0 0 1]
+    @inbounds return SMatrix{3, 3, T, 9}(
+        M[1, 1] - s * M[3, 1], M[2, 1], M[3, 1],
+        M[1, 2] - s * M[3, 2], M[2, 2], M[3, 2],
+        M[1, 3] - s * M[3, 3], M[2, 3], M[3, 3]
+    )
+end
+
+@inline function _tm_apply_eg_t_grad(
+        s::T, g::SVector{3, T}
+)::SVector{3, T} where {T <: AbstractFloat}
+    @inbounds return SVector{3, T}(g[1], g[2], g[3] - s * g[1])
+end
+
+@inline function _tm_apply_eg_t_hess_eg(
+        s::T, H::SMatrix{3, 3, T, 9}
+)::SMatrix{3, 3, T, 9} where {T <: AbstractFloat}
+    @inbounds begin
+        h11, h21, h31 = H[1, 1], H[2, 1], H[3, 1]
+        h12, h22, h32 = H[1, 2], H[2, 2], H[3, 2]
+        h13, h23, h33 = H[1, 3], H[2, 3], H[3, 3]
+        c13 = h13 - s * h11
+        c23 = h23 - s * h21
+        c33 = h33 - s * h31
+        return SMatrix{3, 3, T, 9}(
+            h11, h21, h31 - s * h11,
+            h12, h22, h32 - s * h12,
+            c13, c23, c33 - s * c13
+        )
+    end
+end
+
 @inline function _tm_cofactor(M::SMatrix{
         3, 3, T, 9})::SMatrix{3, 3, T, 9} where {T <: AbstractFloat}
     @inbounds begin
@@ -263,15 +298,16 @@ function _build_conformal_topology(
         mask_3d[c] = min(mask_3d[c], 2)
         mask_fixed_eta[c] = min(mask_fixed_eta[c], 2)
     end
+    # Lock axisymmetric mixing planes so Stage 1+2 Nyquist swirl remains exact and smooth
     for v in inlet_verts
         c = v2c[v]
-        mask_3d[c] = min(mask_3d[c], 1)
-        mask_fixed_eta[c] = min(mask_fixed_eta[c], 1)
+        mask_3d[c] = 0
+        mask_fixed_eta[c] = 0
     end
     for v in outlet_verts
         c = v2c[v]
-        mask_3d[c] = min(mask_3d[c], 1)
-        mask_fixed_eta[c] = min(mask_fixed_eta[c], 1)
+        mask_3d[c] = 0
+        mask_fixed_eta[c] = 0
     end
     for v in fixed_verts
         c = v2c[v]
@@ -340,8 +376,13 @@ function _build_conformal_topology(
                     e1v[1], e1v[2], e1v[3], e2v[1], e2v[2], e2v[3], e3v[1], e3v[2], e3v[3]
                 )
                 E0[cid] = W
-                if abs(det(W)) > T(1.0e-30)
-                    Winv[cid] = inv(W)
+                s0_c = T(0.25) * (
+                    chart.s0_vert[v0] + chart.s0_vert[v1] +
+                    chart.s0_vert[v2] + chart.s0_vert[v3]
+                )
+                W_g = _tm_apply_eg_left(s0_c, W)
+                if abs(det(W_g)) > T(1.0e-30)
+                    Winv[cid] = inv(W_g)
                     wt[cid] = w_e
                 else
                     Winv[cid] = SMatrix{3, 3, T, 9}(I)

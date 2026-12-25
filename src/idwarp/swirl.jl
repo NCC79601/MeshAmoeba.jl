@@ -27,6 +27,62 @@ struct SwirlField{T <: AbstractFloat}
     inv_Ldec2::T
 end
 
+function _nyquist_radial_bandwidth(
+        X_ref::AbstractMatrix{T},
+        src_indices::AbstractVector{Int},
+        origin::SVector{3, T},
+        e1::SVector{3, T},
+        e2::SVector{3, T},
+        e3::SVector{3, T};
+        n_slabs::Int = 20
+)::T where {T <: AbstractFloat}
+    n_src = length(src_indices)
+    n_src < 2 && return T(1.0e-4)
+    z_vals = Vector{T}(undef, n_src)
+    r_vals = Vector{T}(undef, n_src)
+    z_min = T(Inf)
+    z_max = T(-Inf)
+    r_min = T(Inf)
+    r_max = T(-Inf)
+    @inbounds for (k, si) in enumerate(src_indices)
+        x0 = SVector{3, T}(X_ref[1, si], X_ref[2, si], X_ref[3, si]) - origin
+        z0 = dot(x0, e3)
+        c10 = dot(x0, e1)
+        c20 = dot(x0, e2)
+        r20 = c10 * c10 + c20 * c20
+        r0 = r20 > zero(T) ? sqrt(r20) : zero(T)
+        z_vals[k] = z0
+        r_vals[k] = r0
+        z0 < z_min && (z_min = z0)
+        z0 > z_max && (z_max = z0)
+        r0 < r_min && (r_min = r0)
+        r0 > r_max && (r_max = r0)
+    end
+    z_span = max(z_max - z_min, zero(T))
+    r_span = max(r_max - r_min, zero(T))
+    base_hr = max(T(0.025) * r_span, T(1.0e-4))
+    r_span <= zero(T) && return base_hr
+    max_hr = max(T(0.35) * r_span, base_hr)
+    # Bin source radii into thin axial slabs so sloped blades keep true radial layer gaps
+    slabs = [T[] for _ in 1:n_slabs]
+    inv_z = z_span > zero(T) ? T(n_slabs) / z_span : zero(T)
+    @inbounds for k in 1:n_src
+        s_idx = z_span > zero(T) ?
+                clamp(floor(Int, (z_vals[k] - z_min) * inv_z) + 1, 1, n_slabs) : 1
+        push!(slabs[s_idx], r_vals[k])
+    end
+    dr_eff = zero(T)
+    for slab in slabs
+        length(slab) >= 2 || continue
+        sort!(slab)
+        @inbounds for i in 1:(length(slab) - 1)
+            gap = slab[i + 1] - slab[i]
+            gap > dr_eff && (dr_eff = gap)
+        end
+    end
+    return clamp(max(base_hr, T(1.5) * dr_eff), base_hr, max_hr)
+end
+
 """
     build_swirl_field(X_ref, X_def, src_indices, cs; hz = nothing, hr = nothing, L_decay = nothing, anchor_indices = Int[]) -> SwirlField
 
@@ -35,10 +91,13 @@ coordinates `X_def` over moving blade surface indices `src_indices` in cylindric
 coordinate system `cs`.
 
 Optional `anchor_indices` append stationary (`Δθ = 0`) samples to pin non-axisymmetric
-fixed boundaries. When bandwidths `hz` or `hr` are omitted, they scale automatically to
-~2.5% of the blade meridional axial/radial extent. Outside the blade `(z, r)` bounding
-box, the field decays smoothly with Gaussian envelope length `L_decay` (default ~80% of
-the larger meridional span), avoiding numerical underflow cliffs in upstream/downstream ducts.
+fixed boundaries. When bandwidths `hz` or `hr` are omitted, `hz` scales to ~2.5% of the
+blade axial extent, while `hr` uses ~2.5% of the radial extent raised by an axial-slab
+Nyquist floor (`1.5 ×` max intra-slab radial gap across 20 thin axial slabs on `X_ref`,
+capped at 35% of the radial extent) to suppress kernel ripple on coarse blades. Outside
+the blade `(z, r)` bounding box, the field decays smoothly with Gaussian envelope length
+`L_decay` (default ~80% of the larger meridional span), avoiding numerical underflow
+cliffs in upstream/downstream ducts.
 """
 function build_swirl_field(
         X_ref::AbstractMatrix{T},
@@ -115,8 +174,17 @@ function build_swirl_field(
     r_span = max(r_max_s - r_min_s, zero(Te))
     hz_val = hz === nothing ? max(Te(0.025) * z_span, Te(1.0e-4)) :
              max(Te(hz), Te(1.0e-12))
-    hr_val = hr === nothing ? max(Te(0.025) * r_span, Te(1.0e-4)) :
-             max(Te(hr), Te(1.0e-12))
+    hr_val = if hr === nothing
+        origin_ref = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
+        e1_ref = SVector{3, T}(T(e1f[1]), T(e1f[2]), T(e1f[3]))
+        e2_ref = SVector{3, T}(T(e2f[1]), T(e2f[2]), T(e2f[3]))
+        e3_ref = SVector{3, T}(T(e3f[1]), T(e3f[2]), T(e3f[3]))
+        Te(_nyquist_radial_bandwidth(
+            X_ref, src_indices, origin_ref, e1_ref, e2_ref, e3_ref
+        ))
+    else
+        max(Te(hr), Te(1.0e-12))
+    end
     L_dec = L_decay === nothing ? max(Te(0.8) * max(z_span, r_span), Te(1.0e-3)) :
             Te(L_decay)
     inv_Ldec2 = isfinite(L_dec) && L_dec > zero(Te) ? inv(L_dec * L_dec) : zero(Te)

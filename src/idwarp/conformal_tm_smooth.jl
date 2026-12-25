@@ -11,7 +11,8 @@
 
 @inline function _tm_corner_T(
         cid::Int, topo::_ConformalZoneTopology{T},
-        u::Matrix{T}
+        u::Matrix{T}, s1::Vector{T},
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv
 )::SMatrix{3, 3, T, 9} where {T <: AbstractFloat}
     @inbounds begin
         v2c = topo.v2c
@@ -25,8 +26,44 @@
             u[1, c2] - u[1, c0], u[2, c2] - u[2, c0], u[3, c2] - u[3, c0],
             u[1, c3] - u[1, c0], u[2, c3] - u[2, c0], u[3, c3] - u[3, c0]
         )
-        return A * topo.Winv[cid]
+        return _tm_apply_eg_left(s1[cid], A) * Winv_eff[cid]
     end
+end
+
+function _tm_build_corner_gauge_and_target!(
+        s1_corner::Vector{T},
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}},
+        topo::_ConformalZoneTopology{T},
+        s0_vert::Vector{T},
+        s1_vert::Vector{T},
+        k1_vert::Vector{T}
+)::Nothing where {T <: AbstractFloat}
+    vr = topo.v_raw
+    @inbounds for cid in 1:topo.n_corners
+        v0, v1, v2, v3 = vr[1, cid], vr[2, cid], vr[3, cid], vr[4, cid]
+        s0_c = T(0.25) * (s0_vert[v0] + s0_vert[v1] + s0_vert[v2] + s0_vert[v3])
+        s1_corner[cid] = T(0.25) * (s1_vert[v0] + s1_vert[v1] + s1_vert[v2] + s1_vert[v3])
+        k1_c = T(0.25) * (k1_vert[v0] + k1_vert[v1] + k1_vert[v2] + k1_vert[v3])
+        # Preserve baseline corner angles while scaling target edge lengths by local F_2D stretch
+        W_g = _tm_apply_eg_left(s0_c, topo.E0[cid])
+        w1 = SVector{3, T}(W_g[1, 1], W_g[2, 1], W_g[3, 1])
+        w2 = SVector{3, T}(W_g[1, 2], W_g[2, 2], W_g[3, 2])
+        w3 = SVector{3, T}(W_g[1, 3], W_g[2, 3], W_g[3, 3])
+        n1, n2, n3 = norm(w1), norm(w2), norm(w3)
+        sc1 = n1 > T(1.0e-30) ? norm(SVector{3, T}(k1_c * w1[1], w1[2], w1[3])) / n1 :
+              one(T)
+        sc2 = n2 > T(1.0e-30) ? norm(SVector{3, T}(k1_c * w2[1], w2[2], w2[3])) / n2 :
+              one(T)
+        sc3 = n3 > T(1.0e-30) ? norm(SVector{3, T}(k1_c * w3[1], w3[2], w3[3])) / n3 :
+              one(T)
+        G0 = topo.Winv[cid]
+        Winv_eff[cid] = SMatrix{3, 3, T, 9}(
+            G0[1, 1] / sc1, G0[2, 1] / sc2, G0[3, 1] / sc3,
+            G0[1, 2] / sc1, G0[2, 2] / sc2, G0[3, 2] / sc3,
+            G0[1, 3] / sc1, G0[2, 3] / sc2, G0[3, 3] / sc3
+        )
+    end
+    return nothing
 end
 
 @inline function _tm_slot_grad_vec(
@@ -45,7 +82,8 @@ end
 end
 
 function _tm_corner_stats(
-        topo::_ConformalZoneTopology{T}, u::Matrix{T}, delta::T
+        topo::_ConformalZoneTopology{T}, u::Matrix{T}, s1::Vector{T}, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv
 )::Tuple{T, Int, T} where {T <: AbstractFloat}
     min_tau = T(Inf)
     n_neg = 0
@@ -53,7 +91,7 @@ function _tm_corner_stats(
     @inbounds for cid in 1:topo.n_corners
         w = topo.wt[cid]
         w <= zero(T) && continue
-        M = _tm_corner_T(cid, topo, u)
+        M = _tm_corner_T(cid, topo, u, s1, Winv_eff)
         tau = det(M)
         tau < min_tau && (min_tau = tau)
         tau <= zero(T) && (n_neg += 1)
@@ -72,7 +110,8 @@ function _tm_corner_stats(
 end
 
 function _tm_local_vertex_egh(
-        cc::Int, topo::_ConformalZoneTopology{T}, u::Matrix{T}, delta::T
+        cc::Int, topo::_ConformalZoneTopology{T}, u::Matrix{T}, s1::Vector{T}, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv
 ) where {T <: AbstractFloat}
     E0 = zero(T)
     g = zero(SVector{3, T})
@@ -81,7 +120,7 @@ function _tm_local_vertex_egh(
         cid = topo.inc_cid[idx]
         w = topo.wt[cid]
         w <= zero(T) && continue
-        M = _tm_corner_T(cid, topo, u)
+        M = _tm_corner_T(cid, topo, u, s1, Winv_eff)
         tau = det(M)
         (delta <= zero(T) && tau <= zero(T)) && return T(Inf), g, H
         chi, chip, chipp = regularized_det(tau, delta)
@@ -89,26 +128,30 @@ function _tm_local_vertex_egh(
         p_chi = chi^(-T(2) / T(3))
         f = sum(abs2, M)
         E0 += w * (f * p_chi / T(3))
-        sp = _tm_slot_grad_vec(topo.Winv[cid], topo.inc_pos[idx])
+        sp = _tm_slot_grad_vec(Winv_eff[cid], topo.inc_pos[idx])
         tp = M * sp
         ap = _tm_cofactor(M) * sp
         ax = chip / chi
         bx = chipp / chi - (T(5) / T(3)) * ax * ax
         sc = w * (T(2) / T(3)) * p_chi
-        g += sc * (tp - (f * ax / T(3)) * ap)
+        g_m = sc * (tp - (f * ax / T(3)) * ap)
         sp2 = dot(sp, sp)
-        H += sc * (
+        H_m = sc * (
             SMatrix{3, 3, T, 9}(sp2, 0, 0, 0, sp2, 0, 0, 0, sp2) -
             (T(2) / T(3)) * ax * (tp * ap' + ap * tp') -
             (f * bx / T(3)) * (ap * ap')
         )
+        # Exact chain rule for M = E_g(s1[cid]) * A * W_g^{-1}
+        s1_c = s1[cid]
+        g += _tm_apply_eg_t_grad(s1_c, g_m)
+        H += _tm_apply_eg_t_hess_eg(s1_c, H_m)
     end
     return E0, g, H
 end
 
 function _tm_local_vertex_energy(
-        cc::Int, topo::_ConformalZoneTopology{T}, u::Matrix{T},
-        delta::T
+        cc::Int, topo::_ConformalZoneTopology{T}, u::Matrix{T}, s1::Vector{T},
+        delta::T; Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv
 )::Tuple{T, T} where {T <: AbstractFloat}
     E0 = zero(T)
     min_tau = T(Inf)
@@ -116,7 +159,7 @@ function _tm_local_vertex_energy(
         cid = topo.inc_cid[idx]
         w = topo.wt[cid]
         w <= zero(T) && continue
-        M = _tm_corner_T(cid, topo, u)
+        M = _tm_corner_T(cid, topo, u, s1, Winv_eff)
         tau = det(M)
         tau < min_tau && (min_tau = tau)
         (delta <= zero(T) && tau <= zero(T)) && return T(Inf), tau
@@ -185,12 +228,13 @@ end
 end
 
 @inline function _tm_newton_vertex!(
-        u::Matrix{T}, topo::_ConformalZoneTopology{T}, dof_mask::Vector{Int},
-        cc::Int, delta::T
+        u::Matrix{T}, topo::_ConformalZoneTopology{T}, s1::Vector{T},
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}},
+        dof_mask::Vector{Int}, cc::Int, delta::T
 )::Nothing where {T <: AbstractFloat}
     @inbounds m = dof_mask[cc]
     m == 0 && return nothing
-    E0, g, H = _tm_local_vertex_egh(cc, topo, u, delta)
+    E0, g, H = _tm_local_vertex_egh(cc, topo, u, s1, delta; Winv_eff = Winv_eff)
     !isfinite(E0) && return nothing
     d = _tm_masked_step(g, H, m)
     dg = dot(d, g)
@@ -204,7 +248,7 @@ end
             u[2, cc] = u02 + alpha * d[2]
             u[3, cc] = u03 + alpha * d[3]
         end
-        E1, mt = _tm_local_vertex_energy(cc, topo, u, delta)
+        E1, mt = _tm_local_vertex_energy(cc, topo, u, s1, delta; Winv_eff = Winv_eff)
         if isfinite(E1) && E1 < E0 + T(1.0e-4) * alpha * dg &&
            (delta > zero(T) || mt > zero(T))
             accepted = true
@@ -223,13 +267,14 @@ end
 end
 
 function _tm_colored_newton!(
-        u::Matrix{T}, topo::_ConformalZoneTopology{T}, dof_mask::Vector{Int},
-        n_sweeps::Int, delta::T; threaded::Bool = true
+        u::Matrix{T}, topo::_ConformalZoneTopology{T}, s1::Vector{T},
+        dof_mask::Vector{Int}, n_sweeps::Int, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv, threaded::Bool = true
 )::Nothing where {T <: AbstractFloat}
     for _ in 1:n_sweeps
         for color_nodes in topo.colors
             _cf_for_each(length(color_nodes), threaded, 64) do idx
-                _tm_newton_vertex!(u, topo, dof_mask, color_nodes[idx], delta)
+                _tm_newton_vertex!(u, topo, s1, Winv_eff, dof_mask, color_nodes[idx], delta)
             end
         end
     end
@@ -238,8 +283,9 @@ end
 
 function _tm_global_fixeta_eg!(
         g_out::Vector{T}, m_inv::Union{Nothing, Matrix{T}},
-        topo::_ConformalZoneTopology{T}, u::Matrix{T}, dof_mask::Vector{Int},
-        delta::T; threaded::Bool = true
+        topo::_ConformalZoneTopology{T}, u::Matrix{T}, s1::Vector{T},
+        dof_mask::Vector{Int}, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv, threaded::Bool = true
 )::Tuple{T, T} where {T <: AbstractFloat}
     nc = topo.n_canon
     need_h = m_inv !== nothing
@@ -261,7 +307,7 @@ function _tm_global_fixeta_eg!(
             w = topo.wt[cid]
             w <= zero(T) && continue
             slot = topo.inc_pos[idx]
-            M = _tm_corner_T(cid, topo, u)
+            M = _tm_corner_T(cid, topo, u, s1, Winv_eff)
             tau = det(M)
             slot == 1 && tau < mt_loc[tid] && (mt_loc[tid] = tau)
             if delta <= zero(T) && tau <= zero(T)
@@ -278,7 +324,7 @@ function _tm_global_fixeta_eg!(
             f = sum(abs2, M)
             slot == 1 && (Ec += w * (f * p_chi / T(3)))
             if m > 0
-                sp = _tm_slot_grad_vec(topo.Winv[cid], slot)
+                sp = _tm_slot_grad_vec(Winv_eff[cid], slot)
                 tp = M * sp
                 ap = _tm_cofactor(M) * sp
                 ax = chip / chi
@@ -334,8 +380,8 @@ function _tm_global_fixeta_eg!(
 end
 
 function _tm_global_energy_mintau(
-        topo::_ConformalZoneTopology{T}, u::Matrix{T}, delta::T;
-        threaded::Bool = true
+        topo::_ConformalZoneTopology{T}, u::Matrix{T}, s1::Vector{T}, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv, threaded::Bool = true
 )::Tuple{T, T} where {T <: AbstractFloat}
     n_t = max(1, Threads.maxthreadid())
     e_loc = zeros(T, n_t)
@@ -345,7 +391,7 @@ function _tm_global_energy_mintau(
         @inbounds begin
             w = topo.wt[cid]
             if w > zero(T)
-                M = _tm_corner_T(cid, topo, u)
+                M = _tm_corner_T(cid, topo, u, s1, Winv_eff)
                 tau = det(M)
                 tau < mt_loc[tid] && (mt_loc[tid] = tau)
                 if delta <= zero(T) && tau <= zero(T)
@@ -378,7 +424,9 @@ end
 end
 
 function _tm_block_jacobi_lbfgs!(
-        u::Matrix{T}, topo::_ConformalZoneTopology{T}, dof_mask::Vector{Int}, delta::T;
+        u::Matrix{T}, topo::_ConformalZoneTopology{T}, s1::Vector{T},
+        dof_mask::Vector{Int}, delta::T;
+        Winv_eff::Vector{SMatrix{3, 3, T, 9}} = topo.Winv,
         m_hist::Int = 10, max_iter::Int = 30, refresh_every::Int = 10,
         gtol::T = T(1.0e-5), rel_etol::T = T(1.0e-5), tau_floor::T = zero(T),
         threaded::Bool = true
@@ -400,7 +448,9 @@ function _tm_block_jacobi_lbfgs!(
     hist_len = 0
     hist_head = 0
 
-    E, _ = _tm_global_fixeta_eg!(g, m_inv, topo, u, dof_mask, delta; threaded = threaded)
+    E, _ = _tm_global_fixeta_eg!(
+        g, m_inv, topo, u, s1, dof_mask, delta; Winv_eff = Winv_eff, threaded = threaded
+    )
     !isfinite(E) && return nothing
 
     for it in 1:max_iter
@@ -452,7 +502,9 @@ function _tm_block_jacobi_lbfgs!(
                     u[2, cc] = u_base[2, cc] + alpha * d[2 * cc]
                 end
             end
-            E_try, mt_try = _tm_global_energy_mintau(topo, u, delta; threaded = threaded)
+            E_try, mt_try = _tm_global_energy_mintau(
+                topo, u, s1, delta; Winv_eff = Winv_eff, threaded = threaded
+            )
             pos_ok = delta > zero(T) || (mt_try > zero(T) && mt_try >= tau_floor)
             if isfinite(E_try) && E_try < E + T(1.0e-4) * alpha * dg && pos_ok
                 E_new = E_try
@@ -473,8 +525,8 @@ function _tm_block_jacobi_lbfgs!(
         rel_drop = (E - E_new) / max(one(T), abs(E))
         E = E_new
         _tm_global_fixeta_eg!(
-            g_new, (it % refresh_every == 0) ? m_inv : nothing, topo, u, dof_mask, delta;
-            threaded = threaded
+            g_new, (it % refresh_every == 0) ? m_inv : nothing, topo, u, s1, dof_mask, delta;
+            Winv_eff = Winv_eff, threaded = threaded
         )
         next_slot = mod1(hist_head + 1, m_hist)
         s_vec, y_vec = s_hist[next_slot], y_hist[next_slot]
@@ -509,6 +561,7 @@ function smooth_conformal_tm!(
         smoother::ConformalTMSmoother{T},
         blk1::BSplineFFD{2, T};
         has_2d_delta::Bool = true,
+        n_post_sweeps::Int = 0,
         threaded::Bool = true
 )::Bool where {T <: AbstractFloat}
     chart, topo = smoother.chart, smoother.topo
@@ -519,6 +572,15 @@ function smooth_conformal_tm!(
     u_i = Vector{T}(undef, nv)
     map_to_conformal_chart!(
         sig_i, th_i, eta_i, u_i, chart, blk1, X_vol; threaded = threaded)
+
+    s1_vert = Vector{T}(undef, nv)
+    k1_vert = Vector{T}(undef, nv)
+    compute_chart_shear_and_stretch!(
+        s1_vert, k1_vert, chart, blk1, u_i, eta_i; threaded = threaded)
+    s1_corner = Vector{T}(undef, topo.n_corners)
+    Winv_eff = Vector{SMatrix{3, 3, T, 9}}(undef, topo.n_corners)
+    _tm_build_corner_gauge_and_target!(
+        s1_corner, Winv_eff, topo, chart.s0_vert, s1_vert, k1_vert)
 
     u = zeros(T, 3, topo.n_canon)
     sig0, th0, eta0 = chart.sig0, chart.th0, chart.eta0
@@ -531,7 +593,7 @@ function smooth_conformal_tm!(
         end
     end
 
-    mt0, nn0, _ = _tm_corner_stats(topo, u, zero(T))
+    mt0, nn0, _ = _tm_corner_stats(topo, u, s1_corner, zero(T); Winv_eff = Winv_eff)
     (!has_2d_delta && mt0 > zero(T)) && return false
 
     # Phase 1: monotone determinant-regularized 3D untangling with best-state rollback guard
@@ -542,8 +604,12 @@ function smooth_conformal_tm!(
         mt_best = mt0
         del = max(T(1.0e-2), T(0.5) * abs(mt0))
         for _ in 1:8
-            _tm_colored_newton!(u, topo, topo.mask_3d, 8, del; threaded = threaded)
-            mt_zero, nn_zero, _ = _tm_corner_stats(topo, u, zero(T))
+            _tm_colored_newton!(
+                u, topo, s1_corner, topo.mask_3d, 8, del;
+                Winv_eff = Winv_eff, threaded = threaded
+            )
+            mt_zero, nn_zero, _ = _tm_corner_stats(
+                topo, u, s1_corner, zero(T); Winv_eff = Winv_eff)
             if nn_zero < nn_best || (nn_zero == nn_best && mt_zero > mt_best)
                 copyto!(u_best, u)
                 nn_best = nn_zero
@@ -563,18 +629,25 @@ function smooth_conformal_tm!(
 
     # Phase 2: colored local Newton sweeps with eta locked to preserve wall y+
     _tm_colored_newton!(
-        u, topo, topo.mask_fixed_eta, smoother.n_local_sweeps, del_run; threaded = threaded)
-    mt_p2, _, _ = _tm_corner_stats(topo, u, del_run)
+        u, topo, s1_corner, topo.mask_fixed_eta, smoother.n_local_sweeps, del_run;
+        Winv_eff = Winv_eff, threaded = threaded)
+    mt_p2, _, _ = _tm_corner_stats(topo, u, s1_corner, del_run; Winv_eff = Winv_eff)
     tau_floor = (del_run == zero(T) && mt_p2 > zero(T)) ? T(0.25) * mt_p2 : zero(T)
 
     # Phase 3: global block-Jacobi-preconditioned L-BFGS on (sigma, theta)
     _tm_block_jacobi_lbfgs!(
-        u, topo, topo.mask_fixed_eta, del_run;
+        u, topo, s1_corner, topo.mask_fixed_eta, del_run;
+        Winv_eff = Winv_eff,
         m_hist = smoother.m_hist,
         max_iter = smoother.max_lbfgs_iters,
         tau_floor = tau_floor,
         threaded = threaded
     )
+    if n_post_sweeps > 0
+        _tm_colored_newton!(
+            u, topo, s1_corner, topo.mask_fixed_eta, n_post_sweeps, del_run;
+            Winv_eff = Winv_eff, threaded = threaded)
+    end
 
     sig_out = Vector{T}(undef, nv)
     th_out = Vector{T}(undef, nv)

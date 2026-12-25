@@ -208,4 +208,32 @@ using StaticArrays
         @test fc_def.turbomachinery.swirl_preconditioning == false
         @test !haskey(MeshAmoeba._turbo_to_dict(fc_def.turbomachinery), "swirl_preconditioning")
     end
+
+    @testset "Axial-slab Nyquist radial bandwidth on sloped coarse blade" begin
+        # Sloped blade with 10 radial stations per axial station (dr_layer ~ 0.1 * r_span)
+        n_z = 3
+        n_r = 10
+        n_pts = n_z * n_r
+        Xr = Matrix{Float64}(undef, 3, n_pts)
+        Xd = Matrix{Float64}(undef, 3, n_pts)
+        k = 0
+        for iz in 1:n_z, ir in 1:n_r
+
+            k += 1
+            z = 0.04 * (iz - 1)
+            r = 0.05 + 0.01 * (iz - 1) + 0.05 * (ir - 1) / (n_r - 1)
+            dth = 0.15 * (ir - 1) / (n_r - 1)
+            Xr[:, k] .= (r, 0.0, z)
+            Xd[:, k] .= (r * cos(dth), r * sin(dth), z)
+        end
+        sf_nyq = build_swirl_field(Xr, Xd, collect(1:n_pts), cs; L_decay = Inf)
+        hr_eff = 1.0 / sqrt(sf_nyq.inv_hr2)
+        dr_layer = 0.05 / (n_r - 1)
+        @test hr_eff >= 1.5 * dr_layer - 1.0e-12
+        # Verify smooth linear-like swirl profile at mid-chord (tiny second difference)
+        rs = collect(range(0.062, 0.108; length = 25))
+        vals = [eval_swirl_dtheta(sf_nyq, 0.04, r) for r in rs]
+        d2 = [vals[i + 1] - 2.0 * vals[i] + vals[i - 1] for i in 2:(length(vals) - 1)]
+        @test maximum(abs, d2) < 1.0e-3
+    end
 end

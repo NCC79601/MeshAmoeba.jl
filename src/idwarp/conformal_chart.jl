@@ -221,6 +221,26 @@ function invert_sigma_1d(
     return u
 end
 
+"""
+    dsigma_deta(blk, u_c, u, vt, H0, hub, shroud; eps=1e-4) -> T
+
+Evaluate the chart-gauge spanwise shear slope `(∂σ/∂η)|_u = (1/H₀)(∂σ/∂ṽ)|_u` using
+`[0, 1]`-clamped central (interior) or one-sided (endwall) finite differences.
+"""
+function dsigma_deta(
+        blk::BSplineFFD{2, T}, u_c::T, u::T, vt::T, H0::T,
+        hub::_BoundaryCurveV{T}, shroud::_BoundaryCurveV{T};
+        eps::T = T(1.0e-4)
+)::T where {T <: AbstractFloat}
+    v_lo = max(zero(T), vt - eps)
+    v_hi = min(one(T), vt + eps)
+    dv = v_hi - v_lo
+    dv <= zero(T) && return zero(T)
+    s_lo = _eval_sigma_clamped(blk, u_c, u, v_lo, hub, shroud)
+    s_hi = _eval_sigma_clamped(blk, u_c, u, v_hi, hub, shroud)
+    return (s_hi - s_lo) / (dv * max(H0, T(1.0e-12)))
+end
+
 @inline function _cf_for_each(f, n::Int, threaded::Bool, min_par::Int = 256)
     if threaded && n >= min_par
         Threads.@threads :static for j in 1:n
@@ -276,6 +296,7 @@ struct ConformalFlowpathChart{T <: AbstractFloat}
     sig0::Vector{T}
     th0::Vector{T}
     eta0::Vector{T}
+    s0_vert::Vector{T}
     hub_verts::Vector{Int}
     shroud_verts::Vector{Int}
 end
@@ -368,19 +389,53 @@ function build_conformal_flowpath_chart(
 
     sig0 = Vector{T}(undef, nv)
     eta0 = Vector{T}(undef, nv)
+    s0_vert = Vector{T}(undef, nv)
     _cf_for_each(nv, threaded) do j
         @inbounds begin
             sig0[j] = _eval_sigma_clamped(blk0, u_c, u0[j], vt0[j], hub_curve, shroud_curve)
             eta0[j] = H0 * vt0[j]
+            s0_vert[j] = dsigma_deta(blk0, u_c, u0[j], vt0[j], H0, hub_curve, shroud_curve)
         end
     end
 
     return ConformalFlowpathChart{T}(
         orig, e1, e2, e3, th_ref, u_c, H0,
         hub_curve, shroud_curve, blk0, st0, sp0, sx0,
-        u0, v0_raw, vt0, sig0, th0, eta0,
+        u0, v0_raw, vt0, sig0, th0, eta0, s0_vert,
         collect(Int, hub_verts), collect(Int, shroud_verts)
     )
+end
+
+"""
+    compute_chart_shear_and_stretch!(s_vert, k1_vert, chart, blk1, u_arr, eta_arr; threaded=true) -> nothing
+
+Evaluate per-vertex gauge shear slope `s₁ = (∂σ₁/∂η)|_u` and local meridional stretch
+ratio `κ₁ = dσ₁/du / dσ₀/du` at the same deformed coordinates `(u_arr, eta_arr / H₀)`.
+"""
+function compute_chart_shear_and_stretch!(
+        s_vert::Vector{T},
+        k1_vert::Vector{T},
+        chart::ConformalFlowpathChart{T},
+        blk1::BSplineFFD{2, T},
+        u_arr::AbstractVector{T},
+        eta_arr::AbstractVector{T};
+        threaded::Bool = true
+)::Nothing where {T <: AbstractFloat}
+    nv = length(s_vert)
+    u_c, H0 = chart.u_c, chart.H0
+    hub, shroud = chart.hub_curve, chart.shroud_curve
+    blk0 = chart.blk0
+    _cf_for_each(nv, threaded) do j
+        @inbounds begin
+            uj = u_arr[j]
+            vtj = clamp(eta_arr[j] / H0, zero(T), one(T))
+            s_vert[j] = dsigma_deta(blk1, u_c, uj, vtj, H0, hub, shroud)
+            d0 = dsigma_du(blk0, uj, vtj, hub, shroud)
+            d1 = dsigma_du(blk1, uj, vtj, hub, shroud)
+            k1_vert[j] = (d0 > T(1.0e-30) && d1 > T(1.0e-30)) ? d1 / d0 : one(T)
+        end
+    end
+    return nothing
 end
 
 """
