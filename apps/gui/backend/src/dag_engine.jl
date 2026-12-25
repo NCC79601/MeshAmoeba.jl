@@ -2345,6 +2345,8 @@ function handle_node_action!(
                 handle_constraints!(st, body)
             elseif dom == "ref_geom"
                 handle_ref_geom!(st, body)
+            elseif haskey(body, "section")
+                handle_config_sections!(st, body)
             elseif act in ("create", "update", "delete", "rename", "move", "reorder")
                 if haskey(body, "target_indices") || haskey(body, "order")
                     handle_dv!(st, body)

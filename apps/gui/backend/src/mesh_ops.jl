@@ -132,6 +132,7 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
     axisym_boundaries = Vector{Vector{MeshAmoeba._AutoAxisymmetricBoundary{Float64}}}(
         undef, n_z
     )
+    tm_specs = Vector{Union{Nothing, MeshAmoeba._ZoneTMSmoothSpec}}(nothing, n_z)
     for iz in 1:n_z
         b2_idx = zone_2d_block_idx[iz]
         sm_iz, sl_iz = MeshAmoeba._build_zone_endwall_maps(
@@ -147,6 +148,10 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
             zc = cfg.mesh.zones[iz], mov_local = mov_locals[iz], slides = sl_iz,
             block_idx_2d = b2_idx
         )
+        tm_specs[iz] = MeshAmoeba._build_zone_tm_smooth_spec(
+            cfg.mesh, cfg.mesh.zones[iz], sess.mesh.zones[iz],
+            ew_patches, mp_patches, stages[iz].topo.symmetry
+        )
     end
     has_auto_ew = any(!isnothing, spanwise_maps) || any(!isempty, endwall_slides)
     _, post_vol_ew = has_auto_ew ?
@@ -160,7 +165,8 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         old_sm.coord_sys, mov_locals,
         old_sm.P0_2d, old_sm.n_cp_2d, old_sm.clamped_2d, old_sm.meridional_parents_3d,
         old_sm.child3d_par_embs_2d, old_sm.has_2d_parent, spanwise_maps,
-        endwall_slides, axisym_boundaries, zone_2d_block_idx
+        endwall_slides, axisym_boundaries, zone_2d_block_idx,
+        old_sm.swirl_preconditioning, old_sm.swirl_decay_zones, tm_specs
     )
     pipe = DeformationPipeline(
         new_sm, Tuple(stages);

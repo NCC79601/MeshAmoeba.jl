@@ -286,8 +286,9 @@ end
 
 Intersect axis-aligned plane `x[axis] = position` with volume cells of `zone_index` using
 half-open straddling (`dmin < 0 <= dmax`) to avoid coplanar face duplication. Returns
-triangulated cross-section vertices, per-cell scaled Jacobians, and `n_inverted` (count of
-sliced cells with `cell_volume <= 0`).
+triangulated cross-section vertices, deduplicated polygon-boundary `edge_positions`
+(omitting internal fan-triangulation diagonals), per-cell scaled Jacobians, and
+`n_inverted` (count of sliced cells with `cell_volume <= 0`).
 """
 function extract_volume_slice(
         st::GUIState,
@@ -310,7 +311,27 @@ function extract_volume_slice(
             throw(ArgumentError("`zone_index` ($zone_index) outside 1:$(length(zones))."))
         zone = zones[zone_index]
         coords = zone.coords
+        x_min, x_max = Inf, -Inf
+        y_min, y_max = Inf, -Inf
+        z_min, z_max = Inf, -Inf
+        @inbounds for j in axes(coords, 2)
+            vx, vy, vz = coords[1, j], coords[2, j], coords[3, j]
+            vx < x_min && (x_min = vx)
+            vx > x_max && (x_max = vx)
+            vy < y_min && (y_min = vy)
+            vy > y_max && (y_max = vy)
+            vz < z_min && (z_min = vz)
+            vz > z_max && (z_max = vz)
+        end
+        if !isfinite(x_min)
+            x_min, x_max, y_min, y_max, z_min, z_max = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        end
+        bbox_span = max(x_max - x_min, y_max - y_min, z_max - z_min, 1.0e-12)
+        q_step = max(1.0e-7 * bbox_span, 1.0e-12)
+        inv_q = 1.0 / q_step
         positions = Float64[]
+        edge_positions = Float64[]
+        seen_edges = Set{NTuple{6, Int}}()
         sj_values = Float64[]
         min_sj = Inf
         max_sj = -Inf
@@ -355,8 +376,30 @@ function extract_volume_slice(
             max_sj = max(max_sj, sj)
             cell_volume(zone, c) <= 0.0 && (n_inv += 1)
             n_sliced += 1
+            np_poly = length(pts_buf)
+            for i in 1:np_poly
+                pa = pts_buf[i]
+                pb = pts_buf[i == np_poly ? 1 : i + 1]
+                ka = (
+                    round(Int, (pa[1] - x_min) * inv_q),
+                    round(Int, (pa[2] - y_min) * inv_q),
+                    round(Int, (pa[3] - z_min) * inv_q)
+                )
+                kb = (
+                    round(Int, (pb[1] - x_min) * inv_q),
+                    round(Int, (pb[2] - y_min) * inv_q),
+                    round(Int, (pb[3] - z_min) * inv_q)
+                )
+                ka == kb && continue
+                skey = ka <= kb ? (ka[1], ka[2], ka[3], kb[1], kb[2], kb[3]) :
+                       (kb[1], kb[2], kb[3], ka[1], ka[2], ka[3])
+                if !(skey in seen_edges)
+                    push!(seen_edges, skey)
+                    append!(edge_positions, (pa[1], pa[2], pa[3], pb[1], pb[2], pb[3]))
+                end
+            end
             p1 = pts_buf[1]
-            for i in 2:(length(pts_buf) - 1)
+            for i in 2:(np_poly - 1)
                 p2, p3 = pts_buf[i], pts_buf[i + 1]
                 append!(positions, (p1[1], p1[2], p1[3], p2[1], p2[2], p2[3],
                     p3[1], p3[2], p3[3]))
@@ -367,6 +410,7 @@ function extract_volume_slice(
             "ok" => true,
             "n_tris" => length(sj_values),
             "positions" => positions,
+            "edge_positions" => edge_positions,
             "sj_values" => sj_values,
             "min_sj" => isfinite(min_sj) ? min_sj : 0.0,
             "max_sj" => isfinite(max_sj) ? max_sj : 0.0,

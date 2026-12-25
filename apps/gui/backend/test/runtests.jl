@@ -307,6 +307,29 @@ end
                 sl = JSON3.read(String(r_sl.body))
                 @test sl["ok"] == true
                 @test sl["n_tris"] > 0
+                @test haskey(sl, "edge_positions")
+                @test !isempty(sl["edge_positions"])
+                @test length(sl["edge_positions"]) % 6 == 0
+                # Exact single-hexahedron slice emits 4 boundary edges (zero diagonal).
+                hex_coords = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+                              0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+                              0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+                z_hex = UnstructuredZone(
+                    "hex", hex_coords, [UInt8(17)], collect(1:8), [1, 9],
+                    Dict{String, BoundaryPatch}()
+                )
+                st_hex = GUIState()
+                st_hex.session = DeformationSession(
+                    st.config, DeformableMesh([z_hex]), st.session.ref_geom,
+                    nothing, st.session.design_vars, st.session.surface_constraints,
+                    st.session.pipeline, st.session.constraints,
+                    st.session.constraint_zone_ids, st.session.constraint_local_maps,
+                    st.session.zone_s2v, st.session.n_dv, st.session.n_constraints,
+                    nothing, st.session.post_volume_constraints
+                )
+                sl_hex = extract_volume_slice(st_hex, 1, "z", 0.5)
+                @test sl_hex["n_tris"] == 2
+                @test length(sl_hex["edge_positions"]) == 24
 
                 coords_before = copy(st.session.mesh.zones[1].coords)
                 r_st = HTTP.post(
@@ -1849,18 +1872,51 @@ end
                 v_def = reinterpret(Float32, mag1_def[(o1_def + 1):(o1_def + nv_b * 12)])
                 @test maximum(abs.(v_def .- v_base)) > Float32(1.0e-4)
 
-                # 2. preview_idwarp toggle endpoint & POST /api/volume/run includes negative_cells
+                # 2. preview_idwarp toggle BEFORE first Run Volume must not revert to undeformed X_vol0
+                v0_snap = copy(st.surfaces[1].verts)
+                lock(st.lock) do
+                    st.preview_idwarp = false
+                    if size(st.cp_deltas, 2) > 0
+                        st.cp_deltas[1, 1] += 1.0e-3
+                    elseif size(st.alpha, 1) > 0
+                        st.alpha[1] += 1.0e-2
+                    end
+                    MeshAmoebaGUI.eval_surface_fast!(st; run_preview = false, mark_volume_stale = false)
+                end
+                j_pw_pre = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => true))).body))
+                @test j_pw_pre["preview_idwarp"] == true
+                if size(st.cp_deltas, 2) > 0 || size(st.alpha, 1) > 0
+                    @test maximum(abs.(st.surfaces[1].verts .- v0_snap)) > 0.0
+                end
+                # Restore CP/alpha before Run Volume check
+                lock(st.lock) do
+                    if size(st.cp_deltas, 2) > 0
+                        st.cp_deltas[1, 1] -= 1.0e-3
+                    elseif size(st.alpha, 1) > 0
+                        st.alpha[1] -= 1.0e-2
+                    end
+                    MeshAmoebaGUI.eval_surface_fast!(st; run_preview = true, mark_volume_stale = false)
+                end
+
+                # 2b. preview_idwarp toggle AFTER Run Volume preserves volume_stale & restores smoothed verts
+                j_vr0 = JSON3.read(String(HTTP.post("$base/api/volume/run",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("max_negative_cells" => 50))).body))
+                @test j_vr0["ok"] == true
+                @test st.volume_stale == false
                 j_pw_off = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("enabled" => false))).body))
                 @test j_pw_off["preview_idwarp"] == false
+                @test j_pw_off["volume_stale"] == false
                 j_pw_on = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("enabled" => true))).body))
                 @test j_pw_on["preview_idwarp"] == true
-                j_vr = JSON3.read(String(HTTP.post("$base/api/volume/run",
-                    ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("max_negative_cells" => 50))).body))
+                @test j_pw_on["volume_stale"] == false
+                j_vr = j_vr0
                 @test j_vr["ok"] == true
                 @test haskey(j_vr, "negative_cells")
                 @test j_vr["negative_cells"]["total_negative"] == 0
@@ -3285,6 +3341,59 @@ end
                         "role" => string(r14_old_role)
                     )
                 )
+
+                # 6. Round 15: IDWarp config section mutation inside deform_mesh node preserves CP deltas
+                if isempty(r12_st.node_records)
+                    st_wf = MeshAmoebaGUI.synthesize_workflow_from_state(r12_st)
+                    r12_st.workflow = deepcopy(st_wf)
+                    MeshAmoebaGUI._seed_node_specs_from_config!(r12_st)
+                end
+                dm_nid = first(
+                    k for (k, v) in r12_st.node_records if v.kind == "deform_mesh"
+                )
+                d3_r15 = copy(r12_st.cp_deltas)
+                d2_r15 = copy(r12_st.cp_deltas_2d)
+                r_iw_sec = MeshAmoebaGUI.handle_node_action!(
+                    r12_st,
+                    dm_nid,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "rodrigues",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 0
+                        )
+                    )
+                )
+                @test r_iw_sec["idwarp"]["rotation_extractor"] == "rodrigues"
+                @test r12_st.config.idwarp.rotation_extractor === :rodrigues
+                @test r12_st.cp_deltas == d3_r15
+                @test r12_st.cp_deltas_2d == d2_r15
+                MeshAmoebaGUI.handle_node_action!(
+                    r12_st,
+                    dm_nid,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "procrustes",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 0
+                        )
+                    )
+                )
+                @test r12_st.config.idwarp.rotation_extractor === :procrustes
             finally
                 close(server)
             end

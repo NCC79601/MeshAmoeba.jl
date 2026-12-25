@@ -419,7 +419,20 @@ function _route_api(
         res = lock(st.lock) do
             st.preview_idwarp = enabled
             if st.session !== nothing && st.config !== nothing
-                eval_surface_fast!(st; run_preview = enabled)
+                if enabled && !st.volume_stale && st.last_quality !== nothing
+                    for iz in eachindex(st.surfaces)
+                        sc = st.surfaces[iz]
+                        z = st.session.mesh.zones[iz]
+                        @inbounds for k in eachindex(sc.vol_indices)
+                            gv = sc.vol_indices[k]
+                            sc.verts[1, k] = z.coords[1, gv]
+                            sc.verts[2, k] = z.coords[2, gv]
+                            sc.verts[3, k] = z.coords[3, gv]
+                        end
+                    end
+                else
+                    eval_surface_fast!(st; run_preview = enabled, mark_volume_stale = false)
+                end
             end
             state_dict(st)
         end

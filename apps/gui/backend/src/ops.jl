@@ -166,7 +166,7 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
                 sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
                 sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
-                sm.swirl_preconditioning, sm.swirl_decay_zones
+                sm.swirl_preconditioning, sm.swirl_decay_zones, sm.tm_specs
             )
             tmp_sm, P0_all
         else
@@ -382,7 +382,10 @@ function _compute_deformed_surfaces(st::GUIState)
 end
 
 function _eval_surface_fast_unlocked!(
-        st::GUIState; run_preview::Bool = true, need_world_xsurfs::Bool = true
+        st::GUIState;
+        run_preview::Bool = true,
+        need_world_xsurfs::Bool = true,
+        mark_volume_stale::Bool = true
 )
     t0 = time_ns()
     sess = st.session
@@ -432,7 +435,8 @@ function _eval_surface_fast_unlocked!(
             bemb = iz <= length(st.surf_2d_embs) ? st.surf_2d_embs[iz] : nothing
             apply_meridional_2d_map!(
                 sc.verts, ffd2d_blk, dP2_blk, sm.coord_sys;
-                base_emb = bemb, is_baseline = is_base, threaded = sess.pipeline.threaded
+                base_emb = bemb, is_baseline = is_base,
+                threaded = sess.pipeline.threaded
             )
         end
     else
@@ -490,22 +494,28 @@ function _eval_surface_fast_unlocked!(
         end
     end
     st.constraints_stale = true
-    st.last_quality !== nothing && (st.volume_stale = true)
+    mark_volume_stale && st.last_quality !== nothing && (st.volume_stale = true)
     return (time_ns() - t0) / 1.0e6, X_surfs
 end
 
 """
-    eval_surface_fast!(st::GUIState; run_preview = false) -> Float64
+    eval_surface_fast!(st::GUIState; run_preview = false, mark_volume_stale = true) -> Float64
 
 Fast surface-only evaluation skipping geometric constraints and marking
 `st.constraints_stale = true`. Preserves existing `:free` vertex positions when
 `run_preview == false` so continuous dragging stays at 60 FPS without snapping back.
-Caller must hold `st.lock`.
+Set `mark_volume_stale = false` when toggling preview display only without altering
+deformation parameters. Caller must hold `st.lock`.
 """
-function eval_surface_fast!(st::GUIState; run_preview::Bool = false)::Float64
+function eval_surface_fast!(
+        st::GUIState; run_preview::Bool = false, mark_volume_stale::Bool = true
+)::Float64
     (st.session === nothing || st.config === nothing) && return 0.0
     ms, _ = _eval_surface_fast_unlocked!(
-        st; run_preview = run_preview, need_world_xsurfs = false
+        st;
+        run_preview = run_preview,
+        need_world_xsurfs = false,
+        mark_volume_stale = mark_volume_stale
     )
     return ms
 end
