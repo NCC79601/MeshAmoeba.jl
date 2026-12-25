@@ -103,11 +103,36 @@ end
         @test rep_concave.n_negative_jacobian == 1
         @test !is_valid_quality(rep_concave)
 
-        # Verify physical BL stats, Bernstein hex validity, and surface clearance stats.
-        bl_st = wall_boundary_layer_stats(z_bl, [1, 2, 3, 4])
+        # Verify physical BL stats, tail percentiles, junction compatibility, Bernstein hex
+        # validity, and surface clearance stats.
+        bl_st = wall_boundary_layer_stats(z_bl, [1, 2, 3, 4]; X_base = bl_hexa)
         @test bl_st.n_samples == 1
         @test bl_st.min_h ≈ 1.0e-6 rtol = 1.0e-12
         @test bl_st.med_angle_deg ≈ 90.0 atol = 1.0e-12
+        @test bl_st.angle_p05 ≈ 90.0 atol = 1.0e-12
+        @test bl_st.ratio_p01 ≈ 1.0 atol = 1.0e-12
+        @test bl_st.ratio_p95 ≈ 1.0 atol = 1.0e-12
+        @test bl_st.ratio_p99 ≈ 1.0 atol = 1.0e-12
+        @test bl_st.n_height_outside_15pct == 0
+        unit_hexa = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+                     0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+                     0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+        z_unit = _single_cell_zone(CGNS_HEXA_8, unit_hexa)
+        jc_ok = wall_junction_compatibility(z_unit, [1, 2, 3, 4], [1, 5, 6, 2])
+        @test jc_ok.n_junctions == 1
+        @test jc_ok.min_eta ≈ 0.0 atol = 1.0e-12
+        @test jc_ok.max_eta ≈ 0.0 atol = 1.0e-12
+        @test jc_ok.n_incompatible == 0
+        # Shift bottom face tangent by +0.6 along x to induce incompatibility > 0.2182.
+        skew_hexa = copy(unit_hexa)
+        skew_hexa[1, [3, 4]] .+= 0.6
+        z_skew = _single_cell_zone(CGNS_HEXA_8, skew_hexa)
+        jc_bad = wall_junction_compatibility(
+            z_skew, [1, 2, 3, 4], [1, 5, 6, 2]; X_base = unit_hexa
+        )
+        @test jc_bad.n_junctions == 1
+        @test jc_bad.max_eta > 0.2182
+        @test jc_bad.n_incompatible == 1
         @test hex_bernstein_validity(z_bl) == (1, 0)
         @test hex_bernstein_validity(z_concave)[2] == 1
         z_bl_tgt = UnstructuredZone(

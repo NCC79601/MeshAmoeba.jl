@@ -34,6 +34,13 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     has_hub_gap::Bool
     h_tip0::T
     h_hub0::T
+    delta_tip0::T
+    delta_hub0::T
+    a_tip0::Vector{T}
+    a_hub0::Vector{T}
+    has_inlet_blend::Bool
+    w_inlet_blend::Vector{T}
+    psi_inlet_w::Vector{T}
     origin::SVector{3, T}
     e1::SVector{3, T}
     e2::SVector{3, T}
@@ -88,6 +95,116 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     M_tree_eye::Vector{SMatrix{3, 3, T, 9}}
     s_u::Vector{T}            # N_vol Const wall damping for axial residual
     s_h::Vector{T}            # N_vol Const wall damping for spanwise residual
+end
+
+@inline function _exact_gap_h_at_u(
+        cp_2d::Array{T, 3},
+        degs_2d::NTuple{2, Int},
+        knots_2d::NTuple{2, Vector{T}},
+        hub_cps::Vector{T},
+        shr_cps::Vector{T},
+        ew_deg::Int,
+        ew_knots::Vector{T},
+        is_bf::Bool,
+        u_min::T,
+        u_max::T,
+        u::T,
+        delta::T;
+        is_tip::Bool = true
+)::T where {T <: AbstractFloat}
+    u_span = max(u_max - u_min, T(1.0e-12))
+    uh = clamp((u - u_min) / u_span, zero(T), one(T))
+    vh, dvh_hat = is_bf ? (zero(T), zero(T)) :
+                  _eval_1d_bspline_val_deriv(hub_cps, ew_deg, ew_knots, uh)
+    vs, dvs_hat = is_bf ? (one(T), zero(T)) :
+                  _eval_1d_bspline_val_deriv(shr_cps, ew_deg, ew_knots, uh)
+    uc = clamp(u, zero(T), one(T))
+    vc = clamp(is_tip ? vs : vh, zero(T), one(T))
+    dv_du = (is_tip ? dvs_hat : dvh_hat) / u_span
+    p_s, dpu, dpv = eval_bspline_surface_jacobian(
+        cp_2d, uc, vc, degs_2d[1], degs_2d[2], knots_2d[1], knots_2d[2], Val(2)
+    )
+    tang = dpu + dv_du * dpv
+    tn = max(norm(tang), T(1.0e-30))
+    n_in = SVector{2, T}(-tang[2] / tn, tang[1] / tn)
+    in_ref = is_tip ? -dpv : dpv
+    if dot(n_in, in_ref) < zero(T)
+        n_in = -n_in
+    end
+    p_tgt = p_s + delta * n_in
+    # Two unrolled 2x2 Newton steps invert cp_2d(xi) = p_tgt cleanly for Enzyme AD.
+    J0 = SMatrix{2, 2, T, 4}(dpu[1], dpu[2], dpv[1], dpv[2])
+    det0 = _mat_det(J0)
+    xi = if abs(det0) > T(1.0e-24)
+        SVector{2, T}(uc, vc) + inv(J0) * (p_tgt - p_s)
+    else
+        SVector{2, T}(uc, vc)
+    end
+    p1, d1u, d1v = eval_bspline_surface_jacobian(
+        cp_2d, clamp(xi[1], zero(T), one(T)), clamp(xi[2], zero(T), one(T)),
+        degs_2d[1], degs_2d[2], knots_2d[1], knots_2d[2], Val(2)
+    )
+    J1 = SMatrix{2, 2, T, 4}(d1u[1], d1u[2], d1v[1], d1v[2])
+    det1 = _mat_det(J1)
+    xi2 = if abs(det1) > T(1.0e-24)
+        xi + inv(J1) * (p_tgt - p1)
+    else
+        xi
+    end
+    uh2 = clamp((xi2[1] - u_min) / u_span, zero(T), one(T))
+    vh2 = is_bf ? zero(T) :
+          _eval_1d_bspline_val_deriv(hub_cps, ew_deg, ew_knots, uh2)[1]
+    vs2 = is_bf ? one(T) :
+          _eval_1d_bspline_val_deriv(shr_cps, ew_deg, ew_knots, uh2)[1]
+    h_raw = (xi2[2] - vh2) / max(vs2 - vh2, T(1.0e-12))
+    return is_tip ? clamp(h_raw, T(0.5), one(T) - T(1.0e-4)) :
+           clamp(h_raw, T(1.0e-4), T(0.5))
+end
+
+@inline function _point_meridional_gap(
+        cp_2d::Array{T, 3},
+        degs_2d::NTuple{2, Int},
+        knots_2d::NTuple{2, Vector{T}},
+        ew_cps::Vector{T},
+        ew_deg::Int,
+        ew_knots::Vector{T},
+        is_bf::Bool,
+        u_min::T,
+        u_max::T,
+        q_pt::SVector{2, T},
+        u_init::T;
+        is_tip::Bool = true
+)::T where {T <: AbstractFloat}
+    u_span = max(u_max - u_min, T(1.0e-12))
+    u = clamp(u_init, zero(T), one(T))
+    # 4 damped Gauss-Newton steps project q_pt onto the baseline endwall curve.
+    for _ in 1:4
+        uh = clamp((u - u_min) / u_span, zero(T), one(T))
+        v_ew, dv_hat = if is_bf
+            (is_tip ? one(T) : zero(T), zero(T))
+        else
+            _eval_1d_bspline_val_deriv(ew_cps, ew_deg, ew_knots, uh)
+        end
+        dv_du = dv_hat / u_span
+        p_s, dpu, dpv = eval_bspline_surface_jacobian(
+            cp_2d, u, clamp(v_ew, zero(T), one(T)),
+            degs_2d[1], degs_2d[2], knots_2d[1], knots_2d[2], Val(2)
+        )
+        tang = dpu + dv_du * dpv
+        t2 = dot(tang, tang)
+        t2 > T(1.0e-24) || break
+        du = dot(q_pt - p_s, tang) / t2
+        u = clamp(u + du, zero(T), one(T))
+        abs(du) < T(1.0e-12) && break
+    end
+    uh = clamp((u - u_min) / u_span, zero(T), one(T))
+    v_ew = is_bf ? (is_tip ? one(T) : zero(T)) :
+           _eval_1d_bspline_val_deriv(ew_cps, ew_deg, ew_knots, uh)[1]
+    p_s = eval_bspline_surface(
+        cp_2d, u, clamp(v_ew, zero(T), one(T)),
+        degs_2d[1], degs_2d[2], knots_2d[1], knots_2d[2], Val(2)
+    )
+    return norm(q_pt - p_s)
 end
 
 @inline function _flowpath_wall_integral(
@@ -683,12 +800,113 @@ function build_flowpath_plan(
         u_hat_b, h_b, u0_hat, h0, L_m, H_m
     )
 
+    # Exact baseline physical tip/hub clearance delta and per-vertex reference span a_0(u_0)
+    delta_tip0 = zero(T)
+    delta_hub0 = zero(T)
+    a_tip0 = T[]
+    a_hub0 = T[]
+    if has_tip_gap
+        d_cands = T[]
+        for v in blade_verts
+            h0[v] >= h_tip0 - T(0.05) || continue
+            d_pt = SVector{3, T}(X_vol0[1, v], X_vol0[2, v], X_vol0[3, v]) - origin
+            qv = SVector{2, T}(dot(d_pt, e3), r0_vec[v])
+            push!(
+                d_cands,
+                _point_meridional_gap(
+                    cp0_2d, degs_2d, knots_2d, shr_cps, ew_deg, ew_knots,
+                    is_bf, u_min, u_max, qv, u0[v]; is_tip = true
+                )
+            )
+        end
+        if !isempty(d_cands)
+            sort!(d_cands)
+            d_min = d_cands[1]
+            d_band = filter(x -> x <= T(1.25) * max(d_min, T(1.0e-12)), d_cands)
+            nbd = length(d_band)
+            delta_tip0 = isodd(nbd) ? d_band[div(nbd + 1, 2)] :
+                         T(0.5) * (d_band[div(nbd, 2)] + d_band[div(nbd, 2) + 1])
+        end
+        a_tip0 = Vector{T}(undef, nv)
+        Threads.@threads :static for v in 1:nv
+            a_tip0[v] = _exact_gap_h_at_u(
+                cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+                is_bf, u_min, u_max, u0[v], delta_tip0; is_tip = true
+            )
+        end
+    end
+    if has_hub_gap
+        d_cands = T[]
+        for v in blade_verts
+            h0[v] <= h_hub0 + T(0.05) || continue
+            d_pt = SVector{3, T}(X_vol0[1, v], X_vol0[2, v], X_vol0[3, v]) - origin
+            qv = SVector{2, T}(dot(d_pt, e3), r0_vec[v])
+            push!(
+                d_cands,
+                _point_meridional_gap(
+                    cp0_2d, degs_2d, knots_2d, hub_cps, ew_deg, ew_knots,
+                    is_bf, u_min, u_max, qv, u0[v]; is_tip = false
+                )
+            )
+        end
+        if !isempty(d_cands)
+            sort!(d_cands)
+            d_min = d_cands[1]
+            d_band = filter(x -> x <= T(1.25) * max(d_min, T(1.0e-12)), d_cands)
+            nbd = length(d_band)
+            delta_hub0 = isodd(nbd) ? d_band[div(nbd + 1, 2)] :
+                         T(0.5) * (d_band[div(nbd, 2)] + d_band[div(nbd, 2) + 1])
+        end
+        a_hub0 = Vector{T}(undef, nv)
+        Threads.@threads :static for v in 1:nv
+            a_hub0[v] = _exact_gap_h_at_u(
+                cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+                is_bf, u_min, u_max, u0[v], delta_hub0; is_tip = false
+            )
+        end
+    end
+
+    # Upstream-only rigid inlet phase blend (zero hardcoded patch names; handles combined io_set).
+    u_le_min = has_blade ? minimum(u0_hat[v] for v in blade_verts) : zero(T)
+    in_up = has_blade ? Int[v for v in io_set if u0_hat[v] < u_le_min - T(1.0e-3)] : Int[]
+    has_inlet_blend = has_blade && !isempty(in_up) && (u_le_min > T(0.05))
+    w_inlet_blend = T[]
+    psi_inlet_w = T[]
+    if has_inlet_blend
+        u_in_start = maximum(u0_hat[v] for v in in_up)
+        du_in = u_le_min - u_in_start
+        if du_in > T(1.0e-4)
+            w_inlet_blend = Vector{T}(undef, nv)
+            inv_du_in = one(T) / du_in
+            @inbounds for v in 1:nv
+                if u0_hat[v] >= u_le_min
+                    w_inlet_blend[v] = one(T)
+                else
+                    t = clamp((u0_hat[v] - u_in_start) * inv_du_in, zero(T), one(T))
+                    w_inlet_blend[v] = t * t * (T(3) - T(2) * t)
+                end
+            end
+            np = psi_nu * psi_nh
+            psi_inlet_w = zeros(T, np)
+            inv_nin = one(T) / T(length(in_up))
+            @inbounds for v in in_up
+                for s in 1:16
+                    psi_inlet_w[psi_idx[s, v]] += inv_nin * psi_w[s, v]
+                end
+            end
+        else
+            has_inlet_blend = false
+        end
+    end
+
     # Stage B blade-only condensed k-d tree + exact dual-wall damping scales s_u, s_h
     s_u = ones(T, nv)
     s_h = ones(T, nv)
     if !has_blade
         return FlowpathPlan{T, NoSymmetry{3}}(
             has_2d, false, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
+            delta_tip0, delta_hub0, a_tip0, a_hub0,
+            has_inlet_blend, w_inlet_blend, psi_inlet_w,
             origin, e1, e2, e3, blk0, cp0_2d, degs_2d, knots_2d,
             hub_cps, shr_cps, ew_deg, ew_knots,
             Matrix{T}(X_vol0), u0, u0_hat, h0, cos_th0, sin_th0,
@@ -770,6 +988,8 @@ function build_flowpath_plan(
 
     return FlowpathPlan{T, typeof(sym_b)}(
         has_2d, true, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
+        delta_tip0, delta_hub0, a_tip0, a_hub0,
+        has_inlet_blend, w_inlet_blend, psi_inlet_w,
         origin, e1, e2, e3, blk0, cp0_2d, degs_2d, knots_2d,
         hub_cps, shr_cps, ew_deg, ew_knots,
         Matrix{T}(X_vol0), u0, u0_hat, h0, cos_th0, sin_th0,

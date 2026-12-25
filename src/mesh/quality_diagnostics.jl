@@ -79,9 +79,10 @@ end
 
 Measure physical first-layer perpendicular wall spacing `h_perp` and orthogonality angle
 `alpha_perp` (degrees, `90` = orthogonal) across all `CGNS_HEXA_8` and `CGNS_PENTA_6` cell
-faces whose vertices all lie in `wall_verts`. When baseline coordinates `X_base` are
-provided, also report the per-face thickness ratio `h_perp / h_perp0` (`ratio_min`,
-`ratio_med`, `ratio_p99`).
+faces whose vertices all lie in `wall_verts`. Also reports the 5th-percentile angle
+`angle_p05`. When baseline coordinates `X_base` are provided, also reports the per-face
+thickness ratio `h_perp / h_perp0` (`ratio_min`, `ratio_p01`, `ratio_med`, `ratio_p95`,
+`ratio_p99`) and `n_height_outside_15pct`.
 """
 function wall_boundary_layer_stats(
         zone::UnstructuredZone{T},
@@ -148,11 +149,104 @@ function wall_boundary_layer_stats(
         med_h = _qd_sorted_quantile(hs, 0.5),
         max_h = isempty(hs) ? zero(T) : hs[end],
         min_angle_deg = isempty(angs) ? zero(T) : angs[1],
+        angle_p05 = isempty(angs) ? zero(T) : _qd_sorted_quantile(angs, 0.05),
         med_angle_deg = _qd_sorted_quantile(angs, 0.5),
         n_samples = length(hs),
         ratio_min = isempty(rats) ? one(T) : rats[1],
+        ratio_p01 = isempty(rats) ? one(T) : _qd_sorted_quantile(rats, 0.01),
         ratio_med = isempty(rats) ? one(T) : _qd_sorted_quantile(rats, 0.5),
-        ratio_p99 = isempty(rats) ? one(T) : _qd_sorted_quantile(rats, 0.99)
+        ratio_p95 = isempty(rats) ? one(T) : _qd_sorted_quantile(rats, 0.95),
+        ratio_p99 = isempty(rats) ? one(T) : _qd_sorted_quantile(rats, 0.99),
+        n_height_outside_15pct = count(r -> abs(r - one(T)) > T(0.15), rats)
+    )
+end
+
+@inline function _qd_faces_share_edge(f1::NTuple{4, Int}, f2::NTuple{4, Int})::Bool
+    shared = 0
+    @inbounds for a in 1:4, b in 1:4
+
+        f1[a] == f2[b] && (shared += 1)
+    end
+    return shared >= 2
+end
+
+@inline function _qd_inward_face_frame(
+        X::AbstractMatrix{T}, cv, ft, ot
+) where {T <: AbstractFloat}
+    cw, nw = _qd_face_normal_and_centroid(X, cv, ft)
+    norm(nw) <= zero(T) && return (cw, nw, false)
+    co = _qd_opp_centroid(X, cv, ot)
+    if dot(co - cw, nw) < zero(T)
+        nw = -nw
+    end
+    return (cw, nw, true)
+end
+
+"""
+    wall_junction_compatibility(zone, wall_a_verts, wall_b_verts; X_base = nothing, tol = 0.2182) -> NamedTuple
+
+Measure the dimensionless wall-junction compatibility indicator
+
+```math
+\\eta = \\frac{\\|2(C_A - C_B) + h_A^0 n_A - h_B^0 n_B\\|}{h_A^0 + h_B^0}
+```
+
+over every `CGNS_HEXA_8` element containing an edge-adjacent pair of faces lying
+respectively in `wall_a_verts` and `wall_b_verts`, where `C_A, C_B` are face centroids,
+`n_A, n_B` are inward unit face normals, and `h_A^0, h_B^0` are first-layer perpendicular
+heights evaluated on `X_base` (or on `zone.coords` when `X_base === nothing`).
+
+The default threshold `tol = 0.2182` corresponds to the relaxed tolerance of `>= 80°`
+orthogonality and `±10%` first-layer height variation
+(`sqrt(0.1^2 + (1.1 * tan(10°))^2)`). Returns `(n_junctions, min_eta, med_eta, max_eta,
+n_incompatible, tol)`.
+"""
+function wall_junction_compatibility(
+        zone::UnstructuredZone{T},
+        wall_a_verts::AbstractVector{Int},
+        wall_b_verts::AbstractVector{Int};
+        X_base::Union{Nothing, AbstractMatrix{T}} = nothing,
+        tol::Real = 0.2182
+) where {T <: AbstractFloat}
+    set_a = Set{Int}(wall_a_verts)
+    set_b = Set{Int}(wall_b_verts)
+    X = zone.coords
+    X0 = X_base === nothing ? X : X_base
+    tol_t = T(tol)
+    etas = T[]
+    @inbounds for e in 1:n_cells(zone)
+        zone.cell_types[e] == CGNS_HEXA_8 || continue
+        cv = cell_vertices(zone, e)
+        for fa in 1:6
+            fta = _QD_HEX_FACES[fa]
+            all(k -> cv[fta[k]] in set_a, 1:4) || continue
+            for fb in 1:6
+                fb == fa && continue
+                _qd_faces_share_edge(fta, _QD_HEX_FACES[fb]) || continue
+                ftb = _QD_HEX_FACES[fb]
+                all(k -> cv[ftb[k]] in set_b, 1:4) || continue
+                # Skip identical face shared by both sets (only edge-adjacent junctions).
+                ca, na, oka = _qd_inward_face_frame(X, cv, fta, _QD_HEX_OPP[fa])
+                cb, nb, okb = _qd_inward_face_frame(X, cv, ftb, _QD_HEX_OPP[fb])
+                (oka && okb) || continue
+                ha0, _, okha = _qd_face_height_and_angle(X0, cv, fta, _QD_HEX_OPP[fa])
+                hb0, _, okhb = _qd_face_height_and_angle(X0, cv, ftb, _QD_HEX_OPP[fb])
+                (okha && okhb) || continue
+                denom = ha0 + hb0
+                denom > T(1.0e-30) || continue
+                eta = norm(T(2) * (ca - cb) + ha0 * na - hb0 * nb) / denom
+                push!(etas, eta)
+            end
+        end
+    end
+    sort!(etas)
+    return (
+        n_junctions = length(etas),
+        min_eta = isempty(etas) ? zero(T) : etas[1],
+        med_eta = _qd_sorted_quantile(etas, 0.5),
+        max_eta = isempty(etas) ? zero(T) : etas[end],
+        n_incompatible = count(>(tol_t), etas),
+        tol = tol_t
     )
 end
 

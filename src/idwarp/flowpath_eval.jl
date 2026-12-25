@@ -31,54 +31,6 @@ function FlowpathState(plan::FlowpathPlan{T}) where {T <: AbstractFloat}
     )
 end
 
-@inline function _eval_local_shroud_s_perp(
-        plan::FlowpathPlan{T},
-        cp_2d::Array{T, 3},
-        u::T,
-        vh::T,
-        vs::T,
-        dvs::T
-)::T where {T <: AbstractFloat}
-    uc = clamp(u, zero(T), one(T))
-    vc = clamp(vs, zero(T), one(T))
-    _, dp_du, dp_dv = eval_bspline_surface_jacobian(
-        cp_2d, uc, vc, plan.degs_2d[1], plan.degs_2d[2],
-        plan.knots_2d[1], plan.knots_2d[2], Val(2)
-    )
-    tang = dp_du + dvs * dp_dv
-    tn = norm(tang)
-    n_in = tn > T(1.0e-30) ? SVector{2, T}(-tang[2] / tn, tang[1] / tn) :
-           SVector{2, T}(zero(T), -one(T))
-    if dot(n_in, -dp_dv) < zero(T)
-        n_in = -n_in
-    end
-    return max((vs - vh) * dot(-dp_dv, n_in), T(1.0e-12))
-end
-
-@inline function _eval_local_hub_s_perp(
-        plan::FlowpathPlan{T},
-        cp_2d::Array{T, 3},
-        u::T,
-        vh::T,
-        dvh::T,
-        vs::T
-)::T where {T <: AbstractFloat}
-    uc = clamp(u, zero(T), one(T))
-    vc = clamp(vh, zero(T), one(T))
-    _, dp_du, dp_dv = eval_bspline_surface_jacobian(
-        cp_2d, uc, vc, plan.degs_2d[1], plan.degs_2d[2],
-        plan.knots_2d[1], plan.knots_2d[2], Val(2)
-    )
-    tang = dp_du + dvh * dp_dv
-    tn = norm(tang)
-    n_in = tn > T(1.0e-30) ? SVector{2, T}(-tang[2] / tn, tang[1] / tn) :
-           SVector{2, T}(zero(T), one(T))
-    if dot(n_in, dp_dv) < zero(T)
-        n_in = -n_in
-    end
-    return max((vs - vh) * dot(dp_dv, n_in), T(1.0e-12))
-end
-
 @inline function _flowpath_u_hat(plan::FlowpathPlan{T}, u::T)::T where {T <: AbstractFloat}
     return (u - plan.u_min) / max(plan.u_max - plan.u_min, T(1.0e-12))
 end
@@ -131,31 +83,29 @@ end
         cp_def_2d::Array{T, 3},
         u::T,
         h::T,
-        has_2d_def::Bool
+        v::Int,
+        has_2d_def::Bool,
+        has_3d_res::Bool
 )::T where {T <: AbstractFloat}
-    (!has_2d_def || (!plan.has_tip_gap && !plan.has_hub_gap)) && return h
-    u_span = max(plan.u_max - plan.u_min, T(1.0e-12))
-    u_hat = (u - plan.u_min) / u_span
-    vh, dvh_hat = plan.is_body_fitted ? (zero(T), zero(T)) :
-                  _eval_1d_bspline_val_deriv(plan.hub_cps, plan.ew_deg, plan.ew_knots, u_hat)
-    vs, dvs_hat = plan.is_body_fitted ? (one(T), zero(T)) :
-                  _eval_1d_bspline_val_deriv(plan.shr_cps, plan.ew_deg, plan.ew_knots, u_hat)
-    dvh = dvh_hat / u_span
-    dvs = dvs_hat / u_span
+    ((!has_2d_def && !has_3d_res) || (!plan.has_tip_gap && !plan.has_hub_gap)) && return h
     if plan.has_tip_gap
-        a = plan.h_tip0
-        s0 = _eval_local_shroud_s_perp(plan, plan.cp0_2d, u, vh, vs, dvs)
-        s1 = _eval_local_shroud_s_perp(plan, cp_def_2d, u, vh, vs, dvs)
-        gap_frac = clamp((one(T) - a) * (s0 / s1), T(1.0e-4), T(0.5))
-        b = one(T) - gap_frac
+        a = plan.a_tip0[v]
+        b = _exact_gap_h_at_u(
+            cp_def_2d, plan.degs_2d, plan.knots_2d,
+            plan.hub_cps, plan.shr_cps, plan.ew_deg, plan.ew_knots,
+            plan.is_body_fitted, plan.u_min, plan.u_max, u, plan.delta_tip0;
+            is_tip = true
+        )
         return _hermite_tip_remap(h, a, b)
     else
         # Symmetric reflection (1 - h) for cantilevered hub clearance
-        a = one(T) - plan.h_hub0
-        s0 = _eval_local_hub_s_perp(plan, plan.cp0_2d, u, vh, dvh, vs)
-        s1 = _eval_local_hub_s_perp(plan, cp_def_2d, u, vh, dvh, vs)
-        gap_frac = clamp((one(T) - a) * (s0 / s1), T(1.0e-4), T(0.5))
-        b = one(T) - gap_frac
+        a = one(T) - plan.a_hub0[v]
+        b = one(T) - _exact_gap_h_at_u(
+            cp_def_2d, plan.degs_2d, plan.knots_2d,
+            plan.hub_cps, plan.shr_cps, plan.ew_deg, plan.ew_knots,
+            plan.is_body_fitted, plan.u_min, plan.u_max, u, plan.delta_hub0;
+            is_tip = false
+        )
         return one(T) - _hermite_tip_remap(one(T) - h, a, b)
     end
 end
@@ -462,6 +412,13 @@ function _flowpath_stage_a_range!(
     inv_rm = one(T) / max(plan.r_mean, T(1.0e-12))
     inv_Hm = one(T) / max(plan.H_m, T(1.0e-12))
     has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
+    use_inlet = has_res && plan.has_inlet_blend
+    gamma_in = zero(T)
+    if use_inlet
+        @inbounds for p in eachindex(plan.psi_inlet_w)
+            gamma_in += plan.psi_inlet_w[p] * c_psi[p]
+        end
+    end
     @inbounds for k in k_lo:k_hi
         v = node_indices[k]
         if has_res
@@ -476,7 +433,7 @@ function _flowpath_stage_a_range!(
             psi_v = zero(T)
         end
         u1 = plan.u0[v] + du
-        h1 = _eval_h_eff(plan, cp_def_2d, u1, plan.h0[v] + dh, has_2d_def)
+        h1 = _eval_h_eff(plan, cp_def_2d, u1, plan.h0[v] + dh, v, has_2d_def, has_res)
         v1 = if plan.is_body_fitted
             h1
         else
@@ -509,7 +466,9 @@ function _flowpath_stage_a_range!(
             z1 = p1[1]
             r1 = max(zero(T), p1[2])
         end
-        dth = psi_v + dt_res
+        dth_raw = psi_v + dt_res
+        dth = use_inlet ? (gamma_in + plan.w_inlet_blend[v] * (dth_raw - gamma_in)) :
+              dth_raw
         sd, cd = sincos(dth)
         c0 = plan.cos_th0[v]
         s0 = plan.sin_th0[v]

@@ -283,7 +283,7 @@ function _flowpath_session_jvp!(
             Duplicated(b_surf_res, db_surf_res),
             Duplicated(b_tree_res, db_tree_res),
             Const(has_3d_res), Const(has_2d_def),
-            Const(vol_idx), Const(threaded), Const(threaded)
+            Const(vol_idx), Const(threaded), Const(false)
         )
         pcs = session.post_volume_constraints[iz]
         if !isempty(pcs)
@@ -310,7 +310,7 @@ function _flowpath_session_jvp!(
                 Duplicated(b_surf_res, db_surf_res),
                 Duplicated(b_tree_res, db_tree_res),
                 Const(has_3d_res), Const(has_2d_def),
-                Const(s_idx), Const(threaded), Const(threaded)
+                Const(s_idx), Const(threaded), Const(false)
             )
             X_surfs_w[iz] = Xs_out
             dX_surfs_w[iz] = dXs_out

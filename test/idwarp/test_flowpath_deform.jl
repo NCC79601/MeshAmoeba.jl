@@ -449,4 +449,126 @@ end
             @test isapprox(lhs_t, rhs_t; rtol = 1.0e-10, atol = 1.0e-12)
         end
     end
+
+    @testset "Upstream-only rigid inlet blend (combined io_set & exact AD)" begin
+        zone, blade_v, hub_v, shr_v, inl_v, out_v, _ = _make_test_annulus_zone(
+            nz = 7, nt = 5, nr = 6, tip_gap_layer = true
+        )
+        x0 = zone.coords
+        nv = size(x0, 2)
+        blk2 = create_box_ffd(
+            "m2d_inlet", SVector(-0.05, 0.15), SVector(0.45, 0.50), (3, 2); degrees = (
+                2, 1)
+        )
+        # Pass combined inlet + outlet in `inlet_verts` matching session/builders.jl.
+        plan = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = vcat(inl_v, out_v), outlet_verts = Int[], n_blades = 18
+        )
+        @test plan.has_inlet_blend
+        @test plan.has_tip_gap
+        @test plan.delta_tip0 > 0.0
+        @test length(plan.a_tip0) == nv
+
+        # Non-uniform blade twist creates non-uniform psi leak at inlet; blend must remove twist.
+        x_b = copy(plan.X_blade0)
+        for j in axes(x_b, 2)
+            th_add = 0.08 * ((x_b[3, j] - 0.05) / 0.3) +
+                     0.04 * (hypot(x_b[1, j], x_b[2, j]) - 0.25)
+            c, s = cos(th_add), sin(th_add)
+            xb, yb = x_b[1, j], x_b[2, j]
+            x_b[1, j] = c * xb - s * yb
+            x_b[2, j] = s * xb + c * yb
+        end
+        cp_def = copy(plan.cp0_2d)
+        cp_def[2, :, 2] .+= 0.03
+        st = FlowpathState(plan)
+        update_flowpath_state!(st, plan, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        x_def = zeros(3, nv)
+        evaluate_mesh!(x_def, plan, st, 1:nv; threaded = false)
+
+        dth_in = [mod(atan(x_def[2, v], x_def[1, v]) - atan(x0[2, v], x0[1, v]) + pi, 2pi) -
+                  pi
+                  for v in inl_v]
+        @test (maximum(dth_in) - minimum(dth_in)) < 1.0e-12
+
+        # Exact AD of _evaluate_mesh_kernel! with both inlet blend and exact tip clearance active.
+        dcp2 = zeros(size(plan.cp0_2d))
+        dcp2[2, :, 2] .= 0.5
+        dcp2[1, 2, :] .= 0.2
+        dx_b = zeros(size(x_b))
+        for j in axes(x_b, 2)
+            dx_b[1, j] = -0.15 * x_b[2, j]
+            dx_b[2, j] = 0.15 * x_b[1, j]
+        end
+        ift_c = MeshAmoeba._build_blade_ift_cache(plan, x_b)
+        dc_psi = zero(st.c_psi)
+        dQs = zero(st.Q_surf_res)
+        dbs = zero.(st.b_surf_res)
+        dbt = zero.(st.b_tree_res)
+        Enzyme.autodiff(
+            Forward, MeshAmoeba._flowpath_blade_to_state_ift!,
+            Duplicated(zero(st.c_psi), dc_psi),
+            Duplicated(copy(plan.q_surf0), dQs),
+            Duplicated(zero.(st.b_surf_res), dbs),
+            Duplicated(zero.(st.b_tree_res), dbt),
+            Duplicated(x_b, dx_b), Const(plan), Const(ift_c)
+        )
+        idx = 1:nv
+        dX_out = zeros(3, nv)
+        Enzyme.autodiff(
+            Forward, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(zeros(3, nv), dX_out),
+            Duplicated(zeros(3, nv), zeros(3, nv)),
+            Const(plan),
+            Duplicated(copy(cp_def), copy(dcp2)),
+            Duplicated(copy(st.c_psi), copy(dc_psi)),
+            Duplicated(copy(st.Q_surf_res), copy(dQs)),
+            Duplicated(copy(st.b_surf_res), copy(dbs)),
+            Duplicated(copy(st.b_tree_res), copy(dbt)),
+            Const(true), Const(true), Const(idx), Const(false), Const(false)
+        )
+        h_fd = 1.0e-6
+        stp = FlowpathState(plan)
+        stm = FlowpathState(plan)
+        update_flowpath_state!(
+            stp, plan, cp_def .+ h_fd .* dcp2, x_b .+ h_fd .* dx_b;
+            has_3d_res = true, has_2d_def = true
+        )
+        update_flowpath_state!(
+            stm, plan, cp_def .- h_fd .* dcp2, x_b .- h_fd .* dx_b;
+            has_3d_res = true, has_2d_def = true
+        )
+        Xp, Xm = zeros(3, nv), zeros(3, nv)
+        evaluate_mesh!(Xp, plan, stp, idx; threaded = false)
+        evaluate_mesh!(Xm, plan, stm, idx; threaded = false)
+        dX_fd = (Xp .- Xm) ./ (2 * h_fd)
+        @test isapprox(dX_out, dX_fd; rtol = 1.0e-5, atol = 1.0e-8)
+
+        X_bar = reshape(cos.(collect(1.0:(3 * nv))), 3, nv)
+        bar_cp = zero(cp_def)
+        bar_cpsi = zero(st.c_psi)
+        bar_Qs = zero(st.Q_surf_res)
+        bar_bs = zero.(st.b_surf_res)
+        bar_bt = zero.(st.b_tree_res)
+        Enzyme.autodiff(
+            Reverse, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(zeros(3, nv), copy(X_bar)),
+            Duplicated(zeros(3, nv), zeros(3, nv)),
+            Const(plan),
+            Duplicated(copy(cp_def), bar_cp),
+            Duplicated(copy(st.c_psi), bar_cpsi),
+            Duplicated(copy(st.Q_surf_res), bar_Qs),
+            Duplicated(copy(st.b_surf_res), bar_bs),
+            Duplicated(copy(st.b_tree_res), bar_bt),
+            Const(true), Const(true), Const(idx), Const(false), Const(false)
+        )
+        lhs = dot(X_bar, dX_out)
+        rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
+              sum(dot(bar_bs[i], dbs[i]) for i in eachindex(bar_bs); init = 0.0) +
+              sum(dot(bar_bt[i], dbt[i]) for i in eachindex(bar_bt); init = 0.0)
+        @test isapprox(lhs, rhs; rtol = 1.0e-10, atol = 1.0e-12)
+    end
 end

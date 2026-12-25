@@ -175,6 +175,7 @@ export CGNS_TRI_3,
        compute_zone_quality,
        compute_mesh_quality,
        wall_boundary_layer_stats,
+       wall_junction_compatibility,
        hex_bernstein_validity,
        surface_clearance_stats
 
