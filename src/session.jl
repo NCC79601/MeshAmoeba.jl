@@ -135,6 +135,7 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     swirl_preconditioning::Bool
     swirl_decay_zones::Vector{Bool}
     tm_specs::Vector{Union{Nothing, _ZoneTMSmoothSpec}}
+    zone_3d_block_ids::Vector{Vector{Int}}
 end
 
 # DV-free geometry kernel struct so Enzyme compiles `_apply_geom_only!` once per
@@ -166,6 +167,7 @@ struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
     swirl_preconditioning::Bool
     swirl_decay_zones::Vector{Bool}
     tm_specs::Vector{Union{Nothing, _ZoneTMSmoothSpec}}
+    zone_3d_block_ids::Vector{Vector{Int}}
 end
 
 const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
@@ -178,8 +180,36 @@ const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionG
         sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
         sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
         sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
-        sm.swirl_preconditioning, sm.swirl_decay_zones, sm.tm_specs
+        sm.swirl_preconditioning, sm.swirl_decay_zones, sm.tm_specs,
+        sm.zone_3d_block_ids
     )
+end
+
+function _build_zone_3d_block_ids(
+        ffd_tree, zone_pt_embs, zone_par_embs
+)::Vector{Vector{Int}}
+    n_z = length(zone_pt_embs)
+    res = [Int[] for _ in 1:n_z]
+    ffd_tree === nothing && return res
+    nodes = ffd_tree.nodes
+    n_blocks = length(nodes)
+    for iz in 1:n_z
+        seen = falses(n_blocks)
+        for nid in 1:n_blocks
+            has_pt = nid <= length(zone_pt_embs[iz]) && zone_pt_embs[iz][nid] !== nothing
+            has_par = iz <= length(zone_par_embs) &&
+                      nid <= length(zone_par_embs[iz]) &&
+                      zone_par_embs[iz][nid] !== nothing
+            (has_pt || has_par) || continue
+            cur = nid
+            while 1 <= cur <= n_blocks && !seen[cur]
+                seen[cur] = true
+                cur = nodes[cur].parent_idx
+            end
+        end
+        res[iz] = findall(seen)
+    end
+    return res
 end
 
 # Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1, swirl off).
@@ -215,7 +245,8 @@ function _SessionSurfMap(
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, z2_idx, false, sd_zones, Union{Nothing, _ZoneTMSmoothSpec}[]
+        axisym_boundaries, z2_idx, false, sd_zones, Union{Nothing, _ZoneTMSmoothSpec}[],
+        _build_zone_3d_block_ids(ffd_tree, zone_pt_embs, zone_par_embs)
     )
 end
 
@@ -253,7 +284,8 @@ function _SessionSurfMap(
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
         axisym_boundaries, zone_2d_block_idx, false, sd_zones, Union{
-            Nothing, _ZoneTMSmoothSpec}[]
+            Nothing, _ZoneTMSmoothSpec}[],
+        _build_zone_3d_block_ids(ffd_tree, zone_pt_embs, zone_par_embs)
     )
 end
 
@@ -292,7 +324,8 @@ function _SessionSurfMap(
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
         axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, sd_zones,
-        Union{Nothing, _ZoneTMSmoothSpec}[]
+        Union{Nothing, _ZoneTMSmoothSpec}[],
+        _build_zone_3d_block_ids(ffd_tree, zone_pt_embs, zone_par_embs)
     )
 end
 
@@ -331,7 +364,48 @@ function _SessionSurfMap(
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
         axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, swirl_decay_zones,
-        Union{Nothing, _ZoneTMSmoothSpec}[]
+        Union{Nothing, _ZoneTMSmoothSpec}[],
+        _build_zone_3d_block_ids(ffd_tree, zone_pt_embs, zone_par_embs)
+    )
+end
+
+# Backward-compatible 27-argument constructor (computes `zone_3d_block_ids` structurally).
+function _SessionSurfMap(
+        has_ffd::Bool,
+        P0::Matrix{T},
+        cp_offsets::Vector{Int},
+        n_cps::Vector{NTuple{3, Int}},
+        clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}},
+        dvs::D,
+        surf_constraints::S,
+        ffd_tree::F3,
+        zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        ffd_2d::F2,
+        zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        coord_sys::CS,
+        mov_locals::Vector{Vector{Int}},
+        P0_2d::Matrix{T},
+        n_cp_2d::NTuple{2, Int},
+        clamped_2d::NTuple{2, Tuple{Int, Int}},
+        meridional_parents_3d::Vector{Int},
+        child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        has_2d_parent::Bool,
+        spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}},
+        endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}},
+        axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}},
+        zone_2d_block_idx::Vector{Int},
+        swirl_preconditioning::Bool,
+        swirl_decay_zones::Vector{Bool},
+        tm_specs::Vector{Union{Nothing, _ZoneTMSmoothSpec}}
+) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    return _SessionSurfMap{T, D, S, F3, F2, CS}(
+        has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
+        ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
+        mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
+        child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
+        axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, swirl_decay_zones,
+        tm_specs, _build_zone_3d_block_ids(ffd_tree, zone_pt_embs, zone_par_embs)
     )
 end
 
@@ -406,6 +480,21 @@ function _apply_2d_to_3d_child_cps!(
         dP3_slice[3, j] += shift[3]
     end
     return nothing
+end
+
+@inline function _uses_composite_session(sm)::Bool
+    return (sm.ffd_2d !== nothing || sm.swirl_preconditioning) &&
+           sm.coord_sys isa CylindricalCoordSystem
+end
+
+@inline function _zone_has_active_3d_dP(sm, iz::Int, dP3)::Bool
+    sm.ffd_tree === nothing && return false
+    (!isempty(sm.zone_3d_block_ids) && iz <= length(sm.zone_3d_block_ids)) || return true
+    return any(sm.zone_3d_block_ids[iz]) do nid
+        o = sm.cp_offsets[nid]
+        nt = size(sm.ffd_tree.nodes[nid].base_cp_flat, 2)
+        any(!iszero, view(dP3, :, (o + 1):(o + nt)))
+    end
 end
 
 function _apply_spanwise_endwall_map!(
@@ -787,7 +876,24 @@ function _apply_session_cp_and_surface!(
         dP::AbstractMatrix,
         dP_2d_in = nothing;
         X_surf0s::Union{Nothing, AbstractVector{<:AbstractMatrix}} = nothing,
-        swirl_fields_out::Union{Nothing, AbstractVector} = nothing
+        swirl_fields_out::Union{Nothing, AbstractVector} = nothing,
+        sf_tmpls::Union{Nothing, AbstractVector} = nothing,
+        dtheta_srcs_out::Union{Nothing, AbstractVector} = nothing
+) where {T <: AbstractFloat}
+    return _apply_session_cp_and_surface_impl!(
+        X_surfs, sm, dP, dP_2d_in, X_surf0s, swirl_fields_out, sf_tmpls, dtheta_srcs_out
+    )
+end
+
+function _apply_session_cp_and_surface_impl!(
+        X_surfs::AbstractVector{<:AbstractMatrix},
+        sm::_SessionSurfGeom{T},
+        dP::AbstractMatrix,
+        dP_2d_in,
+        X_surf0s::Union{Nothing, AbstractVector{<:AbstractMatrix}},
+        swirl_fields_out::Union{Nothing, AbstractVector},
+        sf_tmpls::Union{Nothing, AbstractVector},
+        dtheta_srcs_out::Union{Nothing, AbstractVector}
 ) where {T <: AbstractFloat}
     Te = eltype(dP)
     # 1. Optional live 2D meridional CP deltas (4-arg call from GUI or 2D+3D workflows).
@@ -890,8 +996,24 @@ function _apply_session_cp_and_surface!(
                 X_surfs[iz], smap, _slice_dP2(dP2_cl, sm.ffd_2d, smap.block_idx_2d)
             )
         end
-        if swirl_fields_out !== nothing && X_surf0s !== nothing &&
-           sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem
+        if sf_tmpls !== nothing && dtheta_srcs_out !== nothing && X_surf0s !== nothing
+            @inbounds for iz in eachindex(sm.mov_locals)
+                tmpl = sf_tmpls[iz]
+                if tmpl === nothing
+                    fill!(dtheta_srcs_out[iz], zero(Te))
+                    continue
+                end
+                ml = sm.mov_locals[iz]
+                _compute_swirl_dtheta!(
+                    dtheta_srcs_out[iz], X_surf0s[iz], X_surfs[iz], ml, tmpl
+                )
+                _apply_swirl_dtheta!(
+                    X_surfs[iz], tmpl, dtheta_srcs_out[iz];
+                    sign = -one(Te), node_indices = ml
+                )
+            end
+        elseif swirl_fields_out !== nothing && X_surf0s !== nothing &&
+               sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem
             @inbounds for iz in eachindex(sm.mov_locals)
                 ml = sm.mov_locals[iz]
                 isempty(ml) && continue
@@ -1433,8 +1555,7 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
     )
     X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
     sm = session.pipeline.surf_map!
-    if sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem &&
-       sm.ffd_tree !== nothing
+    if _uses_composite_session(sm)
         deform_session_composite!(X_vols, session, alpha)
         for iz in eachindex(session.mesh.zones)
             copyto!(session.mesh.zones[iz].coords, X_vols[iz])
@@ -1512,7 +1633,8 @@ function deform_session_composite!(
         alpha::AbstractVector{T};
         cp_deltas_3d::Union{Nothing, AbstractMatrix{T}} = nothing,
         cp_deltas_2d::Union{Nothing, AbstractMatrix{T}} = nothing,
-        vol_2d_embs::Union{Nothing, AbstractVector} = nothing
+        vol_2d_embs::Union{Nothing, AbstractVector} = nothing,
+        apply_smoother::Bool = true
 ) where {T <: AbstractFloat}
     zones = session.pipeline.zones
     length(X_vols) == length(zones) || throw(
@@ -1605,7 +1727,7 @@ function deform_session_composite!(
                     method = method, threaded = threaded
                 )
                 sf !== nothing && apply_swirl_transform!(X_vols[iz], sf; sign = one(T))
-                _maybe_smooth_zone_conformal_tm!(
+                apply_smoother && _maybe_smooth_zone_conformal_tm!(
                     X_vols[iz], session.mesh.zones[iz], stage.X_vol0, sm, iz, nothing;
                     has_2d_delta = false, threaded = threaded
                 )
@@ -1616,8 +1738,7 @@ function deform_session_composite!(
     end
 
     # Stage 1: Reference axial passage deformation (3D FFD + reference endwalls + IDWarp).
-    # Skip entirely when 3D CP displacements are identically zero so baseline geometry
-    # stays bit-exact and Stage 2 hits the fast sparse embedding path.
+    # Skip structurally for any zone whose coupled 3D FFD blocks all have zero deltas.
     X_surfs_mid = [copy(z.X_surf0) for z in zones]
     if sm.ffd_tree !== nothing && any(!iszero, dP3)
         dP3_work = copy(dP3)
@@ -1628,8 +1749,12 @@ function deform_session_composite!(
     end
     for iz in 1:nz
         stage = zones[iz]
-        sf = swirl_fields === nothing ? nothing : swirl_fields[iz]
-        is_base = X_surfs_mid[iz] == stage.X_surf0 && sf === nothing
+        b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+        dP2_blk = _slice_dP2(dP2, sm.ffd_2d, b2i)
+        has_2d_here = any(!iszero, dP2_blk)
+        has_zone_dP3 = _zone_has_active_3d_dP(sm, iz, dP3)
+        sf = (has_zone_dP3 && swirl_fields !== nothing) ? swirl_fields[iz] : nothing
+        is_base = !has_zone_dP3 || (X_surfs_mid[iz] == stage.X_surf0 && sf === nothing)
         if is_base
             copyto!(X_vols[iz], stage.X_vol0)
         else
@@ -1641,8 +1766,6 @@ function deform_session_composite!(
             sf !== nothing && apply_swirl_transform!(X_vols[iz], sf; sign = one(T))
         end
         # Stage 2: Synchronized 2D cylindrical flowpath mapping over the entire volume.
-        b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
-        dP2_blk = _slice_dP2(dP2, sm.ffd_2d, b2i)
         ffd2d_blk = sm.ffd_2d.nodes[b2i].block
         bemb = (vol_2d_embs !== nothing && iz <= length(vol_2d_embs)) ?
                vol_2d_embs[iz] : nothing
@@ -1650,8 +1773,7 @@ function deform_session_composite!(
             X_vols[iz], ffd2d_blk, dP2_blk, sm.coord_sys;
             base_emb = bemb, is_baseline = is_base, threaded = threaded
         )
-        has_2d_here = any(!iszero, dP2_blk)
-        if !is_base || has_2d_here
+        if apply_smoother && (!is_base || has_2d_here)
             _maybe_smooth_zone_conformal_tm!(
                 X_vols[iz], session.mesh.zones[iz], stage.X_vol0, sm, iz, dP2_blk;
                 has_2d_delta = has_2d_here, threaded = threaded
@@ -1731,13 +1853,574 @@ function eval_session_constraints!(
     length(g_out) == session.n_constraints || throw(
         ArgumentError("`g_out` length ($(length(g_out))) must equal `session.n_constraints` ($(session.n_constraints)).")
     )
-    session.n_constraints == 0 && return nothing
+    if session.n_constraints == 0
+        return nothing
+    end
     X_surf0s = [z.X_surf0 for z in session.pipeline.zones]
+    sm = session.pipeline.surf_map!
+    if _uses_composite_session(sm)
+        a_vec = collect(T, alpha)
+        X_surfs_mid, _, dP2, sf_tmpls, dtheta_srcs = _composite_eval_stage1_surf(
+            session, a_vec
+        )
+        X_surfs_world = [copy(x) for x in X_surfs_mid]
+        for iz in eachindex(X_surfs_world)
+            if sf_tmpls[iz] !== nothing
+                _apply_swirl_dtheta!(
+                    X_surfs_world[iz], sf_tmpls[iz], dtheta_srcs[iz]; sign = one(T)
+                )
+            end
+            if sm.ffd_2d !== nothing
+                b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = _slice_dP2(dP2, sm.ffd_2d, b2i)
+                ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+                apply_meridional_2d_map!(
+                    X_surfs_world[iz], ffd2d_blk, dP2_blk, sm.coord_sys;
+                    is_baseline = false, threaded = session.pipeline.threaded
+                )
+            end
+        end
+        _eval_session_cs_only!(
+            g_out, X_surfs_world, session.constraints.constraints,
+            session.constraint_zone_ids, session.constraint_local_maps
+        )
+        return nothing
+    end
     _eval_session_cs_wrap!(
-        g_out, alpha, session.pipeline.surf_map!, X_surf0s,
+        g_out, alpha, sm, X_surf0s,
         session.constraints.constraints, session.constraint_zone_ids,
         session.constraint_local_maps
     )
+    return nothing
+end
+
+# --- Unified Composite Split-Stage Forward & Reverse AD Helpers (Phase 1e) ---
+
+function _composite_build_swirl_tmpls(
+        sm, X_surf0s::Vector{Matrix{T}}
+)::Vector{Union{Nothing, SwirlField{T}}} where {T <: AbstractFloat}
+    nz = length(X_surf0s)
+    tmpls = Vector{Union{Nothing, SwirlField{T}}}(nothing, nz)
+    (sm.swirl_preconditioning && sm.coord_sys isa CylindricalCoordSystem &&
+     sm.ffd_tree !== nothing) || return tmpls
+    for iz in 1:nz
+        ml = sm.mov_locals[iz]
+        isempty(ml) && continue
+        use_decay = iz <= length(sm.swirl_decay_zones) && sm.swirl_decay_zones[iz]
+        tmpls[iz] = use_decay ?
+                    build_swirl_field(X_surf0s[iz], X_surf0s[iz], ml, sm.coord_sys) :
+                    build_swirl_field(
+            X_surf0s[iz], X_surf0s[iz], ml, sm.coord_sys; L_decay = Inf
+        )
+    end
+    return tmpls
+end
+
+function _composite_has_active_tm(sm)::Bool
+    for spec in sm.tm_specs
+        spec === nothing && continue
+        spec.cache[] === :disabled && continue
+        return true
+    end
+    return false
+end
+
+function _composite_stage0_dP!(
+        dP3::Matrix{T}, dP2::Matrix{T}, sm, alpha::Vector{T}
+)::Nothing where {T <: AbstractFloat}
+    fill!(dP3, zero(T))
+    fill!(dP2, zero(T))
+    if sm.has_ffd
+        dP_raw = zeros(T, size(sm.P0))
+        _eval_dvs_to_dP!(dP_raw, sm.P0, sm.dvs, alpha)
+        if sm.ffd_tree !== nothing
+            copyto!(dP3, dP_raw)
+        elseif sm.ffd_2d !== nothing && size(dP_raw, 1) >= 2
+            nt2 = min(size(dP_raw, 2), size(dP2, 2))
+            @views dP2[:, 1:nt2] .= dP_raw[1:2, 1:nt2]
+        end
+    end
+    if sm.ffd_2d !== nothing
+        off2 = 0
+        for node2 in sm.ffd_2d.nodes
+            nt2 = size(node2.base_cp_flat, 2)
+            apply_face_clamping_flat!(
+                @view(dP2[:, (off2 + 1):(off2 + nt2)]),
+                node2.n_cp, node2.clamped_faces
+            )
+            off2 += nt2
+        end
+    end
+    return nothing
+end
+
+function _composite_stage1_surf_kernel!(
+        X_surfs_mid::Vector{Matrix{T}},
+        dtheta_srcs::Vector{Vector{T}},
+        geom::_SessionGeomCore{T},
+        X_surf0s::Vector{Matrix{T}},
+        dP3::Matrix{T},
+        dP2::Matrix{T},
+        sf_tmpls::Vector{Union{Nothing, SwirlField{T}}}
+)::Nothing where {T <: AbstractFloat}
+    nz = length(X_surf0s)
+    for iz in 1:nz
+        copyto!(X_surfs_mid[iz], X_surf0s[iz])
+    end
+    if geom.ffd_tree !== nothing
+        dP3_work = copy(dP3)
+        _apply_session_cp_and_surface_impl!(
+            X_surfs_mid, geom, dP3_work, nothing,
+            X_surf0s, nothing, sf_tmpls, dtheta_srcs
+        )
+    else
+        for iz in 1:nz
+            fill!(dtheta_srcs[iz], zero(T))
+        end
+    end
+    return nothing
+end
+
+function _composite_eval_stage1_surf(
+        session::DeformationSession{T}, alpha::Vector{T}
+) where {T <: AbstractFloat}
+    sm = session.pipeline.surf_map!
+    nz = length(session.pipeline.zones)
+    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
+    n3 = sm.ffd_tree === nothing ? 0 :
+         sum(size(n.base_cp_flat, 2) for n in sm.ffd_tree.nodes; init = 0)
+    n2 = sm.ffd_2d === nothing ? 0 :
+         sum(size(n.base_cp_flat, 2) for n in sm.ffd_2d.nodes; init = 0)
+    dP3 = zeros(T, 3, n3)
+    dP2 = zeros(T, 2, n2)
+    _composite_stage0_dP!(dP3, dP2, sm, alpha)
+    sf_tmpls = _composite_build_swirl_tmpls(sm, X_surf0s)
+    dtheta_srcs = [zeros(T, tmpl === nothing ? 0 : length(tmpl.z_src)) for tmpl in sf_tmpls]
+    X_surfs_mid = [copy(x0) for x0 in X_surf0s]
+    _composite_stage1_surf_kernel!(
+        X_surfs_mid, dtheta_srcs, _geom_core(sm), X_surf0s, dP3, dP2, sf_tmpls
+    )
+    return X_surfs_mid, dP3, dP2, sf_tmpls, dtheta_srcs
+end
+
+function _composite_stage0_jvp!(
+        dP3::Matrix{T}, dP2::Matrix{T}, ddP3::Matrix{T}, ddP2::Matrix{T},
+        sm, alpha::Vector{T}, dalpha::Vector{T}
+)::Nothing where {T <: AbstractFloat}
+    fill!(dP3, zero(T))
+    fill!(dP2, zero(T))
+    fill!(ddP3, zero(T))
+    fill!(ddP2, zero(T))
+    if sm.has_ffd
+        dP_raw = zeros(T, size(sm.P0))
+        ddP_raw = zeros(T, size(sm.P0))
+        Enzyme.autodiff(
+            Enzyme.Forward, _eval_dvs_to_dP!,
+            Duplicated(dP_raw, ddP_raw), Const(sm.P0), Const(sm.dvs),
+            Duplicated(alpha, dalpha)
+        )
+        if sm.ffd_tree !== nothing
+            copyto!(dP3, dP_raw)
+            copyto!(ddP3, ddP_raw)
+        elseif sm.ffd_2d !== nothing && size(dP_raw, 1) >= 2
+            nt2 = min(size(dP_raw, 2), size(dP2, 2))
+            @views dP2[:, 1:nt2] .= dP_raw[1:2, 1:nt2]
+            @views ddP2[:, 1:nt2] .= ddP_raw[1:2, 1:nt2]
+        end
+    end
+    if sm.ffd_2d !== nothing
+        off2 = 0
+        for node2 in sm.ffd_2d.nodes
+            nt2 = size(node2.base_cp_flat, 2)
+            apply_face_clamping_flat!(
+                @view(dP2[:, (off2 + 1):(off2 + nt2)]), node2.n_cp, node2.clamped_faces
+            )
+            apply_face_clamping_flat!(
+                @view(ddP2[:, (off2 + 1):(off2 + nt2)]), node2.n_cp, node2.clamped_faces
+            )
+            off2 += nt2
+        end
+    end
+    return nothing
+end
+
+function _composite_stage0_vjp!(
+        alpha_bar::Vector{T}, sm, alpha::Vector{T},
+        dP3_bar::Matrix{T}, dP2_bar::Matrix{T}
+)::Nothing where {T <: AbstractFloat}
+    fill!(alpha_bar, zero(T))
+    sm.has_ffd || return nothing
+    dP_raw = zeros(T, size(sm.P0))
+    dP_bar = zeros(T, size(sm.P0))
+    if sm.ffd_tree !== nothing
+        copyto!(dP_bar, dP3_bar)
+    elseif sm.ffd_2d !== nothing && size(dP_bar, 1) >= 2
+        dP2_c = copy(dP2_bar)
+        off2 = 0
+        for node2 in sm.ffd_2d.nodes
+            nt2 = size(node2.base_cp_flat, 2)
+            apply_face_clamping_flat!(
+                @view(dP2_c[:, (off2 + 1):(off2 + nt2)]), node2.n_cp, node2.clamped_faces
+            )
+            off2 += nt2
+        end
+        nt2 = min(size(dP_bar, 2), size(dP2_c, 2))
+        @views dP_bar[1:2, 1:nt2] .= dP2_c[:, 1:nt2]
+    end
+    Enzyme.autodiff(
+        Enzyme.Reverse, _eval_dvs_to_dP!,
+        Duplicated(dP_raw, dP_bar), Const(sm.P0), Const(sm.dvs),
+        Duplicated(alpha, alpha_bar)
+    )
+    return nothing
+end
+
+function _composite_session_jvp!(
+        dX_vols::AbstractVector{<:AbstractMatrix{T}},
+        dg_out::AbstractVector{T},
+        session::DeformationSession{T},
+        alpha::Vector{T},
+        dalpha::Vector{T}
+)::Nothing where {T <: AbstractFloat}
+    sm = session.pipeline.surf_map!
+    _composite_has_active_tm(sm) &&
+        @warn("ConformalTMSmoother is active; composite AD currently differentiates Stage 1+2 only (pass `apply_smoother=false` to primal when comparing against FD).")
+    nz = length(session.pipeline.zones)
+    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
+    n3 = sm.ffd_tree === nothing ? 0 :
+         sum(size(n.base_cp_flat, 2) for n in sm.ffd_tree.nodes; init = 0)
+    n2 = sm.ffd_2d === nothing ? 0 :
+         sum(size(n.base_cp_flat, 2) for n in sm.ffd_2d.nodes; init = 0)
+    dP3 = zeros(T, 3, n3)
+    ddP3 = zeros(T, 3, n3)
+    dP2 = zeros(T, 2, n2)
+    ddP2 = zeros(T, 2, n2)
+    _composite_stage0_jvp!(dP3, dP2, ddP3, ddP2, sm, alpha, dalpha)
+
+    sf_tmpls = _composite_build_swirl_tmpls(sm, X_surf0s)
+    dtheta_srcs = [zeros(T, t === nothing ? 0 : length(t.z_src)) for t in sf_tmpls]
+    ddtheta_srcs = [zeros(T, length(dt)) for dt in dtheta_srcs]
+    X_surfs_mid = [copy(x0) for x0 in X_surf0s]
+    dX_surfs_mid = [zeros(T, size(x0)) for x0 in X_surf0s]
+    Enzyme.autodiff(
+        Enzyme.Forward, _composite_stage1_surf_kernel!,
+        Duplicated(X_surfs_mid, dX_surfs_mid),
+        Duplicated(dtheta_srcs, ddtheta_srcs),
+        Const(_geom_core(sm)), Const(X_surf0s),
+        Duplicated(dP3, ddP3), Duplicated(dP2, ddP2),
+        Const(sf_tmpls)
+    )
+
+    # Stage 1b: Volume IDWarp JVP (primal + tangent)
+    X_vols_sw = [copy(z.X_vol0) for z in session.pipeline.zones]
+    dX_vols_sw = [zeros(T, size(z.X_vol0)) for z in session.pipeline.zones]
+    for iz in 1:nz
+        stg = session.pipeline.zones[iz]
+        deform_volume_idwarp!(
+            X_vols_sw[iz], stg.X_vol0, X_surfs_mid[iz],
+            stg.topo, stg.conn, stg.extractor, stg.state;
+            method = session.pipeline.method, threaded = session.pipeline.threaded
+        )
+    end
+    _volume_jvp_zones!(
+        dX_vols_sw, session.pipeline.X_vol_bufs, X_surfs_mid, dX_surfs_mid,
+        session.pipeline.zones, session.pipeline.method, session.pipeline.threaded, Val(1)
+    )
+
+    # Stage 1c (+Swirl) + Stage 2 (exact-IFT F_2D)
+    for iz in 1:nz
+        if sf_tmpls[iz] !== nothing
+            Enzyme.autodiff(
+                Enzyme.Forward, _apply_swirl_dtheta_pos!,
+                Duplicated(X_vols_sw[iz], dX_vols_sw[iz]),
+                Const(sf_tmpls[iz]),
+                Duplicated(dtheta_srcs[iz], ddtheta_srcs[iz])
+            )
+        end
+        if sm.ffd_2d !== nothing
+            b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+            dP2_blk = Matrix{T}(_slice_dP2(dP2, sm.ffd_2d, b2i))
+            ddP2_blk = Matrix{T}(_slice_dP2(ddP2, sm.ffd_2d, b2i))
+            ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+            nu2, nv2 = n_cp_per_axis(ffd2d_blk)
+            cp_def = ffd2d_blk.control_points .+ reshape(dP2_blk, 2, nu2, nv2)
+            dcp_def = reshape(ddP2_blk, 2, nu2, nv2)
+            cache = _build_f2d_ift_cache(X_vols_sw[iz], ffd2d_blk, sm.coord_sys)
+            X_out = similar(X_vols_sw[iz])
+            dX_out = zeros(T, size(X_vols_sw[iz]))
+            Enzyme.autodiff(
+                Enzyme.Forward, _apply_meridional_2d_ift!,
+                Duplicated(X_out, dX_out),
+                Duplicated(X_vols_sw[iz], dX_vols_sw[iz]),
+                Duplicated(cp_def, dcp_def),
+                Const(ffd2d_blk.control_points),
+                Const(ffd2d_blk.degrees),
+                Const(ffd2d_blk.knots),
+                Const(sm.coord_sys), Const(cache)
+            )
+            pcs = session.post_volume_constraints[iz]
+            if !isempty(pcs)
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_vol_zone!,
+                    Duplicated(X_out, dX_out), Const(pcs)
+                )
+            end
+            copyto!(dX_vols[iz], dX_out)
+        else
+            pcs = session.post_volume_constraints[iz]
+            if !isempty(pcs)
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_vol_zone!,
+                    Duplicated(X_vols_sw[iz], dX_vols_sw[iz]), Const(pcs)
+                )
+            end
+            copyto!(dX_vols[iz], dX_vols_sw[iz])
+        end
+    end
+
+    if session.n_constraints > 0
+        X_surfs_w = [copy(x) for x in X_surfs_mid]
+        dX_surfs_w = [copy(dx) for dx in dX_surfs_mid]
+        for iz in 1:nz
+            if sf_tmpls[iz] !== nothing
+                Enzyme.autodiff(
+                    Enzyme.Forward, _apply_swirl_dtheta_pos!,
+                    Duplicated(X_surfs_w[iz], dX_surfs_w[iz]),
+                    Const(sf_tmpls[iz]),
+                    Duplicated(dtheta_srcs[iz], ddtheta_srcs[iz])
+                )
+            end
+            if sm.ffd_2d !== nothing
+                b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = Matrix{T}(_slice_dP2(dP2, sm.ffd_2d, b2i))
+                ddP2_blk = Matrix{T}(_slice_dP2(ddP2, sm.ffd_2d, b2i))
+                ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+                nu2, nv2 = n_cp_per_axis(ffd2d_blk)
+                cp_def = ffd2d_blk.control_points .+ reshape(dP2_blk, 2, nu2, nv2)
+                dcp_def = reshape(ddP2_blk, 2, nu2, nv2)
+                cache = _build_f2d_ift_cache(X_surfs_w[iz], ffd2d_blk, sm.coord_sys)
+                X_out = similar(X_surfs_w[iz])
+                dX_out = zeros(T, size(X_surfs_w[iz]))
+                Enzyme.autodiff(
+                    Enzyme.Forward, _apply_meridional_2d_ift!,
+                    Duplicated(X_out, dX_out),
+                    Duplicated(X_surfs_w[iz], dX_surfs_w[iz]),
+                    Duplicated(cp_def, dcp_def),
+                    Const(ffd2d_blk.control_points),
+                    Const(ffd2d_blk.degrees),
+                    Const(ffd2d_blk.knots),
+                    Const(sm.coord_sys), Const(cache)
+                )
+                X_surfs_w[iz] = X_out
+                dX_surfs_w[iz] = dX_out
+            end
+        end
+        g_buf = zeros(T, session.n_constraints)
+        dg_buf = zeros(T, session.n_constraints)
+        Enzyme.autodiff(
+            Enzyme.Forward, _eval_session_cs_only!,
+            Duplicated(g_buf, dg_buf),
+            Duplicated(X_surfs_w, dX_surfs_w),
+            Const(session.constraints.constraints),
+            Const(session.constraint_zone_ids),
+            Const(session.constraint_local_maps)
+        )
+        copyto!(dg_out, dg_buf)
+    end
+    return nothing
+end
+
+function _composite_session_vjp!(
+        alpha_bar::AbstractVector{T},
+        session::DeformationSession{T},
+        alpha::Vector{T},
+        X_vol_bars::Union{Nothing, AbstractVector{<:AbstractMatrix{T}}},
+        g_bar::Union{Nothing, AbstractVector{T}}
+)::Nothing where {T <: AbstractFloat}
+    sm = session.pipeline.surf_map!
+    _composite_has_active_tm(sm) &&
+        @warn("ConformalTMSmoother is active; composite AD currently differentiates Stage 1+2 only (pass `apply_smoother=false` to primal when comparing against FD).")
+    nz = length(session.pipeline.zones)
+    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
+    X_surfs_mid, dP3, dP2, sf_tmpls, dtheta_srcs = _composite_eval_stage1_surf(
+        session, alpha
+    )
+    dP3_bar = zeros(T, size(dP3))
+    dP2_bar = zeros(T, size(dP2))
+    dtheta_bars = [zeros(T, length(dt)) for dt in dtheta_srcs]
+    X_surf_mid_bars = [zeros(T, size(x0)) for x0 in X_surf0s]
+
+    if X_vol_bars !== nothing
+        xb_sws = Vector{Matrix{T}}(undef, nz)
+        for iz in 1:nz
+            stg = session.pipeline.zones[iz]
+            X_vol_idw = copy(stg.X_vol0)
+            deform_volume_idwarp!(
+                X_vol_idw, stg.X_vol0, X_surfs_mid[iz],
+                stg.topo, stg.conn, stg.extractor, stg.state;
+                method = session.pipeline.method, threaded = session.pipeline.threaded
+            )
+            X_vol_sw = copy(X_vol_idw)
+            if sf_tmpls[iz] !== nothing
+                _apply_swirl_dtheta!(
+                    X_vol_sw, sf_tmpls[iz], dtheta_srcs[iz]; sign = one(T)
+                )
+            end
+            xb_sw = Matrix{T}(X_vol_bars[iz])
+            pcs = session.post_volume_constraints[iz]
+            if sm.ffd_2d !== nothing
+                b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = Matrix{T}(_slice_dP2(dP2, sm.ffd_2d, b2i))
+                ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+                nu2, nv2 = n_cp_per_axis(ffd2d_blk)
+                cp_def = ffd2d_blk.control_points .+ reshape(dP2_blk, 2, nu2, nv2)
+                dcp_def_bar = zeros(T, 2, nu2, nv2)
+                cache = _build_f2d_ift_cache(X_vol_sw, ffd2d_blk, sm.coord_sys)
+                X_out = similar(X_vol_sw)
+                if !isempty(pcs)
+                    _apply_meridional_2d_ift!(
+                        X_out, X_vol_sw, cp_def, ffd2d_blk.control_points,
+                        ffd2d_blk.degrees, ffd2d_blk.knots, sm.coord_sys, cache
+                    )
+                    Enzyme.autodiff(
+                        Enzyme.Reverse, _post_vol_zone!,
+                        Duplicated(X_out, xb_sw), Const(pcs)
+                    )
+                end
+                xb_out = copy(xb_sw)
+                fill!(xb_sw, zero(T))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _apply_meridional_2d_ift!,
+                    Duplicated(X_out, xb_out),
+                    Duplicated(X_vol_sw, xb_sw),
+                    Duplicated(cp_def, dcp_def_bar),
+                    Const(ffd2d_blk.control_points),
+                    Const(ffd2d_blk.degrees),
+                    Const(ffd2d_blk.knots),
+                    Const(sm.coord_sys), Const(cache)
+                )
+                @views _slice_dP2(dP2_bar, sm.ffd_2d, b2i) .+= reshape(dcp_def_bar, 2, :)
+            elseif !isempty(pcs)
+                X_tmp_post = copy(X_vol_sw)
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _post_vol_zone!,
+                    Duplicated(X_tmp_post, xb_sw), Const(pcs)
+                )
+            end
+            if sf_tmpls[iz] !== nothing
+                X_tmp = copy(X_vol_idw)
+                dt_bar = zeros(T, length(dtheta_srcs[iz]))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _apply_swirl_dtheta_pos!,
+                    Duplicated(X_tmp, xb_sw),
+                    Const(sf_tmpls[iz]),
+                    Duplicated(dtheta_srcs[iz], dt_bar)
+                )
+                dtheta_bars[iz] .+= dt_bar
+            end
+            xb_sws[iz] = xb_sw
+        end
+        idw_surf_bars = [zeros(T, size(x0)) for x0 in X_surf0s]
+        _volume_vjp_zones!(
+            idw_surf_bars, xb_sws, session.pipeline.X_vol_bufs, X_surfs_mid,
+            session.pipeline.zones, session.pipeline.method,
+            session.pipeline.threaded, Val(1)
+        )
+        for iz in 1:nz
+            X_surf_mid_bars[iz] .+= idw_surf_bars[iz]
+        end
+    end
+
+    if g_bar !== nothing && session.n_constraints > 0
+        X_surfs_sw = [copy(x) for x in X_surfs_mid]
+        X_surfs_w = [copy(x) for x in X_surfs_mid]
+        f2d_caches = Vector{Any}(nothing, nz)
+        for iz in 1:nz
+            if sf_tmpls[iz] !== nothing
+                _apply_swirl_dtheta!(
+                    X_surfs_sw[iz], sf_tmpls[iz], dtheta_srcs[iz]; sign = one(T)
+                )
+            end
+            copyto!(X_surfs_w[iz], X_surfs_sw[iz])
+            if sm.ffd_2d !== nothing
+                b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = Matrix{T}(_slice_dP2(dP2, sm.ffd_2d, b2i))
+                ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+                nu2, nv2 = n_cp_per_axis(ffd2d_blk)
+                cp_def = ffd2d_blk.control_points .+ reshape(dP2_blk, 2, nu2, nv2)
+                cache = _build_f2d_ift_cache(X_surfs_sw[iz], ffd2d_blk, sm.coord_sys)
+                f2d_caches[iz] = cache
+                _apply_meridional_2d_ift!(
+                    X_surfs_w[iz], X_surfs_sw[iz], cp_def, ffd2d_blk.control_points,
+                    ffd2d_blk.degrees, ffd2d_blk.knots, sm.coord_sys, cache
+                )
+            end
+        end
+        X_surf_w_bars = [zeros(T, size(x)) for x in X_surfs_w]
+        g_buf = zeros(T, session.n_constraints)
+        g_seed = collect(T, g_bar)
+        Enzyme.autodiff(
+            Enzyme.Reverse, _eval_session_cs_only!,
+            Duplicated(g_buf, g_seed),
+            Duplicated(X_surfs_w, X_surf_w_bars),
+            Const(session.constraints.constraints),
+            Const(session.constraint_zone_ids),
+            Const(session.constraint_local_maps)
+        )
+        for iz in 1:nz
+            xb_s = X_surf_w_bars[iz]
+            if sm.ffd_2d !== nothing
+                b2i = iz <= length(sm.zone_2d_block_idx) ? sm.zone_2d_block_idx[iz] : 1
+                dP2_blk = Matrix{T}(_slice_dP2(dP2, sm.ffd_2d, b2i))
+                ffd2d_blk = sm.ffd_2d.nodes[b2i].block
+                nu2, nv2 = n_cp_per_axis(ffd2d_blk)
+                cp_def = ffd2d_blk.control_points .+ reshape(dP2_blk, 2, nu2, nv2)
+                dcp_def_bar = zeros(T, 2, nu2, nv2)
+                X_out = similar(X_surfs_sw[iz])
+                xb_sw = zeros(T, size(X_surfs_sw[iz]))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _apply_meridional_2d_ift!,
+                    Duplicated(X_out, xb_s),
+                    Duplicated(X_surfs_sw[iz], xb_sw),
+                    Duplicated(cp_def, dcp_def_bar),
+                    Const(ffd2d_blk.control_points),
+                    Const(ffd2d_blk.degrees),
+                    Const(ffd2d_blk.knots),
+                    Const(sm.coord_sys), Const(f2d_caches[iz])
+                )
+                @views _slice_dP2(dP2_bar, sm.ffd_2d, b2i) .+= reshape(dcp_def_bar, 2, :)
+                xb_s = xb_sw
+            end
+            if sf_tmpls[iz] !== nothing
+                X_tmp = copy(X_surfs_mid[iz])
+                dt_bar = zeros(T, length(dtheta_srcs[iz]))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _apply_swirl_dtheta_pos!,
+                    Duplicated(X_tmp, xb_s),
+                    Const(sf_tmpls[iz]),
+                    Duplicated(dtheta_srcs[iz], dt_bar)
+                )
+                dtheta_bars[iz] .+= dt_bar
+            end
+            X_surf_mid_bars[iz] .+= xb_s
+        end
+    end
+
+    # Stage 1a reverse
+    X_mid_re = [copy(x0) for x0 in X_surf0s]
+    dt_re = [zeros(T, length(dt)) for dt in dtheta_srcs]
+    Enzyme.autodiff(
+        Enzyme.Reverse, _composite_stage1_surf_kernel!,
+        Duplicated(X_mid_re, X_surf_mid_bars),
+        Duplicated(dt_re, dtheta_bars),
+        Const(_geom_core(sm)), Const(X_surf0s),
+        Duplicated(dP3, dP3_bar), Duplicated(dP2, dP2_bar),
+        Const(sf_tmpls)
+    )
+
+    ab_vec = zeros(T, session.n_dv)
+    _composite_stage0_vjp!(ab_vec, sm, alpha, dP3_bar, dP2_bar)
+    copyto!(alpha_bar, ab_vec)
     return nothing
 end
 
@@ -1769,6 +2452,10 @@ function session_jvp!(
     )
     a_vec = collect(T, alpha)
     da_vec = collect(T, dalpha)
+    if _uses_composite_session(session.pipeline.surf_map!)
+        _composite_session_jvp!(dX_vols, dg_out, session, a_vec, da_vec)
+        return nothing
+    end
     nz = length(session.pipeline.zones)
     X_surfs = session.pipeline.X_surf_bufs
     dX_surfs = [zeros(T, size(X_surfs[i])) for i in 1:nz]
@@ -1838,6 +2525,10 @@ function session_constraints_vjp!(
     fill!(alpha_bar, zero(T))
     session.n_constraints == 0 && return nothing
     a_vec = collect(T, alpha)
+    if _uses_composite_session(session.pipeline.surf_map!)
+        _composite_session_vjp!(alpha_bar, session, a_vec, nothing, g_bar)
+        return nothing
+    end
     X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
     X_surfs = [copy(x0) for x0 in X_surf0s]
     session.pipeline.surf_map!(X_surfs, a_vec)
@@ -1885,6 +2576,13 @@ function session_vjp!(
     )
     v_bar = zeros(T, session.n_dv)
     a_vec = collect(T, alpha)
+    if _uses_composite_session(session.pipeline.surf_map!)
+        _composite_session_vjp!(
+            alpha_bar, session, a_vec, X_vol_bars,
+            session.n_constraints > 0 ? g_bar : nothing
+        )
+        return nothing
+    end
     if any(!isempty, session.post_volume_constraints)
         X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
         deform!(X_vols, session.pipeline, a_vec)

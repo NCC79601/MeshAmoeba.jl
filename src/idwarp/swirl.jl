@@ -277,3 +277,121 @@ function apply_swirl_transform!(
     end
     return nothing
 end
+
+# Branch-free AD-safe helpers keeping `sf_tmpl` (built once on `Const X_ref`) inactive
+# while only `dtheta_src::Vector{T}` and coordinate matrices carry Enzyme shadows.
+function _compute_swirl_dtheta!(
+        dtheta_src::Vector{Te},
+        X_ref::AbstractMatrix{T},
+        X_def::AbstractMatrix{Te},
+        src_indices::AbstractVector{Int},
+        sf_tmpl::SwirlField{T}
+)::Nothing where {T <: AbstractFloat, Te}
+    origin = SVector{3, Te}(
+        Te(sf_tmpl.origin[1]), Te(sf_tmpl.origin[2]), Te(sf_tmpl.origin[3])
+    )
+    e1 = SVector{3, Te}(Te(sf_tmpl.e1[1]), Te(sf_tmpl.e1[2]), Te(sf_tmpl.e1[3]))
+    e2 = SVector{3, Te}(Te(sf_tmpl.e2[1]), Te(sf_tmpl.e2[2]), Te(sf_tmpl.e2[3]))
+    tol2 = Te(1.0e-24)
+    n_src = length(src_indices)
+    fill!(dtheta_src, zero(Te))
+    @inbounds for k in 1:n_src
+        si = src_indices[k]
+        x0 = SVector{3, Te}(Te(X_ref[1, si]), Te(X_ref[2, si]), Te(X_ref[3, si])) - origin
+        x1 = SVector{3, Te}(X_def[1, si], X_def[2, si], X_def[3, si]) - origin
+        c10 = dot(x0, e1)
+        c20 = dot(x0, e2)
+        c11 = dot(x1, e1)
+        c21 = dot(x1, e2)
+        r20 = c10 * c10 + c20 * c20
+        r21 = c11 * c11 + c21 * c21
+        if r20 > tol2 && r21 > tol2
+            t0 = atan(c20, c10)
+            t1 = atan(c21, c11)
+            dt = t1 - t0
+            dtheta_src[k] = atan(sin(dt), cos(dt))
+        end
+    end
+    return nothing
+end
+
+@inline function _eval_swirl_dtheta_vec(
+        sf_tmpl::SwirlField{T},
+        dtheta_src::Vector{Te},
+        qz::Te,
+        qr::Te
+)::Te where {T <: AbstractFloat, Te}
+    isempty(sf_tmpl.z_src) && return zero(Te)
+    half = Te(0.5)
+    inv_hz2 = Te(sf_tmpl.inv_hz2)
+    inv_hr2 = Te(sf_tmpl.inv_hr2)
+    max_arg = -Te(Inf)
+    @inbounds for k in eachindex(sf_tmpl.z_src)
+        dz = qz - Te(sf_tmpl.z_src[k])
+        dr = qr - Te(sf_tmpl.r_src[k])
+        arg = -half * (dz * dz * inv_hz2 + dr * dr * inv_hr2)
+        arg > max_arg && (max_arg = arg)
+    end
+    num = zero(Te)
+    den = zero(Te)
+    @inbounds for k in eachindex(sf_tmpl.z_src)
+        dz = qz - Te(sf_tmpl.z_src[k])
+        dr = qr - Te(sf_tmpl.r_src[k])
+        w = exp(-half * (dz * dz * inv_hz2 + dr * dr * inv_hr2) - max_arg)
+        num += w * dtheta_src[k]
+        den += w
+    end
+    val = num / den
+    if sf_tmpl.inv_Ldec2 > zero(T)
+        dz_out = max(zero(Te), max(Te(sf_tmpl.z_min) - qz, qz - Te(sf_tmpl.z_max)))
+        dr_out = max(zero(Te), max(Te(sf_tmpl.r_min) - qr, qr - Te(sf_tmpl.r_max)))
+        val *= exp(-half * (dz_out * dz_out + dr_out * dr_out) * Te(sf_tmpl.inv_Ldec2))
+    end
+    return val
+end
+
+function _apply_swirl_dtheta!(
+        X::AbstractMatrix{Te},
+        sf_tmpl::SwirlField{T},
+        dtheta_src::Vector{Te};
+        sign::Te = one(Te),
+        node_indices::Union{Nothing, AbstractVector{Int}} = nothing
+)::Nothing where {T <: AbstractFloat, Te}
+    isempty(sf_tmpl.z_src) && return nothing
+    origin = SVector{3, Te}(
+        Te(sf_tmpl.origin[1]), Te(sf_tmpl.origin[2]), Te(sf_tmpl.origin[3])
+    )
+    e1 = SVector{3, Te}(Te(sf_tmpl.e1[1]), Te(sf_tmpl.e1[2]), Te(sf_tmpl.e1[3]))
+    e2 = SVector{3, Te}(Te(sf_tmpl.e2[1]), Te(sf_tmpl.e2[2]), Te(sf_tmpl.e2[3]))
+    e3 = SVector{3, Te}(Te(sf_tmpl.e3[1]), Te(sf_tmpl.e3[2]), Te(sf_tmpl.e3[3]))
+    tol2 = Te(1.0e-24)
+    inds = node_indices === nothing ? axes(X, 2) : node_indices
+    @inbounds for j in inds
+        x = SVector{3, Te}(X[1, j], X[2, j], X[3, j])
+        d = x - origin
+        c1 = dot(d, e1)
+        c2 = dot(d, e2)
+        r2 = c1 * c1 + c2 * c2
+        r2 <= tol2 && continue
+        qz = dot(d, e3)
+        qr = sqrt(r2)
+        ang = sign * _eval_swirl_dtheta_vec(sf_tmpl, dtheta_src, qz, qr)
+        ca = cos(ang)
+        sa = sin(ang)
+        nc1 = c1 * ca - c2 * sa
+        nc2 = c1 * sa + c2 * ca
+        xn = origin + qz * e3 + nc1 * e1 + nc2 * e2
+        X[1, j] = xn[1]
+        X[2, j] = xn[2]
+        X[3, j] = xn[3]
+    end
+    return nothing
+end
+
+@inline function _apply_swirl_dtheta_pos!(
+        X::AbstractMatrix{Te},
+        sf_tmpl::SwirlField{T},
+        dtheta_src::Vector{Te}
+)::Nothing where {T <: AbstractFloat, Te}
+    return _apply_swirl_dtheta!(X, sf_tmpl, dtheta_src; sign = one(Te))
+end
