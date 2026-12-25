@@ -133,6 +133,7 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
     zone_2d_block_idx::Vector{Int}
     swirl_preconditioning::Bool
+    swirl_decay_zones::Vector{Bool}
 end
 
 # DV-free geometry kernel struct so Enzyme compiles `_apply_geom_only!` once per
@@ -162,6 +163,7 @@ struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
     axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
     zone_2d_block_idx::Vector{Int}
     swirl_preconditioning::Bool
+    swirl_decay_zones::Vector{Bool}
 end
 
 const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
@@ -174,11 +176,11 @@ const _SessionSurfGeom{T <: AbstractFloat} = Union{_SessionSurfMap{T}, _SessionG
         sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
         sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
         sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
-        sm.swirl_preconditioning
+        sm.swirl_preconditioning, sm.swirl_decay_zones
     )
 end
 
-# Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1 and swirl off).
+# Backward-compatible 23-argument constructor (defaults `zone_2d_block_idx` to 1, swirl off).
 function _SessionSurfMap(
         has_ffd::Bool,
         P0::Matrix{T},
@@ -205,12 +207,13 @@ function _SessionSurfMap(
         axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}}
 ) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     z2_idx = fill(1, length(mov_locals))
+    sd_zones = fill(false, length(mov_locals))
     return _SessionSurfMap{T, D, S, F3, F2, CS}(
         has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, z2_idx, false
+        axisym_boundaries, z2_idx, false, sd_zones
     )
 end
 
@@ -241,12 +244,51 @@ function _SessionSurfMap(
         axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}},
         zone_2d_block_idx::Vector{Int}
 ) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    sd_zones = fill(false, length(mov_locals))
     return _SessionSurfMap{T, D, S, F3, F2, CS}(
         has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
         ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
         mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
         child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
-        axisym_boundaries, zone_2d_block_idx, false
+        axisym_boundaries, zone_2d_block_idx, false, sd_zones
+    )
+end
+
+# Backward-compatible 25-argument constructor (defaults `swirl_decay_zones` to `false`).
+function _SessionSurfMap(
+        has_ffd::Bool,
+        P0::Matrix{T},
+        cp_offsets::Vector{Int},
+        n_cps::Vector{NTuple{3, Int}},
+        clamped_faces::Vector{NTuple{3, Tuple{Int, Int}}},
+        dvs::D,
+        surf_constraints::S,
+        ffd_tree::F3,
+        zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}},
+        ffd_2d::F2,
+        zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        coord_sys::CS,
+        mov_locals::Vector{Vector{Int}},
+        P0_2d::Matrix{T},
+        n_cp_2d::NTuple{2, Int},
+        clamped_2d::NTuple{2, Tuple{Int, Int}},
+        meridional_parents_3d::Vector{Int},
+        child3d_par_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}},
+        has_2d_parent::Bool,
+        spanwise_maps::Vector{Union{Nothing, _SpanwiseEndwallMap{T}}},
+        endwall_slides::Vector{Vector{_AutoEndwallSlide{T}}},
+        axisym_boundaries::Vector{Vector{_AutoAxisymmetricBoundary{T}}},
+        zone_2d_block_idx::Vector{Int},
+        swirl_preconditioning::Bool
+) where {T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
+    sd_zones = fill(false, length(mov_locals))
+    return _SessionSurfMap{T, D, S, F3, F2, CS}(
+        has_ffd, P0, cp_offsets, n_cps, clamped_faces, dvs, surf_constraints,
+        ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d, coord_sys,
+        mov_locals, P0_2d, n_cp_2d, clamped_2d, meridional_parents_3d,
+        child3d_par_embs_2d, has_2d_parent, spanwise_maps, endwall_slides,
+        axisym_boundaries, zone_2d_block_idx, swirl_preconditioning, sd_zones
     )
 end
 
@@ -810,7 +852,12 @@ function _apply_session_cp_and_surface!(
             @inbounds for iz in eachindex(sm.mov_locals)
                 ml = sm.mov_locals[iz]
                 isempty(ml) && continue
-                sf = build_swirl_field(X_surf0s[iz], X_surfs[iz], ml, sm.coord_sys)
+                use_decay = iz <= length(sm.swirl_decay_zones) && sm.swirl_decay_zones[iz]
+                sf = use_decay ?
+                     build_swirl_field(X_surf0s[iz], X_surfs[iz], ml, sm.coord_sys) :
+                     build_swirl_field(
+                    X_surf0s[iz], X_surfs[iz], ml, sm.coord_sys; L_decay = Inf
+                )
                 any(!iszero, sf.dtheta_src) || continue
                 swirl_fields_out[iz] = sf
                 apply_swirl_transform!(
@@ -1069,10 +1116,12 @@ function build_session(
     spanwise_maps = Vector{Union{Nothing, _SpanwiseEndwallMap{Float64}}}(nothing, n_z)
     endwall_slides = Vector{Vector{_AutoEndwallSlide{Float64}}}(undef, n_z)
     axisym_boundaries = Vector{Vector{_AutoAxisymmetricBoundary{Float64}}}(undef, n_z)
+    swirl_decay_zones = fill(false, n_z)
 
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = mesh.zones[iz]
+        role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
         exp_ew_here = Set{String}(_resolve_zone_patch_names(zone, explicit_ew_specs))
         exp_mp_here = Set{String}(_resolve_zone_patch_names(zone, explicit_mp_specs))
         ew_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
@@ -1086,7 +1135,14 @@ function build_session(
                             for p in _resolve_zone_patch_names(
                                     zone, cfg.ffd.turbomachinery.mixing_plane_patches
                                 )
-                            if !(p in exp_mp_here)] : String[]
+                            if !(p in exp_mp_here) &&
+                                   get(role_by_name, p, :free) !== :internal] : String[]
+        ew_set_z = Set{String}(ew_patches)
+        mp_set_z = Set{String}(mp_patches)
+        swirl_decay_zones[iz] = any(
+            p -> p.role === :fixed && !(p.name in ew_set_z) && !(p.name in mp_set_z),
+            zc.patches
+        )
         stage, s2v, v2s, mov_local = _build_zone_stage(
             cfg.mesh, zc, zone, iw_opts, extractor, ew_patches, mp_patches
         )
@@ -1234,7 +1290,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond
+            swirl_precond, swirl_decay_zones
         )
     elseif ffd_2d !== nothing
         node2 = ffd_2d.nodes[1]
@@ -1250,7 +1306,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond
+            swirl_precond, swirl_decay_zones
         )
     else
         _SessionSurfMap(
@@ -1260,7 +1316,7 @@ function build_session(
             cfg.mesh.coordinate_system, mov_locals, P0_2d, n_cp_2d, clamped_2d,
             merid_parents_3d, child3d_par_embs_2d, has_2d_parent,
             spanwise_maps, endwall_slides, axisym_boundaries, zone_2d_block_idx,
-            swirl_precond
+            swirl_precond, swirl_decay_zones
         )
     end
 

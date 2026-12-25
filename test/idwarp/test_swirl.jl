@@ -115,6 +115,49 @@ using StaticArrays
         @test X_id == X_ref
     end
 
+    @testset "Unbounded duct swirl (L_decay = Inf) & Enzyme AD" begin
+        sf_inf = build_swirl_field(X_ref, X_def, src_idx, cs; L_decay = Inf)
+        @test sf_inf.inv_Ldec2 == 0.0
+        sw_up1 = eval_swirl_dtheta(sf_inf, -0.05, 0.10)
+        sw_up2 = eval_swirl_dtheta(sf_inf, -0.10, 0.10)
+        @test abs(sw_up1) > 0.05
+        @test abs(sw_up1 - sw_up2) < 1e-3
+
+        function swirl_inf_obj(x::Vector{Float64}, sf_in::SwirlField{Float64})::Float64
+            X = reshape(copy(x), 3, :)
+            apply_swirl_transform!(X, sf_in; sign = 1.0)
+            s = 0.0
+            @inbounds for j in axes(X, 2)
+                s += 0.6 * X[1, j] - 1.1 * X[2, j] + 0.3 * X[3, j]
+            end
+            return s
+        end
+        X_mix_inf = hcat(X_ref[:, [5, 8]], [0.095 -0.02; 0.02 0.098; -0.020 -0.050])
+        x_pt = vec(X_mix_inf)
+        dx = [0.1, -0.2, 0.05, -0.1, 0.15, -0.04, 0.08, 0.03, -0.07, -0.05, 0.11, 0.02]
+        eps_fd = 1e-6
+        fd_jvp = (swirl_inf_obj(x_pt .+ eps_fd .* dx, sf_inf) -
+                  swirl_inf_obj(x_pt .- eps_fd .* dx, sf_inf)) / (2eps_fd)
+        fwd = Enzyme.autodiff(
+            Enzyme.Forward, swirl_inf_obj, Duplicated(x_pt, dx), Const(sf_inf)
+        )[1]
+        @test isapprox(fwd, fd_jvp; rtol = 1e-6, atol = 1e-8)
+
+        grad_rev = zeros(length(x_pt))
+        Enzyme.autodiff(
+            Enzyme.Reverse, swirl_inf_obj, Active, Duplicated(x_pt, grad_rev), Const(sf_inf)
+        )
+        grad_fd = zeros(length(x_pt))
+        for i in eachindex(x_pt)
+            xp = copy(x_pt)
+            xm = copy(x_pt)
+            xp[i] += eps_fd
+            xm[i] -= eps_fd
+            grad_fd[i] = (swirl_inf_obj(xp, sf_inf) - swirl_inf_obj(xm, sf_inf)) / (2eps_fd)
+        end
+        @test isapprox(grad_rev, grad_fd; rtol = 1e-6, atol = 1e-8)
+    end
+
     @testset "Enzyme Forward & Reverse AD vs Central FD (inside & upstream)" begin
         function swirl_obj(x::Vector{Float64}, sf_in::SwirlField{Float64})::Float64
             X = reshape(copy(x), 3, :)

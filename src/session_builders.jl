@@ -693,16 +693,16 @@ function _build_zone_endwall_maps(
         sc.kind === :mixing_plane && append!(explicit_mp_specs, sc.patch_names)
     end
     exp_mp_patches = Set{String}(_resolve_zone_patch_names(zone, explicit_mp_specs))
+    role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
     mp_here = String[p
                      for p in _resolve_zone_patch_names(zone, tc.mixing_plane_patches)
-                     if !(p in exp_mp_patches)]
+                     if !(p in exp_mp_patches) && get(role_by_name, p, :free) !== :internal]
 
     groups = _extract_endwall_groups(zone, cs, ew_here)
     isempty(groups) && return (span_map, slides)
 
     origin = SVector{3, Float64}(cs.origin)
     e1, e2, e3 = orthonormal_frame(SVector{3, Float64}(cs.axis))
-    role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
     ew_set_all = Set{String}(ew_here)
     mov_local_set = Set{Int}(mov_local)
     mov_vol_set = Set{Int}(s2v[si] for si in mov_local)
