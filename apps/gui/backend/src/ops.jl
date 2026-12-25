@@ -166,7 +166,7 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 sm.P0_2d, sm.n_cp_2d, sm.clamped_2d, sm.meridional_parents_3d,
                 sm.child3d_par_embs_2d, sm.has_2d_parent, sm.spanwise_maps,
                 sm.endwall_slides, sm.axisym_boundaries, sm.zone_2d_block_idx,
-                sm.swirl_preconditioning
+                sm.swirl_preconditioning, sm.swirl_decay_zones
             )
             tmp_sm, P0_all
         else

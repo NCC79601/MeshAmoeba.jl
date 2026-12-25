@@ -3235,6 +3235,56 @@ end
                     @test r12_st.cp_deltas == d3_r12
                     @test r12_st.cp_deltas_2d == d2_r12
                 end
+
+                # 5. Round 14: n_negative_jacobian serialized & set_role preserves deformed preview
+                q_r14 = MeshAmoebaGUI.run_volume_quality!(r12_st)
+                @test !isempty(q_r14)
+                for qz in q_r14
+                    @test haskey(qz, "n_negative_jacobian")
+                    @test qz["n_negative_jacobian"] isa Int
+                    @test qz["n_negative_jacobian"] >= 0
+                end
+                constrained_p = Set{String}(
+                    pn for cc in r12_st.config.constraints for pn in cc.surface_patches
+                )
+                r14_pidx = findfirst(
+                    p -> !(p.name in constrained_p), r12_st.config.mesh.zones[1].patches
+                )
+                r14_pidx = r14_pidx === nothing ? 1 : r14_pidx
+                r14_patch = r12_st.config.mesh.zones[1].patches[r14_pidx].name
+                r14_old_role = r12_st.config.mesh.zones[1].patches[r14_pidx].role
+                r14_new_role = !(r14_patch in constrained_p) ? "internal" : "free"
+                d3_r14 = copy(r12_st.cp_deltas)
+                d2_r14 = copy(r12_st.cp_deltas_2d)
+                verts_before_r14 = copy(r12_st.surfaces[1].verts)
+                MeshAmoebaGUI.handle_mesh_patches!(
+                    r12_st,
+                    Dict(
+                        "zone_index" => 1,
+                        "action" => "set_role",
+                        "patch_names" => [r14_patch],
+                        "role" => r14_new_role
+                    )
+                )
+                @test r12_st.config.mesh.zones[1].patches[r14_pidx].role ===
+                      Symbol(r14_new_role)
+                @test r12_st.cp_deltas == d3_r14
+                @test r12_st.cp_deltas_2d == d2_r14
+                @test length(r12_st.session.pipeline.surf_map!.swirl_decay_zones) ==
+                      length(r12_st.config.mesh.zones)
+                if any(!iszero, d3_r14) || any(!iszero, d2_r14)
+                    @test r12_st.surfaces[1].verts != r12_st.surfaces[1].verts0 ||
+                          verts_before_r14 == r12_st.surfaces[1].verts0
+                end
+                MeshAmoebaGUI.handle_mesh_patches!(
+                    r12_st,
+                    Dict(
+                        "zone_index" => 1,
+                        "action" => "set_role",
+                        "patch_names" => [r14_patch],
+                        "role" => string(r14_old_role)
+                    )
+                )
             finally
                 close(server)
             end

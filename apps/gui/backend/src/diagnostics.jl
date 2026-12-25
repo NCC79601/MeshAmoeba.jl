@@ -271,6 +271,7 @@ function run_volume_quality!(st::GUIState)::Vector{Dict{String, Any}}
                      "min_volume" => r.min_volume,
                      "min_angle_deg" => r.min_angle_deg,
                      "n_inverted" => r.n_inverted,
+                     "n_negative_jacobian" => r.n_negative_jacobian,
                      "eval_ms" => eval_ms
                  )
                  for (iz, r) in enumerate(reports)]
