@@ -300,9 +300,27 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       } else {
         nextBlockIdx = 1;
       }
+      let nextStageStateByTab = state.stageStateByTab;
+      let stageChanged = false;
+      const stageCopy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+      for (const [tid, st] of Object.entries(stageCopy)) {
+        if (st && st.node_kind === "deform_mesh") {
+          stageCopy[tid] = {
+            ...st,
+            ...(p.preview_idwarp !== undefined ? { preview_idwarp: p.preview_idwarp } : {}),
+            ...(p.volume_stale !== undefined ? { volume_stale: p.volume_stale } : {}),
+            last_quality: p.last_quality,
+            constraints_stale: p.constraints_stale ?? false,
+            any_violated: p.any_violated
+          };
+          stageChanged = true;
+        }
+      }
+      if (stageChanged) nextStageStateByTab = stageCopy;
       return {
         ...state,
         app: p,
+        stageStateByTab: nextStageStateByTab,
         alpha: [...p.alpha],
         activeFfdBlockIndex: nextBlockIdx,
         liveCpCoords: p.ffd ? p.ffd.cp_coords.map((c) => [...c] as Vec3) : [],

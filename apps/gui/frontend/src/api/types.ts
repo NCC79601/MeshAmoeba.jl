@@ -307,6 +307,7 @@ export interface SliceResponse {
   n_tris: number;
   positions: number[];
   sj_values: number[];
+  edge_positions?: number[];
   min_sj: number;
   max_sj: number;
   n_inverted: number;
@@ -675,7 +676,7 @@ export interface SceneViewProps {
   measurePoints?: Vec3[];
   onAddMeasurePoint?: (pt: Vec3) => void;
   soloActiveFfd?: boolean;
-  periodicGhostPreview?: PeriodicGhostPreview | null;
+  periodicGhostPreview?: PeriodicGhostPreview | PeriodicGhostPreview[] | null;
   showBsplineOutline?: boolean;
   readOnly?: boolean;
   showFfdControls?: boolean;

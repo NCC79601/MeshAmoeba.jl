@@ -195,6 +195,29 @@ function formatVol(v: number): string {
   return v.toFixed(4);
 }
 
+export function buildDeformGhostPreviews(
+  app: AppStatePayload | null | undefined,
+  showPeriodicGhost: boolean
+): PeriodicGhostPreview[] | null {
+  if (!showPeriodicGhost || !app) return null;
+  const cs = app.coordinate_system;
+  const items: PeriodicGhostPreview[] = [];
+  for (const zone of app.zones ?? []) {
+    const per = zone.periodicity;
+    if (!per || per.type === "none") continue;
+    items.push({
+      enabled: true,
+      zoneIndex: zone.zone_index,
+      type: per.type,
+      n_blades: per.type === "rotational" ? Math.max(2, per.n_blades ?? 2) : undefined,
+      origin: cs?.origin ?? [0, 0, 0],
+      axis: cs?.axis ?? [0, 0, 1],
+      pitch_vector: per.type === "translational" ? (per.pitch_vector ?? [0, 1, 0]) : undefined
+    });
+  }
+  return items.length > 0 ? items : null;
+}
+
 export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const {
     app,
@@ -377,26 +400,15 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     [app?.zones]
   );
 
-  const periodicZone = useMemo(
-    () => app?.zones.find((z) => z.periodicity && z.periodicity.type !== "none") ?? null,
+  const periodicZones = useMemo(
+    () => (app?.zones ?? []).filter((z) => z.periodicity && z.periodicity.type !== "none"),
     [app?.zones]
   );
 
-  const deformGhostPreview = useMemo<PeriodicGhostPreview | null>(() => {
-    if (!showPeriodicGhost || !periodicZone || !periodicZone.periodicity) return null;
-    const per = periodicZone.periodicity;
-    if (per.type === "none") return null;
-    const cs = app?.coordinate_system;
-    return {
-      enabled: true,
-      zoneIndex: periodicZone.zone_index,
-      type: per.type,
-      n_blades: per.type === "rotational" ? Math.max(2, per.n_blades ?? 2) : undefined,
-      origin: cs?.origin ?? [0, 0, 0],
-      axis: cs?.axis ?? [0, 0, 1],
-      pitch_vector: per.type === "translational" ? (per.pitch_vector ?? [0, 1, 0]) : undefined
-    };
-  }, [showPeriodicGhost, periodicZone, app?.coordinate_system]);
+  const deformGhostPreview = useMemo<PeriodicGhostPreview[] | null>(
+    () => buildDeformGhostPreviews(app, showPeriodicGhost),
+    [app, showPeriodicGhost]
+  );
 
   const flatPatchIndexMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -750,7 +762,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
 
                 <div className="field-row">
                   <span className="field-label">Show ±1 Pitch Ghost</span>
-                  {periodicZone ? (
+                  {periodicZones.length > 0 ? (
                     <Switch
                       checked={showPeriodicGhost}
                       onChange={(_, d) => setShowPeriodicGhost(d.checked)}

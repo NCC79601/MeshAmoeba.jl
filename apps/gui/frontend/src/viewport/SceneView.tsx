@@ -7,6 +7,7 @@ import { CadTrackballControls } from "./CadTrackballControls";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
 import type {
   Ffd2dPreviewData,
+  PeriodicGhostPreview,
   SceneViewProps,
   SelectedPatchRef,
   ThemeMode,
@@ -352,7 +353,7 @@ export function classifyWheelGesture(
 }
 
 function buildPitchMatrices(
-  preview: NonNullable<SceneViewProps["periodicGhostPreview"]>
+  preview: PeriodicGhostPreview
 ): [THREE.Matrix4, THREE.Matrix4] | null {
   if (preview.type === "rotational") {
     const nBlades = preview.n_blades ?? 0;
@@ -2049,7 +2050,7 @@ export function SceneView(props: SceneViewProps) {
     };
   }, [measurePoints, theme, threeCtx]);
 
-  // Render volume slice scaled-Jacobian heatmap (SJ <= 0 bright magenta).
+  // Render volume slice scaled-Jacobian heatmap (SJ <= 0 bright magenta) + cell-boundary wireframe.
   useEffect(() => {
     const group = sliceGroupRef.current;
     if (!group) return;
@@ -2070,17 +2071,34 @@ export function SceneView(props: SceneViewProps) {
       geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
       const mat = new THREE.MeshBasicMaterial({
         vertexColors: true,
-        side: THREE.DoubleSide
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
       });
-      group.add(new THREE.Mesh(geo, mat));
+      const sliceMesh = new THREE.Mesh(geo, mat);
+      sliceMesh.renderOrder = 1;
+      group.add(sliceMesh);
+
+      if (sliceData.edge_positions && sliceData.edge_positions.length >= 6) {
+        const edgeGeo = new THREE.BufferGeometry();
+        edgeGeo.setAttribute(
+          "position",
+          new THREE.BufferAttribute(new Float32Array(sliceData.edge_positions), 3)
+        );
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: 0x0f172a,
+          transparent: true,
+          opacity: 0.65
+        });
+        const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+        edgeLines.renderOrder = 2;
+        edgeLines.raycast = () => undefined;
+        group.add(edgeLines);
+      }
     }
     return () => {
-      while (group.children.length > 0) {
-        const child = group.children[0] as THREE.Mesh;
-        child.geometry.dispose();
-        (child.material as THREE.Material).dispose();
-        group.remove(child);
-      }
+      disposeObjectGroup(group);
     };
   }, [sliceEnabled, sliceData, threeCtx]);
 
@@ -2544,13 +2562,15 @@ export function SceneView(props: SceneViewProps) {
     threeCtx
   ]);
 
-  // Render +/-1 pitch translucent ghost copies for periodic interface preview.
+  // Render +/-1 pitch translucent ghost copies for periodic interface preview across all periodic zones.
   useEffect(() => {
     const group = periodicGhostGroupRef.current;
-    if (!group || !threeCtx || !periodicGhostPreview || !periodicGhostPreview.enabled) return;
-    const matrices = buildPitchMatrices(periodicGhostPreview);
-    if (!matrices) return;
-    const [matPlus, matMinus] = matrices;
+    const ghostSpecs = !periodicGhostPreview
+      ? []
+      : (Array.isArray(periodicGhostPreview) ? periodicGhostPreview : [periodicGhostPreview]).filter(
+          (g) => g && g.enabled
+        );
+    if (!group || !threeCtx || ghostSpecs.length === 0) return;
     const ghostMat = new THREE.MeshStandardMaterial({
       color: theme === "light" ? 0x7c3aed : 0x8b5cf6,
       transparent: true,
@@ -2561,21 +2581,26 @@ export function SceneView(props: SceneViewProps) {
       depthWrite: false
     });
     const noopRaycast = () => undefined;
-    const targetZone = periodicGhostPreview.zoneIndex;
-    for (const entry of patchEntriesRef.current) {
-      // Skip hidden and ghosted patches so passages remain crisp without stacked alpha bands.
-      if (!entry.mesh.visible || !entry.pickable) continue;
-      if (targetZone !== undefined && entry.zoneIndex !== targetZone) continue;
-      // Reuse entry.geometry so live deformation frames propagate without reallocating.
-      const mPlus = new THREE.Mesh(entry.geometry, ghostMat);
-      mPlus.matrixAutoUpdate = false;
-      mPlus.matrix.copy(matPlus);
-      mPlus.raycast = noopRaycast;
-      const mMinus = new THREE.Mesh(entry.geometry, ghostMat);
-      mMinus.matrixAutoUpdate = false;
-      mMinus.matrix.copy(matMinus);
-      mMinus.raycast = noopRaycast;
-      group.add(mPlus, mMinus);
+    for (const spec of ghostSpecs) {
+      const matrices = buildPitchMatrices(spec);
+      if (!matrices) continue;
+      const [matPlus, matMinus] = matrices;
+      const targetZone = spec.zoneIndex;
+      for (const entry of patchEntriesRef.current) {
+        // Skip hidden and ghosted patches so passages remain crisp without stacked alpha bands.
+        if (!entry.mesh.visible || !entry.pickable) continue;
+        if (targetZone !== undefined && entry.zoneIndex !== targetZone) continue;
+        // Reuse entry.geometry so live deformation frames propagate without reallocating.
+        const mPlus = new THREE.Mesh(entry.geometry, ghostMat);
+        mPlus.matrixAutoUpdate = false;
+        mPlus.matrix.copy(matPlus);
+        mPlus.raycast = noopRaycast;
+        const mMinus = new THREE.Mesh(entry.geometry, ghostMat);
+        mMinus.matrixAutoUpdate = false;
+        mMinus.matrix.copy(matMinus);
+        mMinus.raycast = noopRaycast;
+        group.add(mPlus, mMinus);
+      }
     }
     return () => {
       while (group.children.length > 0) {

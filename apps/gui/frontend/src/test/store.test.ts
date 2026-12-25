@@ -44,6 +44,7 @@ import {
   sample2DBlockBoundaryCurves,
   sample3DBlockBoundaryCurves
 } from "../viewport/bsplineEval";
+import { buildDeformGhostPreviews } from "../components/editors/DeformMeshEditor";
 
 const sampleApp: AppStatePayload = {
   ok: true,
@@ -1264,5 +1265,91 @@ describe("Round 08 Instant Fix #2 helpers", () => {
     });
     expect(st2.liveCoords[1][0]).toBeCloseTo(0.1, 6);
     expect(st2.liveCoords[1][3]).toBeCloseTo(1.1, 6);
+  });
+
+  it("buildDeformGhostPreviews returns one ghost entry per periodic zone", () => {
+    const multiApp: AppStatePayload = {
+      ...sampleApp,
+      coordinate_system: { type: "cylindrical", origin: [0, 0, 0], axis: [0, 0, 1] },
+      zones: [
+        {
+          zone_index: 1,
+          name: "R1",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "rotational", n_blades: 15 }
+        },
+        {
+          zone_index: 2,
+          name: "S1",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "rotational", n_blades: 23 }
+        },
+        {
+          zone_index: 3,
+          name: "Duct",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "none" }
+        }
+      ]
+    };
+    expect(buildDeformGhostPreviews(multiApp, false)).toBeNull();
+    const ghosts = buildDeformGhostPreviews(multiApp, true);
+    expect(ghosts).not.toBeNull();
+    expect(ghosts).toHaveLength(2);
+    expect(ghosts?.[0]).toMatchObject({ enabled: true, zoneIndex: 1, type: "rotational", n_blades: 15 });
+    expect(ghosts?.[1]).toMatchObject({ enabled: true, zoneIndex: 2, type: "rotational", n_blades: 23 });
+  });
+
+  it("syncs runtime deform_mesh flags into stageStateByTab on SET_APP_STATE without touching other stages", () => {
+    const deformStage: AppStatePayload = {
+      ...sampleApp,
+      node_id: "deform_1",
+      node_kind: "deform_mesh",
+      preview_idwarp: false,
+      volume_stale: false,
+      last_quality: [{ zone_index: 1, name: "z1", min_scaled_jacobian: 0.9, min_volume: 1, min_angle_deg: 80, n_inverted: 0, eval_ms: 1 }],
+      constraints_stale: true,
+      any_violated: true
+    };
+    const importStage: AppStatePayload = {
+      ...sampleApp,
+      node_id: "import_1",
+      node_kind: "import_mesh",
+      preview_idwarp: false,
+      volume_stale: false
+    };
+    let st = guiReducer(initialStoreState, {
+      type: "SET_TAB_STAGE_STATE",
+      tabId: "node:deform_1",
+      payload: deformStage
+    });
+    st = guiReducer(st, {
+      type: "SET_TAB_STAGE_STATE",
+      tabId: "node:import_1",
+      payload: importStage
+    });
+    const updatedGlobal: AppStatePayload = {
+      ...sampleApp,
+      preview_idwarp: true,
+      volume_stale: false,
+      last_quality: [{ zone_index: 1, name: "z1", min_scaled_jacobian: 0.85, min_volume: 0.9, min_angle_deg: 75, n_inverted: 0, eval_ms: 2 }],
+      constraints_stale: false,
+      any_violated: false
+    };
+    st = guiReducer(st, { type: "SET_APP_STATE", payload: updatedGlobal });
+    expect(st.app?.preview_idwarp).toBe(true);
+    expect(st.stageStateByTab["node:deform_1"].preview_idwarp).toBe(true);
+    expect(st.stageStateByTab["node:deform_1"].volume_stale).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].constraints_stale).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].any_violated).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].last_quality?.[0].min_scaled_jacobian).toBe(0.85);
+    // Isolated non-deform stage must remain untouched
+    expect(st.stageStateByTab["node:import_1"].preview_idwarp).toBe(false);
   });
 });

@@ -1433,7 +1433,10 @@ export function App() {
     const nodeId = activeTab.nodeId;
     try {
       const next = await api.updateConfigSection({ ...body, node_id: nodeId });
-      await applyNodeOrGlobalMutationResult(next, nodeId, false);
+      await applyNodeOrGlobalMutationResult(next, nodeId, false, {
+        refreshSurface: true,
+        refreshGlobal: activeTab.kind === "deform_mesh"
+      });
       recordStep(
         `Update ${body.section.replace(/_/g, " ")}`,
         "updateConfigSection",
@@ -1676,6 +1679,7 @@ export function App() {
   };
 
   const handleRunVolume = async () => {
+    cancelDeferredPreview();
     setBusy(true);
     try {
       const res = await api.runVolume(state.maxNegativeCells);
@@ -1695,6 +1699,7 @@ export function App() {
   };
 
   const handleTogglePreviewIdwarp = async (enabled: boolean) => {
+    cancelDeferredPreview();
     setBusy(true);
     try {
       const next = await api.setPreviewIdwarp(enabled);
