@@ -268,7 +268,7 @@ end
 Per-zone unstructured mesh quality summary holding element-wise arrays and aggregate counts.
 `n_inverted` counts cells with non-positive signed volume (`vol <= 0`), while
 `n_negative_jacobian` counts cells with any non-positive corner scaled Jacobian
-(`sj <= 0`) as a diagnostic warning indicator.
+(`sj <= 0`).
 """
 struct ZoneQualityReport{T <: AbstractFloat}
     zone_name::String
@@ -286,11 +286,12 @@ end
     is_valid_quality(report::ZoneQualityReport) -> Bool
     is_valid_quality(reports::AbstractVector{<:ZoneQualityReport}) -> Bool
 
-Return `true` when no volume cell is inverted (`n_inverted == 0`). Negative corner scaled
-Jacobians with strictly positive cell volume are treated as diagnostic warnings rather than
-hard validity failures.
+Return `true` when every volume cell has strictly positive signed volume and strictly
+positive corner scaled Jacobians (`n_inverted == 0 && n_negative_jacobian == 0`).
 """
-@inline is_valid_quality(report::ZoneQualityReport)::Bool = report.n_inverted == 0
+@inline function is_valid_quality(report::ZoneQualityReport)::Bool
+    return report.n_inverted == 0 && report.n_negative_jacobian == 0
+end
 is_valid_quality(reports::AbstractVector{<:ZoneQualityReport})::Bool = all(
     is_valid_quality, reports
 )

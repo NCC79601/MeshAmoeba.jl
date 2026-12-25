@@ -86,6 +86,7 @@ include("constraints/tri_primitives.jl")
 include("constraints/tri_distance.jl")
 include("constraints/tri_intersect.jl")
 include("constraints/containment.jl")
+include("mesh/quality_diagnostics.jl")
 
 # 9. Solver-agnostic single- and multi-zone deformation pipeline and session API
 include("pipeline.jl")
@@ -170,7 +171,10 @@ export CGNS_TRI_3,
        cell_scaled_jacobian,
        cell_min_angle_deg,
        compute_zone_quality,
-       compute_mesh_quality
+       compute_mesh_quality,
+       wall_boundary_layer_stats,
+       hex_bernstein_validity,
+       surface_clearance_stats
 
 # Spatial tree, B-spline kernel, meridional curves, coordinates, and reference geometry
 export FlatAABBTree,

@@ -101,7 +101,25 @@ end
         @test rep_concave.min_scaled_jacobian < 0.0
         @test rep_concave.n_inverted == 0
         @test rep_concave.n_negative_jacobian == 1
-        @test is_valid_quality(rep_concave)
+        @test !is_valid_quality(rep_concave)
+
+        # Verify physical BL stats, Bernstein hex validity, and surface clearance stats.
+        bl_st = wall_boundary_layer_stats(z_bl, [1, 2, 3, 4])
+        @test bl_st.n_samples == 1
+        @test bl_st.min_h ≈ 1.0e-6 rtol = 1.0e-12
+        @test bl_st.med_angle_deg ≈ 90.0 atol = 1.0e-12
+        @test hex_bernstein_validity(z_bl) == (1, 0)
+        @test hex_bernstein_validity(z_concave)[2] == 1
+        z_bl_tgt = UnstructuredZone(
+            "tgt", copy(bl_hexa), copy(z_bl.cell_types),
+            copy(z_bl.cell_nodes), copy(z_bl.cell_offsets),
+            Dict("wall" => BoundaryPatch(
+                "wall", UInt8[CGNS_QUAD_4], Int[1, 2, 3, 4], Int[1, 5]
+            ))
+        )
+        cl = surface_clearance_stats(bl_hexa, [5, 6, 7, 8], z_bl_tgt, ["wall"])
+        @test cl.min_gap ≈ 1.0e-6 rtol = 1.0e-12
+        @test cl.max_gap ≈ 1.0e-6 rtol = 1.0e-12
 
         # 2. Tall 100:1 needle pyramid must be penalized by apex triads.
         needle_pyra = [0.0 1.0 1.0 0.0 0.5;
