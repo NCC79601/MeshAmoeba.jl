@@ -965,7 +965,9 @@ function _nonflowpath_session_ps_vjp!(
             end
             fill!(X_surf_bars[iz], zero(T))
         end
-        if has_ps_zone[iz]
+        if has_ps_zone[iz] &&
+           (X_vol_bars !== nothing || need_sync[iz] ||
+            norm(x_bars_post[iz]) > T(1.0e-30))
             ps_plan = session.post_smoothing_plans[iz]
             XA_bar = zeros(T, size(X_post_pcs[iz]))
             _mo_reverse_fixed_ift!(

@@ -48,12 +48,17 @@ end
     return clamp((one(T) - h) * vh + h * vs, zero(T), one(T))
 end
 
-# C1 strictly monotone piecewise Hermite cubic on [0, a] + linear on [a, 1].
-# Preserves exact endpoint height h_eff(0) = 0, unit slope h_eff'(0) = 1.0 (Hub y+),
-# exact tip position h_eff(a) = b, and matched C1 slope h_eff'(a-) = h_eff'(a+) = r2.
-# No `a == b` short-circuit so Enzyme AD preserves exact nonzero dh_eff/db at alpha = 0.
+# C1 strictly monotone piecewise Hermite cubic on [0, a] + quadratic/linear on [a, 1].
+# Preserves exact endpoint height h_eff(0) = 0, exact tip position h_eff(a) = b,
+# exact shroud height h_eff(1) = 1, and matched C1 slope h_eff'(a-) = h_eff'(a+)
+# even when the monotone limiter (tau > 1) reduces m0 and m1. Reduces exactly to
+# linear b + r2 * (h - a) whenever tau <= 1. No `a == b` short-circuit so Enzyme AD
+# preserves exact nonzero dh_eff/db at alpha = 0.
 @inline function _hermite_tip_remap(h::T, a::T, b::T)::T where {T <: AbstractFloat}
-    r2 = (one(T) - b) / max(one(T) - a, T(1.0e-12))
+    a_safe = max(a, T(1.0e-12))
+    L = max(one(T) - a, T(1.0e-12))
+    D = one(T) - b
+    r2 = D / L
     m0_raw = a
     m1_raw = a * r2
     tau = hypot(m0_raw, m1_raw) / (T(2.9) * max(b, T(1.0e-12)))
@@ -65,16 +70,18 @@ end
         m1 = m1_raw
     end
     if h < zero(T)
-        return (m0 / max(a, T(1.0e-12))) * h
+        return (m0 / a_safe) * h
     elseif h < a
-        t = h / max(a, T(1.0e-12))
+        t = h / a_safe
         t2 = t * t
         t3 = t2 * t
         return (T(3) * t2 - T(2) * t3) * b +
                (t - T(2) * t2 + t3) * m0 +
                (-t2 + t3) * m1
     else
-        return b + r2 * (h - a)
+        m_a = m1 / a_safe
+        u = (h - a) / L
+        return b + m_a * L * u + (D - m_a * L) * u * u
     end
 end
 

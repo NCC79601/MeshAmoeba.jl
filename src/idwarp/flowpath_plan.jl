@@ -544,9 +544,11 @@ function _build_psi_operator(
     M_red = A \ B_red'
     M_psi = zeros(T, np, nb)
     @inbounds for j in 1:nh, i in 1:nu
-
+        # Zero spanwise slope at the upstream inlet while preserving endpoint angles.
+        j_eff = (i < i_le && i_le >= 3 && nh >= 4) ?
+                (j == 2 ? 1 : (j == nh - 1 ? nh : j)) : j
         r_full = i + (j - 1) * nu
-        r_red = col_map[i] + (j - 1) * n_act_u
+        r_red = col_map[i] + (j_eff - 1) * n_act_u
         for k in 1:nb
             M_psi[r_full, k] = M_red[r_red, k]
         end

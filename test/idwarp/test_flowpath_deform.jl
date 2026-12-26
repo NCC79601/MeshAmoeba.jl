@@ -489,7 +489,12 @@ end
         for j in 1:plan.psi_nh
             off = (j - 1) * nu
             @test st.c_psi[off + 1] ≈ st.c_psi[off + 2] atol = 1.0e-13
-            @test st.c_psi[off + 2] ≈ st.c_psi[off + 3] atol = 1.0e-13
+            if plan.psi_nh >= 4 && (j == 2 || j == plan.psi_nh - 1)
+                j_eff = j == 2 ? 1 : plan.psi_nh
+                @test st.c_psi[off + 1] ≈ st.c_psi[(j_eff - 1) * nu + 1] atol = 1.0e-13
+            else
+                @test st.c_psi[off + 2] ≈ st.c_psi[off + 3] atol = 1.0e-13
+            end
             @test st.c_psi[off + nu] ≈ st.c_psi[off + nu - 1] atol = 1.0e-13
             @test st.c_psi[off + nu - 1] ≈ st.c_psi[off + nu - 2] atol = 1.0e-13
         end
@@ -573,5 +578,111 @@ end
               sum(dot(bar_bs[i], dbs[i]) for i in eachindex(bar_bs); init = 0.0) +
               sum(dot(bar_bt[i], dbt[i]) for i in eachindex(bar_bt); init = 0.0)
         @test isapprox(lhs, rhs; rtol = 1.0e-10, atol = 1.0e-12)
+    end
+
+    @testset "Option 1A' Inlet endwall zero spanwise slope & AD" begin
+        zone, blade_v, hub_v, shr_v, inl_v, out_v, _ = _make_test_annulus_zone(
+            nr = 6, tip_gap_layer = true
+        )
+        x0 = zone.coords
+        nv = size(x0, 2)
+        blk2 = create_box_ffd(
+            "m2d_1ap", SVector(-0.05, 0.15), SVector(0.45, 0.50), (3, 2); degrees = (2, 1)
+        )
+        plan = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18
+        )
+        @test plan.psi_nh >= 4
+        nu = plan.psi_nu
+        nh = plan.psi_nh
+        # Verify offline Const M_psi folds j=2->1 and j=nh-1->nh for upstream rows i=1,2
+        # when an upstream extension exists (and keeps outlet rows untouched).
+        M = plan.M_psi
+        @test size(M, 1) == nu * nh
+        has_upstream_fold = all(M[1 + (2 - 1) * nu, col] == M[1, col] for col in axes(M, 2))
+        @test has_upstream_fold
+        for i in 1:2
+            for col in axes(M, 2)
+                r1 = i
+                r2 = i + nu
+                rn1 = i + (nh - 2) * nu
+                rn = i + (nh - 1) * nu
+                @test M[r2, col] == M[r1, col]
+                @test M[rn1, col] == M[rn, col]
+            end
+        end
+        # Check live state evaluation preserves folded rows and passes Forward/Reverse AD
+        x_b = copy(plan.X_blade0)
+        dx_b = zeros(size(x_b))
+        for j in axes(x_b, 2)
+            th_add = 0.04 * ((x_b[3, j] - 0.1) / 0.2)
+            c, s = cos(th_add), sin(th_add)
+            xb, yb = x_b[1, j], x_b[2, j]
+            x_b[1, j] = c * xb - s * yb
+            x_b[2, j] = s * xb + c * yb
+            dx_b[1, j] = -0.1 * x_b[2, j]
+            dx_b[2, j] = 0.1 * x_b[1, j]
+        end
+        st = FlowpathState(plan)
+        update_flowpath_state!(
+            st, plan, plan.cp0_2d, x_b; has_3d_res = true, has_2d_def = false
+        )
+        c_mat = reshape(st.c_psi, nu, nh)
+        for i in 1:2
+            @test c_mat[i, 2] == c_mat[i, 1]
+            @test c_mat[i, nh - 1] == c_mat[i, nh]
+        end
+        # Forward AD consistency through folded M_psi
+        dc_psi = zero(st.c_psi)
+        dQs = zero(st.Q_surf_res)
+        dbs = zero.(st.b_surf_res)
+        dbt = zero.(st.b_tree_res)
+        ift_c = MeshAmoeba._build_blade_ift_cache(plan, x_b)
+        Enzyme.autodiff(
+            Forward, MeshAmoeba._flowpath_blade_to_state_ift!,
+            Duplicated(zero(st.c_psi), dc_psi),
+            Duplicated(copy(plan.q_surf0), dQs),
+            Duplicated(zero.(st.b_surf_res), dbs),
+            Duplicated(zero.(st.b_tree_res), dbt),
+            Duplicated(x_b, dx_b), Const(plan), Const(ift_c)
+        )
+        dc_mat = reshape(dc_psi, nu, nh)
+        for i in 1:2
+            @test dc_mat[i, 2] == dc_mat[i, 1]
+            @test dc_mat[i, nh - 1] == dc_mat[i, nh]
+        end
+    end
+
+    @testset "Hermite tip remap C1 continuity when monotone limiter active" begin
+        # Choose b small relative to a so tau = hypot(a, a*(1-b)/(1-a)) / (2.9*b) > 1.
+        a = 0.85
+        b = 0.25
+        r2 = (1.0 - b) / (1.0 - a)
+        tau = hypot(a, a * r2) / (2.9 * b)
+        @test tau > 1.0
+        @test isapprox(MeshAmoeba._hermite_tip_remap(0.0, a, b), 0.0; atol = 1.0e-14)
+        @test isapprox(MeshAmoeba._hermite_tip_remap(a, a, b), b; atol = 1.0e-14)
+        @test isapprox(MeshAmoeba._hermite_tip_remap(1.0, a, b), 1.0; atol = 1.0e-14)
+        # Left and right one-sided derivatives at h = a must match strictly.
+        dh = 1.0e-7
+        d_left = (MeshAmoeba._hermite_tip_remap(a, a, b) -
+                  MeshAmoeba._hermite_tip_remap(a - dh, a, b)) / dh
+        d_right = (MeshAmoeba._hermite_tip_remap(a + dh, a, b) -
+                   MeshAmoeba._hermite_tip_remap(a, a, b)) / dh
+        @test isapprox(d_left, d_right; rtol = 1.0e-5)
+        @test isapprox(d_left, r2 / tau; rtol = 1.0e-5)
+        # Strictly monotone across [0, 1]
+        hs = range(0.0, 1.0; length = 201)
+        vals = [MeshAmoeba._hermite_tip_remap(h, a, b) for h in hs]
+        @test all(diff(vals) .> 0.0)
+        # Inactive limiter (tau <= 1) reduces exactly to linear on [a, 1].
+        a2, b2 = 0.90, 0.88
+        @test isapprox(
+            MeshAmoeba._hermite_tip_remap(0.95, a2, b2),
+            b2 + ((1.0 - b2) / (1.0 - a2)) * (0.95 - a2); atol = 1.0e-14
+        )
     end
 end
