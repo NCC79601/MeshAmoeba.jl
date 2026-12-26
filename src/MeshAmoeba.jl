@@ -10,8 +10,9 @@ using CGNS_jll: CGNS_jll
 using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: I, Symmetric, axpy!, cross, det, dot, eigen, mul!, norm, rmul!, svd,
-                     svdvals
+using Krylov: Krylov
+using LinearAlgebra: LinearAlgebra, I, Symmetric, axpby!, axpy!, cross, det, dot, eigen,
+                     ldiv!, mul!, norm, rmul!, svd, svdvals
 using SparseArrays: SparseMatrixCSC, sparse
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
@@ -77,6 +78,7 @@ include("idwarp/flowpath_eval.jl")
 include("mesh_optimization/slide.jl")
 include("mesh_optimization/types.jl")
 include("mesh_optimization/energy.jl")
+include("mesh_optimization/linear_solver.jl")
 include("mesh_optimization/solver.jl")
 include("mesh_optimization/adjoint.jl")
 

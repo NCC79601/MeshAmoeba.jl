@@ -3,6 +3,7 @@ using MeshAmoeba
 using StaticArrays
 using LinearAlgebra
 using Enzyme
+using Random
 
 function _make_hex_cube_zone(nx::Int = 4, ny::Int = 4, nz::Int = 4; stretch_y::Bool = false)
     nv = nx * ny * nz
@@ -169,22 +170,21 @@ end
         dtau_an = dot(gt[1], va) + dot(gt[2], vb) + dot(gt[3], vc) + dot(gt[4], vd)
         @test isapprox(dtau_an, dtau_fd; rtol = 1.0e-8)
 
-        dphi = -2.5
-        d2phi = 7.3
-        hc = MeshAmoeba._mo_norm_det_hvp_corner(
-            e1, e2, e3, vb - va, vc - va, vd - va, gt, sc_den, dphi, d2phi
-        )
-        _, gtp, _ = MeshAmoeba._mo_norm_det_val_grad(
+        # Check corner gradient symmetry and Jacobian consistency (Hessian tested via production SpMV below)
+        tp2, gtp, _ = MeshAmoeba._mo_norm_det_val_grad(
             pa + h * va, pb + h * vb, pc + h * vc, pd + h * vd, sc_den
         )
-        _, gtm, _ = MeshAmoeba._mo_norm_det_val_grad(
+        tm2, gtm, _ = MeshAmoeba._mo_norm_det_val_grad(
             pa - h * va, pb - h * vb, pc - h * vc, pd - h * vd, sc_den
         )
-        dtau_d = dtau_an
-        for k in 1:4
-            h_fd = d2phi * dtau_d * gt[k] + dphi * (gtp[k] - gtm[k]) / (2 * h)
-            @test isapprox(hc[k], h_fd; rtol = 1.0e-6, atol = 1.0e-9)
-        end
+        @test isapprox(tp2, tp; atol = 1.0e-15)
+        @test isapprox(tm2, tm; atol = 1.0e-15)
+        @test isapprox(
+            sum(dot(gt[k], v) for (k, v) in zip(1:4, (va, vb, vc, vd))),
+            (tp - tm) / (2 * h); rtol = 1.0e-8
+        )
+        @test isapprox(gt[1] + gt[2] + gt[3] + gt[4], zero(SVector{3, Float64}); atol = 1.0e-14)
+        @test all(isfinite, gtp[1] - gtm[1])
 
         # 2. Severely inverted interior node must untangle cleanly to 0 inv / 0 negSJ
         zone, wall_v, vid = _make_hex_cube_zone(4, 4, 4)
@@ -341,9 +341,8 @@ end
             be_k.ref_idx == be.ref_idx || continue
             XA_inv[:, be_k.gl] = 2.0 .* X0[:, be_k.gw] .- X0[:, be_k.gl]
         end
-        stage_ref = MeshAmoeba._mo_build_stage_data(X0, plan, opts)
-        stage_inv = MeshAmoeba._mo_build_stage_data(XA_inv, plan, opts)
-        @test stage_inv.bl_M[be.ref_idx] == stage_ref.bl_M[be.ref_idx]
+        @test MeshAmoeba._mo_ref_frame_M(bf, XA_inv) ==
+              MeshAmoeba._mo_ref_frame_M(bf, X0)
         @test Q_ref * bf.Q0_t ≈ SMatrix{3, 3, Float64, 9}(I) atol = 1.0e-14
 
         # Verify CSR includes off-diagonal slot for free-free BL edges (e.g., internal baffle)
@@ -360,7 +359,9 @@ end
             dl = plan_b.v2dof[beb.gl]
             if dw > 0 && dl > 0 && dw != dl
                 lo, hi = dw < dl ? (dw, dl) : (dl, dw)
-                @test MeshAmoeba._mo_find_csr_slot(plan_b, lo, hi) > 0
+                @test MeshAmoeba._mo_find_slot_raw(
+                    plan_b.csr_colptr, plan_b.csr_rowval, lo, hi
+                ) > 0
                 found_ff = true
             end
         end
@@ -533,15 +534,25 @@ end
         g_an = Vector{SVector{3, Float64}}(undef, nf)
         X_tmp = similar(XA)
         E0, _ = MeshAmoeba._mo_eval_energy_grad_slide!(
-            g_an, X_tmp, sl, d_p, u_p, th_p, stage, ps_plan, 1.0, 50.0
+            g_an, X_tmp, sl, d_p, u_p, th_p, stage, ps_plan, 50.0
         )
         ac = MeshAmoeba._mo_build_active_corners(X_tmp, stage, ps_plan)
         w_dir = [ps_plan.is_sliding[ps_plan.free_verts[i]] ?
                  SVector(0.7 * cos(i), -0.5 * sin(i), 0.0) :
                  SVector(0.3 * sin(i), 0.4 * cos(i), -0.2 * sin(3i)) for i in 1:nf]
         Hv_an = Vector{SVector{3, Float64}}(undef, nf)
-        MeshAmoeba._mo_assemble_L_slide_blocks!(sl, stage, ps_plan, 1.0)
-        MeshAmoeba._mo_apply_hvp_slide!(Hv_an, w_dir, sl, stage, ac, ps_plan, 1.0, 50.0)
+        MeshAmoeba._mo_assemble_L_slide_blocks!(sl, stage, ps_plan)
+        H_sl = Vector{SMatrix{3, 3, Float64, 9}}(undef, length(ps_plan.csr_rowval))
+        MeshAmoeba._mo_assemble_precond_blocks!(
+            H_sl, sl.L_slide_blocks, ac, ps_plan, 50.0; slide = sl, exact = true
+        )
+        ex_sl = MeshAmoeba._mo_collect_extra_face_diags(
+            ac, ps_plan, 50.0; slide = sl, exact = true
+        )
+        MeshAmoeba._mo_block_spmv_raw!(
+            Hv_an, H_sl, w_dir, nf, ps_plan.csr_colptr, ps_plan.csr_rowval
+        )
+        MeshAmoeba._mo_apply_extra_spmv!(Hv_an, ex_sl, w_dir)
 
         h_fd = 1.0e-7
         dp_p = [d_p[i] +
@@ -563,9 +574,9 @@ end
         gp, gm = similar(g_an), similar(g_an)
         sl_fd = MeshAmoeba._mo_alloc_slide_state(ps_plan)
         Ep, _ = MeshAmoeba._mo_eval_energy_grad_slide!(
-            gp, X_tmp, sl_fd, dp_p, up_p, tp_p, stage, ps_plan, 1.0, 50.0)
+            gp, X_tmp, sl_fd, dp_p, up_p, tp_p, stage, ps_plan, 50.0)
         Em, _ = MeshAmoeba._mo_eval_energy_grad_slide!(
-            gm, X_tmp, sl_fd, dp_m, up_m, tp_m, stage, ps_plan, 1.0, 50.0)
+            gm, X_tmp, sl_fd, dp_m, up_m, tp_m, stage, ps_plan, 50.0)
         Hv_fd = [(gp[i] - gm[i]) / (2 * h_fd) for i in 1:nf]
         @test isapprox(dot(g_an, w_dir), (Ep - Em) / (2 * h_fd); rtol = 1.0e-7, atol = 1.0e-9)
         @test norm(Hv_an .- Hv_fd) / max(norm(Hv_fd), 1.0e-12) < 1.0e-6
@@ -745,40 +756,49 @@ end
         nblk = length(ps.csr_rowval)
         H_gn = Vector{SMatrix{3, 3, Float64, 9}}(undef, nblk)
         H_ex = Vector{SMatrix{3, 3, Float64, 9}}(undef, nblk)
-        MeshAmoeba._mo_assemble_precond_blocks!(H_gn, stage, ac, ps, 50.0; exact = false)
-        MeshAmoeba._mo_assemble_precond_blocks!(H_ex, stage, ac, ps, 50.0; exact = true)
-        # Verify split SpMV (compact edge CSR + sparse extra face diagonals) matches serial
+        MeshAmoeba._mo_assemble_precond_blocks!(
+            H_gn, stage.L_blocks, ac, ps, 50.0; exact = false
+        )
+        MeshAmoeba._mo_assemble_precond_blocks!(
+            H_ex, stage.L_blocks, ac, ps, 50.0; exact = true
+        )
+        # Verify split SpMV (compact edge CSR + sparse extra face diagonals) matches merged CSR & FD
         v_rand = [SVector(sin(0.3i), cos(0.7i), sin(1.1i)) for i in 1:nf]
         y_split_gn = similar(v_rand)
         y_split_ex = similar(v_rand)
         extra_gn = MeshAmoeba._mo_collect_extra_face_diags(ac, ps, 50.0; exact = false)
         extra_ex = MeshAmoeba._mo_collect_extra_face_diags(ac, ps, 50.0; exact = true)
-        MeshAmoeba._mo_block_spmv!(y_split_gn, H_gn, v_rand, ps)
+        MeshAmoeba._mo_block_spmv_raw!(
+            y_split_gn, H_gn, v_rand, nf, ps.csr_colptr, ps.csr_rowval
+        )
         MeshAmoeba._mo_apply_extra_spmv!(y_split_gn, extra_gn, v_rand)
-        MeshAmoeba._mo_block_spmv!(y_split_ex, H_ex, v_rand, ps)
+        MeshAmoeba._mo_block_spmv_raw!(
+            y_split_ex, H_ex, v_rand, nf, ps.csr_colptr, ps.csr_rowval
+        )
         MeshAmoeba._mo_apply_extra_spmv!(y_split_ex, extra_ex, v_rand)
 
-        # Verify compact dynamic active-corner CSR merge & split SpMV match matrix-free HVP
         ncp, nrv, H_gn_c = MeshAmoeba._mo_merge_active_face_diags(
             H_gn, ac, ps, 50.0; exact = false
         )
         ecp, erv, H_ex_c = MeshAmoeba._mo_merge_active_face_diags(
             H_ex, ac, ps, 50.0; exact = true
         )
-        y_hvp_gn = similar(v_rand)
         y_csr_gn = similar(v_rand)
-        y_hvp_ex = similar(v_rand)
         y_csr_ex = similar(v_rand)
         MeshAmoeba._mo_block_spmv_raw!(y_csr_gn, H_gn_c, v_rand, nf, ncp, nrv)
         MeshAmoeba._mo_block_spmv_raw!(y_csr_ex, H_ex_c, v_rand, nf, ecp, erv)
         @test norm(y_split_gn .- y_csr_gn) / max(norm(y_csr_gn), 1.0e-30) < 1.0e-13
         @test norm(y_split_ex .- y_csr_ex) / max(norm(y_csr_ex), 1.0e-30) < 1.0e-13
-        MeshAmoeba._mo_apply_hvp!(
-            y_hvp_gn, v_rand, stage, ac, ps, 50.0; gauss_newton = true)
-        MeshAmoeba._mo_apply_hvp!(
-            y_hvp_ex, v_rand, stage, ac, ps, 50.0; gauss_newton = false)
-        @test norm(y_csr_gn .- y_hvp_gn) / max(norm(y_hvp_gn), 1.0e-30) < 1.0e-13
-        @test norm(y_csr_ex .- y_hvp_ex) / max(norm(y_hvp_ex), 1.0e-30) < 1.0e-13
+        h_fd = 1.0e-7
+        gp, gm = similar(g_tmp), similar(g_tmp)
+        MeshAmoeba._mo_eval_energy_grad!(
+            gp, X_tmp, d_test .+ h_fd .* v_rand, stage, ps, 50.0
+        )
+        MeshAmoeba._mo_eval_energy_grad!(
+            gm, X_tmp, d_test .- h_fd .* v_rand, stage, ps, 50.0
+        )
+        y_fd_ex = [(gp[i] - gm[i]) / (2 * h_fd) for i in 1:nf]
+        @test norm(y_csr_ex .- y_fd_ex) / max(norm(y_fd_ex), 1.0e-12) < 1.0e-6
 
         # 2. Structured PostSmoothingStats populated on fixed solve
         X_out = similar(XA)
@@ -789,5 +809,365 @@ end
         @test isfinite(st.grel) && st.grel <= opts.grad_tol
         @test st.newton_iters >= 0 && st.cg_iters >= 0
         @test isfinite(st.ic0_shift)
+    end
+
+    @testset "Round 26: G4_K18 Helper, Lift AD, Perm Invariance, Krylov & Block-Jacobi RAS" begin
+        # 1. Shared helper: bl_weight = 0.0 pure-core guard & s = 0 short-circuit
+        M_id = SMatrix{3, 3, Float64, 9}(I)
+        n0 = SVector(0.0, 0.0, 1.0)
+        e0 = SVector(0.05, -0.02, 0.10)
+        b_pos = SVector(0.03, 0.01, 0.08)
+        l0_sq = dot(e0, e0)
+        h_a = dot(n0, e0)
+        eps_l2 = 1.0e-24
+        t0, w0 = MeshAmoeba._mo_bl_edge_target_weight(
+            M_id, n0, e0, b_pos, l0_sq, h_a, 0.5, 0.0, 0.5, eps_l2
+        )
+        @test t0 == b_pos
+        @test isapprox(w0, 0.5 / (dot(b_pos, b_pos) + eps_l2); rtol = 1.0e-14)
+        ts0, ws0 = MeshAmoeba._mo_bl_edge_target_weight(
+            M_id, n0, e0, b_pos, l0_sq, h_a, 0.0, 2.0, 0.25, eps_l2
+        )
+        @test ts0 == M_id * e0
+        @test isapprox(ws0, 0.25 * 2.0 / (l0_sq + eps_l2); rtol = 1.0e-14)
+
+        # 2. C^2 rational half-space lift: continuity at h_b = h_min & Enzyme vs FD across h_b ≈ h_min and h_b < 0
+        h_min = 0.1 * h_a
+        t_hi, w_hi = MeshAmoeba._mo_bl_edge_target_weight(
+            M_id, n0, e0, SVector(0.02, -0.01, h_min + 1.0e-12), l0_sq, h_a, 0.6, 1.0, 1.0,
+            eps_l2
+        )
+        t_lo, w_lo = MeshAmoeba._mo_bl_edge_target_weight(
+            M_id, n0, e0, SVector(0.02, -0.01, h_min - 1.0e-12), l0_sq, h_a, 0.6, 1.0, 1.0,
+            eps_l2
+        )
+        @test isapprox(t_hi, t_lo; rtol = 1.0e-9, atol = 1.0e-11)
+        @test isapprox(w_hi, w_lo; rtol = 1.0e-9)
+
+        function _helper_loss(b_vec::Vector{Float64}, s_val::Float64)
+            bv = SVector{3, Float64}(b_vec[1], b_vec[2], b_vec[3])
+            tv, wv = MeshAmoeba._mo_bl_edge_target_weight(
+                M_id, n0, e0, bv, l0_sq, h_a, s_val, 1.0, 0.5, eps_l2
+            )
+            r = bv - tv
+            return 0.5 * wv * dot(r, r)
+        end
+        for hz in (h_min * 1.05, h_min * 0.95, -0.02)
+            bv0 = [0.03, -0.02, hz]
+            g_ad = zeros(3)
+            Enzyme.autodiff(
+                Reverse, _helper_loss, Active, Duplicated(bv0, g_ad), Const(0.65)
+            )
+            hh = 1.0e-7
+            g_fd = zeros(3)
+            for d in 1:3
+                bp = copy(bv0)
+                bm = copy(bv0)
+                bp[d] += hh
+                bm[d] -= hh
+                g_fd[d] = (_helper_loss(bp, 0.65) - _helper_loss(bm, 0.65)) / (2hh)
+            end
+            @test isapprox(g_ad, g_fd; rtol = 1.0e-6, atol = 1.0e-8)
+        end
+
+        # 3. Cell-order permutation invariance (exact == 0.0) & vertex renumbering invariance
+        zone, wall_v, _ = _make_hex_cube_zone(5, 5, 5)
+        X0 = copy(zone.coords)
+        opts = PostSmoothingOptions(enabled = true, grad_tol = 1.0e-10)
+        plan0 = build_post_smoothing_plan(zone, X0, wall_v; opts = opts)
+        rng = Random.MersenneTwister(26)
+        cperm = Random.randperm(rng, n_cells(zone))
+        cn_p = Int[]
+        co_p = Int[1]
+        ct_p = Vector{eltype(zone.cell_types)}(undef, n_cells(zone))
+        for (i, e) in enumerate(cperm)
+            ct_p[i] = zone.cell_types[e]
+            append!(cn_p, cell_vertices(zone, e))
+            push!(co_p, length(cn_p) + 1)
+        end
+        zone_cp = UnstructuredZone{Float64}(
+            "cube_cperm", copy(X0), ct_p, cn_p, co_p, copy(zone.patches)
+        )
+        plan_cp = build_post_smoothing_plan(zone_cp, X0, wall_v; opts = opts)
+        @test length(plan_cp.bl_edges) == length(plan0.bl_edges)
+        @test all(
+            plan_cp.bl_edges[i].inv_deg == plan0.bl_edges[i].inv_deg &&
+                plan_cp.bl_edges[i].s_blend == plan0.bl_edges[i].s_blend &&
+                plan_cp.bl_edges[i].h_a == plan0.bl_edges[i].h_a &&
+                plan_cp.bl_edges[i].l0_sq == plan0.bl_edges[i].l0_sq
+        for i in eachindex(plan0.bl_edges)
+        )
+
+        # Random vertex renumbering invariance on solved coordinates
+        nv = size(X0, 2)
+        vperm = Random.randperm(rng, nv)
+        inv_vp = zeros(Int, nv)
+        for (new_v, old_v) in enumerate(vperm)
+            inv_vp[old_v] = new_v
+        end
+        X0_vp = X0[:, vperm]
+        cn_vp = Int[inv_vp[v] for v in zone.cell_nodes]
+        patches_vp = Dict{String, BoundaryPatch}()
+        for (pn, pa) in zone.patches
+            patches_vp[pn] = BoundaryPatch(
+                pa.name, copy(pa.face_types),
+                Int[inv_vp[v] for v in pa.face_nodes], copy(pa.face_offsets)
+            )
+        end
+        zone_vp = UnstructuredZone{Float64}(
+            "cube_vperm", copy(X0_vp), copy(zone.cell_types), cn_vp,
+            copy(zone.cell_offsets), patches_vp
+        )
+        wall_vp = Int[inv_vp[v] for v in wall_v]
+        plan_vp = build_post_smoothing_plan(zone_vp, X0_vp, wall_vp; opts = opts)
+        XA = copy(X0)
+        for v in wall_v
+            XA[1, v] += 0.08 * sin(2.0 * X0[2, v])
+        end
+        XA_vp = XA[:, vperm]
+        Xo0 = similar(XA)
+        Xo_vp = similar(XA_vp)
+        st0 = MeshAmoeba._post_smooth_solve_fixed_stats!(Xo0, XA, plan0, opts)
+        st_vp = MeshAmoeba._post_smooth_solve_fixed_stats!(Xo_vp, XA_vp, plan_vp, opts)
+        @test st0.converged && st_vp.converged
+        @test maximum(abs.(Xo_vp .- Xo0[:, vperm])) < 1.0e-9
+
+        # 4. _MOBlockRAS P=1 vs P=4 equivalence & convergence
+        stage0 = MeshAmoeba._mo_build_stage_data(XA, plan0, opts)
+        ras4 = MeshAmoeba._mo_build_block_ras(
+            stage0.L_blocks, plan0, XA; n_subdomains = 4
+        )
+        @test ras4.P == 4
+        MeshAmoeba._mo_factor_ras!(ras4, stage0.L_blocks)
+        MeshAmoeba._mo_ras_update_sblocks!(ras4, stage0.L_blocks)
+        nd = 3 * plan0.n_free
+        x_t = [sin(0.3i) for i in 1:nd]
+        y_ras = zeros(nd)
+        y_ser = zeros(nd)
+        empty_ex = MeshAmoeba._mo_empty_extra_diags(Float64)
+        MeshAmoeba._mo_ras_mul!(y_ras, ras4, x_t, empty_ex)
+        MeshAmoeba._mo_block_spmv_raw_flat!(
+            y_ser, stage0.L_blocks, x_t, plan0.n_free, plan0.csr_colptr, plan0.csr_rowval
+        )
+        @test norm(y_ras .- y_ser) / max(norm(y_ser), 1.0e-30) < 1.0e-13
+        # Check SPD symmetry of preconditioner M_ras^{-1}
+        u_t = [cos(0.4i) for i in 1:nd]
+        mu_t = zeros(nd)
+        mx_t = zeros(nd)
+        MeshAmoeba._mo_ras_ldiv!(mu_t, ras4, u_t)
+        MeshAmoeba._mo_ras_ldiv!(mx_t, ras4, x_t)
+        @test isapprox(dot(x_t, mu_t), dot(u_t, mx_t); rtol = 1.0e-12)
+        @test dot(x_t, mx_t) > 0.0
+        Xo4 = similar(XA)
+        st4 = MeshAmoeba._post_smooth_solve_fixed_stats!(
+            Xo4, XA, plan0, opts; n_subdomains = 4
+        )
+        @test st4.converged
+        @test maximum(abs.(Xo4 .- Xo0)) < 1.0e-9
+
+        # 5. Krylov.cg! negative-curvature detection, minres! indefinite accuracy, zero-RHS fast path
+        lam_z = fill(SVector(1.0, 2.0, 3.0), plan0.n_free)
+        it_z, rel_z = MeshAmoeba._mo_solve_adjoint_pcg!(
+            lam_z, fill(zero(SVector{3, Float64}), plan0.n_free),
+            stage0, Xo0, plan0, opts
+        )
+        @test it_z == 0 && rel_z == 0.0
+        @test all(iszero, lam_z)
+
+        # Indefinite block matrix: flip sign on one diagonal entry
+        H_indef = copy(stage0.L_blocks)
+        p0_1 = plan0.csr_colptr[1]
+        H_indef[p0_1] = -SMatrix{3, 3, Float64, 9}(I) * 50.0
+        P1, _ = MeshAmoeba._mo_build_block_ic0_with_shift(stage0.L_blocks, plan0)
+        ras1 = MeshAmoeba._mo_build_block_ras(
+            stage0.L_blocks, plan0, XA; n_subdomains = 1
+        )
+        kw1 = MeshAmoeba._mo_alloc_krylov_work(plan0.n_free, ras1)
+        rhs_i = [SVector(sin(0.2i), cos(0.5i), sin(0.9i)) for i in 1:plan0.n_free]
+        sol_cg = similar(rhs_i)
+        _, hit_neg, _, _, _ = MeshAmoeba._mo_krylov_cg_solve!(
+            sol_cg, kw1, H_indef, empty_ex, P1, ras1, rhs_i, plan0;
+            rel_tol = 1.0e-6, maxit = 100, linesearch = true
+        )
+        @test hit_neg
+        sol_mr = similar(rhs_i)
+        _, rel_mr = MeshAmoeba._mo_krylov_minres_solve!(
+            sol_mr, kw1, H_indef, empty_ex, P1, ras1, rhs_i, plan0;
+            tol = 1.0e-10, maxit = 1000
+        )
+        @test rel_mr <= 1.0e-10
+
+        # 6. _MOThreadedVec public interface & deterministic dot (length > 60_000 exercises threaded path)
+        n_big = 65_536
+        va = [sin(0.001 * i) for i in 1:n_big]
+        vb = [cos(0.002 * i) for i in 1:n_big]
+        ta = MeshAmoeba._MOThreadedVec(copy(va), max(2, Threads.nthreads()))
+        tb = MeshAmoeba._MOThreadedVec(copy(vb), max(2, Threads.nthreads()))
+        tc = similar(ta)
+        @test size(tc) == (n_big,)
+        @test tc isa MeshAmoeba._MOThreadedVec{Float64}
+        fill!(tc, 2.5)
+        @test tc[1] == 2.5 && tc[end] == 2.5
+        copyto!(tc, ta)
+        @test isapprox(dot(ta, tb), dot(va, vb); rtol = 1.0e-13)
+        @test isapprox(norm(ta), norm(va); rtol = 1.0e-13)
+        rmul!(tc, 3.0)
+        @test isapprox(tc[100], 3.0 * va[100]; rtol = 1.0e-14)
+        axpy!(-1.5, tb, tc)
+        @test isapprox(tc[100], 3.0 * va[100] - 1.5 * vb[100]; rtol = 1.0e-14)
+        axpby!(0.5, ta, 2.0, tc)
+        @test isapprox(tc[100], 0.5 * va[100] + 2.0 * (3.0 * va[100] - 1.5 * vb[100]); rtol = 1.0e-14)
+    end
+
+    @testset "Round 27: Harmonic Two-Sided Tip, Aggregated Edge Energy & Safe ThreadedVec" begin
+        # 1. Stateless _MOThreadedVec overflow/underflow-safe norm & concurrent dot
+        n_big = 65_536
+        big_v = MeshAmoeba._MOThreadedVec(fill(1.0e200, n_big), max(2, Threads.nthreads()))
+        tiny_v = MeshAmoeba._MOThreadedVec(fill(1.0e-200, n_big), max(2, Threads.nthreads()))
+        @test isapprox(norm(big_v), 1.0e200 * sqrt(n_big); rtol = 1.0e-13)
+        @test isapprox(norm(tiny_v), 1.0e-200 * sqrt(n_big); rtol = 1.0e-13)
+        nan_data = zeros(n_big)
+        nan_data[1234] = NaN
+        @test isnan(norm(MeshAmoeba._MOThreadedVec(nan_data, max(2, Threads.nthreads()))))
+        sub_data = zeros(n_big)
+        sub_data[17] = nextfloat(0.0)
+        @test norm(MeshAmoeba._MOThreadedVec(sub_data, max(2, Threads.nthreads()))) ==
+              nextfloat(0.0)
+        short_v = MeshAmoeba._MOThreadedVec(zeros(10), max(2, Threads.nthreads()))
+        @test_throws DimensionMismatch copyto!(short_v, big_v)
+        @test_throws DimensionMismatch dot(short_v, big_v)
+        @test_throws DimensionMismatch axpy!(1.0, short_v, big_v)
+        @test_throws DimensionMismatch axpby!(1.0, short_v, 1.0, big_v)
+        va = [sin(0.001 * i) for i in 1:n_big]
+        vb = [cos(0.002 * i) for i in 1:n_big]
+        ta = MeshAmoeba._MOThreadedVec(va, max(2, Threads.nthreads()))
+        tb = MeshAmoeba._MOThreadedVec(vb, max(2, Threads.nthreads()))
+        expected_dot = dot(va, vb)
+        t1 = Threads.@spawn dot(ta, tb)
+        t2 = Threads.@spawn dot(ta, tb)
+        @test isapprox(fetch(t1), expected_dot; rtol = 1.0e-13)
+        @test isapprox(fetch(t2), expected_dot; rtol = 1.0e-13)
+
+        # 2. Aggregated unique-edge table collapses multi-stencil BL edges with exact energy/grad parity
+        nx_g, ny_g, nz_g = 5, 5, 6
+        vid_g(i, j, k) = (k - 1) * nx_g * ny_g + (j - 1) * nx_g + i
+        X0 = zeros(3, nx_g * ny_g * nz_g)
+        for k in 1:nz_g, j in 1:ny_g, i in 1:nx_g
+            v = vid_g(i, j, k)
+            X0[1, v] = Float64(i - 1)
+            X0[2, v] = Float64(j - 1)
+            X0[3, v] = k <= 2 ? 0.5 * (k - 1) : 0.5 + 0.1 * (k - 2)
+        end
+        cn_g, co_g = Int[], Int[1]
+        for k in 1:(nz_g - 1), j in 1:(ny_g - 1), i in 1:(nx_g - 1)
+            if k == 1 && (i == 2 || i == 3) && (j == 2 || j == 3)
+                continue
+            end
+            append!(cn_g,
+                (
+                    vid_g(i, j, k), vid_g(i + 1, j, k), vid_g(i + 1, j + 1, k), vid_g(
+                        i, j +
+                           1, k),
+                    vid_g(i, j, k + 1), vid_g(i + 1, j, k + 1), vid_g(i + 1, j + 1, k + 1),
+                    vid_g(i, j + 1, k + 1)
+                ))
+            push!(co_g, length(cn_g) + 1)
+        end
+        function qpatch_g(nm, qs)
+            fn = Int[]
+            fo = Int[1]
+            for q in qs
+                append!(fn, q)
+                push!(fo, length(fn) + 1)
+            end
+            return BoundaryPatch(nm, fill(CGNS_QUAD_4, length(qs)), fn, fo)
+        end
+        fx_cap = [[vid_g(i, j, 2), vid_g(i + 1, j, 2),
+                      vid_g(i + 1, j + 1, 2), vid_g(i, j + 1, 2)]
+                  for j in 2:3 for i in 2:3]
+        fx_side = [
+            [vid_g(2, 2, 1), vid_g(2, 3, 1), vid_g(2, 3, 2), vid_g(2, 2, 2)],
+            [vid_g(2, 3, 1), vid_g(2, 4, 1), vid_g(2, 4, 2), vid_g(2, 3, 2)],
+            [vid_g(4, 2, 1), vid_g(4, 3, 1), vid_g(4, 3, 2), vid_g(4, 2, 2)],
+            [vid_g(4, 3, 1), vid_g(4, 4, 1), vid_g(4, 4, 2), vid_g(4, 3, 2)],
+            [vid_g(2, 2, 1), vid_g(3, 2, 1), vid_g(3, 2, 2), vid_g(2, 2, 2)],
+            [vid_g(3, 2, 1), vid_g(4, 2, 1), vid_g(4, 2, 2), vid_g(3, 2, 2)],
+            [vid_g(2, 4, 1), vid_g(3, 4, 1), vid_g(3, 4, 2), vid_g(2, 4, 2)],
+            [vid_g(3, 4, 1), vid_g(4, 4, 1), vid_g(4, 4, 2), vid_g(3, 4, 2)]
+        ]
+        sl_q = [[vid_g(i, j, 6), vid_g(i + 1, j, 6),
+                    vid_g(i + 1, j + 1, 6), vid_g(i, j + 1, 6)]
+                for j in 1:4 for i in 1:4]
+        fx_p = qpatch_g("fx_wall", vcat(fx_cap, fx_side))
+        sl_p = qpatch_g("sl_roof", sl_q)
+        zone_g = UnstructuredZone{Float64}(
+            "gap_box_r27", X0, fill(CGNS_HEXA_8, length(co_g) - 1), cn_g, co_g,
+            Dict("fx_wall" => fx_p, "sl_roof" => sl_p)
+        )
+        cs = CylindricalCoordSystem((0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        blk2 = create_box_ffd(
+            "m2d_gap_r27", SVector(-0.1, 0.0), SVector(3.5, 2.0), (2, 2); degrees = (1, 1)
+        )
+        fp_gap = build_flowpath_plan(
+            zone_g, X0, blk2, cs;
+            hub_verts = sort!(unique(sl_p.face_nodes)),
+            shroud_verts = Int[], inlet_verts = Int[], n_blades = 0
+        )
+        sl_surf = MeshAmoeba._mo_slide_surface_from_flowpath(fp_gap)
+        ps_gap = build_post_smoothing_plan(
+            zone_g, X0, Int[];
+            opts = PostSmoothingOptions(; enabled = true, bl_weight = 1.0),
+            fixed_wall_patch_names = ["fx_wall"],
+            slide_patch_names = ["sl_roof"], slide_surface = sl_surf
+        )
+        @test length(ps_gap.agg_u) < length(ps_gap.core_u) + length(ps_gap.bl_edges)
+        @test all(ps_gap.agg_u[k] < ps_gap.agg_v[k] for k in eachindex(ps_gap.agg_u))
+
+        # 3. Direct harmonic two-sided curtain: both outward and inward stencils carry 0 < s_blend < 1
+        bl_refs = ps_gap.bl_refs
+        in_out_bl = filter(e -> e.s_blend > 0.0 && e.s_blend < 1.0, ps_gap.bl_edges)
+        @test !isempty(in_out_bl)
+        @test all(0.0 <= e.s_blend <= 1.0 for e in ps_gap.bl_edges)
+        # Verify exact energy equality between aggregated (agg_W, agg_F, agg_E0) and stencil sum
+        XA = copy(X0)
+        for v in axes(XA, 2)
+            XA[1, v] += 0.015 * sin(2.0 * X0[2, v])
+            XA[3, v] += 0.010 * cos(2.0 * X0[1, v])
+        end
+        opts = PostSmoothingOptions(; enabled = true, bl_weight = 2.0, untangle_weight = 0.0)
+        stage = MeshAmoeba._mo_build_stage_data(XA, ps_gap, opts)
+        E_ref = 0.0
+        eps_l2 = 1.0e-24
+        for k in eachindex(ps_gap.core_u)
+            u, v = ps_gap.core_u[k], ps_gap.core_v[k]
+            dA = MeshAmoeba._mo_get_pt(XA, v) - MeshAmoeba._mo_get_pt(XA, u)
+            w = 1.0 / (dot(dA, dA) + eps_l2)
+            e = MeshAmoeba._mo_get_pt(X0, v) - MeshAmoeba._mo_get_pt(X0, u)
+            E_ref += 0.5 * w * dot(e - dA, e - dA)
+        end
+        for be in ps_gap.bl_edges
+            bf = bl_refs[be.ref_idx]
+            n0 = SVector(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
+            M_f = MeshAmoeba._mo_ref_frame_M(bf, XA)
+            b = MeshAmoeba._mo_get_pt(XA, be.gl) - MeshAmoeba._mo_get_pt(XA, be.gw)
+            t_ij, we = MeshAmoeba._mo_bl_edge_target_weight(
+                M_f, n0, be.e0, b, be.l0_sq, be.h_a, be.s_blend, 2.0, be.inv_deg, eps_l2
+            )
+            e = MeshAmoeba._mo_get_pt(X0, be.gl) - MeshAmoeba._mo_get_pt(X0, be.gw)
+            E_ref += 0.5 * we * dot(e - t_ij, e - t_ij)
+        end
+        E_agg = stage.agg_E0
+        for k in eachindex(ps_gap.agg_u)
+            res = (MeshAmoeba._mo_get_pt(X0, ps_gap.agg_v[k]) -
+                   MeshAmoeba._mo_get_pt(X0, ps_gap.agg_u[k])) - stage.agg_t[k]
+            E_agg += 0.5 * stage.agg_W[k] * dot(res, res)
+        end
+        @test isapprox(E_agg, E_ref; rtol = 1.0e-12, atol = 1.0e-14)
+        # Pure-core guard (bl_weight = 0.0) produces exact zero RHS without w * dA / w roundoff.
+        stage_core0 = MeshAmoeba._mo_build_stage_data(
+            XA, ps_gap,
+            PostSmoothingOptions(; enabled = true, bl_weight = 0.0, untangle_weight = 0.0)
+        )
+        @test maximum(norm.(stage_core0.rhs_free)) < 1.0e-15
     end
 end

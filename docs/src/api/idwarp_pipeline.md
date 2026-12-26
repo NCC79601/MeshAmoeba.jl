@@ -21,6 +21,7 @@ Pages = [
     "mesh_optimization/slide.jl",
     "mesh_optimization/types.jl",
     "mesh_optimization/energy.jl",
+    "mesh_optimization/linear_solver.jl",
     "mesh_optimization/solver.jl",
     "mesh_optimization/adjoint.jl",
     "pipeline.jl",

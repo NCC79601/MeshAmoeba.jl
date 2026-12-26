@@ -166,17 +166,32 @@ $$E(X) = E_{\mathrm{core}}(X) + E_{\mathrm{BL}}(X) + \frac{w_{\mathrm{det}}}{3} 
 
 where $E_{\mathrm{core}}$ is an inverse-squared-length harmonic energy on interior edges
 excluding marched boundary-layer columns, $E_{\mathrm{BL}}$ enforces closed-form
-diagonal-triad edge-frame alignment across lockstep multi-layer fixed-wall columns
-(including pure-`Hex8` gap-curtain continuation across narrow clearances) and first-layer
-sliding-wall faces, and the $C^2$ cubic hinge uses the fixed-scale normalized corner
-determinant $\tau_c(X) = s_c \det(e_1, e_2, e_3) / (\|e_1^A\|\,\|e_2^A\|\,\|e_3^A\|)$.
-The problem is solved with a Reverse-Cuthill-McKee reordered `3×3` block `IC(0)`
-preconditioned Steihaug Newton-CG solver (with full `2×2` Weingarten curvature on
-sliding manifolds, a Gauss-Newton fallback on negative curvature, and continuation in
-$w_{\mathrm{det}}$). Custom forward and reverse `EnzymeRules` differentiate the
-converged equilibrium `(X*, u*, θ*)` tapelessly via the implicit function theorem,
-propagating exact direct and implicit sensitivities with respect to both `XA` and
-`cp_def_2d` through $E_{\mathrm{core}}$, $E_{\mathrm{BL}}$, active $E_{\mathrm{det}}$
-corners, fixed boundary vertices, sliding manifolds, and periodic slave maps.
+diagonal-triad edge-frame alignment across deterministic multi-layer fixed-wall columns
+(including direct topological extruded-stack gap-curtain continuation across narrow
+clearances with zero-parameter two-sided harmonic blending
+$\lambda(x, z) = \tfrac{1}{2} + \tfrac{1}{\pi}\operatorname{atan2}(x, z)$,
+$s_{\mathrm{eff}} = 1 - \lambda(x, z)\bigl(1 - s(m)\bigr)$) and first-layer sliding-wall
+faces with edge-degree averaging ($1/\deg(u, v)$), a cubic smoothstep transition from pure
+boundary-layer target to core edge target beyond inner layers ($m_{\mathrm{inner}} = 3$ up to
+$K_{\mathrm{eff}} = \min(18, \operatorname{median}(M_{\mathrm{topo}}))$), and a $C^2$
+rational half-space normal-height lift preserving positive boundary-layer spacing. All core
+and boundary-layer edge stencils are aggregated once per stage onto unique undirected edges
+($W_e = \sum_k w_{ek}$, $F_e = \sum_k w_{ek} t_{ek}$), while the $C^2$ cubic hinge uses the
+fixed-scale normalized corner determinant
+$\tau_c(X) = s_c \det(e_1, e_2, e_3) / (\|e_1^A\|\,\|e_2^A\|\,\|e_3^A\|)$.
+The linear subproblems are solved using `Krylov.jl` (`cg!` with negative-curvature
+detection and `linesearch = true` on exact Hessian polish steps, falling back to SPD
+Gauss-Newton on indefinite curvature, and `minres!` with an independent Euclidean residual
+check for exact implicit-function-theorem adjoints) preconditioned by a 1-level threaded
+0-overlap `3×3` Block-Jacobi `IC(0)` preconditioner (general 3D Cartesian and `3×3` PCA
+weighted recursive coordinate bisection keeping boundary-layer chains atomic and
+preserving global Reverse-Cuthill-McKee elimination order inside each subdomain). Large
+threaded solves automatically dispatch over a stateless public `Base`/`LinearAlgebra`-only
+threaded vector wrapper with overflow/underflow-safe norm scaling. Custom forward and reverse
+`EnzymeRules` differentiate the converged equilibrium `(X*, u*, θ*)` tapelessly via the
+implicit function theorem, propagating exact direct and implicit sensitivities with respect
+to both `XA` and `cp_def_2d` through $E_{\mathrm{core}}$, blended $E_{\mathrm{BL}}$
+(including the $C^2$ half-space lift), active $E_{\mathrm{det}}$ corners, fixed boundary
+vertices, sliding manifolds, and periodic slave maps.
 
 See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) for complete signatures.
