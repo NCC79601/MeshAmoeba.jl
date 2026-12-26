@@ -450,7 +450,7 @@ end
         end
     end
 
-    @testset "Upstream-only rigid inlet blend (combined io_set & exact AD)" begin
+    @testset "Blade-adapted folded cubic psi (zero duct S-bend & exact AD)" begin
         zone, blade_v, hub_v, shr_v, inl_v, out_v, _ = _make_test_annulus_zone(
             nz = 7, nt = 5, nr = 6, tip_gap_layer = true
         )
@@ -460,19 +460,18 @@ end
             "m2d_inlet", SVector(-0.05, 0.15), SVector(0.45, 0.50), (3, 2); degrees = (
                 2, 1)
         )
-        # Pass combined inlet + outlet in `inlet_verts` matching session/builders.jl.
         plan = build_flowpath_plan(
             zone, x0, blk2, cs;
             blade_verts = blade_v, blade_patch_names = ["blade"],
             hub_verts = hub_v, shroud_verts = shr_v,
             inlet_verts = vcat(inl_v, out_v), outlet_verts = Int[], n_blades = 18
         )
-        @test plan.has_inlet_blend
         @test plan.has_tip_gap
         @test plan.delta_tip0 > 0.0
         @test length(plan.a_tip0) == nv
 
-        # Non-uniform blade twist creates non-uniform psi leak at inlet; blend must remove twist.
+        # Non-uniform axial + radial blade twist: folded cubic psi must stay constant
+        # upstream (c_1=c_2=c_3) and downstream (c_{nu-2}=c_{nu-1}=c_{nu}) with zero ringing.
         x_b = copy(plan.X_blade0)
         for j in axes(x_b, 2)
             th_add = 0.08 * ((x_b[3, j] - 0.05) / 0.3) +
@@ -486,15 +485,19 @@ end
         cp_def[2, :, 2] .+= 0.03
         st = FlowpathState(plan)
         update_flowpath_state!(st, plan, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        nu = plan.psi_nu
+        for j in 1:plan.psi_nh
+            off = (j - 1) * nu
+            @test st.c_psi[off + 1] ≈ st.c_psi[off + 2] atol = 1.0e-13
+            @test st.c_psi[off + 2] ≈ st.c_psi[off + 3] atol = 1.0e-13
+            @test st.c_psi[off + nu] ≈ st.c_psi[off + nu - 1] atol = 1.0e-13
+            @test st.c_psi[off + nu - 1] ≈ st.c_psi[off + nu - 2] atol = 1.0e-13
+        end
         x_def = zeros(3, nv)
         evaluate_mesh!(x_def, plan, st, 1:nv; threaded = false)
+        @test all(isfinite, x_def)
 
-        dth_in = [mod(atan(x_def[2, v], x_def[1, v]) - atan(x0[2, v], x0[1, v]) + pi, 2pi) -
-                  pi
-                  for v in inl_v]
-        @test (maximum(dth_in) - minimum(dth_in)) < 1.0e-12
-
-        # Exact AD of _evaluate_mesh_kernel! with both inlet blend and exact tip clearance active.
+        # Exact AD of _evaluate_mesh_kernel! with folded cubic psi and exact tip clearance active.
         dcp2 = zeros(size(plan.cp0_2d))
         dcp2[2, :, 2] .= 0.5
         dcp2[1, 2, :] .= 0.2

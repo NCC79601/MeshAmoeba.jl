@@ -22,6 +22,8 @@ struct DeformationSession{T <: AbstractFloat, F, D <: Tuple, S <: Tuple, P, C <:
     n_constraints::Int
     ffd_2d::F2
     post_volume_constraints::Vector{Vector{EndwallProjectionConstraint{T}}}
+    post_smoothing_plans::Vector{Union{Nothing, PostSmoothingPlan{T}}}
+    post_smoothing_options::PostSmoothingOptions{T}
 end
 
 function DeformationSession(
@@ -29,7 +31,11 @@ function DeformationSession(
         pipeline, constraints, constraint_zone_ids, constraint_local_maps,
         zone_s2v, n_dv, n_constraints, ffd_2d = nothing,
         post_volume_constraints = [EndwallProjectionConstraint{eltype(mesh.zones[1].coords)}[]
-                                   for _ in 1:n_zones(mesh)]
+                                   for _ in 1:n_zones(mesh)],
+        post_smoothing_plans = Union{
+            Nothing, PostSmoothingPlan{eltype(mesh.zones[1].coords)}}[nothing
+                                                                      for _ in 1:n_zones(mesh)],
+        post_smoothing_options = PostSmoothingOptions()
 )
     T = eltype(mesh.zones[1].coords)
     return DeformationSession{
@@ -38,7 +44,8 @@ function DeformationSession(
     }(
         config, mesh, ref_registry, ffd_tree, design_vars, surface_constraints,
         pipeline, constraints, constraint_zone_ids, constraint_local_maps,
-        zone_s2v, n_dv, n_constraints, ffd_2d, post_volume_constraints
+        zone_s2v, n_dv, n_constraints, ffd_2d, post_volume_constraints,
+        post_smoothing_plans, post_smoothing_options
     )
 end
 

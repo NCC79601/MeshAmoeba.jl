@@ -73,6 +73,13 @@ include("idwarp/adjoint.jl")
 include("idwarp/flowpath_plan.jl")
 include("idwarp/flowpath_eval.jl")
 
+# 7b. General 3D boundary-layer-aware variational post-smoothing
+include("mesh_optimization/slide.jl")
+include("mesh_optimization/types.jl")
+include("mesh_optimization/energy.jl")
+include("mesh_optimization/solver.jl")
+include("mesh_optimization/adjoint.jl")
+
 # 8. Differentiable geometric constraints
 include("constraints/types.jl")
 include("constraints/aggregation.jl")
@@ -322,7 +329,12 @@ export AbstractRotationExtractor,
        build_flowpath_plan,
        update_flowpath_state!,
        evaluate_mesh!,
-       EndwallFollowConfig,
+       PostSmoothingConfig,
+       PostSmoothingOptions,
+       PostSmoothingPlan,
+       build_post_smoothing_plan,
+       build_post_smoothing_options,
+       post_smooth_mesh!,
        IDWarpConfig,
        parse_idwarp_config,
        build_idwarp_options,

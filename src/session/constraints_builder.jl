@@ -136,14 +136,6 @@ function _validate_session_config_and_indices(
         scs_vec::Vector{AbstractBoundaryConstraint},
         stages
 )
-    if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing &&
-       cfg.idwarp.endwall_follow.mode === :idw_2d
-        throw(
-            ConfigError(
-            "`build_session` does not yet support `idwarp.endwall_follow.mode: idw_2d`."
-        )
-        )
-    end
     for sc in cfg.surface_constraints
         if !(sc.kind in
              (:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane))

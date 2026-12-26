@@ -291,6 +291,29 @@ function _flowpath_session_jvp!(
                 Enzyme.Forward, _post_vol_zone!, Duplicated(X_out, dX_out), Const(pcs)
             )
         end
+        ps_plan = session.post_smoothing_plans[iz]
+        if ps_plan !== nothing && session.post_smoothing_options.enabled
+            XA_out = copy(X_out)
+            dXA_out = copy(dX_out)
+            if ps_plan.slide_surf !== nothing
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_smooth_kernel_slide!,
+                    Duplicated(X_out, dX_out),
+                    Duplicated(XA_out, dXA_out),
+                    Duplicated(cp_def_2d, dcp_def_2d),
+                    Const(ps_plan),
+                    Const(session.post_smoothing_options)
+                )
+            else
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_smooth_kernel!,
+                    Duplicated(X_out, dX_out),
+                    Duplicated(XA_out, dXA_out),
+                    Const(ps_plan),
+                    Const(session.post_smoothing_options)
+                )
+            end
+        end
         copyto!(dX_vols[iz], dX_out)
         if session.n_constraints > 0
             s_idx = sm.zone_s2v[iz]
@@ -456,14 +479,46 @@ function _flowpath_session_vjp!(
             dQ_buf = has_3d_res ? zeros(T, 3, n_v) : zeros(T, 3, 0)
             xv_bar = Matrix{T}(X_vol_bars[iz])
             pcs = session.post_volume_constraints[iz]
-            if !isempty(pcs)
+            ps_plan = session.post_smoothing_plans[iz]
+            has_ps = ps_plan !== nothing && session.post_smoothing_options.enabled
+            if !isempty(pcs) || has_ps
                 _evaluate_mesh_kernel!(
                     X_out, Q_buf, plan, cp_def_2d, c_psi, Q_surf_res,
                     b_surf_res, b_tree_res, has_3d_res, has_2d_def,
                     vol_idx, threaded, threaded
                 )
+            end
+            X_pre_pcs = !isempty(pcs) ? copy(X_out) : Matrix{T}(undef, 0, 0)
+            if !isempty(pcs)
+                _post_vol_zone!(X_out, pcs)
+            end
+            if has_ps
+                X_sm = Matrix{T}(undef, 3, n_v)
+                XA_bar = zeros(T, 3, n_v)
+                if ps_plan.slide_surf !== nothing
+                    Enzyme.autodiff(
+                        Enzyme.Reverse, _post_smooth_kernel_slide!,
+                        Duplicated(X_sm, xv_bar),
+                        Duplicated(X_out, XA_bar),
+                        Duplicated(cp_def_2d, dcp_def_bar),
+                        Const(ps_plan),
+                        Const(session.post_smoothing_options)
+                    )
+                else
+                    Enzyme.autodiff(
+                        Enzyme.Reverse, _post_smooth_kernel!,
+                        Duplicated(X_sm, xv_bar),
+                        Duplicated(X_out, XA_bar),
+                        Const(ps_plan),
+                        Const(session.post_smoothing_options)
+                    )
+                end
+                xv_bar = XA_bar
+            end
+            if !isempty(pcs)
                 Enzyme.autodiff(
-                    Enzyme.Reverse, _post_vol_zone!, Duplicated(X_out, xv_bar), Const(pcs)
+                    Enzyme.Reverse, _post_vol_zone!,
+                    Duplicated(X_pre_pcs, xv_bar), Const(pcs)
                 )
             end
             # stage_a_threaded = false guarantees zero race on dcp_def_bar & dc_psi_bar.
@@ -584,17 +639,33 @@ function session_jvp!(
         dX_vols, session.pipeline.X_vol_bufs, X_surfs, dX_surfs,
         session.pipeline.zones, session.pipeline.method, session.pipeline.threaded, Val(1)
     )
-    if any(!isempty, session.post_volume_constraints)
+    has_any_ps = session.post_smoothing_options.enabled &&
+                 any(!isnothing, session.post_smoothing_plans)
+    if any(!isempty, session.post_volume_constraints) || has_any_ps
         X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
         deform!(X_vols, session.pipeline, a_vec)
-        for iz in eachindex(session.post_volume_constraints)
+        for iz in eachindex(session.pipeline.zones)
             pcs = session.post_volume_constraints[iz]
-            isempty(pcs) && continue
             xv = X_vols[iz]
             dxv = Matrix{T}(dX_vols[iz])
-            Enzyme.autodiff(
-                Enzyme.Forward, _post_vol_zone!, Duplicated(xv, dxv), Const(pcs)
-            )
+            if !isempty(pcs)
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_vol_zone!, Duplicated(xv, dxv), Const(pcs)
+                )
+            end
+            ps_plan = session.post_smoothing_plans[iz]
+            if ps_plan !== nothing && session.post_smoothing_options.enabled
+                X_sm = similar(xv)
+                dX_sm = similar(dxv)
+                Enzyme.autodiff(
+                    Enzyme.Forward, _post_smooth_kernel!,
+                    Duplicated(X_sm, dX_sm),
+                    Duplicated(xv, dxv),
+                    Const(ps_plan),
+                    Const(session.post_smoothing_options)
+                )
+                dxv = dX_sm
+            end
             copyto!(dX_vols[iz], dxv)
         end
     end
@@ -695,17 +766,37 @@ function session_vjp!(
         return nothing
     end
     v_bar = zeros(T, session.n_dv)
-    if any(!isempty, session.post_volume_constraints)
+    has_any_ps = session.post_smoothing_options.enabled &&
+                 any(!isnothing, session.post_smoothing_plans)
+    if any(!isempty, session.post_volume_constraints) || has_any_ps
         X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
         deform!(X_vols, session.pipeline, a_vec)
         x_bars_post = [Matrix{T}(xb) for xb in X_vol_bars]
-        for iz in eachindex(session.post_volume_constraints)
+        for iz in eachindex(session.pipeline.zones)
+            ps_plan = session.post_smoothing_plans[iz]
             pcs = session.post_volume_constraints[iz]
-            isempty(pcs) && continue
-            Enzyme.autodiff(
-                Enzyme.Reverse, _post_vol_zone!,
-                Duplicated(X_vols[iz], x_bars_post[iz]), Const(pcs)
-            )
+            X_pre_pcs = !isempty(pcs) ? copy(X_vols[iz]) : Matrix{T}(undef, 0, 0)
+            if !isempty(pcs)
+                _post_vol_zone!(X_vols[iz], pcs)
+            end
+            if ps_plan !== nothing && session.post_smoothing_options.enabled
+                X_sm = similar(X_vols[iz])
+                XA_bar = zeros(T, size(X_vols[iz]))
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _post_smooth_kernel!,
+                    Duplicated(X_sm, x_bars_post[iz]),
+                    Duplicated(X_vols[iz], XA_bar),
+                    Const(ps_plan),
+                    Const(session.post_smoothing_options)
+                )
+                x_bars_post[iz] = XA_bar
+            end
+            if !isempty(pcs)
+                Enzyme.autodiff(
+                    Enzyme.Reverse, _post_vol_zone!,
+                    Duplicated(X_pre_pcs, x_bars_post[iz]), Const(pcs)
+                )
+            end
         end
         deform_vjp!(v_bar, session.pipeline, a_vec, x_bars_post)
     else

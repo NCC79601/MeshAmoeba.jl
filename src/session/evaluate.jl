@@ -387,6 +387,20 @@ function deform_session_composite!(
             )
         end
         apply_session_post_volume!(X_vols[iz], session, iz)
+        ps_plan = session.post_smoothing_plans[iz]
+        if ps_plan !== nothing && session.post_smoothing_options.enabled
+            XA_tmp = copy(X_vols[iz])
+            if plan !== nothing && ps_plan.slide_surf !== nothing
+                cp2d_cur = (sm.flowpath_states[iz]::FlowpathState{T}).cp_def_2d
+                post_smooth_mesh!(
+                    X_vols[iz], XA_tmp, cp2d_cur, ps_plan, session.post_smoothing_options
+                )
+            else
+                post_smooth_mesh!(
+                    X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options
+                )
+            end
+        end
     end
     return nothing
 end
@@ -412,6 +426,11 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
     deform!(X_vols, session.pipeline, alpha)
     for iz in eachindex(session.mesh.zones)
         apply_session_post_volume!(X_vols[iz], session, iz)
+        ps_plan = session.post_smoothing_plans[iz]
+        if ps_plan !== nothing && session.post_smoothing_options.enabled
+            XA_tmp = copy(X_vols[iz])
+            post_smooth_mesh!(X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options)
+        end
         copyto!(session.mesh.zones[iz].coords, X_vols[iz])
     end
     return session.mesh

@@ -628,6 +628,8 @@ function build_session(
     flowpath_plans = Vector{Union{Nothing, FlowpathPlan{Float64}}}(nothing, n_z)
     flowpath_states = Vector{Union{Nothing, FlowpathState{Float64}}}(nothing, n_z)
     zone_blade_surf_locals = [Int[] for _ in 1:n_z]
+    zone_ew_patches = [String[] for _ in 1:n_z]
+    zone_mp_patches = [String[] for _ in 1:n_z]
 
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
@@ -681,6 +683,8 @@ function build_session(
             zone_embs_2d[iz] = nothing
         end
 
+        zone_ew_patches[iz] = ew_patches
+        zone_mp_patches[iz] = mp_patches
         n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                    zc.periodicity.n_blades : 0
         if cfg.mesh.coordinate_system isa CylindricalCoordSystem &&
@@ -760,6 +764,58 @@ function build_session(
     end
 
     post_volume_constraints = [EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]
+    ps_opts = build_post_smoothing_options(cfg.idwarp)
+    ps_plans = Vector{Union{Nothing, PostSmoothingPlan{Float64}}}(nothing, n_z)
+    if ps_opts.enabled
+        for iz in 1:n_z
+            zone = mesh.zones[iz]
+            zc = cfg.mesh.zones[iz]
+            stage = stages[iz]
+            per_pnames = String[p.name
+                                for p in zc.patches
+                                if (p.role === :periodic || !isempty(p.partner)) &&
+                haskey(zone.patches, p.name)]
+            n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
+                       zc.periodicity.n_blades : 0
+            if flowpath_plans[iz] !== nothing
+                bl_pnames, bl_v, hb_v, sh_v, _ = _classify_flowpath_patches(
+                    zone, zc, zone_ew_patches[iz], zone_mp_patches[iz],
+                    cfg.mesh.coordinate_system::CylindricalCoordSystem
+                )
+                sl_pnames = String[pn
+                                   for pn in zone_ew_patches[iz]
+                                   if haskey(zone.patches, pn)]
+                ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                slide_surf = _mo_slide_surface_from_flowpath(
+                    flowpath_plans[iz]::FlowpathPlan{Float64}
+                )
+                ps_plans[iz] = build_post_smoothing_plan(
+                    zone, stage.X_vol0, ps_wall_v;
+                    opts = ps_opts,
+                    periodic_patch_names = per_pnames,
+                    coord_sys = cfg.mesh.coordinate_system,
+                    n_blades = n_blades,
+                    fixed_wall_patch_names = bl_pnames,
+                    slide_patch_names = sl_pnames,
+                    slide_surface = slide_surf
+                )
+            else
+                w_v = Int[]
+                for p in zc.patches
+                    haskey(zone.patches, p.name) || continue
+                    p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                end
+                ps_wall_v = sort!(unique!(w_v))
+                ps_plans[iz] = build_post_smoothing_plan(
+                    zone, stage.X_vol0, ps_wall_v;
+                    opts = ps_opts,
+                    periodic_patch_names = per_pnames,
+                    coord_sys = cfg.mesh.coordinate_system,
+                    n_blades = n_blades
+                )
+            end
+        end
+    end
     dvs_tup = Tuple(dvs_vec)
     scs_tup = Tuple(scs_vec)
     _validate_session_config_and_indices(cfg, ffd_tree, ffd_2d, scs_vec, stages)
@@ -829,7 +885,7 @@ function build_session(
     return DeformationSession(
         cfg, mesh, ref_reg, ffd_tree, dvs_tup, scs_tup, pipe, cset,
         c_zids, c_lmaps, zone_s2v, total_dv_params(dvs_tup), n_total_outputs(cset),
-        ffd_2d, post_volume_constraints
+        ffd_2d, post_volume_constraints, ps_plans, ps_opts
     )
 end
 

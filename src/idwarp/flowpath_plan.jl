@@ -1,18 +1,5 @@
-# 4-point Gauss-Legendre nodes and weights on [0, 1] for exact Dirichlet energy assembly.
-const _GL4_NODES = SVector{4, Float64}(
-    0.5 * (1.0 - sqrt((3.0 + 2.0 * sqrt(6.0 / 5.0)) / 7.0)),
-    0.5 * (1.0 - sqrt((3.0 - 2.0 * sqrt(6.0 / 5.0)) / 7.0)),
-    0.5 * (1.0 + sqrt((3.0 - 2.0 * sqrt(6.0 / 5.0)) / 7.0)),
-    0.5 * (1.0 + sqrt((3.0 + 2.0 * sqrt(6.0 / 5.0)) / 7.0))
-)
-const _GL4_WEIGHTS = SVector{4, Float64}(
-    0.5 * ((18.0 - sqrt(30.0)) / 36.0),
-    0.5 * ((18.0 + sqrt(30.0)) / 36.0),
-    0.5 * ((18.0 + sqrt(30.0)) / 36.0),
-    0.5 * ((18.0 - sqrt(30.0)) / 36.0)
-)
-
-const _PSI_NU = 8
+const _PSI_N_SPANS = 5
+const _PSI_PRE_FAC = 1.0
 const _PSI_NH = 4
 const _PSI_DEG_U = 3
 const _PSI_DEG_H = 3
@@ -22,7 +9,7 @@ const _PSI_EPS_REG = 1.0e-3
     FlowpathPlan{T <: AbstractFloat}
 
 Immutable (`Const`) offline geometric chart, tip/hub clearance remap metadata, pre-factored
-`(8 × 4)` `H¹`-regularized bicubic B-spline angular operator `M_ψ`, and `Blade`-only
+blade-adapted folded cubic B-spline angular operator `M_ψ`, and `Blade`-only
 condensed k-d tree topology unifying 2D+3D meridional, pure-3D cylindrical, and pure-2D
 flowpath deformation under a single feed-forward evaluation kernel [`evaluate_mesh!`](@ref).
 """
@@ -38,9 +25,6 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     delta_hub0::T
     a_tip0::Vector{T}
     a_hub0::Vector{T}
-    has_inlet_blend::Bool
-    w_inlet_blend::Vector{T}
-    psi_inlet_w::Vector{T}
     origin::SVector{3, T}
     e1::SVector{3, T}
     e2::SVector{3, T}
@@ -71,7 +55,7 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     L_m::T
     H_m::T
     r_mean::T
-    # Pre-factored (8 x 4) H1-regularized B-spline angular operator psi(u_hat, h)
+    # Pre-factored blade-adapted folded cubic B-spline angular operator psi(u_hat, h)
     psi_nu::Int
     psi_nh::Int
     psi_du::Int
@@ -419,19 +403,75 @@ function _build_psi_operator(
         h_all::Vector{T},
         L_m::T,
         H_m::T;
-        nu::Int = _PSI_NU,
+        n_spans::Int = _PSI_N_SPANS,
+        pre_fac::T = T(_PSI_PRE_FAC),
         nh::Int = _PSI_NH,
         du::Int = _PSI_DEG_U,
         dh::Int = _PSI_DEG_H,
         eps_reg::T = T(_PSI_EPS_REG)
 ) where {T <: AbstractFloat}
-    ku = T.(clamped_uniform_knots(nu, du))
-    kh = T.(clamped_uniform_knots(nh, dh))
-    np = nu * nh
     nb = length(u_hat_b)
     n_vol = length(u_hat_all)
+    kh = T.(clamped_uniform_knots(nh, dh))
 
-    B = zeros(T, nb, np)
+    if nb == 0
+        nu_empty = max(du + 1, 4)
+        ku_empty = T.(clamped_uniform_knots(nu_empty, du))
+        np_empty = nu_empty * nh
+        Nu_e = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
+        Nh_e = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
+        psi_idx_e = ones(Int, 16, n_vol)
+        psi_w_e = zeros(T, 16, n_vol)
+        @inbounds for v in 1:n_vol
+            su = clamp(u_hat_all[v], zero(T), one(T))
+            sh = clamp(h_all[v], zero(T), one(T))
+            iu = find_span(nu_empty, du, su, ku_empty)
+            ih = find_span(nh, dh, sh, kh)
+            basis_funs!(Nu_e, iu, su, du, ku_empty)
+            basis_funs!(Nh_e, ih, sh, dh, kh)
+            slot = 0
+            for b in 0:dh, a in 0:du
+
+                slot += 1
+                psi_idx_e[slot, v] = (iu - du + a) + (ih - dh + b - 1) * nu_empty
+                psi_w_e[slot, v] = Nu_e[a + 1] * Nh_e[b + 1]
+            end
+        end
+        return nu_empty, nh, du, dh, ku_empty, kh, zeros(T, np_empty, 0),
+        psi_idx_e, psi_w_e, ones(Int, 16, 0), zeros(T, 16, 0)
+    end
+
+    # Blade-adapted knot vector with folded upstream (c_1=c_2=c_3) and downstream
+    # (c_{nu-2}=c_{nu-1}=c_{nu}) control points for monotone zero-overshoot ducts.
+    u_le = minimum(u_hat_b)
+    u_te = maximum(u_hat_b)
+    delta_u = max((u_te - u_le) / T(n_spans), T(1.0e-4))
+    interior = T[]
+    u_pre = u_le - pre_fac * delta_u
+    u_pre > T(1.0e-4) && push!(interior, u_pre)
+    for k in 0:n_spans
+        uk = u_le + T(k) * delta_u
+        if T(1.0e-4) < uk < one(T) - T(1.0e-4) &&
+           (isempty(interior) || uk > interior[end] + T(1.0e-5))
+            push!(interior, uk)
+        end
+    end
+    u_post = u_te + pre_fac * delta_u
+    if u_post < one(T) - T(1.0e-4) &&
+       (isempty(interior) || u_post > interior[end] + T(1.0e-5))
+        push!(interior, u_post)
+    end
+    ku = vcat(zeros(T, du + 1), interior, ones(T, du + 1))
+    nu = length(ku) - du - 1
+    np = nu * nh
+
+    i_le = u_pre > T(1.0e-4) ? min(3, nu) : 1
+    i_te = u_post < one(T) - T(1.0e-4) ? max(nu - 2, i_le + 1) : nu
+    n_act_u = i_te - i_le + 1
+    col_map = Int[clamp(i, i_le, i_te) - i_le + 1 for i in 1:nu]
+    np_red = n_act_u * nh
+
+    B_red = zeros(T, nb, np_red)
     psi_b_idx = ones(Int, 16, nb)
     psi_b_w = zeros(T, 16, nb)
     Nu = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
@@ -447,10 +487,11 @@ function _build_psi_operator(
         for b in 0:dh, a in 0:du
 
             slot += 1
-            col = (iu - du + a) + (ih - dh + b - 1) * nu
+            col_full = (iu - du + a) + (ih - dh + b - 1) * nu
+            col_red = col_map[iu - du + a] + (ih - dh + b - 1) * n_act_u
             w = Nu[a + 1] * Nh[b + 1]
-            B[k, col] = w
-            psi_b_idx[slot, k] = col
+            B_red[k, col_red] += w
+            psi_b_idx[slot, k] = col_full
             psi_b_w[slot, k] = w
         end
     end
@@ -473,61 +514,100 @@ function _build_psi_operator(
         end
     end
 
-    if nb == 0
-        return nu, nh, du, dh, ku, kh, zeros(T, np, 0), psi_idx, psi_w, psi_b_idx, psi_b_w
-    end
+    # Mild H1 finite-difference regularization on the folded active control net.
+    A = B_red' * B_red
+    aspect_sq = (H_m / max(L_m * max(u_te - u_le, T(1.0e-3)), T(1.0e-6)))^2
+    lam_u = eps_reg * max(one(T), T(nb) / T(max(np_red, 1)))
+    lam_h = lam_u * clamp(aspect_sq, T(0.25), T(4.0))
+    @inbounds for j in 1:nh, i in 1:n_act_u
 
-    # Exact 4x4 Gauss-Legendre physical H1 Dirichlet energy:
-    # K_{pq} = integral ((H_m / L_m)^2 d_u N_p d_u N_q + d_h N_p d_h N_q) du dh
-    K = zeros(T, np, np)
-    aspect_sq = (H_m / max(L_m, T(1.0e-12)))^2
-    du_mat = MMatrix{2, _MAX_BSPLINE_DEGREE + 1, T}(undef)
-    dh_mat = MMatrix{2, _MAX_BSPLINE_DEGREE + 1, T}(undef)
-    ids = MVector{16, Int}(undef)
-    gdu = MVector{16, T}(undef)
-    gdh = MVector{16, T}(undef)
-    n_su = nu - du
-    n_sh = nh - dh
-    @inbounds for jspan in 1:n_sh, ispan in 1:n_su
-
-        u0s = ku[du + ispan]
-        u1s = ku[du + ispan + 1]
-        h0s = kh[dh + jspan]
-        h1s = kh[dh + jspan + 1]
-        dus = u1s - u0s
-        dhs = h1s - h0s
-        area_s = dus * dhs
-        iu = du + ispan
-        ih = dh + jspan
-        for qh in 1:4, qu in 1:4
-
-            ug = u0s + T(_GL4_NODES[qu]) * dus
-            hg = h0s + T(_GL4_NODES[qh]) * dhs
-            wg = T(_GL4_WEIGHTS[qu]) * T(_GL4_WEIGHTS[qh]) * area_s
-            ders_basis_funs!(du_mat, iu, ug, du, 1, ku)
-            ders_basis_funs!(dh_mat, ih, hg, dh, 1, kh)
-            slot = 0
-            for b in 0:dh, a in 0:du
-
-                slot += 1
-                ids[slot] = (iu - du + a) + (ih - dh + b - 1) * nu
-                gdu[slot] = du_mat[2, a + 1] * dh_mat[1, b + 1]
-                gdh[slot] = du_mat[1, a + 1] * dh_mat[2, b + 1]
-            end
-            for q in 1:16, p in 1:16
-
-                K[ids[p], ids[q]] += wg * (aspect_sq * gdu[p] * gdu[q] + gdh[p] * gdh[q])
-            end
+        p = i + (j - 1) * n_act_u
+        if i < n_act_u
+            q = (i + 1) + (j - 1) * n_act_u
+            A[p, p] += lam_u
+            A[q, q] += lam_u
+            A[p, q] -= lam_u
+            A[q, p] -= lam_u
+        end
+        if j < nh
+            q = i + j * n_act_u
+            A[p, p] += lam_h
+            A[q, q] += lam_h
+            A[p, q] -= lam_h
+            A[q, p] -= lam_h
         end
     end
+    tr_avg = max(sum(A[i, i] for i in 1:np_red) / T(max(np_red, 1)), T(1.0e-12))
+    @inbounds for i in 1:np_red
+        A[i, i] += T(1.0e-12) * tr_avg
+    end
+    M_red = A \ B_red'
+    M_psi = zeros(T, np, nb)
+    @inbounds for j in 1:nh, i in 1:nu
 
-    BtB = B' * B
-    tr_btb = sum(BtB[i, i] for i in 1:np)
-    tr_k = sum(K[i, i] for i in 1:np)
-    lam = eps_reg * max(tr_btb, T(1.0e-12)) / max(tr_k, T(1.0e-12))
-    G = BtB + lam * K + T(1.0e-12) * max(tr_btb / T(np), T(1.0e-12)) * I
-    M_psi = G \ B'
+        r_full = i + (j - 1) * nu
+        r_red = col_map[i] + (j - 1) * n_act_u
+        for k in 1:nb
+            M_psi[r_full, k] = M_red[r_red, k]
+        end
+    end
     return nu, nh, du, dh, ku, kh, M_psi, psi_idx, psi_w, psi_b_idx, psi_b_w
+end
+
+function _detect_baseline_gap(
+        X_vol0::AbstractMatrix{T},
+        blade_verts::Vector{Int},
+        h0::Vector{T},
+        h_ref::T,
+        u0::Vector{T},
+        origin::SVector{3, T},
+        e3::SVector{3, T},
+        r0_vec::Vector{T},
+        cp0_2d::Array{T, 3},
+        degs_2d::NTuple{2, Int},
+        knots_2d::NTuple{2, Vector{T}},
+        hub_cps::Vector{T},
+        shr_cps::Vector{T},
+        ew_deg::Int,
+        ew_knots::Vector{T},
+        is_bf::Bool,
+        u_min::T,
+        u_max::T;
+        is_tip::Bool
+)::Tuple{T, Vector{T}} where {T <: AbstractFloat}
+    ew_cps = is_tip ? shr_cps : hub_cps
+    d_cands = T[]
+    for v in blade_verts
+        in_band = is_tip ? (h0[v] >= h_ref - T(0.05)) : (h0[v] <= h_ref + T(0.05))
+        in_band || continue
+        d_pt = SVector{3, T}(X_vol0[1, v], X_vol0[2, v], X_vol0[3, v]) - origin
+        qv = SVector{2, T}(dot(d_pt, e3), r0_vec[v])
+        push!(
+            d_cands,
+            _point_meridional_gap(
+                cp0_2d, degs_2d, knots_2d, ew_cps, ew_deg, ew_knots,
+                is_bf, u_min, u_max, qv, u0[v]; is_tip = is_tip
+            )
+        )
+    end
+    delta0 = zero(T)
+    if !isempty(d_cands)
+        sort!(d_cands)
+        d_min = d_cands[1]
+        d_band = filter(x -> x <= T(1.25) * max(d_min, T(1.0e-12)), d_cands)
+        nbd = length(d_band)
+        delta0 = isodd(nbd) ? d_band[div(nbd + 1, 2)] :
+                 T(0.5) * (d_band[div(nbd, 2)] + d_band[div(nbd, 2) + 1])
+    end
+    nv = size(X_vol0, 2)
+    a0 = Vector{T}(undef, nv)
+    Threads.@threads :static for v in 1:nv
+        a0[v] = _exact_gap_h_at_u(
+            cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+            is_bf, u_min, u_max, u0[v], delta0; is_tip = is_tip
+        )
+    end
+    return delta0, a0
 end
 
 """
@@ -794,110 +874,25 @@ function build_flowpath_plan(
         blade_on_ew[k] = (v in hub_set) || (v in shr_set)
     end
 
-    # Pre-factored (8 x 4) H1-regularized bicubic B-spline angular operator
+    # Pre-factored blade-adapted folded cubic B-spline angular operator
     psi_nu, psi_nh, psi_du, psi_dh, psi_ku, psi_kh, M_psi, psi_idx, psi_w,
     psi_b_idx, psi_b_w = _build_psi_operator(
         u_hat_b, h_b, u0_hat, h0, L_m, H_m
     )
 
     # Exact baseline physical tip/hub clearance delta and per-vertex reference span a_0(u_0)
-    delta_tip0 = zero(T)
-    delta_hub0 = zero(T)
-    a_tip0 = T[]
-    a_hub0 = T[]
-    if has_tip_gap
-        d_cands = T[]
-        for v in blade_verts
-            h0[v] >= h_tip0 - T(0.05) || continue
-            d_pt = SVector{3, T}(X_vol0[1, v], X_vol0[2, v], X_vol0[3, v]) - origin
-            qv = SVector{2, T}(dot(d_pt, e3), r0_vec[v])
-            push!(
-                d_cands,
-                _point_meridional_gap(
-                    cp0_2d, degs_2d, knots_2d, shr_cps, ew_deg, ew_knots,
-                    is_bf, u_min, u_max, qv, u0[v]; is_tip = true
-                )
-            )
-        end
-        if !isempty(d_cands)
-            sort!(d_cands)
-            d_min = d_cands[1]
-            d_band = filter(x -> x <= T(1.25) * max(d_min, T(1.0e-12)), d_cands)
-            nbd = length(d_band)
-            delta_tip0 = isodd(nbd) ? d_band[div(nbd + 1, 2)] :
-                         T(0.5) * (d_band[div(nbd, 2)] + d_band[div(nbd, 2) + 1])
-        end
-        a_tip0 = Vector{T}(undef, nv)
-        Threads.@threads :static for v in 1:nv
-            a_tip0[v] = _exact_gap_h_at_u(
-                cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
-                is_bf, u_min, u_max, u0[v], delta_tip0; is_tip = true
-            )
-        end
-    end
-    if has_hub_gap
-        d_cands = T[]
-        for v in blade_verts
-            h0[v] <= h_hub0 + T(0.05) || continue
-            d_pt = SVector{3, T}(X_vol0[1, v], X_vol0[2, v], X_vol0[3, v]) - origin
-            qv = SVector{2, T}(dot(d_pt, e3), r0_vec[v])
-            push!(
-                d_cands,
-                _point_meridional_gap(
-                    cp0_2d, degs_2d, knots_2d, hub_cps, ew_deg, ew_knots,
-                    is_bf, u_min, u_max, qv, u0[v]; is_tip = false
-                )
-            )
-        end
-        if !isempty(d_cands)
-            sort!(d_cands)
-            d_min = d_cands[1]
-            d_band = filter(x -> x <= T(1.25) * max(d_min, T(1.0e-12)), d_cands)
-            nbd = length(d_band)
-            delta_hub0 = isodd(nbd) ? d_band[div(nbd + 1, 2)] :
-                         T(0.5) * (d_band[div(nbd, 2)] + d_band[div(nbd, 2) + 1])
-        end
-        a_hub0 = Vector{T}(undef, nv)
-        Threads.@threads :static for v in 1:nv
-            a_hub0[v] = _exact_gap_h_at_u(
-                cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
-                is_bf, u_min, u_max, u0[v], delta_hub0; is_tip = false
-            )
-        end
-    end
-
-    # Upstream-only rigid inlet phase blend (zero hardcoded patch names; handles combined io_set).
-    u_le_min = has_blade ? minimum(u0_hat[v] for v in blade_verts) : zero(T)
-    in_up = has_blade ? Int[v for v in io_set if u0_hat[v] < u_le_min - T(1.0e-3)] : Int[]
-    has_inlet_blend = has_blade && !isempty(in_up) && (u_le_min > T(0.05))
-    w_inlet_blend = T[]
-    psi_inlet_w = T[]
-    if has_inlet_blend
-        u_in_start = maximum(u0_hat[v] for v in in_up)
-        du_in = u_le_min - u_in_start
-        if du_in > T(1.0e-4)
-            w_inlet_blend = Vector{T}(undef, nv)
-            inv_du_in = one(T) / du_in
-            @inbounds for v in 1:nv
-                if u0_hat[v] >= u_le_min
-                    w_inlet_blend[v] = one(T)
-                else
-                    t = clamp((u0_hat[v] - u_in_start) * inv_du_in, zero(T), one(T))
-                    w_inlet_blend[v] = t * t * (T(3) - T(2) * t)
-                end
-            end
-            np = psi_nu * psi_nh
-            psi_inlet_w = zeros(T, np)
-            inv_nin = one(T) / T(length(in_up))
-            @inbounds for v in in_up
-                for s in 1:16
-                    psi_inlet_w[psi_idx[s, v]] += inv_nin * psi_w[s, v]
-                end
-            end
-        else
-            has_inlet_blend = false
-        end
-    end
+    delta_tip0, a_tip0 = has_tip_gap ?
+                         _detect_baseline_gap(
+        X_vol0, blade_verts, h0, h_tip0, u0, origin, e3, r0_vec,
+        cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+        is_bf, u_min, u_max; is_tip = true
+    ) : (zero(T), T[])
+    delta_hub0, a_hub0 = has_hub_gap ?
+                         _detect_baseline_gap(
+        X_vol0, blade_verts, h0, h_hub0, u0, origin, e3, r0_vec,
+        cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+        is_bf, u_min, u_max; is_tip = false
+    ) : (zero(T), T[])
 
     # Stage B blade-only condensed k-d tree + exact dual-wall damping scales s_u, s_h
     s_u = ones(T, nv)
@@ -906,7 +901,6 @@ function build_flowpath_plan(
         return FlowpathPlan{T, NoSymmetry{3}}(
             has_2d, false, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
             delta_tip0, delta_hub0, a_tip0, a_hub0,
-            has_inlet_blend, w_inlet_blend, psi_inlet_w,
             origin, e1, e2, e3, blk0, cp0_2d, degs_2d, knots_2d,
             hub_cps, shr_cps, ew_deg, ew_knots,
             Matrix{T}(X_vol0), u0, u0_hat, h0, cos_th0, sin_th0,
@@ -989,7 +983,6 @@ function build_flowpath_plan(
     return FlowpathPlan{T, typeof(sym_b)}(
         has_2d, true, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
         delta_tip0, delta_hub0, a_tip0, a_hub0,
-        has_inlet_blend, w_inlet_blend, psi_inlet_w,
         origin, e1, e2, e3, blk0, cp0_2d, degs_2d, knots_2d,
         hub_cps, shr_cps, ew_deg, ew_knots,
         Matrix{T}(X_vol0), u0, u0_hat, h0, cos_th0, sin_th0,

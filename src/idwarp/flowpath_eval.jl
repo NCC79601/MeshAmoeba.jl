@@ -412,13 +412,6 @@ function _flowpath_stage_a_range!(
     inv_rm = one(T) / max(plan.r_mean, T(1.0e-12))
     inv_Hm = one(T) / max(plan.H_m, T(1.0e-12))
     has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
-    use_inlet = has_res && plan.has_inlet_blend
-    gamma_in = zero(T)
-    if use_inlet
-        @inbounds for p in eachindex(plan.psi_inlet_w)
-            gamma_in += plan.psi_inlet_w[p] * c_psi[p]
-        end
-    end
     @inbounds for k in k_lo:k_hi
         v = node_indices[k]
         if has_res
@@ -466,9 +459,7 @@ function _flowpath_stage_a_range!(
             z1 = p1[1]
             r1 = max(zero(T), p1[2])
         end
-        dth_raw = psi_v + dt_res
-        dth = use_inlet ? (gamma_in + plan.w_inlet_blend[v] * (dth_raw - gamma_in)) :
-              dth_raw
+        dth = psi_v + dt_res
         sd, cd = sincos(dth)
         c0 = plan.cos_th0[v]
         s0 = plan.sin_th0[v]
@@ -528,8 +519,8 @@ end
     evaluate_mesh!(X_out, plan, state, node_indices; threaded = true, stage_a_threaded = threaded) -> nothing
 
 Single authoritative feed-forward flowpath deformation kernel evaluating Stage A (`G_α`
-with exact local shroud-normal `C¹` monotone `h_eff` and `(8×4)` `H¹`-regularized B-spline
-`ψ`) composed with Stage B (`Blade`-only condensed k-d tree `M=0` residual IDWarp with
+with exact local shroud-normal `C¹` monotone `h_eff` and blade-adapted folded cubic
+B-spline `ψ`) composed with Stage B (`Blade`-only condensed k-d tree `M=0` residual IDWarp with
 analytic wall damping `s_u, s_h`).
 
 Writes deformed 3D coordinates for `v = node_indices[k]` into `X_out[:, k]`. Passing
