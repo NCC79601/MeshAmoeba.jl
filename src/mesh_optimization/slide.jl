@@ -223,7 +223,7 @@ function _mo_init_slide_coords(
             denom < T(1.0e-24) && break
             du = -dot(q - qA, dq) / denom
             uc = clamp(uc + du, zero(T), one(T))
-            abs(du) < T(1.0e-13) && break
+            abs(du) < T(4) * eps(T) && break
         end
         u_cur[fi] = uc
     end

@@ -1831,4 +1831,195 @@ end
             @test maximum(abs, X_co[1][1, :] .- sco.pipeline.zones[1].X_vol0[1, :]) > 0.03
         end
     end
+
+    @testset "Post-Smoothing Sliding-Patch Constraint Sync & AD Parity (Path 2B)" begin
+        mktempdir() do tmp
+            mesh_path = joinpath(tmp, "annulus_ps.cgns")
+            ni, nj, nk = 4, 4, 4
+            nv_a = ni * nj * nk
+            nc_a = (ni - 1) * (nj - 1) * (nk - 1)
+            vid(i, j, k) = (k - 1) * ni * nj + (j - 1) * ni + i
+            xs = Vector{Float64}(undef, nv_a)
+            ys = Vector{Float64}(undef, nv_a)
+            zs = Vector{Float64}(undef, nv_a)
+            for k in 1:nk, j in 1:nj, i in 1:ni
+                r = 1.0 + 0.5 * (k - 1) / (nk - 1)
+                th = -pi / 12 + (2pi / 12) * (j - 1) / (nj - 1)
+                z = (i - 1) / (ni - 1)
+                v = vid(i, j, k)
+                xs[v] = r * cos(th)
+                ys[v] = r * sin(th)
+                zs[v] = z
+            end
+            hex_conn = Int32[]
+            for k in 1:(nk - 1), j in 1:(nj - 1), i in 1:(ni - 1)
+                append!(
+                    hex_conn,
+                    Int32[
+                        vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k),
+                        vid(i, j + 1, k), vid(i, j, k + 1), vid(i + 1, j, k + 1),
+                        vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)
+                    ]
+                )
+            end
+            face_dict = Dict(
+                "hub" => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, j, 1), vid(i + 1, j, 1), vid(i + 1, j + 1, 1), vid(
+                    i, j +
+                       1, 1))],
+                "shroud" => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, j, nk), vid(i + 1, j, nk), vid(i + 1, j + 1, nk), vid(
+                    i, j +
+                       1, nk))],
+                "inlet" => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                      for x in (vid(1, j, k), vid(1, j + 1, k), vid(1, j + 1, k + 1), vid(1, j, k +
+                                                                                                1))],
+                "outlet" => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                      for x in (vid(ni, j, k), vid(ni, j + 1, k), vid(ni, j + 1, k + 1), vid(ni, j, k +
+                                                                                                1))],
+                "per_lo" => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, 1, k), vid(i + 1, 1, k), vid(i + 1, 1, k + 1), vid(i, 1, k +
+                                                                                                1))],
+                "per_hi" => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, nj, k), vid(i + 1, nj, k), vid(i + 1, nj, k + 1), vid(i, nj, k +
+                                                                                                1))]
+            )
+            h5open(mesh_path, "w") do f
+                attrs(f)["label"] = "CGNSLibraryVersion_t"
+                v = create_dataset(f, "CGNSLibraryVersion", Float32, (1,))
+                v[1] = 3.3f0
+                base = create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                attrs(base)["type"] = "I4"
+                create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+                zone = create_group(base, "Z1")
+                attrs(zone)["label"] = "Zone_t"
+                zd = create_dataset(zone, " data", Int32, (3, 1))
+                zd[:, 1] = Int32[nv_a, nc_a, 0]
+                zt = create_group(zone, "ZoneType")
+                attrs(zt)["label"] = "ZoneType_t"
+                create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+                gc = create_group(zone, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                for (nm, vals) in (("CoordinateX", xs), ("CoordinateY", ys), (
+                    "CoordinateZ", zs))
+                    cg = create_group(gc, nm)
+                    attrs(cg)["label"] = "DataArray_t"
+                    create_dataset(cg, " data", Float64, (nv_a,))[:] = vals
+                end
+                es = create_group(zone, "HexElements")
+                attrs(es)["label"] = "Elements_t"
+                create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+                er = create_group(es, "ElementRange")
+                create_dataset(er, " data", Int32, (2,))[:] = Int32[1, nc_a]
+                ec = create_group(es, "ElementConnectivity")
+                create_dataset(ec, " data", Int32, (length(hex_conn),))[:] = hex_conn
+                zbc = create_group(zone, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                fid = Int32(nc_a + 1)
+                for (pname, conn) in sort!(collect(face_dict); by = first)
+                    nf_p = Int32(div(length(conn), 4))
+                    ps = create_group(zone, "Sec_$pname")
+                    attrs(ps)["label"] = "Elements_t"
+                    create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                    per = create_group(ps, "ElementRange")
+                    create_dataset(per, " data", Int32, (2,))[:] = Int32[fid, fid + nf_p - 1]
+                    pec = create_group(ps, "ElementConnectivity")
+                    create_dataset(pec, " data", Int32, (length(conn),))[:] = conn
+                    bc = create_group(zbc, pname)
+                    attrs(bc)["label"] = "BC_t"
+                    create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                    pl = create_group(bc, "PointList")
+                    create_dataset(pl, " data", Int32, (
+                        1, Int(nf_p)))[1, :] = Int32.(fid:(fid + nf_p - 1))
+                    gl = create_group(bc, "GridLocation")
+                    create_dataset(gl, " data", UInt8, (10,))[:] = Vector{UInt8}("FaceCenter")
+                    fid += nf_p
+                end
+            end
+            cfg_path = joinpath(tmp, "cfg_ps_sync.yml")
+            write(
+                cfg_path,
+                """
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: annulus_ps.cgns, unit: m }
+                  patches:
+                    hub: { role: moving }
+                    shroud: { role: moving }
+                    inlet: { role: fixed }
+                    outlet: { role: fixed }
+                    per_lo: { role: periodic, partner: per_hi }
+                    per_hi: { role: periodic, partner: per_lo }
+                  periodicity:
+                    type: rotational
+                    n_blades: 12
+                turbomachinery:
+                  endwall_patches: [hub, shroud]
+                idwarp:
+                  post_smoothing:
+                    enabled: true
+                    target_scaled_jacobian: 0.25
+                    untangle_weight: 50.0
+                    grad_tol: 1.0e-10
+                    max_newton_iter: 40
+                ffd:
+                  blocks:
+                    - name: merid
+                      type: box
+                      dim: 2
+                      min: [-0.2, 0.8]
+                      max: [1.2, 1.7]
+                      n_cp: [3, 2]
+                      degrees: [2, 1]
+                      clamped_faces: [[1, 0], [0, 0]]
+                design_variables:
+                  - name: shift_r
+                    type: bare_cp
+                    target_indices: [2, 5]
+                    components: [2]
+                constraints:
+                  - name: hub_area
+                    type: surface_area
+                    surface_patches: [hub]
+                """
+            )
+            sess_ps = build_session(load_config(cfg_path); method = :tree, threaded = false)
+            @test MeshAmoeba._zone_needs_ps_constraint_sync(
+                sess_ps, 1, sess_ps.zone_s2v[1]
+            )
+            alpha = [0.08, 0.05]
+            da = [1.0, -0.7]
+            g_val = zeros(1)
+            eval_session_constraints!(g_val, sess_ps, alpha)
+            @test sess_ps.post_smoothing_stats[1] !== nothing
+            @test sess_ps.post_smoothing_stats[1].converged
+            deform!(sess_ps, alpha)
+            Xs_vol = sess_ps.mesh.zones[1].coords[:, sess_ps.zone_s2v[1]]
+            g_vol = zeros(1)
+            MeshAmoeba._eval_session_cs_only!(
+                g_vol, [Xs_vol], sess_ps.constraints.constraints,
+                sess_ps.constraint_zone_ids, sess_ps.constraint_local_maps
+            )
+            @test isapprox(g_val[1], g_vol[1]; rtol = 1.0e-12, atol = 1.0e-14)
+            dX_vols = [zeros(size(sess_ps.pipeline.zones[1].X_vol0))]
+            dg = zeros(1)
+            session_jvp!(dX_vols, dg, sess_ps, alpha, da)
+            h_s = 1.0e-6
+            gp, gm = zeros(1), zeros(1)
+            eval_session_constraints!(gp, sess_ps, alpha .+ h_s .* da)
+            eval_session_constraints!(gm, sess_ps, alpha .- h_s .* da)
+            dg_fd = (gp[1] - gm[1]) / (2 * h_s)
+            @test isapprox(dg[1], dg_fd; rtol = 1.0e-5, atol = 1.0e-8)
+            g_bar = [1.3]
+            a_bar = zeros(2)
+            session_constraints_vjp!(a_bar, sess_ps, alpha, g_bar)
+            @test isapprox(dot(g_bar, dg), dot(a_bar, da); rtol = 1.0e-7, atol = 1.0e-10)
+        end
+    end
 end

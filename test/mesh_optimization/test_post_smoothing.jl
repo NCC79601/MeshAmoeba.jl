@@ -717,4 +717,77 @@ end
         # Gap cap keeps its own vertical L1 edges (never dropped or hijacked by curtain)
         @test count(e -> e.ref_idx in cap_ref_set, ps_gap.bl_edges) > 0
     end
+
+    @testset "Path 2B: Compact Active CSR, Full-Row SpMV, Stats & Sliding Constraint Sync" begin
+        # 1. Row-owned full-block symmetric CSR view matches serial lower-tri SpMV to machine eps
+        zone, wall_v, _ = _make_hex_cube_zone(4, 4, 4)
+        X0 = copy(zone.coords)
+        opts = PostSmoothingOptions(
+            enabled = true, target_scaled_jacobian = 0.25, untangle_weight = 50.0,
+            grad_tol = 1.0e-10, max_newton_iter = 50
+        )
+        ps = build_post_smoothing_plan(zone, X0, wall_v; opts = opts)
+        # Displace wall so active corners & face-diagonals are non-empty
+        XA = copy(X0)
+        for v in wall_v
+            XA[1, v] += 0.12 * sin(2.0 * X0[2, v])
+            XA[2, v] += 0.08 * cos(2.0 * X0[1, v])
+        end
+        stage = MeshAmoeba._mo_build_stage_data(XA, ps, opts)
+        nf = ps.n_free
+        d_test = [SVector(0.05 * sin(i), -0.04 * cos(2i), 0.03 * sin(3i)) for i in 1:nf]
+        X_tmp = similar(XA)
+        g_tmp = Vector{SVector{3, Float64}}(undef, nf)
+        _, n_act = MeshAmoeba._mo_eval_energy_grad!(g_tmp, X_tmp, d_test, stage, ps, 50.0)
+        ac = MeshAmoeba._mo_build_active_corners(X_tmp, stage, ps)
+        @test n_act == length(ac.c_idx)
+
+        nblk = length(ps.csr_rowval)
+        H_gn = Vector{SMatrix{3, 3, Float64, 9}}(undef, nblk)
+        H_ex = Vector{SMatrix{3, 3, Float64, 9}}(undef, nblk)
+        MeshAmoeba._mo_assemble_precond_blocks!(H_gn, stage, ac, ps, 50.0; exact = false)
+        MeshAmoeba._mo_assemble_precond_blocks!(H_ex, stage, ac, ps, 50.0; exact = true)
+        # Verify split SpMV (compact edge CSR + sparse extra face diagonals) matches serial
+        v_rand = [SVector(sin(0.3i), cos(0.7i), sin(1.1i)) for i in 1:nf]
+        y_split_gn = similar(v_rand)
+        y_split_ex = similar(v_rand)
+        extra_gn = MeshAmoeba._mo_collect_extra_face_diags(ac, ps, 50.0; exact = false)
+        extra_ex = MeshAmoeba._mo_collect_extra_face_diags(ac, ps, 50.0; exact = true)
+        MeshAmoeba._mo_block_spmv!(y_split_gn, H_gn, v_rand, ps)
+        MeshAmoeba._mo_apply_extra_spmv!(y_split_gn, extra_gn, v_rand)
+        MeshAmoeba._mo_block_spmv!(y_split_ex, H_ex, v_rand, ps)
+        MeshAmoeba._mo_apply_extra_spmv!(y_split_ex, extra_ex, v_rand)
+
+        # Verify compact dynamic active-corner CSR merge & split SpMV match matrix-free HVP
+        ncp, nrv, H_gn_c = MeshAmoeba._mo_merge_active_face_diags(
+            H_gn, ac, ps, 50.0; exact = false
+        )
+        ecp, erv, H_ex_c = MeshAmoeba._mo_merge_active_face_diags(
+            H_ex, ac, ps, 50.0; exact = true
+        )
+        y_hvp_gn = similar(v_rand)
+        y_csr_gn = similar(v_rand)
+        y_hvp_ex = similar(v_rand)
+        y_csr_ex = similar(v_rand)
+        MeshAmoeba._mo_block_spmv_raw!(y_csr_gn, H_gn_c, v_rand, nf, ncp, nrv)
+        MeshAmoeba._mo_block_spmv_raw!(y_csr_ex, H_ex_c, v_rand, nf, ecp, erv)
+        @test norm(y_split_gn .- y_csr_gn) / max(norm(y_csr_gn), 1.0e-30) < 1.0e-13
+        @test norm(y_split_ex .- y_csr_ex) / max(norm(y_csr_ex), 1.0e-30) < 1.0e-13
+        MeshAmoeba._mo_apply_hvp!(
+            y_hvp_gn, v_rand, stage, ac, ps, 50.0; gauss_newton = true)
+        MeshAmoeba._mo_apply_hvp!(
+            y_hvp_ex, v_rand, stage, ac, ps, 50.0; gauss_newton = false)
+        @test norm(y_csr_gn .- y_hvp_gn) / max(norm(y_hvp_gn), 1.0e-30) < 1.0e-13
+        @test norm(y_csr_ex .- y_hvp_ex) / max(norm(y_hvp_ex), 1.0e-30) < 1.0e-13
+
+        # 2. Structured PostSmoothingStats populated on fixed solve
+        X_out = similar(XA)
+        st = MeshAmoeba._post_smooth_solve_fixed_stats!(X_out, XA, ps, opts)
+        @test st isa PostSmoothingStats{Float64}
+        @test st.converged
+        @test st.status === :converged
+        @test isfinite(st.grel) && st.grel <= opts.grad_tol
+        @test st.newton_iters >= 0 && st.cg_iters >= 0
+        @test isfinite(st.ic0_shift)
+    end
 end

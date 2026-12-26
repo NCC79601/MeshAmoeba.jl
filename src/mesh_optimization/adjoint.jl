@@ -314,26 +314,19 @@ function EnzymeRules.augmented_primal(
     return EnzymeRules.AugmentedReturn(nothing, nothing, copy(X_out.val))
 end
 
-function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfigWidth{1},
-        ::Const{typeof(_post_smooth_kernel!)},
-        ::Type{Const{Nothing}},
-        tape,
-        X_out::Duplicated{Matrix{T}},
-        XA::Duplicated{<:AbstractMatrix{T}},
-        plan_c::Const{<:PostSmoothingPlan{T}},
-        opts_c::Const{<:PostSmoothingOptions}
-) where {T <: AbstractFloat}
-    plan = plan_c.val
-    opts = opts_c.val
-    X_bar = X_out.dval
-    XA_bar = XA.dval
+function _mo_reverse_fixed_ift!(
+        X_star::Matrix{T},
+        X_bar::Matrix{T},
+        XA_val::AbstractMatrix{T},
+        XA_bar::AbstractMatrix{T},
+        plan::PostSmoothingPlan{T},
+        opts::PostSmoothingOptions
+)::Nothing where {T <: AbstractFloat}
     if !opts.enabled || plan.n_free == 0
         XA_bar .+= X_bar
         fill!(X_bar, zero(T))
-        return (nothing, nothing, nothing, nothing)
+        return nothing
     end
-    X_star = tape::Matrix{T}
     nf = plan.n_free
     X_star_free = Vector{SVector{3, T}}(undef, nf)
     g_free = Vector{SVector{3, T}}(undef, nf)
@@ -367,7 +360,7 @@ function EnzymeRules.reverse(
             XA_bar[3, v] += X_bar[3, v]
         end
     end
-    stage = _mo_build_stage_data(XA.val, plan, opts)
+    stage = _mo_build_stage_data(XA_val, plan, opts)
     lam = fill(zero(SVector{3, T}), nf)
     _mo_solve_adjoint_pcg!(
         lam, g_free, stage, X_star, plan, opts; tol = T(1.0e-10), maxit = 1000
@@ -382,13 +375,29 @@ function EnzymeRules.reverse(
         Enzyme.Reverse,
         _mo_grad_full_wrt_XA!,
         Duplicated(g_dummy, g_seed),
-        Duplicated(copy(XA.val), XA_bar),
+        Duplicated(copy(XA_val), XA_bar),
         Const(X_star_free),
         Const(ac.c_idx),
         Const(plan),
         Const(opts)
     )
     fill!(X_bar, zero(T))
+    return nothing
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_post_smooth_kernel!)},
+        ::Type{Const{Nothing}},
+        tape,
+        X_out::Duplicated{Matrix{T}},
+        XA::Duplicated{<:AbstractMatrix{T}},
+        plan_c::Const{<:PostSmoothingPlan{T}},
+        opts_c::Const{<:PostSmoothingOptions}
+) where {T <: AbstractFloat}
+    _mo_reverse_fixed_ift!(
+        tape::Matrix{T}, X_out.dval, XA.val, XA.dval, plan_c.val, opts_c.val
+    )
     return (nothing, nothing, nothing, nothing)
 end
 
@@ -446,7 +455,7 @@ function EnzymeRules.forward(
     cp_val = cp2d_arg.val
     cp_has_d = cp2d_arg isa Duplicated
     cp_dval = cp_has_d ? cp2d_arg.dval : zero(cp_val)
-    u_star, th_star = _post_smooth_solve_slide!(X_out.val, XA.val, cp_val, plan, opts)
+    u_star, th_star, _ = _post_smooth_solve_slide!(X_out.val, XA.val, cp_val, plan, opts)
     X_star = X_out.val
     nf = plan.n_free
     X_star_free = Vector{SVector{3, T}}(undef, nf)
@@ -572,43 +581,25 @@ function EnzymeRules.augmented_primal(
         _post_smooth_kernel!(X_out.val, XA.val, plan, opts)
         return EnzymeRules.AugmentedReturn(nothing, nothing, (copy(X_out.val), T[], T[]))
     end
-    u_star, th_star = _post_smooth_solve_slide!(X_out.val, XA.val, cp2d_arg.val, plan, opts)
+    u_star, th_star, _ = _post_smooth_solve_slide!(
+        X_out.val, XA.val, cp2d_arg.val, plan, opts)
     return EnzymeRules.AugmentedReturn(nothing, nothing, (copy(X_out.val), u_star, th_star))
 end
 
-function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfigWidth{1},
-        ::Const{typeof(_post_smooth_kernel_slide!)},
-        ::Type{Const{Nothing}},
-        tape,
-        X_out::Duplicated{Matrix{T}},
-        XA::Duplicated{<:AbstractMatrix{T}},
-        cp2d_arg::Union{Duplicated{<:AbstractArray{T, 3}}, Const{<:AbstractArray{T, 3}}},
-        plan_c::Const{<:PostSmoothingPlan{T}},
-        opts_c::Const{<:PostSmoothingOptions}
-) where {T <: AbstractFloat}
-    plan = plan_c.val
-    opts = opts_c.val
-    X_bar = X_out.dval
-    XA_bar = XA.dval
-    if !opts.enabled || plan.n_free == 0 || tape === nothing
-        XA_bar .+= X_bar
-        fill!(X_bar, zero(T))
-        return (nothing, nothing, nothing, nothing, nothing)
-    end
-    if plan.slide_surf === nothing || !any(plan.is_sliding)
-        X_star_f, _, _ = tape::Tuple{Matrix{T}, Vector{T}, Vector{T}}
-        EnzymeRules.reverse(
-            config, Const(_post_smooth_kernel!), Const{Nothing},
-            X_star_f, X_out, XA, plan_c, opts_c
-        )
-        return (nothing, nothing, nothing, nothing, nothing)
-    end
-    X_star, u_star, th_star = tape::Tuple{Matrix{T}, Vector{T}, Vector{T}}
-    cp_val = cp2d_arg.val
-    cp_has_d = cp2d_arg isa Duplicated
-    cp_bar = cp_has_d ? cp2d_arg.dval : zeros(T, size(cp_val))
-    stage = _mo_build_stage_data(XA.val, plan, opts; cp_def_2d = cp_val)
+function _mo_reverse_slide_ift!(
+        X_star::Matrix{T},
+        u_star::Vector{T},
+        th_star::Vector{T},
+        X_bar::Matrix{T},
+        XA_val::AbstractMatrix{T},
+        XA_bar::AbstractMatrix{T},
+        cp_val::AbstractArray{T, 3},
+        cp_bar::AbstractArray{T, 3},
+        cp_has_d::Bool,
+        plan::PostSmoothingPlan{T},
+        opts::PostSmoothingOptions
+)::Nothing where {T <: AbstractFloat}
+    stage = _mo_build_stage_data(XA_val, plan, opts; cp_def_2d = cp_val)
     sl = _mo_build_sl_at_star(X_star, u_star, th_star, cp_val, stage, plan, opts)
     nf = plan.n_free
     X_star_free = Vector{SVector{3, T}}(undef, nf)
@@ -682,7 +673,7 @@ function EnzymeRules.reverse(
         Enzyme.Reverse,
         _mo_grad_full_wrt_active!,
         Duplicated(g_dummy, g_seed),
-        Duplicated(copy(XA.val), XA_bar),
+        Duplicated(copy(XA_val), XA_bar),
         cp_has_d ? Duplicated(copy(cp_val), cp_bar) : Const(cp_val),
         Const(X_star_free),
         Const(u_star),
@@ -692,5 +683,41 @@ function EnzymeRules.reverse(
         Const(opts)
     )
     fill!(X_bar, zero(T))
+    return nothing
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfigWidth{1},
+        ::Const{typeof(_post_smooth_kernel_slide!)},
+        ::Type{Const{Nothing}},
+        tape,
+        X_out::Duplicated{Matrix{T}},
+        XA::Duplicated{<:AbstractMatrix{T}},
+        cp2d_arg::Union{Duplicated{<:AbstractArray{T, 3}}, Const{<:AbstractArray{T, 3}}},
+        plan_c::Const{<:PostSmoothingPlan{T}},
+        opts_c::Const{<:PostSmoothingOptions}
+) where {T <: AbstractFloat}
+    plan = plan_c.val
+    opts = opts_c.val
+    X_bar = X_out.dval
+    XA_bar = XA.dval
+    if !opts.enabled || plan.n_free == 0 || tape === nothing
+        XA_bar .+= X_bar
+        fill!(X_bar, zero(T))
+        return (nothing, nothing, nothing, nothing, nothing)
+    end
+    if plan.slide_surf === nothing || !any(plan.is_sliding)
+        X_star_f, _, _ = tape::Tuple{Matrix{T}, Vector{T}, Vector{T}}
+        _mo_reverse_fixed_ift!(X_star_f, X_bar, XA.val, XA_bar, plan, opts)
+        return (nothing, nothing, nothing, nothing, nothing)
+    end
+    X_star, u_star, th_star = tape::Tuple{Matrix{T}, Vector{T}, Vector{T}}
+    cp_val = cp2d_arg.val
+    cp_has_d = cp2d_arg isa Duplicated
+    cp_bar = cp_has_d ? cp2d_arg.dval : zeros(T, size(cp_val))
+    _mo_reverse_slide_ift!(
+        X_star, u_star, th_star, X_bar, XA.val, XA_bar,
+        cp_val, cp_bar, cp_has_d, plan, opts
+    )
     return (nothing, nothing, nothing, nothing, nothing)
 end

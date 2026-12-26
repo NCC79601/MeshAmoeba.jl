@@ -390,16 +390,19 @@ function deform_session_composite!(
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled
             XA_tmp = copy(X_vols[iz])
-            if plan !== nothing && ps_plan.slide_surf !== nothing
+            if plan !== nothing && ps_plan.slide_surf !== nothing && any(ps_plan.is_sliding)
                 cp2d_cur = (sm.flowpath_states[iz]::FlowpathState{T}).cp_def_2d
-                post_smooth_mesh!(
+                _, _, st = _post_smooth_solve_slide!(
                     X_vols[iz], XA_tmp, cp2d_cur, ps_plan, session.post_smoothing_options
                 )
+                session.post_smoothing_stats[iz] = st
             else
-                post_smooth_mesh!(
+                session.post_smoothing_stats[iz] = _post_smooth_solve_fixed_stats!(
                     X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options
                 )
             end
+        else
+            session.post_smoothing_stats[iz] = nothing
         end
     end
     return nothing
@@ -429,7 +432,11 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled
             XA_tmp = copy(X_vols[iz])
-            post_smooth_mesh!(X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options)
+            session.post_smoothing_stats[iz] = _post_smooth_solve_fixed_stats!(
+                X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options
+            )
+        else
+            session.post_smoothing_stats[iz] = nothing
         end
         copyto!(session.mesh.zones[iz].coords, X_vols[iz])
     end
@@ -486,12 +493,31 @@ function _eval_session_cs_wrap!(
     return nothing
 end
 
+function _zone_needs_ps_constraint_sync(
+        session::DeformationSession, iz::Int, s_idx::AbstractVector{Int}
+)::Bool
+    session.post_smoothing_options.enabled || return false
+    session.n_constraints == 0 && return false
+    ps_plan = session.post_smoothing_plans[iz]
+    ps_plan === nothing && return false
+    @inbounds for ci in eachindex(session.constraint_zone_ids)
+        session.constraint_zone_ids[ci] == iz || continue
+        for loc in session.constraint_local_maps[ci]
+            gv = s_idx[loc]
+            ps_plan.v2dof[gv] > 0 && return true
+        end
+    end
+    return false
+end
+
 """
     eval_session_constraints!(g_out, session::DeformationSession, alpha) -> nothing
 
 Evaluate all configured geometric constraints in `session` on the deformed surface
-coordinates for `alpha`, using the exact same [`evaluate_mesh!`](@ref) path as volume
-deformation on flowpath zones.
+coordinates for `alpha`. Uses the exact same Stage-2 post-smoothed volume coordinates as
+volume deformation and export whenever a constraint references a non-fixed vertex and
+`post_smoothing.enabled == true`, keeping the fast Stage-1 path when constrained patches
+are strictly fixed.
 """
 function eval_session_constraints!(
         g_out::AbstractVector{T},
@@ -512,13 +538,66 @@ function eval_session_constraints!(
             plan = sm.flowpath_plans[iz]
             plan === nothing && continue
             state = sm.flowpath_states[iz]::FlowpathState{T}
-            evaluate_mesh!(
-                X_surfs_w[iz], plan, state, sm.zone_s2v[iz];
-                threaded = session.pipeline.threaded
-            )
+            s_idx = sm.zone_s2v[iz]
+            if _zone_needs_ps_constraint_sync(session, iz, s_idx)
+                ps_plan = session.post_smoothing_plans[iz]::PostSmoothingPlan{T}
+                nv = size(plan.X_vol0, 2)
+                X_vol = Matrix{T}(undef, 3, nv)
+                evaluate_mesh!(
+                    X_vol, plan, state, 1:nv; threaded = session.pipeline.threaded
+                )
+                apply_session_post_volume!(X_vol, session, iz)
+                XA_tmp = copy(X_vol)
+                if ps_plan.slide_surf !== nothing && any(ps_plan.is_sliding)
+                    _, _, st = _post_smooth_solve_slide!(
+                        X_vol, XA_tmp, state.cp_def_2d, ps_plan,
+                        session.post_smoothing_options
+                    )
+                    session.post_smoothing_stats[iz] = st
+                else
+                    session.post_smoothing_stats[iz] = _post_smooth_solve_fixed_stats!(
+                        X_vol, XA_tmp, ps_plan, session.post_smoothing_options
+                    )
+                end
+                @inbounds for (k, gv) in enumerate(s_idx)
+                    X_surfs_w[iz][1, k] = X_vol[1, gv]
+                    X_surfs_w[iz][2, k] = X_vol[2, gv]
+                    X_surfs_w[iz][3, k] = X_vol[3, gv]
+                end
+            else
+                evaluate_mesh!(
+                    X_surfs_w[iz], plan, state, s_idx;
+                    threaded = session.pipeline.threaded
+                )
+            end
         end
         _eval_session_cs_only!(
             g_out, X_surfs_w, session.constraints.constraints,
+            session.constraint_zone_ids, session.constraint_local_maps
+        )
+        return nothing
+    end
+    any_sync = any(
+        iz -> _zone_needs_ps_constraint_sync(session, iz, session.zone_s2v[iz]),
+        eachindex(session.pipeline.zones)
+    )
+    if any_sync
+        a_vec = collect(T, alpha)
+        X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
+        deform!(X_vols, session.pipeline, a_vec)
+        for iz in eachindex(session.pipeline.zones)
+            apply_session_post_volume!(X_vols[iz], session, iz)
+            ps_plan = session.post_smoothing_plans[iz]
+            if ps_plan !== nothing && session.post_smoothing_options.enabled
+                XA_tmp = copy(X_vols[iz])
+                session.post_smoothing_stats[iz] = _post_smooth_solve_fixed_stats!(
+                    X_vols[iz], XA_tmp, ps_plan, session.post_smoothing_options
+                )
+            end
+        end
+        X_surfs = [X_vols[iz][:, session.zone_s2v[iz]] for iz in eachindex(X_vols)]
+        _eval_session_cs_only!(
+            g_out, X_surfs, session.constraints.constraints,
             session.constraint_zone_ids, session.constraint_local_maps
         )
         return nothing

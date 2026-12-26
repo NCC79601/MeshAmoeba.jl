@@ -76,14 +76,61 @@ struct _BLEdgeStencil{T <: AbstractFloat}
 end
 
 """
+    PostSmoothingStats{T <: AbstractFloat}
+
+Structured solver and adjoint convergence diagnostics produced by Stage-2 physical-space
+post-smoothing (`post_smooth_mesh!`).
+"""
+struct PostSmoothingStats{T <: AbstractFloat}
+    converged::Bool
+    status::Symbol
+    grel::T
+    newton_iters::Int
+    cg_iters::Int
+    n_active_corners::Int
+    ic0_shift::T
+    solve_time_s::T
+    asm_time_s::T
+    fac_time_s::T
+    spmv_time_s::T
+    sol_time_s::T
+    adj_cg_iters::Int
+    adj_rel_res::T
+end
+
+function PostSmoothingStats{T}(;
+        converged::Bool = true,
+        status::Symbol = :skipped,
+        grel::Real = zero(T),
+        newton_iters::Int = 0,
+        cg_iters::Int = 0,
+        n_active_corners::Int = 0,
+        ic0_shift::Real = zero(T),
+        solve_time_s::Real = zero(T),
+        asm_time_s::Real = zero(T),
+        fac_time_s::Real = zero(T),
+        spmv_time_s::Real = zero(T),
+        sol_time_s::Real = zero(T),
+        adj_cg_iters::Int = 0,
+        adj_rel_res::Real = zero(T)
+) where {T <: AbstractFloat}
+    return PostSmoothingStats{T}(
+        converged, status, T(grel), newton_iters, cg_iters, n_active_corners,
+        T(ic0_shift), T(solve_time_s), T(asm_time_s), T(fac_time_s),
+        T(spmv_time_s), T(sol_time_s), adj_cg_iters, T(adj_rel_res)
+    )
+end
+
+"""
     PostSmoothingPlan{T <: AbstractFloat, S <: Union{Nothing, AbstractSlideSurface{T}}}
 
 Immutable offline topology and reference-geometry plan for Stage-2 physical-space
 post-smoothing (`E_core + E_BL + C² E_det`) supporting fixed outer boundaries, optional
 2-DOF tangential surface sliding on an [`AbstractSlideSurface`](@ref), multi-layer
 marched boundary-layer columns with pure-`Hex8` gap-curtain continuation, rotational
-periodic aliasing, Reverse Cuthill-McKee ordering, and compact lower-triangular `3×3`
-block CSR sparsity.
+periodic aliasing, Reverse Cuthill-McKee ordering, and compact edge-only lower-triangular
+`3×3` block CSR sparsity (with precomputed O(1) scatter slots and dynamic active-corner
+face-diagonal merging for cache-hot serial SpMV interleaved with block `IC(0)`).
 """
 struct PostSmoothingPlan{T <: AbstractFloat, S}
     n_vol::Int
@@ -117,13 +164,39 @@ struct PostSmoothingPlan{T <: AbstractFloat, S}
     cor_s::Vector{T}
     cor_tau0::Vector{T}
     cor_eps_sq::Vector{T}
-    # Lower-triangular (diagonal-first) CSR graph on 1:n_free for 3x3 block IC(0)
+    # Compact lower-triangular (diagonal-first) edge-only CSR graph on 1:n_free for 3x3 block IC(0)
     csr_colptr::Vector{Int}
     csr_rowval::Vector{Int}
+    # Precomputed O(1) scatter slot indices (+slot if da>=db, -slot transpose if da<db, 0 fixed)
+    core_slots::Matrix{Int}
+    bl_slots::Matrix{Int}
+    cor_slots::Matrix{Int}
     # Baseline coordinates (Const)
     X0::Matrix{T}
     n_bl_edges::Int
     target_sj::T
+end
+
+@inline function _mo_find_slot_raw(
+        colptr::Vector{Int}, rowval::Vector{Int}, col::Int, row::Int
+)::Int
+    p0 = colptr[col]
+    p1 = colptr[col + 1] - 1
+    row == col && return p0
+    lo = p0 + 1
+    hi = p1
+    @inbounds while lo <= hi
+        mid = (lo + hi) >>> 1
+        rv = rowval[mid]
+        if rv == row
+            return mid
+        elseif rv < row
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
 end
 
 @inline function _mo_get_pt(X::AbstractMatrix{T}, v::Int)::SVector{3, T} where {T}
@@ -868,6 +941,43 @@ function build_post_smoothing_plan(
             push!(raw_adj[fl], fw)
         end
     end
+
+    # Build corner validity table for dynamic active-corner face-diagonal assembly.
+    # Static RCM ordering and lower-triangular CSR stay compact (edge-only).
+    t_sj = T(opts.target_scaled_jacobian)
+    cor_list_v = NTuple{4, Int}[]
+    cor_s = T[]
+    cor_tau0 = T[]
+    cor_eps_sq = T[]
+    @inbounds for e in 1:n_cells(zone)
+        ct = zone.cell_types[e]
+        ctup = ct == CGNS_HEXA_8 ? _MO_HEX_CORNERS :
+               ct == CGNS_PENTA_6 ? _MO_PEN_CORNERS :
+               ct == CGNS_TETRA_4 ? _MO_TET_CORNERS :
+               ct == CGNS_PYRA_5 ? _MO_PYR_CORNERS : ()
+        isempty(ctup) && continue
+        cv = cell_vertices(zone, e)
+        for (a, b, c, d) in ctup
+            ga, gb, gc, gd = cv[a], cv[b], cv[c], cv[d]
+            fa, fb, fc, fd = raw_v2f[ga], raw_v2f[gb], raw_v2f[gc], raw_v2f[gd]
+            (fa == 0 && fb == 0 && fc == 0 && fd == 0) && continue
+            p0 = _mo_get_pt(X0, ga)
+            e1 = _mo_get_pt(X0, gb) - p0
+            e2 = _mo_get_pt(X0, gc) - p0
+            e3 = _mo_get_pt(X0, gd) - p0
+            l_ref = max((norm(e1) + norm(e2) + norm(e3)) / T(3), T(1.0e-12))
+            eps_sq = (T(1.0e-12) * l_ref)^2
+            det0 = dot(e1, cross(e2, e3))
+            s_c = det0 >= zero(T) ? one(T) : -one(T)
+            den0 = sqrt((dot(e1, e1) + eps_sq) * (dot(e2, e2) + eps_sq) *
+                        (dot(e3, e3) + eps_sq))
+            tau0_base = s_c * det0 / max(den0, T(1.0e-30))
+            push!(cor_list_v, (ga, gb, gc, gd))
+            push!(cor_s, s_c)
+            push!(cor_tau0, min(t_sj, max(T(0.5) * tau0_base, T(1.0e-6))))
+            push!(cor_eps_sq, eps_sq)
+        end
+    end
     for i in 1:n_free
         sort!(unique!(raw_adj[i]))
     end
@@ -901,6 +1011,18 @@ function build_post_smoothing_plan(
         push!(slave_dth, dth)
     end
 
+    nc = length(cor_list_v)
+    cor_v = Matrix{Int}(undef, 4, nc)
+    @inbounds for i in 1:nc
+        t = cor_list_v[i]
+        cor_v[1, i] = t[1]
+        cor_v[2, i] = t[2]
+        cor_v[3, i] = t[3]
+        cor_v[4, i] = t[4]
+    end
+
+    # Compact cache-friendly edge-only lower-triangular CSR (active corner face-diagonals
+    # are merged dynamically only when n_act > 0, keeping working set in L2/SLC cache).
     adj_rcm = [Int[] for _ in 1:n_free]
     for k in eachindex(core_u)
         du = v2dof[core_u[k]]
@@ -932,49 +1054,43 @@ function build_post_smoothing_plan(
         csr_colptr[j + 1] = length(csr_rowval) + 1
     end
 
-    # Corner validity table (fixed Stage-1 normalized corner determinant)
-    t_sj = T(opts.target_scaled_jacobian)
-    cor_list_v = NTuple{4, Int}[]
-    cor_s = T[]
-    cor_tau0 = T[]
-    cor_eps_sq = T[]
-    @inbounds for e in 1:n_cells(zone)
-        ct = zone.cell_types[e]
-        ctup = ct == CGNS_HEXA_8 ? _MO_HEX_CORNERS :
-               ct == CGNS_PENTA_6 ? _MO_PEN_CORNERS :
-               ct == CGNS_TETRA_4 ? _MO_TET_CORNERS :
-               ct == CGNS_PYRA_5 ? _MO_PYR_CORNERS : ()
-        isempty(ctup) && continue
-        cv = cell_vertices(zone, e)
-        for (a, b, c, d) in ctup
-            ga, gb, gc, gd = cv[a], cv[b], cv[c], cv[d]
-            (v2dof[ga] == 0 && v2dof[gb] == 0 && v2dof[gc] == 0 && v2dof[gd] == 0) &&
-                continue
-            p0 = _mo_get_pt(X0, ga)
-            e1 = _mo_get_pt(X0, gb) - p0
-            e2 = _mo_get_pt(X0, gc) - p0
-            e3 = _mo_get_pt(X0, gd) - p0
-            l_ref = max((norm(e1) + norm(e2) + norm(e3)) / T(3), T(1.0e-12))
-            eps_sq = (T(1.0e-12) * l_ref)^2
-            det0 = dot(e1, cross(e2, e3))
-            s_c = det0 >= zero(T) ? one(T) : -one(T)
-            den0 = sqrt((dot(e1, e1) + eps_sq) * (dot(e2, e2) + eps_sq) *
-                        (dot(e3, e3) + eps_sq))
-            tau0_base = s_c * det0 / max(den0, T(1.0e-30))
-            push!(cor_list_v, (ga, gb, gc, gd))
-            push!(cor_s, s_c)
-            push!(cor_tau0, min(t_sj, max(T(0.5) * tau0_base, T(1.0e-6))))
-            push!(cor_eps_sq, eps_sq)
+    # Precompute O(1) CSR scatter slots for core edges, BL edges, and all 10 corner pairs.
+    core_slots = zeros(Int, 3, length(core_u))
+    @inbounds for k in eachindex(core_u)
+        du = v2dof[core_u[k]]
+        dv = v2dof[core_v[k]]
+        du > 0 && (core_slots[1, k] = csr_colptr[du])
+        dv > 0 && (core_slots[2, k] = csr_colptr[dv])
+        if du > 0 && dv > 0
+            core_slots[3, k] = du >= dv ?
+                               _mo_find_slot_raw(csr_colptr, csr_rowval, dv, du) :
+                               -_mo_find_slot_raw(csr_colptr, csr_rowval, du, dv)
         end
     end
-    nc = length(cor_list_v)
-    cor_v = Matrix{Int}(undef, 4, nc)
-    @inbounds for i in 1:nc
-        t = cor_list_v[i]
-        cor_v[1, i] = t[1]
-        cor_v[2, i] = t[2]
-        cor_v[3, i] = t[3]
-        cor_v[4, i] = t[4]
+    bl_slots = zeros(Int, 3, length(bl_edges))
+    @inbounds for bi in eachindex(bl_edges)
+        be = bl_edges[bi]
+        dl = v2dof[be.gl]
+        dw = v2dof[be.gw]
+        dl > 0 && (bl_slots[1, bi] = csr_colptr[dl])
+        dw > 0 && (bl_slots[2, bi] = csr_colptr[dw])
+        if dl > 0 && dw > 0
+            bl_slots[3, bi] = dl >= dw ? _mo_find_slot_raw(csr_colptr, csr_rowval, dw, dl) :
+                              -_mo_find_slot_raw(csr_colptr, csr_rowval, dl, dw)
+        end
+    end
+    cor_slots = zeros(Int, 10, nc)
+    pairs = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4))
+    @inbounds for c in 1:nc
+        ds = (
+            v2dof[cor_v[1, c]], v2dof[cor_v[2, c]], v2dof[cor_v[3, c]], v2dof[cor_v[4, c]])
+        for k in 1:10
+            a, b = pairs[k]
+            da, db = ds[a], ds[b]
+            (da > 0 && db > 0) || continue
+            cor_slots[k, c] = da >= db ? _mo_find_slot_raw(csr_colptr, csr_rowval, db, da) :
+                              -_mo_find_slot_raw(csr_colptr, csr_rowval, da, db)
+        end
     end
 
     return PostSmoothingPlan{T, S}(
@@ -982,6 +1098,8 @@ function build_post_smoothing_plan(
         slave_verts, slave_master, slave_rot, slave_dth, slide_surface,
         core_u, core_v, bl_refs, bl_edges,
         cor_v, cor_s, cor_tau0, cor_eps_sq,
-        csr_colptr, csr_rowval, Matrix{T}(X0), length(bl_edges), t_sj
+        csr_colptr, csr_rowval,
+        core_slots, bl_slots, cor_slots,
+        Matrix{T}(X0), length(bl_edges), t_sj
     )
 end

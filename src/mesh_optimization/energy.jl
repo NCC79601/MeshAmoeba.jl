@@ -15,6 +15,8 @@ struct _MOStageData{T <: AbstractFloat}
     rhs_free::Vector{SVector{3, T}}
     has_slide::Bool
     cp_def_2d::Array{T, 3}
+    # Unit-invariant IEEE-754 coordinate-cancellation gradient floor (matches energy units).
+    g_floor::T
 end
 
 struct _MOSlideState{T <: AbstractFloat}
@@ -72,6 +74,27 @@ end
         end
     end
     return 0
+end
+
+@inline function _mo_add_slot!(
+        blocks::Vector{SMatrix{3, 3, T, 9}},
+        slot::Int,
+        B::SMatrix{3, 3, T, 9}
+) where {T}
+    if slot > 0
+        @inbounds blocks[slot] += B
+    elseif slot < 0
+        @inbounds blocks[-slot] += B'
+    end
+    return nothing
+end
+
+@inline function _mo_skew(v::SVector{3, T})::SMatrix{3, 3, T, 9} where {T}
+    return SMatrix{3, 3, T, 9}(
+        zero(T), v[3], -v[2],
+        -v[3], zero(T), v[1],
+        v[2], -v[1], zero(T)
+    )
 end
 
 @inline function _mo_scatter_block!(
@@ -132,30 +155,38 @@ function _mo_build_stage_data(
 
     nc = length(plan.core_u)
     core_w = Vector{T}(undef, nc)
+    g_floor_sq = 0.0
     @inbounds for k in 1:nc
         u = plan.core_u[k]
         v = plan.core_v[k]
-        dA = _mo_get_pt(XA, v) - _mo_get_pt(XA, u)
+        xAu = _mo_get_pt(XA, u)
+        xAv = _mo_get_pt(XA, v)
+        dA = xAv - xAu
         w = one(T) / (dot(dA, dA) + eps_l2)
         core_w[k] = w
+        sk = Float64(w) * (Float64(norm(xAu)) + Float64(norm(xAv)))
+        g_floor_sq += sk * sk
         if !has_slide
             du = plan.v2dof[u]
             dv = plan.v2dof[v]
+            suu = plan.core_slots[1, k]
+            svv = plan.core_slots[2, k]
+            suv = plan.core_slots[3, k]
             if du > 0 && dv > 0
                 Ru = plan.v_rot[u]
                 Rv = plan.v_rot[v]
-                _mo_scatter_block!(L_blocks, plan, du, du, w * id3)
-                _mo_scatter_block!(L_blocks, plan, dv, dv, w * id3)
+                L_blocks[suu] += w * id3
+                L_blocks[svv] += w * id3
                 if du != dv
-                    _mo_scatter_block!(L_blocks, plan, du, dv, -w * (Ru' * Rv))
+                    _mo_add_slot!(L_blocks, suv, -w * (Ru' * Rv))
                 else
                     C = w * (Ru' * Rv)
-                    _mo_scatter_block!(L_blocks, plan, du, du, -(C + C'))
+                    L_blocks[suu] -= C + C'
                 end
             elseif du > 0
-                _mo_scatter_block!(L_blocks, plan, du, du, w * id3)
+                L_blocks[suu] += w * id3
             elseif dv > 0
-                _mo_scatter_block!(L_blocks, plan, dv, dv, w * id3)
+                L_blocks[svv] += w * id3
             end
         end
     end
@@ -172,31 +203,38 @@ function _mo_build_stage_data(
         be = plan.bl_edges[bi]
         t_ij = bl_M[be.ref_idx] * be.e0
         bl_target[bi] = t_ij
+        we = w_bl * be.we_scale
+        gw = be.gw
+        gl = be.gl
+        xAw = _mo_get_pt(XA, gw)
+        xAl = _mo_get_pt(XA, gl)
+        sb = Float64(we) * (Float64(norm(xAw)) + Float64(norm(xAl)))
+        g_floor_sq += sb * sb
         if !has_slide
-            we = w_bl * be.we_scale
-            gw = be.gw
-            gl = be.gl
-            r_ij = t_ij - (_mo_get_pt(XA, gl) - _mo_get_pt(XA, gw))
+            r_ij = t_ij - (xAl - xAw)
             dw = plan.v2dof[gw]
             dl = plan.v2dof[gl]
+            sll = plan.bl_slots[1, bi]
+            sww = plan.bl_slots[2, bi]
+            slw = plan.bl_slots[3, bi]
             if dl > 0 && dw == 0
                 Rl = plan.v_rot[gl]
-                _mo_scatter_block!(L_blocks, plan, dl, dl, we * id3)
+                L_blocks[sll] += we * id3
                 rhs_free[dl] += we * (Rl' * r_ij)
             elseif dw > 0 && dl == 0
                 Rw = plan.v_rot[gw]
-                _mo_scatter_block!(L_blocks, plan, dw, dw, we * id3)
+                L_blocks[sww] += we * id3
                 rhs_free[dw] -= we * (Rw' * r_ij)
             elseif dl > 0 && dw > 0
                 Rl = plan.v_rot[gl]
                 Rw = plan.v_rot[gw]
-                _mo_scatter_block!(L_blocks, plan, dl, dl, we * id3)
-                _mo_scatter_block!(L_blocks, plan, dw, dw, we * id3)
+                L_blocks[sll] += we * id3
+                L_blocks[sww] += we * id3
                 if dl != dw
-                    _mo_scatter_block!(L_blocks, plan, dl, dw, -we * (Rl' * Rw))
+                    _mo_add_slot!(L_blocks, slw, -we * (Rl' * Rw))
                 else
                     C = we * (Rl' * Rw)
-                    _mo_scatter_block!(L_blocks, plan, dl, dl, -(C + C'))
+                    L_blocks[sll] -= C + C'
                 end
                 rhs_free[dl] += we * (Rl' * r_ij)
                 rhs_free[dw] -= we * (Rw' * r_ij)
@@ -217,9 +255,10 @@ function _mo_build_stage_data(
         cor_denA[c] = sqrt((dot(e1A, e1A) + eps_sq) * (dot(e2A, e2A) + eps_sq) *
                            (dot(e3A, e3A) + eps_sq))
     end
+    g_floor = T(8) * eps(T) * T(sqrt(g_floor_sq))
     return _MOStageData{T}(
         Matrix{T}(XA), core_w, bl_M, bl_target, cor_denA, L_blocks, rhs_free,
-        has_slide, cp_arr
+        has_slide, cp_arr, g_floor
     )
 end
 
@@ -264,28 +303,58 @@ function _mo_apply_slide_state!(
     copyto!(X, XA)
     id3 = SMatrix{3, 3, T, 9}(I)
     z3 = zero(SVector{3, T})
-    @inbounds for fi in 1:plan.n_free
-        v = plan.free_verts[fi]
-        if plan.is_sliding[v]
-            pos, J, x11, x12, x22 = _mo_slide_jet(
-                surf, cp2d, v, u_cur[fi], th_cur[fi], surf.r_ref[v]
-            )
-            X[1, v] = pos[1]
-            X[2, v] = pos[2]
-            X[3, v] = pos[3]
-            sl.J_node[v] = J
-            sl.X11_node[v] = x11
-            sl.X12_node[v] = x12
-            sl.X22_node[v] = x22
-        else
-            df = d_free[fi]
-            X[1, v] = XA[1, v] + df[1]
-            X[2, v] = XA[2, v] + df[2]
-            X[3, v] = XA[3, v] + df[3]
-            sl.J_node[v] = id3
-            sl.X11_node[v] = z3
-            sl.X12_node[v] = z3
-            sl.X22_node[v] = z3
+    nf = plan.n_free
+    if nf >= 16_384 && Threads.nthreads() > 1
+        Threads.@threads :static for fi in 1:nf
+            @inbounds begin
+                v = plan.free_verts[fi]
+                if plan.is_sliding[v]
+                    pos, J, x11, x12, x22 = _mo_slide_jet(
+                        surf, cp2d, v, u_cur[fi], th_cur[fi], surf.r_ref[v]
+                    )
+                    X[1, v] = pos[1]
+                    X[2, v] = pos[2]
+                    X[3, v] = pos[3]
+                    sl.J_node[v] = J
+                    sl.X11_node[v] = x11
+                    sl.X12_node[v] = x12
+                    sl.X22_node[v] = x22
+                else
+                    df = d_free[fi]
+                    X[1, v] = XA[1, v] + df[1]
+                    X[2, v] = XA[2, v] + df[2]
+                    X[3, v] = XA[3, v] + df[3]
+                    sl.J_node[v] = id3
+                    sl.X11_node[v] = z3
+                    sl.X12_node[v] = z3
+                    sl.X22_node[v] = z3
+                end
+            end
+        end
+    else
+        @inbounds for fi in 1:nf
+            v = plan.free_verts[fi]
+            if plan.is_sliding[v]
+                pos, J, x11, x12, x22 = _mo_slide_jet(
+                    surf, cp2d, v, u_cur[fi], th_cur[fi], surf.r_ref[v]
+                )
+                X[1, v] = pos[1]
+                X[2, v] = pos[2]
+                X[3, v] = pos[3]
+                sl.J_node[v] = J
+                sl.X11_node[v] = x11
+                sl.X12_node[v] = x12
+                sl.X22_node[v] = x22
+            else
+                df = d_free[fi]
+                X[1, v] = XA[1, v] + df[1]
+                X[2, v] = XA[2, v] + df[2]
+                X[3, v] = XA[3, v] + df[3]
+                sl.J_node[v] = id3
+                sl.X11_node[v] = z3
+                sl.X12_node[v] = z3
+                sl.X22_node[v] = z3
+            end
         end
     end
     @inbounds for k in eachindex(plan.slave_verts)
@@ -452,24 +521,67 @@ function _mo_eval_energy_grad_slide!(
     end
     n_act = 0
     if w_det > zero(T)
-        @inbounds for c in axes(plan.cor_v, 2)
-            ga, gb, gc, gd = plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c],
-            plan.cor_v[4, c]
-            sc_den = plan.cor_s[c] / stage.cor_denA[c]
-            tau, gt, _, _, _ = _mo_norm_det_val_grad(
-                _mo_get_pt(X_buf, ga), _mo_get_pt(X_buf, gb),
-                _mo_get_pt(X_buf, gc), _mo_get_pt(X_buf, gd), sc_den
-            )
-            tau0 = plan.cor_tau0[c]
-            s = one(T) - tau / tau0
-            s > zero(T) || continue
-            n_act += 1
-            E_tot += (w_det / T(3)) * s * s * s
-            dphi = -w_det * s * s / tau0
-            gX[ga] += dphi * gt[1]
-            gX[gb] += dphi * gt[2]
-            gX[gc] += dphi * gt[3]
-            gX[gd] += dphi * gt[4]
+        ncor = size(plan.cor_v, 2)
+        if ncor >= 16_384 && Threads.nthreads() > 1
+            nth = Threads.nthreads()
+            t_E = zeros(T, nth)
+            t_n = zeros(Int, nth)
+            t_ga = [Tuple{Int, SVector{3, T}}[] for _ in 1:nth]
+            Threads.@threads :static for tid in 1:nth
+                c0 = div((tid - 1) * ncor, nth) + 1
+                c1 = div(tid * ncor, nth)
+                loc_E = zero(T)
+                loc_n = 0
+                lg = t_ga[tid]
+                @inbounds for c in c0:c1
+                    ga, gb, gc, gd = plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c],
+                    plan.cor_v[4, c]
+                    sc_den = plan.cor_s[c] / stage.cor_denA[c]
+                    tau, gt, _, _, _ = _mo_norm_det_val_grad(
+                        _mo_get_pt(X_buf, ga), _mo_get_pt(X_buf, gb),
+                        _mo_get_pt(X_buf, gc), _mo_get_pt(X_buf, gd), sc_den
+                    )
+                    tau0 = plan.cor_tau0[c]
+                    s = one(T) - tau / tau0
+                    s > zero(T) || continue
+                    loc_n += 1
+                    loc_E += (w_det / T(3)) * s * s * s
+                    dphi = -w_det * s * s / tau0
+                    push!(lg, (ga, dphi * gt[1]))
+                    push!(lg, (gb, dphi * gt[2]))
+                    push!(lg, (gc, dphi * gt[3]))
+                    push!(lg, (gd, dphi * gt[4]))
+                end
+                t_E[tid] = loc_E
+                t_n[tid] = loc_n
+            end
+            @inbounds for tid in 1:nth
+                E_tot += t_E[tid]
+                n_act += t_n[tid]
+                for (gv, fvec) in t_ga[tid]
+                    gX[gv] += fvec
+                end
+            end
+        else
+            @inbounds for c in 1:ncor
+                ga, gb, gc, gd = plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c],
+                plan.cor_v[4, c]
+                sc_den = plan.cor_s[c] / stage.cor_denA[c]
+                tau, gt, _, _, _ = _mo_norm_det_val_grad(
+                    _mo_get_pt(X_buf, ga), _mo_get_pt(X_buf, gb),
+                    _mo_get_pt(X_buf, gc), _mo_get_pt(X_buf, gd), sc_den
+                )
+                tau0 = plan.cor_tau0[c]
+                s = one(T) - tau / tau0
+                s > zero(T) || continue
+                n_act += 1
+                E_tot += (w_det / T(3)) * s * s * s
+                dphi = -w_det * s * s / tau0
+                gX[ga] += dphi * gt[1]
+                gX[gb] += dphi * gt[2]
+                gX[gc] += dphi * gt[3]
+                gX[gd] += dphi * gt[4]
+            end
         end
     end
     @inbounds for fi in 1:plan.n_free
@@ -488,6 +600,50 @@ function _mo_build_active_corners(
         X::AbstractMatrix{T}, stage::_MOStageData{T},
         plan::PostSmoothingPlan{T}
 )::_MOActiveCorners{T} where {T <: AbstractFloat}
+    ncor = size(plan.cor_v, 2)
+    if ncor >= 16_384 && Threads.nthreads() > 1
+        nth = Threads.nthreads()
+        tc = [Int[] for _ in 1:nth]
+        ts = [T[] for _ in 1:nth]
+        tgt = [NTuple{4, SVector{3, T}}[] for _ in 1:nth]
+        te1 = [SVector{3, T}[] for _ in 1:nth]
+        te2 = [SVector{3, T}[] for _ in 1:nth]
+        te3 = [SVector{3, T}[] for _ in 1:nth]
+        tscd = [T[] for _ in 1:nth]
+        Threads.@threads :static for tid in 1:nth
+            c0 = div((tid - 1) * ncor, nth) + 1
+            c1 = div(tid * ncor, nth)
+            lc = tc[tid]
+            ls = ts[tid]
+            lgt = tgt[tid]
+            le1 = te1[tid]
+            le2 = te2[tid]
+            le3 = te3[tid]
+            lscd = tscd[tid]
+            @inbounds for c in c0:c1
+                ga, gb, gc, gd = plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c],
+                plan.cor_v[4, c]
+                scd = plan.cor_s[c] / stage.cor_denA[c]
+                tau, gt, e1, e2, e3 = _mo_norm_det_val_grad(
+                    _mo_get_pt(X, ga), _mo_get_pt(X, gb),
+                    _mo_get_pt(X, gc), _mo_get_pt(X, gd), scd
+                )
+                s = one(T) - tau / plan.cor_tau0[c]
+                s > zero(T) || continue
+                push!(lc, c)
+                push!(ls, s)
+                push!(lgt, gt)
+                push!(le1, e1)
+                push!(le2, e2)
+                push!(le3, e3)
+                push!(lscd, scd)
+            end
+        end
+        return _MOActiveCorners{T}(
+            reduce(vcat, tc), reduce(vcat, ts), reduce(vcat, tgt),
+            reduce(vcat, te1), reduce(vcat, te2), reduce(vcat, te3), reduce(vcat, tscd)
+        )
+    end
     c_idx = Int[]
     sv = T[]
     gtv = NTuple{4, SVector{3, T}}[]
@@ -495,7 +651,7 @@ function _mo_build_active_corners(
     e2v = SVector{3, T}[]
     e3v = SVector{3, T}[]
     scdv = T[]
-    @inbounds for c in axes(plan.cor_v, 2)
+    @inbounds for c in 1:ncor
         ga, gb, gc, gd = plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c],
         plan.cor_v[4, c]
         scd = plan.cor_s[c] / stage.cor_denA[c]
@@ -586,23 +742,26 @@ function _mo_assemble_L_slide_blocks!(
         du = plan.v2dof[u]
         dv = plan.v2dof[v]
         w = stage.core_w[k]
+        suu = plan.core_slots[1, k]
+        svv = plan.core_slots[2, k]
+        suv = plan.core_slots[3, k]
         if du > 0 && dv > 0
             Ju = sl.J_node[u]
             Jv = sl.J_node[v]
-            _mo_scatter_block!(blocks, plan, du, du, w * (Ju' * Ju))
-            _mo_scatter_block!(blocks, plan, dv, dv, w * (Jv' * Jv))
+            blocks[suu] += w * (Ju' * Ju)
+            blocks[svv] += w * (Jv' * Jv)
             if du != dv
-                _mo_scatter_block!(blocks, plan, du, dv, -w * (Ju' * Jv))
+                _mo_add_slot!(blocks, suv, -w * (Ju' * Jv))
             else
                 C = w * (Ju' * Jv)
-                _mo_scatter_block!(blocks, plan, du, du, -(C + C'))
+                blocks[suu] -= C + C'
             end
         elseif du > 0
             Ju = sl.J_node[u]
-            _mo_scatter_block!(blocks, plan, du, du, w * (Ju' * Ju))
+            blocks[suu] += w * (Ju' * Ju)
         elseif dv > 0
             Jv = sl.J_node[v]
-            _mo_scatter_block!(blocks, plan, dv, dv, w * (Jv' * Jv))
+            blocks[svv] += w * (Jv' * Jv)
         end
     end
     @inbounds for bi in eachindex(plan.bl_edges)
@@ -612,22 +771,25 @@ function _mo_assemble_L_slide_blocks!(
         dw = plan.v2dof[gw]
         dl = plan.v2dof[gl]
         we = w_bl * be.we_scale
+        sll = plan.bl_slots[1, bi]
+        sww = plan.bl_slots[2, bi]
+        slw = plan.bl_slots[3, bi]
         if dl > 0 && dw == 0
             Jl = sl.J_node[gl]
-            _mo_scatter_block!(blocks, plan, dl, dl, we * (Jl' * Jl))
+            blocks[sll] += we * (Jl' * Jl)
         elseif dw > 0 && dl == 0
             Jw = sl.J_node[gw]
-            _mo_scatter_block!(blocks, plan, dw, dw, we * (Jw' * Jw))
+            blocks[sww] += we * (Jw' * Jw)
         elseif dl > 0 && dw > 0
             Jl = sl.J_node[gl]
             Jw = sl.J_node[gw]
-            _mo_scatter_block!(blocks, plan, dl, dl, we * (Jl' * Jl))
-            _mo_scatter_block!(blocks, plan, dw, dw, we * (Jw' * Jw))
+            blocks[sll] += we * (Jl' * Jl)
+            blocks[sww] += we * (Jw' * Jw)
             if dl != dw
-                _mo_scatter_block!(blocks, plan, dl, dw, -we * (Jl' * Jw))
+                _mo_add_slot!(blocks, slw, -we * (Jl' * Jw))
             else
                 C = we * (Jl' * Jw)
-                _mo_scatter_block!(blocks, plan, dl, dl, -(C + C'))
+                blocks[sll] -= C + C'
             end
         end
     end
@@ -728,13 +890,17 @@ function _mo_assemble_precond_blocks!(
         ac::_MOActiveCorners{T},
         plan::PostSmoothingPlan{T},
         w_det::T;
-        damp_L::T = zero(T)
+        damp_L::T = zero(T),
+        exact::Bool = false
 ) where {T <: AbstractFloat}
     fac_L = one(T) + damp_L
     @inbounds for k in eachindex(H_blocks)
         H_blocks[k] = fac_L * stage.L_blocks[k]
     end
     if w_det > zero(T) && !isempty(ac.c_idx)
+        z33 = zero(SMatrix{3, 3, T, 9})
+        pairs = (
+            (1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4))
         @inbounds for idx in eachindex(ac.c_idx)
             c = ac.c_idx[idx]
             s = ac.s[idx]
@@ -744,24 +910,36 @@ function _mo_assemble_precond_blocks!(
                 plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c]
             )
             gt = ac.g_tau[idx]
-            for a in 1:4
-                ga = gvs[a]
-                da = plan.v2dof[ga]
-                da > 0 || continue
-                ga_rot = plan.v_rot[ga]' * gt[a]
-                for b in a:4
-                    gb = gvs[b]
-                    db = plan.v2dof[gb]
-                    db > 0 || continue
-                    gb_rot = plan.v_rot[gb]' * gt[b]
-                    B = d2phi * (ga_rot * gb_rot')
-                    if a == b
-                        _mo_scatter_block!(H_blocks, plan, da, da, B)
-                    elseif da == db
-                        _mo_scatter_block!(H_blocks, plan, da, da, B + B')
-                    else
-                        _mo_scatter_block!(H_blocks, plan, da, db, B)
-                    end
+            gr = (
+                plan.v_rot[gvs[1]]' * gt[1],
+                plan.v_rot[gvs[2]]' * gt[2],
+                plan.v_rot[gvs[3]]' * gt[3],
+                plan.v_rot[gvs[4]]' * gt[4]
+            )
+            if exact
+                f2 = (-w_det * s * s / tau0) * ac.sc_over_den[idx]
+                k23 = f2 * _mo_skew(-ac.e3[idx])
+                k24 = f2 * _mo_skew(ac.e2[idx])
+                k34 = f2 * _mo_skew(-ac.e1[idx])
+                k12 = k23 + k24
+                k13 = k34 - k23
+                k14 = -(k24 + k34)
+                K = (z33, k12, k13, k14, z33, k23, k24, z33, k34, z33)
+            end
+            for k in 1:10
+                sl_idx = plan.cor_slots[k, c]
+                sl_idx == 0 && continue
+                a, b = pairs[k]
+                B = d2phi * (gr[a] * gr[b]')
+                if exact && a != b
+                    B += plan.v_rot[gvs[a]]' * K[k] * plan.v_rot[gvs[b]]
+                end
+                if a == b
+                    H_blocks[sl_idx] += B
+                elseif plan.v2dof[gvs[a]] == plan.v2dof[gvs[b]]
+                    H_blocks[sl_idx] += B + B'
+                else
+                    _mo_add_slot!(H_blocks, sl_idx, B)
                 end
             end
         end
@@ -777,7 +955,8 @@ function _mo_assemble_precond_blocks_slide!(
         plan::PostSmoothingPlan{T},
         w_bl::T,
         w_det::T;
-        damp_L::T = zero(T)
+        damp_L::T = zero(T),
+        exact::Bool = false
 ) where {T <: AbstractFloat}
     fac_L = one(T) + damp_L
     L_sl = sl.L_slide_blocks
@@ -785,6 +964,9 @@ function _mo_assemble_precond_blocks_slide!(
         H_blocks[k] = fac_L * L_sl[k]
     end
     if w_det > zero(T) && !isempty(ac.c_idx)
+        z33 = zero(SMatrix{3, 3, T, 9})
+        pairs = (
+            (1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4))
         @inbounds for idx in eachindex(ac.c_idx)
             c = ac.c_idx[idx]
             s = ac.s[idx]
@@ -794,41 +976,339 @@ function _mo_assemble_precond_blocks_slide!(
                 plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c]
             )
             gt = ac.g_tau[idx]
-            for a in 1:4
-                ga = gvs[a]
-                da = plan.v2dof[ga]
-                da > 0 || continue
-                ga_j = sl.J_node[ga]' * gt[a]
-                for b in a:4
-                    gb = gvs[b]
-                    db = plan.v2dof[gb]
-                    db > 0 || continue
-                    gb_j = sl.J_node[gb]' * gt[b]
-                    B = d2phi * (ga_j * gb_j')
-                    if a == b
-                        _mo_scatter_block!(H_blocks, plan, da, da, B)
-                    elseif da == db
-                        _mo_scatter_block!(H_blocks, plan, da, da, B + B')
-                    else
-                        _mo_scatter_block!(H_blocks, plan, da, db, B)
-                    end
+            gj = (
+                sl.J_node[gvs[1]]' * gt[1],
+                sl.J_node[gvs[2]]' * gt[2],
+                sl.J_node[gvs[3]]' * gt[3],
+                sl.J_node[gvs[4]]' * gt[4]
+            )
+            if exact
+                f2 = (-w_det * s * s / tau0) * ac.sc_over_den[idx]
+                k23 = f2 * _mo_skew(-ac.e3[idx])
+                k24 = f2 * _mo_skew(ac.e2[idx])
+                k34 = f2 * _mo_skew(-ac.e1[idx])
+                k12 = k23 + k24
+                k13 = k34 - k23
+                k14 = -(k24 + k34)
+                K = (z33, k12, k13, k14, z33, k23, k24, z33, k34, z33)
+            end
+            for k in 1:10
+                sl_idx = plan.cor_slots[k, c]
+                sl_idx == 0 && continue
+                a, b = pairs[k]
+                B = d2phi * (gj[a] * gj[b]')
+                if exact && a != b
+                    B += sl.J_node[gvs[a]]' * K[k] * sl.J_node[gvs[b]]
+                end
+                if a == b
+                    H_blocks[sl_idx] += B
+                elseif plan.v2dof[gvs[a]] == plan.v2dof[gvs[b]]
+                    H_blocks[sl_idx] += B + B'
+                else
+                    _mo_add_slot!(H_blocks, sl_idx, B)
                 end
             end
         end
     end
-    # Dummy 3rd-component identity pivot for every 2-DOF sliding master.
-    @inbounds for fi in 1:plan.n_free
-        if plan.is_sliding[plan.free_verts[fi]]
-            p0 = plan.csr_colptr[fi]
-            D = H_blocks[p0]
-            H_blocks[p0] = SMatrix{3, 3, T, 9}(
-                D[1, 1], D[2, 1], zero(T),
-                D[1, 2], D[2, 2], zero(T),
-                zero(T), zero(T), one(T)
-            )
+    if exact
+        @inbounds for fi in 1:plan.n_free
+            gv = plan.free_verts[fi]
+            if plan.is_sliding[gv]
+                gx = sl.gX[gv]
+                w11 = dot(gx, sl.X11_node[gv])
+                w12 = dot(gx, sl.X12_node[gv])
+                w22 = dot(gx, sl.X22_node[gv])
+                p0 = plan.csr_colptr[fi]
+                D = H_blocks[p0]
+                H_blocks[p0] = SMatrix{3, 3, T, 9}(
+                    D[1, 1] + w11, D[2, 1] + w12, zero(T),
+                    D[1, 2] + w12, D[2, 2] + w22, zero(T),
+                    zero(T), zero(T), one(T)
+                )
+            end
+        end
+        @inbounds for k in eachindex(plan.slave_verts)
+            vs = plan.slave_verts[k]
+            if plan.is_sliding[vs]
+                fi = plan.v2dof[plan.slave_master[k]]
+                gx = sl.gX[vs]
+                w11 = dot(gx, sl.X11_node[vs])
+                w12 = dot(gx, sl.X12_node[vs])
+                w22 = dot(gx, sl.X22_node[vs])
+                p0 = plan.csr_colptr[fi]
+                D = H_blocks[p0]
+                H_blocks[p0] = SMatrix{3, 3, T, 9}(
+                    D[1, 1] + w11, D[2, 1] + w12, zero(T),
+                    D[1, 2] + w12, D[2, 2] + w22, zero(T),
+                    zero(T), zero(T), one(T)
+                )
+            end
+        end
+    else
+        # Dummy 3rd-component identity pivot for every 2-DOF sliding master.
+        @inbounds for fi in 1:plan.n_free
+            if plan.is_sliding[plan.free_verts[fi]]
+                p0 = plan.csr_colptr[fi]
+                D = H_blocks[p0]
+                H_blocks[p0] = SMatrix{3, 3, T, 9}(
+                    D[1, 1], D[2, 1], zero(T),
+                    D[1, 2], D[2, 2], zero(T),
+                    zero(T), zero(T), one(T)
+                )
+            end
         end
     end
     return nothing
+end
+
+# Sparse lower-triangular off-diagonal active corner face-diagonal blocks missing from
+# the compact edge-only CSR (zero full-CSR copies during SpMV).
+struct _MOExtraFaceDiags{T <: AbstractFloat}
+    da::Vector{Int}
+    db::Vector{Int}
+    B::Vector{SMatrix{3, 3, T, 9}}
+end
+
+@inline function _mo_empty_extra_diags(::Type{T})::_MOExtraFaceDiags{T} where {T}
+    return _MOExtraFaceDiags{T}(Int[], Int[], SMatrix{3, 3, T, 9}[])
+end
+
+@inline function _mo_empty_active_corners(::Type{T})::_MOActiveCorners{T} where {T}
+    return _MOActiveCorners{T}(
+        Int[], T[], NTuple{4, SVector{3, T}}[],
+        SVector{3, T}[], SVector{3, T}[], SVector{3, T}[], T[]
+    )
+end
+
+function _mo_collect_extra_face_diags(
+        ac::_MOActiveCorners{T},
+        plan::PostSmoothingPlan{T},
+        w_det::T;
+        slide::Union{Nothing, _MOSlideState{T}} = nothing,
+        exact::Bool = false
+)::_MOExtraFaceDiags{T} where {T <: AbstractFloat}
+    if w_det <= zero(T) || isempty(ac.c_idx)
+        return _mo_empty_extra_diags(T)
+    end
+    pairs = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4))
+    z33 = zero(SMatrix{3, 3, T, 9})
+    da_v = Int[]
+    db_v = Int[]
+    B_v = SMatrix{3, 3, T, 9}[]
+    @inbounds for idx in eachindex(ac.c_idx)
+        c = ac.c_idx[idx]
+        s = ac.s[idx]
+        tau0 = plan.cor_tau0[c]
+        d2phi = T(2) * w_det * s / (tau0 * tau0)
+        gvs = (plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c])
+        gt = ac.g_tau[idx]
+        if slide !== nothing
+            gr = (
+                slide.J_node[gvs[1]]' * gt[1],
+                slide.J_node[gvs[2]]' * gt[2],
+                slide.J_node[gvs[3]]' * gt[3],
+                slide.J_node[gvs[4]]' * gt[4]
+            )
+        else
+            gr = (
+                plan.v_rot[gvs[1]]' * gt[1],
+                plan.v_rot[gvs[2]]' * gt[2],
+                plan.v_rot[gvs[3]]' * gt[3],
+                plan.v_rot[gvs[4]]' * gt[4]
+            )
+        end
+        if exact
+            f2 = (-w_det * s * s / tau0) * ac.sc_over_den[idx]
+            k23 = f2 * _mo_skew(-ac.e3[idx])
+            k24 = f2 * _mo_skew(ac.e2[idx])
+            k34 = f2 * _mo_skew(-ac.e1[idx])
+            K = (z33, k23 + k24, k34 - k23, -(k24 + k34), z33, k23, k24, z33, k34, z33)
+        end
+        for k in 1:10
+            plan.cor_slots[k, c] != 0 && continue
+            a, b = pairs[k]
+            da = plan.v2dof[gvs[a]]
+            db = plan.v2dof[gvs[b]]
+            (da > 0 && db > 0 && da != db) || continue
+            B = d2phi * (gr[a] * gr[b]')
+            if exact
+                if slide !== nothing
+                    B += slide.J_node[gvs[a]]' * K[k] * slide.J_node[gvs[b]]
+                else
+                    B += plan.v_rot[gvs[a]]' * K[k] * plan.v_rot[gvs[b]]
+                end
+            end
+            if da > db
+                push!(da_v, da)
+                push!(db_v, db)
+                push!(B_v, B)
+            else
+                push!(da_v, db)
+                push!(db_v, da)
+                push!(B_v, B')
+            end
+        end
+    end
+    return _MOExtraFaceDiags{T}(da_v, db_v, B_v)
+end
+
+@inline function _mo_apply_extra_spmv!(
+        y::Vector{SVector{3, T}},
+        extra::_MOExtraFaceDiags{T},
+        x::Vector{SVector{3, T}}
+) where {T <: AbstractFloat}
+    isempty(extra.da) && return nothing
+    @inbounds for k in eachindex(extra.da)
+        i = extra.da[k]
+        j = extra.db[k]
+        B = extra.B[k]
+        y[i] += B * x[j]
+        y[j] += B' * x[i]
+    end
+    return nothing
+end
+
+# Merge only nonzero active corner face-diagonal pairs missing from the compact edge-only CSR.
+# Keeps working set in L2/SLC cache (~35 MB vs ~82 MB all-corner CSR) with ZERO dropped blocks.
+function _mo_merge_active_face_diags(
+        H_edge::Vector{SMatrix{3, 3, T, 9}},
+        ac::_MOActiveCorners{T},
+        plan::PostSmoothingPlan{T},
+        w_det::T;
+        slide::Union{Nothing, _MOSlideState{T}} = nothing,
+        exact::Bool = false
+)::Tuple{
+        Vector{Int}, Vector{Int}, Vector{SMatrix{3, 3, T, 9}}} where {T <: AbstractFloat}
+    if w_det <= zero(T) || isempty(ac.c_idx)
+        return (plan.csr_colptr, plan.csr_rowval, H_edge)
+    end
+    n = plan.n_free
+    pairs = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3), (3, 4), (4, 4))
+    z33 = zero(SMatrix{3, 3, T, 9})
+    extra_cols = Dict{Int, Vector{Tuple{Int, SMatrix{3, 3, T, 9}}}}()
+    @inbounds for idx in eachindex(ac.c_idx)
+        c = ac.c_idx[idx]
+        s = ac.s[idx]
+        tau0 = plan.cor_tau0[c]
+        d2phi = T(2) * w_det * s / (tau0 * tau0)
+        gvs = (plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c])
+        gt = ac.g_tau[idx]
+        if slide !== nothing
+            gr = (
+                slide.J_node[gvs[1]]' * gt[1],
+                slide.J_node[gvs[2]]' * gt[2],
+                slide.J_node[gvs[3]]' * gt[3],
+                slide.J_node[gvs[4]]' * gt[4]
+            )
+        else
+            gr = (
+                plan.v_rot[gvs[1]]' * gt[1],
+                plan.v_rot[gvs[2]]' * gt[2],
+                plan.v_rot[gvs[3]]' * gt[3],
+                plan.v_rot[gvs[4]]' * gt[4]
+            )
+        end
+        if exact
+            f2 = (-w_det * s * s / tau0) * ac.sc_over_den[idx]
+            k23 = f2 * _mo_skew(-ac.e3[idx])
+            k24 = f2 * _mo_skew(ac.e2[idx])
+            k34 = f2 * _mo_skew(-ac.e1[idx])
+            K = (z33, k23 + k24, k34 - k23, -(k24 + k34), z33, k23, k24, z33, k34, z33)
+        end
+        for k in 1:10
+            plan.cor_slots[k, c] != 0 && continue
+            a, b = pairs[k]
+            da = plan.v2dof[gvs[a]]
+            db = plan.v2dof[gvs[b]]
+            (da > 0 && db > 0 && da != db) || continue
+            B = d2phi * (gr[a] * gr[b]')
+            if exact
+                if slide !== nothing
+                    B += slide.J_node[gvs[a]]' * K[k] * slide.J_node[gvs[b]]
+                else
+                    B += plan.v_rot[gvs[a]]' * K[k] * plan.v_rot[gvs[b]]
+                end
+            end
+            if da > db
+                push!(get!(extra_cols, db, Tuple{Int, SMatrix{3, 3, T, 9}}[]), (da, B))
+            else
+                push!(get!(extra_cols, da, Tuple{Int, SMatrix{3, 3, T, 9}}[]), (db, B'))
+            end
+        end
+    end
+    isempty(extra_cols) && return (plan.csr_colptr, plan.csr_rowval, H_edge)
+    cp = plan.csr_colptr
+    rv = plan.csr_rowval
+    ncp = Vector{Int}(undef, n + 1)
+    nrv = Int[]
+    nb = SMatrix{3, 3, T, 9}[]
+    est = length(rv) + sum(length, values(extra_cols))
+    sizehint!(nrv, est)
+    sizehint!(nb, est)
+    ncp[1] = 1
+    @inbounds for j in 1:n
+        p0, p1 = cp[j], cp[j + 1] - 1
+        ex = get(extra_cols, j, nothing)
+        if ex === nothing
+            for p in p0:p1
+                push!(nrv, rv[p])
+                push!(nb, H_edge[p])
+            end
+        else
+            sort!(ex; by = first)
+            push!(nrv, j)
+            push!(nb, H_edge[p0])
+            pi_e = p0 + 1
+            ei = 1
+            ne = length(ex)
+            while pi_e <= p1 && ei <= ne
+                r_e = rv[pi_e]
+                r_x = ex[ei][1]
+                if r_e < r_x
+                    push!(nrv, r_e)
+                    push!(nb, H_edge[pi_e])
+                    pi_e += 1
+                elseif r_x < r_e
+                    acc = ex[ei][2]
+                    ei += 1
+                    while ei <= ne && ex[ei][1] == r_x
+                        acc += ex[ei][2]
+                        ei += 1
+                    end
+                    push!(nrv, r_x)
+                    push!(nb, acc)
+                else
+                    acc = H_edge[pi_e] + ex[ei][2]
+                    ei += 1
+                    while ei <= ne && ex[ei][1] == r_x
+                        acc += ex[ei][2]
+                        ei += 1
+                    end
+                    push!(nrv, r_e)
+                    push!(nb, acc)
+                    pi_e += 1
+                end
+            end
+            while pi_e <= p1
+                push!(nrv, rv[pi_e])
+                push!(nb, H_edge[pi_e])
+                pi_e += 1
+            end
+            while ei <= ne
+                r_x = ex[ei][1]
+                acc = ex[ei][2]
+                ei += 1
+                while ei <= ne && ex[ei][1] == r_x
+                    acc += ex[ei][2]
+                    ei += 1
+                end
+                push!(nrv, r_x)
+                push!(nb, acc)
+            end
+        end
+        ncp[j + 1] = length(nrv) + 1
+    end
+    return (ncp, nrv, nb)
 end
 
 # Enzyme-differentiable gradient of E_core + E_BL w.r.t. X_A at fixed X_star (no-slide path).

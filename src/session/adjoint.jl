@@ -318,25 +318,30 @@ function _flowpath_session_jvp!(
         if session.n_constraints > 0
             s_idx = sm.zone_s2v[iz]
             n_s = length(s_idx)
-            Xs_out = Matrix{T}(undef, 3, n_s)
-            dXs_out = zeros(T, 3, n_s)
-            Qs_buf = has_3d_res ? Matrix{T}(undef, 3, n_s) : Matrix{T}(undef, 3, 0)
-            dQs_buf = has_3d_res ? zeros(T, 3, n_s) : zeros(T, 3, 0)
-            Enzyme.autodiff(
-                Enzyme.Forward, _evaluate_mesh_kernel!,
-                Duplicated(Xs_out, dXs_out),
-                Duplicated(Qs_buf, dQs_buf),
-                Const(plan),
-                Duplicated(cp_def_2d, dcp_def_2d),
-                Duplicated(c_psi, dc_psi),
-                Duplicated(Q_surf_res, dQ_surf_res),
-                Duplicated(b_surf_res, db_surf_res),
-                Duplicated(b_tree_res, db_tree_res),
-                Const(has_3d_res), Const(has_2d_def),
-                Const(s_idx), Const(threaded), Const(false)
-            )
-            X_surfs_w[iz] = Xs_out
-            dX_surfs_w[iz] = dXs_out
+            if _zone_needs_ps_constraint_sync(session, iz, s_idx)
+                X_surfs_w[iz] = X_out[:, s_idx]
+                dX_surfs_w[iz] = dX_out[:, s_idx]
+            else
+                Xs_out = Matrix{T}(undef, 3, n_s)
+                dXs_out = zeros(T, 3, n_s)
+                Qs_buf = has_3d_res ? Matrix{T}(undef, 3, n_s) : Matrix{T}(undef, 3, 0)
+                dQs_buf = has_3d_res ? zeros(T, 3, n_s) : zeros(T, 3, 0)
+                Enzyme.autodiff(
+                    Enzyme.Forward, _evaluate_mesh_kernel!,
+                    Duplicated(Xs_out, dXs_out),
+                    Duplicated(Qs_buf, dQs_buf),
+                    Const(plan),
+                    Duplicated(cp_def_2d, dcp_def_2d),
+                    Duplicated(c_psi, dc_psi),
+                    Duplicated(Q_surf_res, dQ_surf_res),
+                    Duplicated(b_surf_res, db_surf_res),
+                    Duplicated(b_tree_res, db_tree_res),
+                    Const(has_3d_res), Const(has_2d_def),
+                    Const(s_idx), Const(threaded), Const(false)
+                )
+                X_surfs_w[iz] = Xs_out
+                dX_surfs_w[iz] = dXs_out
+            end
         end
     end
 
@@ -383,7 +388,14 @@ function _flowpath_session_vjp!(
     X_surf_ref_bars = [zeros(T, size(x0)) for x0 in X_surf0s]
     threaded = session.pipeline.threaded
 
-    # Pre-seed surface constraint cotangents in world space if requested
+    # Pre-seed surface constraint cotangents in world space if requested.
+    # For zones where constraints reference non-fixed Stage-2 vertices, solve Stage 2 ONCE
+    # and reuse the saved coordinates/tape during the reverse pullback (zero duplicate solve).
+    need_ps_cs = Bool[g_bar !== nothing && session.n_constraints > 0 &&
+                          sm.flowpath_plans[iz] !== nothing &&
+                          _zone_needs_ps_constraint_sync(session, iz, sm.zone_s2v[iz])
+                      for iz in 1:nz]
+    ps_cs_cache = Vector{Any}(fill(nothing, nz))
     X_surf_w_bars = Vector{Matrix{T}}(undef, nz)
     if g_bar !== nothing && session.n_constraints > 0
         X_surfs_w = [copy(x0) for x0 in X_surf0s]
@@ -401,8 +413,35 @@ function _flowpath_session_vjp!(
                 update_flowpath_state!(
                     st, plan, cp_def_2d, X_bl; has_3d_res = has_3d, has_2d_def = has_2d
                 )
-                evaluate_mesh!(
-                    X_surfs_w[iz], plan, st, sm.zone_s2v[iz]; threaded = threaded)
+                s_idx = sm.zone_s2v[iz]
+                if need_ps_cs[iz]
+                    ps_plan = session.post_smoothing_plans[iz]::PostSmoothingPlan{T}
+                    n_v = size(plan.X_vol0, 2)
+                    X_vol = Matrix{T}(undef, 3, n_v)
+                    evaluate_mesh!(X_vol, plan, st, 1:n_v; threaded = threaded)
+                    pcs = session.post_volume_constraints[iz]
+                    X_pre_pcs = !isempty(pcs) ? copy(X_vol) : Matrix{T}(undef, 0, 0)
+                    !isempty(pcs) && _post_vol_zone!(X_vol, pcs)
+                    X_sm = similar(X_vol)
+                    if ps_plan.slide_surf !== nothing && any(ps_plan.is_sliding)
+                        u_st, th_st, _ = _post_smooth_solve_slide!(
+                            X_sm, X_vol, cp_def_2d, ps_plan, session.post_smoothing_options
+                        )
+                        ps_cs_cache[iz] = (X_vol, X_pre_pcs, X_sm, u_st, th_st, true)
+                    else
+                        _post_smooth_solve_fixed_stats!(
+                            X_sm, X_vol, ps_plan, session.post_smoothing_options
+                        )
+                        ps_cs_cache[iz] = (X_vol, X_pre_pcs, X_sm, T[], T[], false)
+                    end
+                    @inbounds for (k, gv) in enumerate(s_idx)
+                        X_surfs_w[iz][1, k] = X_sm[1, gv]
+                        X_surfs_w[iz][2, k] = X_sm[2, gv]
+                        X_surfs_w[iz][3, k] = X_sm[3, gv]
+                    end
+                else
+                    evaluate_mesh!(X_surfs_w[iz], plan, st, s_idx; threaded = threaded)
+                end
             end
             X_surf_w_bars[iz] = zeros(T, size(X_surfs_w[iz]))
         end
@@ -471,49 +510,75 @@ function _flowpath_session_vjp!(
         db_surf_bar = zeros(SVector{3, T}, nb)
         db_tree_bar = zeros(SVector{3, T}, nt)
 
-        if X_vol_bars !== nothing
+        if X_vol_bars !== nothing || need_ps_cs[iz]
             vol_idx = 1:size(zones[iz].X_vol0, 2)
             n_v = length(vol_idx)
             X_out = Matrix{T}(undef, 3, n_v)
             Q_buf = has_3d_res ? Matrix{T}(undef, 3, n_v) : Matrix{T}(undef, 3, 0)
             dQ_buf = has_3d_res ? zeros(T, 3, n_v) : zeros(T, 3, 0)
-            xv_bar = Matrix{T}(X_vol_bars[iz])
+            xv_bar = X_vol_bars !== nothing ? Matrix{T}(X_vol_bars[iz]) : zeros(T, 3, n_v)
+            if need_ps_cs[iz]
+                s_idx = sm.zone_s2v[iz]
+                @inbounds for (k, gv) in enumerate(s_idx)
+                    xv_bar[1, gv] += X_surf_w_bars[iz][1, k]
+                    xv_bar[2, gv] += X_surf_w_bars[iz][2, k]
+                    xv_bar[3, gv] += X_surf_w_bars[iz][3, k]
+                end
+            end
             pcs = session.post_volume_constraints[iz]
             ps_plan = session.post_smoothing_plans[iz]
             has_ps = ps_plan !== nothing && session.post_smoothing_options.enabled
-            if !isempty(pcs) || has_ps
-                _evaluate_mesh_kernel!(
-                    X_out, Q_buf, plan, cp_def_2d, c_psi, Q_surf_res,
-                    b_surf_res, b_tree_res, has_3d_res, has_2d_def,
-                    vol_idx, threaded, threaded
-                )
-            end
-            X_pre_pcs = !isempty(pcs) ? copy(X_out) : Matrix{T}(undef, 0, 0)
-            if !isempty(pcs)
-                _post_vol_zone!(X_out, pcs)
-            end
-            if has_ps
-                X_sm = Matrix{T}(undef, 3, n_v)
+            if need_ps_cs[iz]
+                X_out, X_pre_pcs, X_sm, u_st, th_st, is_sl = ps_cs_cache[iz]
                 XA_bar = zeros(T, 3, n_v)
-                if ps_plan.slide_surf !== nothing
-                    Enzyme.autodiff(
-                        Enzyme.Reverse, _post_smooth_kernel_slide!,
-                        Duplicated(X_sm, xv_bar),
-                        Duplicated(X_out, XA_bar),
-                        Duplicated(cp_def_2d, dcp_def_bar),
-                        Const(ps_plan),
-                        Const(session.post_smoothing_options)
+                if is_sl
+                    _mo_reverse_slide_ift!(
+                        X_sm, u_st, th_st, xv_bar, X_out, XA_bar,
+                        cp_def_2d, dcp_def_bar, has_2d_def, ps_plan,
+                        session.post_smoothing_options
                     )
                 else
-                    Enzyme.autodiff(
-                        Enzyme.Reverse, _post_smooth_kernel!,
-                        Duplicated(X_sm, xv_bar),
-                        Duplicated(X_out, XA_bar),
-                        Const(ps_plan),
-                        Const(session.post_smoothing_options)
+                    _mo_reverse_fixed_ift!(
+                        X_sm, xv_bar, X_out, XA_bar, ps_plan,
+                        session.post_smoothing_options
                     )
                 end
                 xv_bar = XA_bar
+            else
+                if !isempty(pcs) || has_ps
+                    _evaluate_mesh_kernel!(
+                        X_out, Q_buf, plan, cp_def_2d, c_psi, Q_surf_res,
+                        b_surf_res, b_tree_res, has_3d_res, has_2d_def,
+                        vol_idx, threaded, threaded
+                    )
+                end
+                X_pre_pcs = !isempty(pcs) ? copy(X_out) : Matrix{T}(undef, 0, 0)
+                if !isempty(pcs)
+                    _post_vol_zone!(X_out, pcs)
+                end
+                if has_ps
+                    X_sm = Matrix{T}(undef, 3, n_v)
+                    XA_bar = zeros(T, 3, n_v)
+                    if ps_plan.slide_surf !== nothing
+                        Enzyme.autodiff(
+                            Enzyme.Reverse, _post_smooth_kernel_slide!,
+                            Duplicated(X_sm, xv_bar),
+                            Duplicated(X_out, XA_bar),
+                            Duplicated(cp_def_2d, dcp_def_bar),
+                            Const(ps_plan),
+                            Const(session.post_smoothing_options)
+                        )
+                    else
+                        Enzyme.autodiff(
+                            Enzyme.Reverse, _post_smooth_kernel!,
+                            Duplicated(X_sm, xv_bar),
+                            Duplicated(X_out, XA_bar),
+                            Const(ps_plan),
+                            Const(session.post_smoothing_options)
+                        )
+                    end
+                    xv_bar = XA_bar
+                end
             end
             if !isempty(pcs)
                 Enzyme.autodiff(
@@ -536,7 +601,7 @@ function _flowpath_session_vjp!(
                 Const(vol_idx), Const(threaded), Const(false)
             )
         end
-        if g_bar !== nothing && session.n_constraints > 0
+        if g_bar !== nothing && session.n_constraints > 0 && !need_ps_cs[iz]
             s_idx = sm.zone_s2v[iz]
             n_s = length(s_idx)
             Xs_out = Matrix{T}(undef, 3, n_s)
@@ -630,7 +695,7 @@ function session_jvp!(
         return nothing
     end
     nz = length(session.pipeline.zones)
-    X_surfs = session.pipeline.X_surf_bufs
+    X_surfs = copy(session.pipeline.X_surf_bufs)
     dX_surfs = [zeros(T, size(X_surfs[i])) for i in 1:nz]
     _session_surf_jvp!(
         X_surfs, dX_surfs, session.pipeline.surf_map!, session.pipeline.zones, a_vec, da_vec
@@ -664,6 +729,12 @@ function session_jvp!(
                     Const(ps_plan),
                     Const(session.post_smoothing_options)
                 )
+                if session.n_constraints > 0 &&
+                   _zone_needs_ps_constraint_sync(session, iz, session.zone_s2v[iz])
+                    s_idx = session.zone_s2v[iz]
+                    X_surfs[iz] = X_sm[:, s_idx]
+                    dX_surfs[iz] = dX_sm[:, s_idx]
+                end
                 dxv = dX_sm
             end
             copyto!(dX_vols[iz], dxv)
@@ -711,6 +782,14 @@ function session_constraints_vjp!(
     a_vec = collect(T, alpha)
     if _uses_flowpath_session(session.pipeline.surf_map!)
         _flowpath_session_vjp!(alpha_bar, session, a_vec, nothing, g_bar)
+        return nothing
+    end
+    any_sync = session.post_smoothing_options.enabled && any(
+        iz -> _zone_needs_ps_constraint_sync(session, iz, session.zone_s2v[iz]),
+        eachindex(session.pipeline.zones)
+    )
+    if any_sync
+        _nonflowpath_session_ps_vjp!(alpha_bar, session, a_vec, nothing, g_bar)
         return nothing
     end
     X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
@@ -765,6 +844,16 @@ function session_vjp!(
         )
         return nothing
     end
+    any_sync = session.n_constraints > 0 &&
+               session.post_smoothing_options.enabled &&
+               any(
+                   iz -> _zone_needs_ps_constraint_sync(session, iz, session.zone_s2v[iz]),
+                   eachindex(session.pipeline.zones)
+               )
+    if any_sync
+        _nonflowpath_session_ps_vjp!(alpha_bar, session, a_vec, X_vol_bars, g_bar)
+        return nothing
+    end
     v_bar = zeros(T, session.n_dv)
     has_any_ps = session.post_smoothing_options.enabled &&
                  any(!isnothing, session.post_smoothing_plans)
@@ -805,6 +894,101 @@ function session_vjp!(
     if session.n_constraints > 0
         c_bar = zeros(T, session.n_dv)
         session_constraints_vjp!(c_bar, session, a_vec, g_bar)
+        v_bar .+= c_bar
+    end
+    copyto!(alpha_bar, v_bar)
+    return nothing
+end
+
+# Shared single-solve VJP for non-flowpath sessions when constraints touch post-smoothed DOFs.
+function _nonflowpath_session_ps_vjp!(
+        alpha_bar::AbstractVector{T},
+        session::DeformationSession{T},
+        a_vec::Vector{T},
+        X_vol_bars::Union{Nothing, AbstractVector{<:AbstractMatrix{T}}},
+        g_bar::Union{Nothing, AbstractVector{T}}
+)::Nothing where {T <: AbstractFloat}
+    nz = length(session.pipeline.zones)
+    X_surf0s = Matrix{T}[z.X_surf0 for z in session.pipeline.zones]
+    X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
+    deform!(X_vols, session.pipeline, a_vec)
+    X_pre_pcs = Vector{Matrix{T}}(undef, nz)
+    X_post_pcs = Vector{Matrix{T}}(undef, nz)
+    X_sm_all = Vector{Matrix{T}}(undef, nz)
+    X_surfs = [copy(x0) for x0 in X_surf0s]
+    session.pipeline.surf_map!(X_surfs, a_vec)
+    has_ps_zone = falses(nz)
+    need_sync = falses(nz)
+    for iz in 1:nz
+        pcs = session.post_volume_constraints[iz]
+        ps_plan = session.post_smoothing_plans[iz]
+        X_pre_pcs[iz] = !isempty(pcs) ? copy(X_vols[iz]) : Matrix{T}(undef, 0, 0)
+        if !isempty(pcs)
+            _post_vol_zone!(X_vols[iz], pcs)
+        end
+        X_post_pcs[iz] = X_vols[iz]
+        if ps_plan !== nothing && session.post_smoothing_options.enabled
+            has_ps_zone[iz] = true
+            X_sm = Matrix{T}(undef, size(X_vols[iz]))
+            _post_smooth_kernel!(X_sm, X_vols[iz], ps_plan, session.post_smoothing_options)
+            X_sm_all[iz] = X_sm
+            s_idx = session.zone_s2v[iz]
+            if g_bar !== nothing && _zone_needs_ps_constraint_sync(session, iz, s_idx)
+                need_sync[iz] = true
+                X_surfs[iz] = X_sm[:, s_idx]
+            end
+        end
+    end
+    X_surf_bars = [zeros(T, size(x0)) for x0 in X_surf0s]
+    if g_bar !== nothing && session.n_constraints > 0
+        g_buf = zeros(T, session.n_constraints)
+        g_seed = collect(T, g_bar)
+        Enzyme.autodiff(
+            Enzyme.Reverse, _eval_session_cs_only!,
+            Duplicated(g_buf, g_seed),
+            Duplicated(X_surfs, X_surf_bars),
+            Const(session.constraints.constraints),
+            Const(session.constraint_zone_ids),
+            Const(session.constraint_local_maps)
+        )
+    end
+    x_bars_post = [X_vol_bars !== nothing ? Matrix{T}(X_vol_bars[iz]) :
+                   zeros(T, size(X_vols[iz]))
+                   for iz in 1:nz]
+    for iz in 1:nz
+        if need_sync[iz]
+            s_idx = session.zone_s2v[iz]
+            @inbounds for (k, gv) in enumerate(s_idx)
+                x_bars_post[iz][1, gv] += X_surf_bars[iz][1, k]
+                x_bars_post[iz][2, gv] += X_surf_bars[iz][2, k]
+                x_bars_post[iz][3, gv] += X_surf_bars[iz][3, k]
+            end
+            fill!(X_surf_bars[iz], zero(T))
+        end
+        if has_ps_zone[iz]
+            ps_plan = session.post_smoothing_plans[iz]
+            XA_bar = zeros(T, size(X_post_pcs[iz]))
+            _mo_reverse_fixed_ift!(
+                X_sm_all[iz], x_bars_post[iz], X_post_pcs[iz], XA_bar,
+                ps_plan, session.post_smoothing_options
+            )
+            x_bars_post[iz] = XA_bar
+        end
+        pcs = session.post_volume_constraints[iz]
+        if !isempty(pcs)
+            Enzyme.autodiff(
+                Enzyme.Reverse, _post_vol_zone!,
+                Duplicated(X_pre_pcs[iz], x_bars_post[iz]), Const(pcs)
+            )
+        end
+    end
+    v_bar = zeros(T, session.n_dv)
+    if X_vol_bars !== nothing || any(need_sync)
+        deform_vjp!(v_bar, session.pipeline, a_vec, x_bars_post)
+    end
+    if g_bar !== nothing && any(.!need_sync)
+        c_bar = zeros(T, session.n_dv)
+        _session_surf_vjp!(c_bar, session.pipeline.surf_map!, X_surf0s, a_vec, X_surf_bars)
         v_bar .+= c_bar
     end
     copyto!(alpha_bar, v_bar)
