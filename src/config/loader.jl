@@ -169,24 +169,6 @@ function validate_config(cfg::DeformationConfig)
         end
     end
 
-    if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
-        ef = cfg.idwarp.endwall_follow
-        for pname in ef.freeze_u_on_patches
-            pname in known_patches || throw(
-                ConfigError(
-                "`idwarp.endwall_follow.freeze_u_on_patches` references unknown patch `$pname`."
-            )
-            )
-        end
-        for pname in ef.freeze_theta_on_patches
-            pname in known_patches || throw(
-                ConfigError(
-                "`idwarp.endwall_follow.freeze_theta_on_patches` references unknown patch `$pname`."
-            )
-            )
-        end
-    end
-
     for c in cfg.constraints
         for pname in c.surface_patches
             pname in known_patches || throw(

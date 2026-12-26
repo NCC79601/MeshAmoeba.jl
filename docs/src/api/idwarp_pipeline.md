@@ -2,7 +2,8 @@
 
 Public types and functions for inverse-distance weighted volume mesh deformation,
 symmetry groups, local rotation fitting, condensed spatial trees, tapeless reverse-mode
-pushdown, pure-algebraic 2D endwall following, and the end-to-end deformation pipeline.
+pushdown, pure-algebraic 2D endwall following, variational post-smoothing with implicit
+differentiation, and the end-to-end deformation pipeline.
 
 ```@autodocs
 Modules = [MeshAmoeba]
@@ -17,6 +18,11 @@ Pages = [
     "idwarp/adjoint.jl",
     "idwarp/flowpath_plan.jl",
     "idwarp/flowpath_eval.jl",
+    "mesh_optimization/slide.jl",
+    "mesh_optimization/types.jl",
+    "mesh_optimization/energy.jl",
+    "mesh_optimization/solver.jl",
+    "mesh_optimization/adjoint.jl",
     "pipeline.jl",
     "session/types.jl",
     "session/constraints_builder.jl",

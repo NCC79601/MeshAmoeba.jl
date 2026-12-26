@@ -92,15 +92,13 @@ function _assert_cfg_eq(a::DeformationConfig, b::DeformationConfig)
         @test ia.l_def_factor ≈ ib.l_def_factor && ia.leaf_size == ib.leaf_size
         @test ia.error_tol ≈ ib.error_tol && ia.pushup_mode === ib.pushup_mode
         @test ia.n_chunks == ib.n_chunks
-        @test (ia.endwall_follow === nothing) == (ib.endwall_follow === nothing)
-        if ia.endwall_follow !== nothing
-            ea, eb = ia.endwall_follow, ib.endwall_follow
-            @test ea.mode === eb.mode && ea.metric === eb.metric
-            @test ea.local_rotation_2d == eb.local_rotation_2d &&
-                  ea.alpha_2d ≈ eb.alpha_2d
-            @test ea.freeze_u_on_patches == eb.freeze_u_on_patches
-            @test ea.freeze_theta_on_patches == eb.freeze_theta_on_patches
-        end
+        pa, pb = ia.post_smoothing, ib.post_smoothing
+        @test pa.enabled == pb.enabled
+        @test pa.target_scaled_jacobian ≈ pb.target_scaled_jacobian
+        @test pa.bl_weight ≈ pb.bl_weight
+        @test pa.untangle_weight ≈ pb.untangle_weight
+        @test pa.grad_tol ≈ pb.grad_tol
+        @test pa.max_newton_iter == pb.max_newton_iter
     end
     @test length(a.constraints) == length(b.constraints)
     for (ca, cb) in zip(a.constraints, b.constraints)
@@ -324,12 +322,13 @@ end
                   error_tol: 1.0e-3
                   pushup_mode: area_weighted
                   n_chunks: 4
-                  endwall_follow:
-                    mode: idw_2d
-                    metric: conformal
-                    local_rotation_2d: true
-                    alpha_2d: 0.2
-                    freeze_u_on_patches: [inlet]
+                  post_smoothing:
+                    enabled: true
+                    target_scaled_jacobian: 0.12
+                    bl_weight: 1.5
+                    untangle_weight: 150.0
+                    grad_tol: 1.0e-8
+                    max_newton_iter: 40
                 constraints:
                   - name: c_t2
                     type: thickness_2d

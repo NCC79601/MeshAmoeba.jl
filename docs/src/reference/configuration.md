@@ -31,7 +31,8 @@ workflows.
     `endwall_projection`, `mixing_plane`).
   - `idwarp`: inverse-distance weighted volume mesh deformation settings
     (`rotation_extractor`, `a_exp`, `b_exp`, `alpha`, `l_def_factor`, `leaf_size`,
-    `error_tol`, `pushup_mode`, `n_chunks`, and legacy parse-tolerant `endwall_follow`).
+    `error_tol`, `pushup_mode`, `n_chunks`, and optional `post_smoothing` variational
+    post-smoother settings).
   - `constraints`: optional geometric constraints evaluated on deformed surface patches
     (`thickness_0d`, `thickness_1d`, `thickness_2d`, `gauss_volume`,
     `hexa_partial_volume`, `surface_area`, `menger_curvature_sq`,
@@ -145,10 +146,13 @@ idwarp:
   error_tol: 1.0e-3
   pushup_mode: area_weighted     # or unweighted
   n_chunks: auto                 # integer chunk count or auto (0)
-  # Deprecated parse-tolerant no-op kept for backward compatibility with older configs.
-  # Cylindrical/turbomachinery zones now use the unified FlowpathPlan pipeline.
-  endwall_follow:
-    mode: none                   # ignored (parse-tolerant legacy key)
+  post_smoothing:
+    enabled: false               # opt-in Stage-2 physical-space post-smoothing
+    target_scaled_jacobian: 0.10 # per-corner min(target, 0.5 * baseline_sj)
+    bl_weight: 1.0               # boundary-layer edge target weight
+    untangle_weight: 100.0       # C^2 cubic-hinge untangling weight
+    grad_tol: 1.0e-8             # stationarity tolerance for exact IFT adjoint
+    max_newton_iter: 50          # maximum Newton-CG iterations
 
 constraints:
   - name: wing_thickness_grid

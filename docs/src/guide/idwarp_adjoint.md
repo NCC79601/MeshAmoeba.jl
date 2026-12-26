@@ -149,4 +149,34 @@ forward/reverse differentiation inside a single feed-forward kernel (`evaluate_m
 - **Exact Parity**: GUI surface preview, full volume deformation, constraint evaluation,
   and Enzyme AD invoke the exact same `evaluate_mesh!` kernel.
 
+## Stage 2: Variational Mesh-Optimization Post-Smoothing
+
+When `idwarp.post_smoothing.enabled` is `true`, `evaluate_mesh!` runs an optional
+second stage (`post_smooth_mesh!`) on top of the Stage 1 deformed volume mesh $X^A$.
+Inlet, outlet, and fixed wall patches remain strictly fixed at Stage 1, while configured
+sliding endwall patches slide tangentially on a parametric `MeridionalSlideSurface` in
+absolute `(u, θ)` coordinates (zero normal error and exact baseline initialization).
+Interior and sliding periodic slave vertices are aliased to their masters by exact rigid
+rotation $X_s = X_s^A + R_{\Delta\theta}(X_m - X_m^A)$ (or $\theta_s = \theta_m + \Delta\theta$
+on sliding manifolds).
+
+The physical-space objective combines three terms:
+
+$$E(X) = E_{\mathrm{core}}(X) + E_{\mathrm{BL}}(X) + \frac{w_{\mathrm{det}}}{3} \sum_c \max\!\left(0,\, 1 - \frac{\tau_c(X)}{\tau_{0,c}}\right)^3,$$
+
+where $E_{\mathrm{core}}$ is an inverse-squared-length harmonic energy on interior edges
+excluding marched boundary-layer columns, $E_{\mathrm{BL}}$ enforces closed-form
+diagonal-triad edge-frame alignment across lockstep multi-layer fixed-wall columns
+(including pure-`Hex8` gap-curtain continuation across narrow clearances) and first-layer
+sliding-wall faces, and the $C^2$ cubic hinge uses the fixed-scale normalized corner
+determinant $\tau_c(X) = s_c \det(e_1, e_2, e_3) / (\|e_1^A\|\,\|e_2^A\|\,\|e_3^A\|)$.
+The problem is solved with a Reverse-Cuthill-McKee reordered `3×3` block `IC(0)`
+preconditioned Steihaug Newton-CG solver (with full `2×2` Weingarten curvature on
+sliding manifolds, a Gauss-Newton fallback on negative curvature, and continuation in
+$w_{\mathrm{det}}$). Custom forward and reverse `EnzymeRules` differentiate the
+converged equilibrium `(X*, u*, θ*)` tapelessly via the implicit function theorem,
+propagating exact direct and implicit sensitivities with respect to both `XA` and
+`cp_def_2d` through $E_{\mathrm{core}}$, $E_{\mathrm{BL}}$, active $E_{\mathrm{det}}$
+corners, fixed boundary vertices, sliding manifolds, and periodic slave maps.
+
 See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) for complete signatures.

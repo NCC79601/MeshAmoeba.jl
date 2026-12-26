@@ -200,7 +200,6 @@ function _turbo_to_dict(tc::TurbomachineryConfig)::Dict{String, Any}
                                    "patches" => copy(e.patches)
                                ) for e in tc.tip_clearances]
     end
-    tc.swirl_preconditioning && (d["swirl_preconditioning"] = true)
     return d
 end
 
@@ -268,19 +267,16 @@ function _idwarp_to_dict(iw::IDWarpConfig)::Dict{String, Any}
         "pushup_mode" => string(iw.pushup_mode),
         "n_chunks" => iw.n_chunks
     )
-    if iw.endwall_follow !== nothing
-        ef = iw.endwall_follow
-        efd = Dict{String, Any}(
-            "mode" => string(ef.mode),
-            "metric" => string(ef.metric),
-            "local_rotation_2d" => ef.local_rotation_2d,
-            "alpha_2d" => ef.alpha_2d
+    if !_is_default_post_smoothing(iw.post_smoothing)
+        ps = iw.post_smoothing
+        d["post_smoothing"] = Dict{String, Any}(
+            "enabled" => ps.enabled,
+            "target_scaled_jacobian" => ps.target_scaled_jacobian,
+            "bl_weight" => ps.bl_weight,
+            "untangle_weight" => ps.untangle_weight,
+            "grad_tol" => ps.grad_tol,
+            "max_newton_iter" => ps.max_newton_iter
         )
-        !isempty(ef.freeze_u_on_patches) &&
-            (efd["freeze_u_on_patches"] = copy(ef.freeze_u_on_patches))
-        !isempty(ef.freeze_theta_on_patches) &&
-            (efd["freeze_theta_on_patches"] = copy(ef.freeze_theta_on_patches))
-        d["endwall_follow"] = efd
     end
     return d
 end

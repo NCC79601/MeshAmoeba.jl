@@ -2,8 +2,8 @@ using Test
 using YAML
 using MeshAmoeba
 
-@testset "IDWarp YAML Configuration" begin
-    @testset "Absent Section & Defaults (Backward Compatibility)" begin
+@testset "IDWarp & Post-Smoothing YAML Configuration" begin
+    @testset "Absent Section & Defaults" begin
         @test parse_idwarp_config(Dict{String, Any}()) === nothing
 
         cfg = parse_idwarp_config(Dict{String, Any}("idwarp" => Dict{String, Any}()))
@@ -17,14 +17,23 @@ using MeshAmoeba
         @test cfg.error_tol == 5.0e-2
         @test cfg.pushup_mode === :area_weighted
         @test cfg.n_chunks == 0
-        @test cfg.endwall_follow === nothing
+        @test cfg.post_smoothing isa PostSmoothingConfig{Float64}
+        @test !cfg.post_smoothing.enabled
+        @test cfg.post_smoothing.target_scaled_jacobian == 0.10
+        @test cfg.post_smoothing.bl_weight == 1.0
+        @test cfg.post_smoothing.untangle_weight == 100.0
+        @test cfg.post_smoothing.grad_tol == 1.0e-8
+        @test cfg.post_smoothing.max_newton_iter == 50
 
         opts = build_idwarp_options(cfg)
         @test opts isa IDWarpOptions{Float64}
+        ps_opts = build_post_smoothing_options(cfg)
+        @test ps_opts isa PostSmoothingOptions{Float64}
+        @test !ps_opts.enabled
         @test build_rotation_extractor(cfg) isa ProcrustesRotationExtractor
     end
 
-    @testset "Full Round-Trip with Endwall Following" begin
+    @testset "Full Round-Trip with Post-Smoothing" begin
         raw = YAML.load("""
         idwarp:
           rotation_extractor: rodrigues
@@ -36,30 +45,37 @@ using MeshAmoeba
           error_tol: 5.0e-4
           pushup_mode: unweighted
           n_chunks: auto
-          endwall_follow:
-            mode: idw_2d
-            metric: conformal
-            local_rotation_2d: true
-            alpha_2d: 0.18
-            freeze_u_on_patches: [INLET, OUTLET]
-            freeze_theta_on_patches: [MIXING]
+          post_smoothing:
+            enabled: true
+            target_scaled_jacobian: 0.12
+            bl_weight: 2.0
+            untangle_weight: 250.0
+            grad_tol: 1.0e-9
+            max_newton_iter: 40
         """)
         cfg = parse_idwarp_config(raw)
         @test cfg.rotation_extractor === :rodrigues
         @test cfg.pushup_mode === :unweighted
         @test cfg.n_chunks == 0
-        @test cfg.leaf_size == 16
-        @test cfg.endwall_follow isa EndwallFollowConfig{Float64}
-        @test cfg.endwall_follow.metric === :conformal
-        @test cfg.endwall_follow.freeze_u_on_patches == ["INLET", "OUTLET"]
-        @test cfg.endwall_follow.freeze_theta_on_patches == ["MIXING"]
+        @test cfg.post_smoothing.enabled == true
+        @test cfg.post_smoothing.target_scaled_jacobian == 0.12
+        @test cfg.post_smoothing.bl_weight == 2.0
+        @test cfg.post_smoothing.untangle_weight == 250.0
+        @test cfg.post_smoothing.grad_tol == 1.0e-9
+        @test cfg.post_smoothing.max_newton_iter == 40
 
-        opts = build_idwarp_options(cfg)
-        @test opts.a_exp == 2.5 && opts.b_exp == 4.5 && opts.alpha == 0.30
-        @test build_rotation_extractor(cfg) isa RodriguesRotationExtractor
+        d = MeshAmoeba._idwarp_to_dict(cfg)
+        @test haskey(d, "post_smoothing")
+        @test d["post_smoothing"]["enabled"] == true
+
+        ps_opts = build_post_smoothing_options(cfg)
+        @test ps_opts.enabled && ps_opts.max_newton_iter == 40
+
+        cfg_def = parse_idwarp_config(Dict{String, Any}("idwarp" => Dict{String, Any}()))
+        @test !haskey(MeshAmoeba._idwarp_to_dict(cfg_def), "post_smoothing")
     end
 
-    @testset "Backward Compatibility Across All Example Configs" begin
+    @testset "Example Configs Compatibility" begin
         ex_dir = joinpath(@__DIR__, "..", "..", "examples")
         n_checked = 0
         for entry in readdir(ex_dir; join = true)
@@ -73,9 +89,11 @@ using MeshAmoeba
         @test n_checked >= 9
     end
 
-    @testset "Strict Unknown-Key & Validation Errors" begin
+    @testset "Strict Unknown-Key, Legacy Removal & Validation Errors" begin
         @test_throws ConfigError parse_idwarp_config(Dict("idwarp" => "bad"))
         @test_throws ConfigError parse_idwarp_config(Dict("idwarp" => Dict("bogus" => 1)))
+        @test_throws ConfigError parse_idwarp_config(
+            Dict("idwarp" => Dict("endwall_follow" => Dict("mode" => "idw_2d"))))
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" => Dict("rotation_extractor" => "unknown")))
         @test_throws ConfigError parse_idwarp_config(
@@ -85,55 +103,21 @@ using MeshAmoeba
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" => Dict("alpha" => 1.5)))
         @test_throws ConfigError parse_idwarp_config(
-            Dict("idwarp" => Dict("error_tol" => -1e-3)))
+            Dict("idwarp" => Dict("error_tol" => -1.0e-3)))
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" => Dict("n_chunks" => -2)))
         @test_throws ConfigError parse_idwarp_config(
-            Dict("idwarp" => Dict("endwall_follow" => Dict("bogus" => true))))
+            Dict("idwarp" => Dict("post_smoothing" => Dict("bogus" => true))))
         @test_throws ConfigError parse_idwarp_config(
-            Dict("idwarp" => Dict("endwall_follow" => Dict("metric" => "geodesic"))))
+            Dict("idwarp" =>
+            Dict("post_smoothing" => Dict("target_scaled_jacobian" => 1.2))))
         @test_throws ConfigError parse_idwarp_config(
-            Dict("idwarp" => Dict("endwall_follow" => Dict("mode" => "invalid"))))
-    end
-
-    @testset "Endwall freeze_u_on_patches load_config Regression" begin
-        mktempdir() do dir
-            valid_yml = joinpath(dir, "valid.yml")
-            write(
-                valid_yml,
-                """
-                metadata:
-                  name: ew_reg
-                  schema_version: 1
-                mesh:
-                  name: m1
-                  cgns_zone: Z1
-                  reader:
-                    type: cgns
-                    path: dummy.cgns
-                    unit: m
-                  patches:
-                    inlet:
-                      role: fixed
-                    blade:
-                      role: moving
-                idwarp:
-                  endwall_follow:
-                    mode: idw_2d
-                    freeze_u_on_patches: [inlet]
-                """
-            )
-            cfg = load_config(valid_yml)
-            @test cfg.idwarp !== nothing
-            @test cfg.idwarp.endwall_follow.freeze_u_on_patches == ["inlet"]
-
-            bad_yml = joinpath(dir, "bad.yml")
-            write(
-                bad_yml,
-                replace(read(valid_yml, String),
-                    "freeze_u_on_patches: [inlet]" => "freeze_u_on_patches: [missing_patch]")
-            )
-            @test_throws ConfigError load_config(bad_yml)
-        end
+            Dict("idwarp" => Dict("post_smoothing" => Dict("bl_weight" => -1.0))))
+        @test_throws ConfigError parse_idwarp_config(
+            Dict("idwarp" => Dict("post_smoothing" => Dict("untangle_weight" => -1.0))))
+        @test_throws ConfigError parse_idwarp_config(
+            Dict("idwarp" => Dict("post_smoothing" => Dict("grad_tol" => 0.0))))
+        @test_throws ConfigError parse_idwarp_config(
+            Dict("idwarp" => Dict("post_smoothing" => Dict("max_newton_iter" => 0))))
     end
 end

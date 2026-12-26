@@ -169,7 +169,6 @@ struct TurbomachineryConfig
     shroud_tip_patches::Vector{String}
     shroud_tip_clearance::Union{Nothing, Float64}
     tip_clearances::Vector{TipClearanceConfig}
-    swirl_preconditioning::Bool
 end
 
 # Backward-compatible 5-argument constructor.
@@ -183,7 +182,7 @@ function TurbomachineryConfig(
     return TurbomachineryConfig(
         tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
         mixing_plane_patches, String[], nothing, String[], nothing,
-        TipClearanceConfig[], false
+        TipClearanceConfig[]
     )
 end
 
@@ -202,27 +201,7 @@ function TurbomachineryConfig(
     return TurbomachineryConfig(
         tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
         mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
-        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[], false
-    )
-end
-
-# Backward-compatible 10-argument constructor.
-function TurbomachineryConfig(
-        tip_clearance::Union{Nothing, Float64},
-        tip_clearance_profile::Vector{Float64},
-        endwall_patches::Vector{String},
-        mixing_plane_uv::Matrix{Float64},
-        mixing_plane_patches::Vector{String},
-        hub_tip_patches::Vector{String},
-        hub_tip_clearance::Union{Nothing, Float64},
-        shroud_tip_patches::Vector{String},
-        shroud_tip_clearance::Union{Nothing, Float64},
-        tip_clearances::Vector{TipClearanceConfig}
-)
-    return TurbomachineryConfig(
-        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
-        mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
-        shroud_tip_patches, shroud_tip_clearance, tip_clearances, false
+        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[]
     )
 end
 
@@ -241,8 +220,7 @@ const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
     "control_points", "parent", "nesting_mode", "target_zones", "target_patches",
-    # Legacy optional key ignored; all FFD blocks use B-splines.
-    "curve_type", "container_only"
+    "container_only"
 ])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
@@ -352,7 +330,7 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
         "mixing_plane_uv", "mixing_plane_patches",
         "hub_tip_patches", "hub_tip_clearance",
         "shroud_tip_patches", "shroud_tip_clearance",
-        "tip_clearances", "swirl_preconditioning"
+        "tip_clearances"
     ])
     raw isa AbstractDict || throw(ConfigError("Expected mapping for `turbomachinery`."))
     _reject_unknown_keys(raw, allowed, "turbomachinery")
@@ -434,17 +412,8 @@ function _parse_turbomachinery_config(raw)::TurbomachineryConfig
             push!(tc_entries, TipClearanceConfig(ew_sym, cl_val, p_list))
         end
     end
-    swirl_precond = if haskey(raw, "swirl_preconditioning") &&
-                       raw["swirl_preconditioning"] !== nothing
-        raw["swirl_preconditioning"] isa Bool || throw(
-            ConfigError("Expected boolean for `turbomachinery.swirl_preconditioning`.")
-        )
-        raw["swirl_preconditioning"]::Bool
-    else
-        false
-    end
     return TurbomachineryConfig(
-        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries, swirl_precond
+        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
     )
 end
 

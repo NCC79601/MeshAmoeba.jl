@@ -243,7 +243,6 @@ end
             end
             if swirl
                 d["turbomachinery"] = Dict(
-                    "swirl_preconditioning" => true,
                     "endwall_patches" => ["Z1:Hub", "Z1:Shroud"]
                 )
             end

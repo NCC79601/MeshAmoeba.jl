@@ -1,22 +1,48 @@
 """
-    EndwallFollowConfig{T <: AbstractFloat}
+    PostSmoothingConfig{T <: AbstractFloat}
 
-Validated YAML configuration for pure-algebraic 2D endwall surface deformation.
+Validated YAML configuration for optional Stage-2 boundary-layer-aware variational
+post-smoothing (`E_core + E_BL + C² E_det`). Inlet/outlet and fixed wall patches remain
+strictly fixed at Stage 1, while configured sliding surfaces move tangentially with
+zero normal error on the deformed parametric geometry.
 """
-struct EndwallFollowConfig{T <: AbstractFloat}
-    mode::Symbol
-    metric::Symbol
-    local_rotation_2d::Bool
-    alpha_2d::T
-    freeze_u_on_patches::Vector{String}
-    freeze_theta_on_patches::Vector{String}
+struct PostSmoothingConfig{T <: AbstractFloat}
+    enabled::Bool
+    target_scaled_jacobian::T
+    bl_weight::T
+    untangle_weight::T
+    grad_tol::T
+    max_newton_iter::Int
+end
+
+function PostSmoothingConfig(;
+        enabled::Bool = false,
+        target_scaled_jacobian::Float64 = 0.10,
+        bl_weight::Float64 = 1.0,
+        untangle_weight::Float64 = 100.0,
+        grad_tol::Float64 = 1.0e-8,
+        max_newton_iter::Int = 50
+)
+    return PostSmoothingConfig{Float64}(
+        enabled, target_scaled_jacobian, bl_weight, untangle_weight, grad_tol,
+        max_newton_iter
+    )
+end
+
+@inline function _is_default_post_smoothing(ps::PostSmoothingConfig)::Bool
+    return !ps.enabled &&
+           ps.target_scaled_jacobian == 0.10 &&
+           ps.bl_weight == 1.0 &&
+           ps.untangle_weight == 100.0 &&
+           ps.grad_tol == 1.0e-8 &&
+           ps.max_newton_iter == 50
 end
 
 """
     IDWarpConfig{T <: AbstractFloat}
 
-Validated YAML configuration for volume IDWarp deformation and optional 2D endwall
-surface following.
+Validated YAML configuration for volume IDWarp deformation and optional Stage-2
+variational post-smoothing.
 """
 struct IDWarpConfig{T <: AbstractFloat}
     rotation_extractor::Symbol
@@ -28,49 +54,69 @@ struct IDWarpConfig{T <: AbstractFloat}
     error_tol::T
     pushup_mode::Symbol
     n_chunks::Int
-    endwall_follow::Union{Nothing, EndwallFollowConfig{T}}
+    post_smoothing::PostSmoothingConfig{T}
 end
 
 const _IDWARP_KEYS = Set{String}([
     "rotation_extractor", "a_exp", "b_exp", "alpha", "l_def_factor",
-    "leaf_size", "error_tol", "pushup_mode", "n_chunks", "endwall_follow"
+    "leaf_size", "error_tol", "pushup_mode", "n_chunks", "post_smoothing"
 ])
-const _ENDWALL_FOLLOW_KEYS = Set{String}([
-    "mode", "metric", "local_rotation_2d", "alpha_2d",
-    "freeze_u_on_patches", "freeze_theta_on_patches"
+const _POST_SMOOTHING_KEYS = Set{String}([
+    "enabled", "target_scaled_jacobian", "bl_weight", "untangle_weight",
+    "grad_tol", "max_newton_iter"
 ])
 
-function _parse_endwall_follow_config(val)::EndwallFollowConfig{Float64}
+function _parse_post_smoothing_config(val)::PostSmoothingConfig{Float64}
     val isa AbstractDict ||
-        throw(ConfigError("Expected a YAML mapping for `idwarp.endwall_follow`."))
-    _reject_unknown_keys(val, _ENDWALL_FOLLOW_KEYS, "`idwarp.endwall_follow`")
+        throw(ConfigError("Expected a YAML mapping for `idwarp.post_smoothing`."))
+    _reject_unknown_keys(val, _POST_SMOOTHING_KEYS, "`idwarp.post_smoothing`")
 
-    mode_s = lowercase(_optional_string(val, "mode", "idw_2d"))
-    mode_s in ("idw_2d", "none") ||
-        throw(ConfigError("Invalid `idwarp.endwall_follow.mode`: \"$mode_s\" (expected idw_2d or none)."))
-    metric_s = lowercase(_optional_string(val, "metric", "auto"))
-    metric_s in ("auto", "conformal", "arc_length") ||
-        throw(ConfigError("Invalid `idwarp.endwall_follow.metric`: \"$metric_s\" (expected auto, conformal, or arc_length)."))
-    local_rot = _optional_bool(val, "local_rotation_2d", true, "idwarp.endwall_follow.local_rotation_2d")
-    alpha_2d = _optional_float(val, "alpha_2d", 0.20, "idwarp.endwall_follow.alpha_2d")
-    alpha_2d > 0.0 ||
-        throw(ConfigError("`idwarp.endwall_follow.alpha_2d` must be > 0, got $alpha_2d."))
-    fu_raw = get(val, "freeze_u_on_patches", nothing)
-    fu = fu_raw === nothing ? String[] :
-         _parse_string_vec(fu_raw, "idwarp.endwall_follow.freeze_u_on_patches")
-    ft_raw = get(val, "freeze_theta_on_patches", nothing)
-    ft = ft_raw === nothing ? String[] :
-         _parse_string_vec(ft_raw, "idwarp.endwall_follow.freeze_theta_on_patches")
-    return EndwallFollowConfig{Float64}(
-        Symbol(mode_s), Symbol(metric_s), local_rot, alpha_2d, fu, ft
+    enabled = _optional_bool(val, "enabled", false, "idwarp.post_smoothing.enabled")
+    target_sj = _optional_float(
+        val, "target_scaled_jacobian", 0.10, "idwarp.post_smoothing.target_scaled_jacobian"
+    )
+    bl_weight = _optional_float(val, "bl_weight", 1.0, "idwarp.post_smoothing.bl_weight")
+    untangle_weight = _optional_float(
+        val, "untangle_weight", 100.0, "idwarp.post_smoothing.untangle_weight"
+    )
+    grad_tol = _optional_float(val, "grad_tol", 1.0e-8, "idwarp.post_smoothing.grad_tol")
+    max_newton_iter = _optional_int(
+        val, "max_newton_iter", 50, "idwarp.post_smoothing.max_newton_iter"
+    )
+
+    0.0 < target_sj < 1.0 || throw(
+        ConfigError(
+        "`idwarp.post_smoothing.target_scaled_jacobian` must satisfy 0 < value < 1, got $target_sj."
+    )
+    )
+    bl_weight >= 0.0 || throw(
+        ConfigError(
+        "`idwarp.post_smoothing.bl_weight` must be >= 0, got $bl_weight."
+    )
+    )
+    untangle_weight >= 0.0 || throw(
+        ConfigError(
+        "`idwarp.post_smoothing.untangle_weight` must be >= 0, got $untangle_weight."
+    )
+    )
+    grad_tol > 0.0 || throw(
+        ConfigError("`idwarp.post_smoothing.grad_tol` must be > 0, got $grad_tol.")
+    )
+    max_newton_iter >= 1 || throw(
+        ConfigError(
+        "`idwarp.post_smoothing.max_newton_iter` must be >= 1, got $max_newton_iter."
+    )
+    )
+    return PostSmoothingConfig{Float64}(
+        enabled, target_sj, bl_weight, untangle_weight, grad_tol, max_newton_iter
     )
 end
 
 """
     parse_idwarp_config(raw_dict::AbstractDict) -> Union{Nothing, IDWarpConfig{Float64}}
 
-Parse and validate the optional `idwarp:` YAML section. Returns `nothing` when absent
-for full backward compatibility. Throws `ConfigError` on unknown keys or invalid values.
+Parse and validate the optional `idwarp:` YAML section. Returns `nothing` when absent.
+Throws `ConfigError` on unknown keys or invalid values.
 """
 function parse_idwarp_config(raw_dict::AbstractDict)::Union{Nothing, IDWarpConfig{Float64}}
     sec = get(raw_dict, "idwarp", nothing)
@@ -113,12 +159,12 @@ function parse_idwarp_config(raw_dict::AbstractDict)::Union{Nothing, IDWarpConfi
         v
     end
 
-    ew_raw = get(sec, "endwall_follow", nothing)
-    ew = ew_raw === nothing ? nothing : _parse_endwall_follow_config(ew_raw)
+    ps_raw = get(sec, "post_smoothing", nothing)
+    ps = ps_raw === nothing ? PostSmoothingConfig() : _parse_post_smoothing_config(ps_raw)
 
     return IDWarpConfig{Float64}(
         Symbol(ext_s), a_exp, b_exp, alpha, l_def_factor, leaf_size, error_tol,
-        Symbol(push_s), n_chunks, ew
+        Symbol(push_s), n_chunks, ps
     )
 end
 
@@ -132,6 +178,22 @@ function build_idwarp_options(cfg::IDWarpConfig)::IDWarpOptions{Float64}
         cfg.a_exp, cfg.b_exp, cfg.alpha, cfg.l_def_factor,
         cfg.leaf_size, cfg.error_tol, cfg.pushup_mode,
         cfg.rotation_extractor, cfg.n_chunks
+    )
+end
+
+"""
+    build_post_smoothing_options(cfg::Union{Nothing, IDWarpConfig}) -> PostSmoothingOptions{Float64}
+
+Convert a validated [`IDWarpConfig`](@ref) into runtime [`PostSmoothingOptions`](@ref).
+"""
+function build_post_smoothing_options(
+        cfg::Union{Nothing, IDWarpConfig}
+)::PostSmoothingOptions{Float64}
+    cfg === nothing && return PostSmoothingOptions()
+    ps = cfg.post_smoothing
+    return PostSmoothingOptions{Float64}(
+        ps.enabled, ps.target_scaled_jacobian, ps.bl_weight,
+        ps.untangle_weight, ps.grad_tol, ps.max_newton_iter
     )
 end
 
