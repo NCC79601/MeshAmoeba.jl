@@ -71,7 +71,10 @@ struct _BLEdgeStencil{T <: AbstractFloat}
     ref_idx::Int
     gw::Int
     gl::Int
-    we_scale::T
+    l0_sq::T
+    inv_deg::T
+    s_blend::T
+    h_a::T
     e0::SVector{3, T}
 end
 
@@ -159,6 +162,13 @@ struct PostSmoothingPlan{T <: AbstractFloat, S}
     # Compact root boundary faces & marched BL edges
     bl_refs::Vector{_BLRefFace{T}}
     bl_edges::Vector{_BLEdgeStencil{T}}
+    # Aggregated unique undirected edges (core ∪ BL, oriented u < v) for single-pass assembly/eval
+    agg_u::Vector{Int}
+    agg_v::Vector{Int}
+    agg_slots::Matrix{Int}
+    core_to_agg::Vector{Int}
+    bl_to_agg::Vector{Int}
+    bl_flip::BitVector
     # Corner validity table (all Hex8/Penta6/Tetra4/Pyra5 corners touching >= 1 moving DOF)
     cor_v::Matrix{Int}
     cor_s::Vector{T}
@@ -168,8 +178,6 @@ struct PostSmoothingPlan{T <: AbstractFloat, S}
     csr_colptr::Vector{Int}
     csr_rowval::Vector{Int}
     # Precomputed O(1) scatter slot indices (+slot if da>=db, -slot transpose if da<db, 0 fixed)
-    core_slots::Matrix{Int}
-    bl_slots::Matrix{Int}
     cor_slots::Matrix{Int}
     # Baseline coordinates (Const)
     X0::Matrix{T}
@@ -478,7 +486,13 @@ function _mo_build_patch_face_sets(
     return qset, tset, vset
 end
 
-# Build compact _BLRefFace table + lockstep multi-layer marched BL edges with pure-Hex8 gap curtain.
+@inline function _mo_smoothstep3(xi::T)::T where {T <: AbstractFloat}
+    t = clamp(xi, zero(T), one(T))
+    return t * t * (T(3) - T(2) * t)
+end
+
+# Build compact _BLRefFace table + deterministic multi-layer marched BL edges
+# with pure-Hex8 gap-curtain continuation, edge-degree averaging, and smoothstep blending.
 function _mo_build_marched_bl!(
         zone::UnstructuredZone{T},
         X0::AbstractMatrix{T},
@@ -489,10 +503,9 @@ function _mo_build_marched_bl!(
         slide_wall_t::Set{NTuple{3, Int}},
         slide_wall_v::Set{Int},
         raw_v2f::Vector{Int};
-        k_bl::Int = 14,
-        k_gap::Int = 24,
-        bl_decay::T = T(0.80),
-        bl_ar_max::T = T(0.65)
+        k_bl::Int = 18,
+        m_inner::Int = 3,
+        k_gap::Int = 24
 )::Tuple{
         Vector{_BLRefFace{T}}, Vector{_BLEdgeStencil{T}}, Set{Tuple{Int, Int}}} where {T}
     nc = n_cells(zone)
@@ -503,73 +516,85 @@ function _mo_build_marched_bl!(
             push!(v_cells[v], e)
         end
     end
-    bl_refs = _BLRefFace{T}[]
-    # (n_e, ref_idx, wv, ov, l_par0, cell_e, is_fixed_wall, is_curtain)
-    cols = Tuple{Int, Int, NTuple{4, Int}, NTuple{4, Int}, T, Int, Bool, Bool}[]
-    edge_to_fixed_ref = Dict{Tuple{Int, Int}, Int}()
 
+    # Collect wall faces sorted by canonical vertex tuple for cell-order invariance.
+    raw_hex_faces = Tuple{NTuple{4, Int}, Int, Int, Bool}[]
+    raw_tri_faces = Tuple{NTuple{3, Int}, Int, Int, Bool}[]
     @inbounds for e in 1:nc
         ct = zone.cell_types[e]
         cv = cell_vertices(zone, e)
         if ct == CGNS_HEXA_8
             for fi in 1:6
                 ft = _MO_HEX_FACES[fi]
-                wv = (cv[ft[1]], cv[ft[2]], cv[ft[3]], cv[ft[4]])
-                fk = _mo_canon_face4(wv[1], wv[2], wv[3], wv[4])
+                fk = _mo_canon_face4(cv[ft[1]], cv[ft[2]], cv[ft[3]], cv[ft[4]])
                 is_fx = fk in fixed_wall_q
                 is_sl = fk in slide_wall_q
                 (is_fx || is_sl) || continue
-                ot = _MO_HEX_OPP[fi]
-                ov = (cv[ot[1]], cv[ot[2]], cv[ot[3]], cv[ot[4]])
-                p0 = ntuple(k -> _mo_get_pt(X0, wv[k]), 4)
-                op0 = T(0.25) * (_mo_get_pt(X0, ov[1]) + _mo_get_pt(X0, ov[2]) +
-                       _mo_get_pt(X0, ov[3]) + _mo_get_pt(X0, ov[4]))
-                cf0 = T(0.25) * (p0[1] + p0[2] + p0[3] + p0[4])
-                n_sign = dot(cross(p0[3] - p0[1], p0[4] - p0[2]), op0 - cf0) < zero(T) ?
-                         -one(T) : one(T)
-                Q0 = _mo_face_triad_quad(p0[1], p0[2], p0[3], p0[4], n_sign)
-                push!(bl_refs, _BLRefFace{T}(true, wv, n_sign, Q0'))
-                r_idx = length(bl_refs)
-                l_par = T(0.25) * (norm(p0[2] - p0[1]) + norm(p0[3] - p0[2]) +
-                         norm(p0[4] - p0[3]) + norm(p0[1] - p0[4]))
-                push!(cols, (4, r_idx, wv, ov, max(l_par, T(1.0e-12)), e, is_fx, false))
+                push!(raw_hex_faces, (fk, e, fi, is_fx))
             end
         elseif ct == CGNS_PENTA_6
             for fi in 1:2
                 ft = _MO_PEN_TRI_FACES[fi]
-                wv3 = (cv[ft[1]], cv[ft[2]], cv[ft[3]])
-                fk = _mo_canon_face3(wv3[1], wv3[2], wv3[3])
+                fk = _mo_canon_face3(cv[ft[1]], cv[ft[2]], cv[ft[3]])
                 is_fx = fk in fixed_wall_t
                 is_sl = fk in slide_wall_t
                 (is_fx || is_sl) || continue
-                ot = _MO_PEN_TRI_OPP[fi]
-                wv = (wv3[1], wv3[2], wv3[3], wv3[1])
-                ov = (cv[ot[1]], cv[ot[2]], cv[ot[3]], 0)
-                p0 = ntuple(k -> _mo_get_pt(X0, wv3[k]), 3)
-                op0 = (_mo_get_pt(X0, ov[1]) + _mo_get_pt(X0, ov[2]) +
-                       _mo_get_pt(X0, ov[3])) / T(3)
-                cf0 = (p0[1] + p0[2] + p0[3]) / T(3)
-                n_sign = dot(cross(p0[2] - p0[1], p0[3] - p0[1]), op0 - cf0) < zero(T) ?
-                         -one(T) : one(T)
-                Q0 = _mo_face_triad_tri(p0[1], p0[2], p0[3], n_sign)
-                push!(bl_refs, _BLRefFace{T}(false, wv, n_sign, Q0'))
-                r_idx = length(bl_refs)
-                l_par = (norm(p0[2] - p0[1]) + norm(p0[3] - p0[2]) +
-                         norm(p0[1] - p0[3])) / T(3)
-                push!(cols, (3, r_idx, wv, ov, max(l_par, T(1.0e-12)), e, is_fx, false))
+                push!(raw_tri_faces, (fk, e, fi, is_fx))
             end
         end
     end
+    sort!(raw_hex_faces; by = first)
+    sort!(raw_tri_faces; by = first)
 
-    # Pure-topological extruded gap-stack detection & pure-Hex8 virtual curtain continuation.
-    # Strictly empty when no fixed cap faces bridge a narrow gap to a sliding wall.
+    bl_refs = _BLRefFace{T}[]
+    # (n_e, ref_idx, wv, ov, cell_e, is_fixed_wall)
+    cols = Tuple{Int, Int, NTuple{4, Int}, NTuple{4, Int}, Int, Bool}[]
+    @inbounds for (_, e, fi, is_fx) in raw_hex_faces
+        cv = cell_vertices(zone, e)
+        ft = _MO_HEX_FACES[fi]
+        ot = _MO_HEX_OPP[fi]
+        wv = (cv[ft[1]], cv[ft[2]], cv[ft[3]], cv[ft[4]])
+        ov = (cv[ot[1]], cv[ot[2]], cv[ot[3]], cv[ot[4]])
+        p0 = ntuple(k -> _mo_get_pt(X0, wv[k]), 4)
+        op0 = T(0.25) * (_mo_get_pt(X0, ov[1]) + _mo_get_pt(X0, ov[2]) +
+               _mo_get_pt(X0, ov[3]) + _mo_get_pt(X0, ov[4]))
+        cf0 = T(0.25) * (p0[1] + p0[2] + p0[3] + p0[4])
+        n_sign = dot(cross(p0[3] - p0[1], p0[4] - p0[2]), op0 - cf0) < zero(T) ?
+                 -one(T) : one(T)
+        Q0 = _mo_face_triad_quad(p0[1], p0[2], p0[3], p0[4], n_sign)
+        push!(bl_refs, _BLRefFace{T}(true, wv, n_sign, Q0'))
+        push!(cols, (4, length(bl_refs), wv, ov, e, is_fx))
+    end
+    @inbounds for (_, e, fi, is_fx) in raw_tri_faces
+        cv = cell_vertices(zone, e)
+        ft = _MO_PEN_TRI_FACES[fi]
+        ot = _MO_PEN_TRI_OPP[fi]
+        wv3 = (cv[ft[1]], cv[ft[2]], cv[ft[3]])
+        wv = (wv3[1], wv3[2], wv3[3], wv3[1])
+        ov = (cv[ot[1]], cv[ot[2]], cv[ot[3]], 0)
+        p0 = ntuple(k -> _mo_get_pt(X0, wv3[k]), 3)
+        op0 = (_mo_get_pt(X0, ov[1]) + _mo_get_pt(X0, ov[2]) +
+               _mo_get_pt(X0, ov[3])) / T(3)
+        cf0 = (p0[1] + p0[2] + p0[3]) / T(3)
+        n_sign = dot(cross(p0[2] - p0[1], p0[3] - p0[1]), op0 - cf0) < zero(T) ?
+                 -one(T) : one(T)
+        Q0 = _mo_face_triad_tri(p0[1], p0[2], p0[3], n_sign)
+        push!(bl_refs, _BLRefFace{T}(false, wv, n_sign, Q0'))
+        push!(cols, (3, length(bl_refs), wv, ov, e, is_fx))
+    end
+
+    # Direct topological extruded-stack correspondence for narrow-gap curtains:
+    # retain ordered layer chains from fixed cap faces to sliding walls and match
+    # perimeter lateral edges directly to adjacent non-gap fixed wall references
+    # (zero BFS, zero normal-dot cutoff).
     in_gap_stack = falses(nc)
-    n_gap_cap = 0
+    stacks = Tuple{Int, Vector{Int}, Vector{NTuple{4, Int}}}[]
     if !isempty(slide_wall_v) && !isempty(fixed_wall_v)
         for ci in eachindex(cols)
-            n_e, _, _, ov0, _, e0, is_fx, _ = cols[ci]
+            n_e, _, wv0, ov0, e0, is_fx = cols[ci]
             is_fx || continue
-            stack = Int[e0]
+            sc = Int[e0]
+            lns = NTuple{4, Int}[wv0, ov0]
             co = ov0
             ce = e0
             hit = false
@@ -587,173 +612,226 @@ function _mo_build_marched_bl!(
                 end
                 ne, _, no = _mo_find_next_cell(zone, v_cells, co, n_e, ce)
                 ne == 0 && break
-                push!(stack, ne)
+                push!(sc, ne)
+                push!(lns, no)
                 co = no
                 ce = ne
             end
             if hit
-                n_gap_cap += 1
-                for ec in stack
+                for ec in sc
                     in_gap_stack[ec] = true
                 end
+                push!(stacks, (n_e, sc, lns))
             end
         end
     end
 
-    if n_gap_cap > 0
-        # Map fixed non-gap lateral wall edges only so gap cap faces never overwrite side references.
+    curtain_out = Tuple{
+        NTuple{4, Int}, Int, Int, NTuple{4, Int}, NTuple{4, Int}, NTuple{4, T}}[]
+    curtain_in = Tuple{
+        NTuple{4, Int}, Int, Int, NTuple{4, Int}, NTuple{4, Int}, NTuple{4, T}}[]
+    if !isempty(stacks)
+        edge_to_fixed_refs = Dict{Tuple{Int, Int}, Vector{Int}}()
         for ci in eachindex(cols)
-            n_e, r_idx, wv, _, _, e0, is_fx, _ = cols[ci]
+            n_e, r_idx, wv, _, e0, is_fx = cols[ci]
             (is_fx && n_e == 4 && !in_gap_stack[e0]) || continue
             for (a, b) in ((wv[1], wv[2]), (wv[2], wv[3]), (wv[3], wv[4]), (wv[4], wv[1]))
-                edge_to_fixed_ref[a < b ? (a, b) : (b, a)] = r_idx
-            end
-        end
-        gap_qfaces = Tuple{Int, NTuple{4, Int}, NTuple{4, Int}}[]
-        seen_f = Set{NTuple{4, Int}}()
-        edge_to_cf = Dict{Tuple{Int, Int}, Vector{Int}}()
-        @inbounds for e_in in 1:nc
-            in_gap_stack[e_in] || continue
-            ct_in = zone.cell_types[e_in]
-            cv_in = cell_vertices(zone, e_in)
-            qlist = ct_in == CGNS_PENTA_6 ? _MO_PEN_QUAD_FACES :
-                    (ct_in == CGNS_HEXA_8 ? _MO_HEX_FACES : ())
-            for qf in qlist
-                fv = (cv_in[qf[1]], cv_in[qf[2]], cv_in[qf[3]], cv_in[qf[4]])
-                fk = _mo_canon_face4(fv[1], fv[2], fv[3], fv[4])
-                fk in seen_f && continue
-                e_out, wv_o, ov_o = _mo_find_next_cell(zone, v_cells, fv, 4, e_in)
-                (e_out == 0 || in_gap_stack[e_out]) && continue
-                push!(seen_f, fk)
-                push!(gap_qfaces, (e_out, wv_o, ov_o))
-                cidx = length(gap_qfaces)
-                for (a, b) in ((fv[1], fv[2]), (fv[2], fv[3]),
-                    (fv[3], fv[4]), (fv[4], fv[1]))
-                    ek = a < b ? (a, b) : (b, a)
-                    push!(get!(edge_to_cf, ek, Int[]), cidx)
-                end
-            end
-        end
-        cf_ref = zeros(Int, length(gap_qfaces))
-        queue = Int[]
-        for (ek, cids) in edge_to_cf
-            if haskey(edge_to_fixed_ref, ek) && (ek[1] in fixed_wall_v) &&
-               (ek[2] in fixed_wall_v)
-                ri = edge_to_fixed_ref[ek]
-                for ci in cids
-                    if cf_ref[ci] == 0
-                        cf_ref[ci] = ri
-                        push!(queue, ci)
-                    end
-                end
-            end
-        end
-        head = 1
-        while head <= length(queue)
-            ci = queue[head]
-            head += 1
-            _, fv, _ = gap_qfaces[ci]
-            ri = cf_ref[ci]
-            n1 = cross(_mo_get_pt(X0, fv[3]) - _mo_get_pt(X0, fv[1]),
-                _mo_get_pt(X0, fv[4]) - _mo_get_pt(X0, fv[2]))
-            nn1 = norm(n1)
-            for (a, b) in ((fv[1], fv[2]), (fv[2], fv[3]), (fv[3], fv[4]), (fv[4], fv[1]))
                 ek = a < b ? (a, b) : (b, a)
-                cids = get(edge_to_cf, ek, Int[])
-                length(cids) == 2 || continue
-                for cj in cids
-                    (cj == ci || cf_ref[cj] != 0) && continue
-                    _, fv2, _ = gap_qfaces[cj]
-                    n2 = cross(_mo_get_pt(X0, fv2[3]) - _mo_get_pt(X0, fv2[1]),
-                        _mo_get_pt(X0, fv2[4]) - _mo_get_pt(X0, fv2[2]))
-                    nn2 = norm(n2)
-                    if abs(dot(n1, n2)) / max(nn1 * nn2, T(1.0e-30)) > T(0.85)
-                        cf_ref[cj] = ri
-                        push!(queue, cj)
+                push!(get!(edge_to_fixed_refs, ek, Int[]), r_idx)
+            end
+        end
+        for (_, ris) in edge_to_fixed_refs
+            sort!(unique!(ris))
+        end
+        seen_out = Set{Tuple{NTuple{4, Int}, Int}}()
+        seen_in = Set{Tuple{NTuple{4, Int}, Int}}()
+        for (n_e, sc, lns) in stacks
+            nl = length(sc)
+            z_chain = zeros(T, n_e, nl + 1)
+            @inbounds for k in 1:nl, a in 1:n_e
+
+                z_chain[a, k + 1] = z_chain[a, k] +
+                                    norm(_mo_get_pt(X0, lns[k + 1][a]) -
+                                         _mo_get_pt(X0, lns[k][a]))
+            end
+            for a in 1:n_e
+                b = mod1(a + 1, n_e)
+                va0, vb0 = lns[1][a], lns[1][b]
+                ek0 = va0 < vb0 ? (va0, vb0) : (vb0, va0)
+                ris = get(edge_to_fixed_refs, ek0, Int[])
+                isempty(ris) && continue
+                for k in 1:nl
+                    e_k = sc[k]
+                    fv = (lns[k][a], lns[k][b], lns[k + 1][b], lns[k + 1][a])
+                    fk = _mo_canon_face4(fv[1], fv[2], fv[3], fv[4])
+                    z_fv = (
+                        z_chain[a, k], z_chain[b, k], z_chain[b, k + 1], z_chain[a, k + 1])
+                    e_out, wv_o, ov_o = _mo_find_next_cell(zone, v_cells, fv, 4, e_k)
+                    (e_out == 0 || in_gap_stack[e_out]) && continue
+                    e_in_chk, wv_i, ov_i = _mo_find_next_cell(zone, v_cells, fv, 4, e_out)
+                    for ri in ris
+                        if !((fk, ri) in seen_out)
+                            push!(seen_out, (fk, ri))
+                            push!(curtain_out, (fk, ri, e_out, wv_o, ov_o, z_fv))
+                        end
+                        if e_in_chk == e_k && !((fk, ri) in seen_in)
+                            push!(seen_in, (fk, ri))
+                            push!(curtain_in, (fk, ri, e_k, wv_i, ov_i, z_fv))
+                        end
                     end
                 end
             end
         end
-        for ci in eachindex(gap_qfaces)
-            ri = cf_ref[ci]
-            ri == 0 && continue
-            e_out, wv, ov = gap_qfaces[ci]
-            p0 = ntuple(k -> _mo_get_pt(X0, wv[k]), 4)
-            l_par = T(0.25) * (norm(p0[2] - p0[1]) + norm(p0[3] - p0[2]) +
-                     norm(p0[4] - p0[3]) + norm(p0[1] - p0[4]))
-            push!(cols, (4, ri, wv, ov, max(l_par, T(1.0e-12)), e_out, true, true))
-        end
+        sort!(curtain_out; by = x -> (x[1], x[2]))
+        sort!(curtain_in; by = x -> (x[1], x[2]))
     end
 
-    # Lockstep BFS march: k_bl layers for fixed walls & curtain; 1 layer only for sliding walls.
-    claimed_edges = Set{Tuple{Int, Int}}()
-    bl_edges = _BLEdgeStencil{T}[]
-    active = trues(length(cols))
-    cur_w = NTuple{4, Int}[c[3] for c in cols]
-    cur_o = NTuple{4, Int}[c[4] for c in cols]
-    cur_e = Int[c[6] for c in cols]
-    max_layers = isempty(slide_wall_v) ? 1 : k_bl
-    for m in 1:max_layers
-        wm_fac = bl_decay^(m - 1)
+    # Zone-global K_eff = min(k_bl, median(M_topo)) over multilayer columns only
+    # (excluding m=1-only sliding wall columns and cap faces inside gap stacks).
+    has_multilayer = !isempty(slide_wall_v)
+    k_eff = k_bl
+    if has_multilayer
+        topo_depths = Int[]
         for ci in eachindex(cols)
-            active[ci] || continue
-            n_e, r_idx, _, _, l_par, _, is_fx, is_curtain = cols[ci]
-            if (!is_fx && !is_curtain && m > 1)
-                active[ci] = false
-                continue
+            n_e, _, _, ov0, e0, is_fx = cols[ci]
+            (is_fx && !in_gap_stack[e0]) || continue
+            ce = e0
+            co = ov0
+            d_m = 1
+            for m in 2:k_bl
+                ne, _, no = _mo_find_next_cell(zone, v_cells, co, n_e, ce)
+                (ne == 0 || in_gap_stack[ne]) && break
+                d_m = m
+                ce = ne
+                co = no
             end
-            if !is_curtain && m > 1 && in_gap_stack[cur_e[ci]]
-                active[ci] = false
-                continue
+            push!(topo_depths, d_m)
+        end
+        for (_, _, e0, _, ov0, _) in curtain_out
+            ce = e0
+            co = ov0
+            d_m = 1
+            for m in 2:k_bl
+                ne, _, no = _mo_find_next_cell(zone, v_cells, co, 4, ce)
+                (ne == 0 || in_gap_stack[ne]) && break
+                d_m = m
+                ce = ne
+                co = no
             end
-            wv = cur_w[ci]
-            ov = cur_o[ci]
+            push!(topo_depths, d_m)
+        end
+        if !isempty(topo_depths)
+            sort!(topo_depths)
+            nd = length(topo_depths)
+            med_d = isodd(nd) ? topo_depths[(nd + 1) >>> 1] :
+                    div(topo_depths[nd >>> 1] + topo_depths[(nd >>> 1) + 1] + 1, 2)
+            k_eff = min(k_bl, max(m_inner + 1, med_d))
+        end
+    end
+    max_layers = has_multilayer ? k_eff : 1
+
+    # Symmetric column marching with 1/deg(u, v) edge-level averaging:
+    # never kill a column due to another column claiming an edge.
+    raw_stencils = _BLEdgeStencil{T}[]
+    edge_deg = Dict{Tuple{Int, Int}, Int}()
+    claimed_edges = Set{Tuple{Int, Int}}()
+    den_s = T(max(k_eff - m_inner, 1))
+    @inbounds for ci in eachindex(cols)
+        n_e, r_idx, wv, ov, e0, is_fx = cols[ci]
+        bf = bl_refs[r_idx]
+        n0 = SVector{3, T}(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
+        ce = e0
+        cw = wv
+        co = ov
+        m_cap = is_fx ? max_layers : 1
+        for m in 1:m_cap
+            (m > 1 && in_gap_stack[ce]) && break
             if m > 1
-                ne, w_next, o_next = _mo_find_next_cell(zone, v_cells, ov, n_e, cur_e[ci])
-                if ne == 0 || in_gap_stack[ne]
-                    active[ci] = false
-                    continue
-                end
-                wv = w_next
-                ov = o_next
-                cur_e[ci] = ne
-                cur_w[ci] = wv
-                cur_o[ci] = ov
+                ne, wn, on = _mo_find_next_cell(zone, v_cells, co, n_e, ce)
+                (ne == 0 || in_gap_stack[ne]) && break
+                ce = ne
+                cw = wn
+                co = on
             end
-            hm = zero(T)
-            @inbounds for k in 1:n_e
-                hm += norm(_mo_get_pt(X0, ov[k]) - _mo_get_pt(X0, wv[k]))
-            end
-            hm /= T(n_e)
-            if m > 1 && hm / l_par >= bl_ar_max
-                active[ci] = false
-                continue
-            end
-            any_cl = false
+            s_val = (has_multilayer && m > m_inner) ?
+                    _mo_smoothstep3(T(m - m_inner) / den_s) : zero(T)
             for k in 1:n_e
-                gw, gl = wv[k], ov[k]
-                if (gw < gl ? (gw, gl) : (gl, gw)) in claimed_edges
-                    any_cl = true
-                    break
-                end
-            end
-            if any_cl
-                active[ci] = false
-                continue
-            end
-            we_s = wm_fac / max(hm * hm, T(1.0e-24))
-            for k in 1:n_e
-                gw, gl = wv[k], ov[k]
-                push!(claimed_edges, gw < gl ? (gw, gl) : (gl, gw))
+                gw, gl = cw[k], co[k]
+                ek = gw < gl ? (gw, gl) : (gl, gw)
+                push!(claimed_edges, ek)
                 (raw_v2f[gw] == 0 && raw_v2f[gl] == 0) && continue
+                edge_deg[ek] = get(edge_deg, ek, 0) + 1
+                e0_v = _mo_get_pt(X0, gl) - _mo_get_pt(X0, gw)
                 push!(
-                    bl_edges,
+                    raw_stencils,
                     _BLEdgeStencil{T}(
-                        r_idx, gw, gl, we_s, _mo_get_pt(X0, gl) - _mo_get_pt(X0, gw)
+                        r_idx, gw, gl, dot(e0_v, e0_v), one(T), s_val, dot(n0, e0_v), e0_v
                     )
                 )
             end
         end
+    end
+
+    # Two-sided harmonic continuation across the virtual gap curtain:
+    # lambda(x, z) = 0.5 + atan(x, z) / pi, s_eff = 1 - lambda * (1 - s_g4),
+    # with x > 0 outward from the curtain and x < 0 inward inside gap stacks.
+    function march_curtain!(curtain_list, inward::Bool)
+        x_dir = inward ? -one(T) : one(T)
+        @inbounds for (_, r_idx, e0, wv0, ov0, z_fv) in curtain_list
+            bf = bl_refs[r_idx]
+            n0 = SVector{3, T}(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
+            ce = e0
+            cw = wv0
+            co = ov0
+            x_cum = (zero(T), zero(T), zero(T), zero(T))
+            for m in 1:max_layers
+                if m > 1
+                    ne, wn, on = _mo_find_next_cell(zone, v_cells, co, 4, ce)
+                    (ne == 0 || (inward ? !in_gap_stack[ne] : in_gap_stack[ne])) && break
+                    ce = ne
+                    cw = wn
+                    co = on
+                end
+                s_g4 = (has_multilayer && m > m_inner) ?
+                       _mo_smoothstep3(T(m - m_inner) / den_s) : zero(T)
+                x_next = ntuple(4) do k
+                    x_cum[k] + x_dir * norm(_mo_get_pt(X0, co[k]) - _mo_get_pt(X0, cw[k]))
+                end
+                for k in 1:4
+                    # Orient inward edges outward (co -> cw) so dot(n0, e0_v) > 0 matches outward.
+                    gw, gl = inward ? (co[k], cw[k]) : (cw[k], co[k])
+                    ek = gw < gl ? (gw, gl) : (gl, gw)
+                    push!(claimed_edges, ek)
+                    (raw_v2f[gw] == 0 && raw_v2f[gl] == 0) && continue
+                    x_mid = T(0.5) * (x_cum[k] + x_next[k])
+                    z_mid = max(z_fv[k], zero(T))
+                    lam = T(0.5) + atan(x_mid, z_mid) / T(pi)
+                    s_eff = one(T) - lam * (one(T) - s_g4)
+                    edge_deg[ek] = get(edge_deg, ek, 0) + 1
+                    e0_v = _mo_get_pt(X0, gl) - _mo_get_pt(X0, gw)
+                    push!(
+                        raw_stencils,
+                        _BLEdgeStencil{T}(
+                            r_idx, gw, gl, dot(e0_v, e0_v), one(T), s_eff, dot(n0, e0_v),
+                            e0_v
+                        )
+                    )
+                end
+                x_cum = x_next
+            end
+        end
+    end
+    march_curtain!(curtain_out, false)
+    march_curtain!(curtain_in, true)
+
+    bl_edges = Vector{_BLEdgeStencil{T}}(undef, length(raw_stencils))
+    @inbounds for i in eachindex(raw_stencils)
+        st = raw_stencils[i]
+        ek = st.gw < st.gl ? (st.gw, st.gl) : (st.gl, st.gw)
+        bl_edges[i] = _BLEdgeStencil{T}(
+            st.ref_idx, st.gw, st.gl, st.l0_sq, one(T) / T(edge_deg[ek]),
+            st.s_blend, st.h_a, st.e0
+        )
     end
     return bl_refs, bl_edges, claimed_edges
 end
@@ -778,10 +856,9 @@ function build_post_smoothing_plan(
         fixed_wall_patch_names::Vector{String} = String[],
         slide_patch_names::Vector{String} = String[],
         slide_surface::S = nothing,
-        k_bl::Int = 14,
-        k_gap::Int = 24,
-        bl_decay::Real = 0.80,
-        bl_ar_max::Real = 0.65
+        k_bl::Int = 18,
+        m_inner::Int = 3,
+        k_gap::Int = 24
 )::PostSmoothingPlan{T, S} where {T <: AbstractFloat, S}
     nv = size(X0, 2)
     per_set = Set{String}(periodic_patch_names)
@@ -899,7 +976,7 @@ function build_post_smoothing_plan(
 
     bl_refs, bl_edges, claimed_bl = _mo_build_marched_bl!(
         zone, X0, fx_q, fx_t, fx_v, sl_q, sl_t, sl_v, raw_v2f;
-        k_bl = k_bl, k_gap = k_gap, bl_decay = T(bl_decay), bl_ar_max = T(bl_ar_max)
+        k_bl = k_bl, m_inner = m_inner, k_gap = k_gap
     )
 
     edge_set = Set{Tuple{Int, Int}}()
@@ -921,7 +998,7 @@ function build_post_smoothing_plan(
     sizehint!(core_u, length(edge_set))
     sizehint!(core_v, length(edge_set))
     raw_adj = [Int[] for _ in 1:n_free]
-    for (u, v) in edge_set
+    for (u, v) in sort!(collect(edge_set))
         fu = raw_v2f[u]
         fv = raw_v2f[v]
         (fu == 0 && fv == 0) && continue
@@ -1054,29 +1131,45 @@ function build_post_smoothing_plan(
         csr_colptr[j + 1] = length(csr_rowval) + 1
     end
 
-    # Precompute O(1) CSR scatter slots for core edges, BL edges, and all 10 corner pairs.
-    core_slots = zeros(Int, 3, length(core_u))
-    @inbounds for k in eachindex(core_u)
-        du = v2dof[core_u[k]]
-        dv = v2dof[core_v[k]]
-        du > 0 && (core_slots[1, k] = csr_colptr[du])
-        dv > 0 && (core_slots[2, k] = csr_colptr[dv])
-        if du > 0 && dv > 0
-            core_slots[3, k] = du >= dv ?
-                               _mo_find_slot_raw(csr_colptr, csr_rowval, dv, du) :
-                               -_mo_find_slot_raw(csr_colptr, csr_rowval, du, dv)
-        end
-    end
-    bl_slots = zeros(Int, 3, length(bl_edges))
-    @inbounds for bi in eachindex(bl_edges)
+    # Precompute unique undirected aggregated edge table (core ∪ BL, oriented u < v)
+    # and O(1) CSR scatter slots for aggregated edges and all 10 corner pairs.
+    n_core = length(core_u)
+    n_bl = length(bl_edges)
+    agg_u = copy(core_u)
+    agg_v = copy(core_v)
+    core_to_agg = collect(1:n_core)
+    bl_to_agg = Vector{Int}(undef, n_bl)
+    bl_flip = falses(n_bl)
+    bl_edge_idx = Dict{Tuple{Int, Int}, Int}()
+    @inbounds for bi in 1:n_bl
         be = bl_edges[bi]
-        dl = v2dof[be.gl]
-        dw = v2dof[be.gw]
-        dl > 0 && (bl_slots[1, bi] = csr_colptr[dl])
-        dw > 0 && (bl_slots[2, bi] = csr_colptr[dw])
-        if dl > 0 && dw > 0
-            bl_slots[3, bi] = dl >= dw ? _mo_find_slot_raw(csr_colptr, csr_rowval, dw, dl) :
-                              -_mo_find_slot_raw(csr_colptr, csr_rowval, dl, dw)
+        if be.gw <= be.gl
+            ek = (be.gw, be.gl)
+            fl = false
+        else
+            ek = (be.gl, be.gw)
+            fl = true
+        end
+        bl_flip[bi] = fl
+        ai = get(bl_edge_idx, ek, 0)
+        if ai == 0
+            push!(agg_u, ek[1])
+            push!(agg_v, ek[2])
+            ai = length(agg_u)
+            bl_edge_idx[ek] = ai
+        end
+        bl_to_agg[bi] = ai
+    end
+    agg_slots = zeros(Int, 3, length(agg_u))
+    @inbounds for k in eachindex(agg_u)
+        du = v2dof[agg_u[k]]
+        dv = v2dof[agg_v[k]]
+        du > 0 && (agg_slots[1, k] = csr_colptr[du])
+        dv > 0 && (agg_slots[2, k] = csr_colptr[dv])
+        if du > 0 && dv > 0
+            agg_slots[3, k] = du >= dv ?
+                              _mo_find_slot_raw(csr_colptr, csr_rowval, dv, du) :
+                              -_mo_find_slot_raw(csr_colptr, csr_rowval, du, dv)
         end
     end
     cor_slots = zeros(Int, 10, nc)
@@ -1097,9 +1190,9 @@ function build_post_smoothing_plan(
         nv, n_free, free_verts, v2dof, is_slave, is_sliding, v_rot,
         slave_verts, slave_master, slave_rot, slave_dth, slide_surface,
         core_u, core_v, bl_refs, bl_edges,
+        agg_u, agg_v, agg_slots, core_to_agg, bl_to_agg, bl_flip,
         cor_v, cor_s, cor_tau0, cor_eps_sq,
-        csr_colptr, csr_rowval,
-        core_slots, bl_slots, cor_slots,
-        Matrix{T}(X0), length(bl_edges), t_sj
+        csr_colptr, csr_rowval, cor_slots,
+        Matrix{T}(X0), n_bl, t_sj
     )
 end

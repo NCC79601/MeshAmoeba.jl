@@ -155,10 +155,16 @@ function _mo_grad_full_wrt_active!(
     end
     @inbounds for bi in eachindex(plan.bl_edges)
         be = plan.bl_edges[bi]
-        we = w_bl * be.we_scale
+        bf = plan.bl_refs[be.ref_idx]
+        n0 = SVector{3, T}(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
         gw = be.gw
         gl = be.gl
-        res = (X_cur[gl] - X_cur[gw]) - bl_M[be.ref_idx] * be.e0
+        b = _mo_get_pt(XA, gl) - _mo_get_pt(XA, gw)
+        t_ij, we = _mo_bl_edge_target_weight(
+            bl_M[be.ref_idx], n0, be.e0, b, be.l0_sq, be.h_a,
+            be.s_blend, w_bl, be.inv_deg, eps_l2
+        )
+        res = (X_cur[gl] - X_cur[gw]) - t_ij
         fr = we * res
         gX[gl] += fr
         gX[gw] -= fr
@@ -423,8 +429,7 @@ function _mo_build_sl_at_star(
     g_tmp = Vector{SVector{3, T}}(undef, nf)
     X_tmp = similar(X_star)
     _mo_eval_energy_grad_slide!(
-        g_tmp, X_tmp, sl, d_star, u_star, th_star, stage, plan,
-        T(opts.bl_weight), T(opts.untangle_weight)
+        g_tmp, X_tmp, sl, d_star, u_star, th_star, stage, plan, T(opts.untangle_weight)
     )
     return sl
 end
