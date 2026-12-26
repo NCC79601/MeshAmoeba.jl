@@ -49,13 +49,13 @@ export interface SymmetryPlaneInfo {
   patches: string[];
 }
 
-export interface EndwallFollowInfo {
-  mode: "idw_2d" | "none";
-  metric: "auto" | "conformal" | "arc_length";
-  local_rotation_2d: boolean;
-  alpha_2d: number;
-  freeze_u_on_patches: string[];
-  freeze_theta_on_patches: string[];
+export interface PostSmoothingInfo {
+  enabled: boolean;
+  target_scaled_jacobian: number;
+  bl_weight: number;
+  untangle_weight: number;
+  grad_tol: number;
+  max_newton_iter: number;
 }
 
 export interface IDWarpInfo {
@@ -68,7 +68,7 @@ export interface IDWarpInfo {
   error_tol: number;
   pushup_mode: "area_weighted" | "unweighted";
   n_chunks: number;
-  endwall_follow: EndwallFollowInfo | null;
+  post_smoothing?: PostSmoothingInfo;
 }
 
 export interface OutputInfo {
@@ -177,7 +177,6 @@ export interface TurbomachineryInfo {
   shroud_tip_patches?: string[];
   shroud_tip_clearance?: number | null;
   tip_clearances?: TipClearanceEntry[];
-  swirl_preconditioning?: boolean;
 }
 
 export interface DesignVarItem {

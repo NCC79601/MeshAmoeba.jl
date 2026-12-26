@@ -3147,9 +3147,9 @@ end
                     close(srv_ps)
                 end
 
-                # Round 12/13: 2D B-spline insert/delete, container_only 3D, swirl_preconditioning
+                # Round 12/13: 2D B-spline insert/delete, container_only 3D
                 _gui_test_progress(
-                    1, 1, "Round 12/13 2D B-spline, container_only, swirl_preconditioning"
+                    1, 1, "Round 12/13 2D B-spline, container_only"
                 )
                 r12_st = MeshAmoebaGUI.GUIState()
                 MeshAmoebaGUI.load_case!(r12_st, cfg_path)
@@ -3234,7 +3234,7 @@ end
                 )
                 @test r12_st.config.ffd.blocks[co_idx].container_only == true
 
-                # 3. Turbomachinery swirl_preconditioning round-trip & cp_deltas preservation
+                # 3. IDWarp post_smoothing round-trip & cp_deltas preservation
                 r12_st.cp_deltas .= 0.0
                 r12_st.cp_deltas_2d .= 0.0
                 size(r12_st.cp_deltas, 2) >= 1 && (r12_st.cp_deltas[1, 1] = 0.002)
@@ -3247,52 +3247,50 @@ end
                     Dict(
                         "action" => "set_turbomachinery",
                         "enabled" => true,
-                        "endwall_patches" => String[],
-                        "swirl_preconditioning" => true
+                        "endwall_patches" => String[]
                     )
                 )
-                @test r12_st.config.ffd.turbomachinery.swirl_preconditioning == true
-                @test MeshAmoebaGUI.state_dict(r12_st)["turbomachinery"]["swirl_preconditioning"] ==
-                      true
+                @test !haskey(MeshAmoebaGUI.state_dict(r12_st)["turbomachinery"],
+                    "swirl_preconditioning")
                 @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
                       length(r12_st.config.mesh.zones)
                 @test r12_st.cp_deltas == d3_r12
                 @test r12_st.cp_deltas_2d == d2_r12
                 @test r12_st.volume_stale == true
 
-                # 4. Node-graph set_turbomachinery -> update_node!(deform_mesh) preserves cp_deltas
-                if haskey(r12_st.node_records, "surface_projection_1") &&
-                   haskey(r12_st.node_records, "deform_mesh_1")
-                    MeshAmoebaGUI.handle_node_action!(
-                        r12_st,
-                        "surface_projection_1",
-                        Dict(
-                            "action" => "set_turbomachinery",
+                # 4. Update IDWarp post_smoothing via config section preserves cp_deltas
+                MeshAmoebaGUI.handle_config_sections!(
+                    r12_st,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "post_smoothing" => Dict(
                             "enabled" => true,
-                            "endwall_patches" => String[],
-                            "swirl_preconditioning" => false
+                            "target_scaled_jacobian" => 0.10,
+                            "bl_weight" => 1.0,
+                            "untangle_weight" => 100.0,
+                            "grad_tol" => 1.0e-8,
+                            "max_newton_iter" => 50
+                        )
                         )
                     )
-                    MeshAmoebaGUI.update_node!(r12_st, "deform_mesh_1")
-                    @test r12_st.session.pipeline.surf_map!.swirl_preconditioning == false
-                    @test r12_st.cp_deltas == d3_r12
-                    @test r12_st.cp_deltas_2d == d2_r12
-                    MeshAmoebaGUI.handle_node_action!(
-                        r12_st,
-                        "surface_projection_1",
-                        Dict(
-                            "action" => "set_turbomachinery",
-                            "enabled" => true,
-                            "endwall_patches" => String[],
-                            "swirl_preconditioning" => true
+                )
+                @test r12_st.config.idwarp.post_smoothing.enabled == true
+                @test MeshAmoebaGUI.state_dict(r12_st)["idwarp"]["post_smoothing"]["enabled"] ==
+                      true
+                @test r12_st.session.post_smoothing_options.enabled == true
+                @test r12_st.cp_deltas == d3_r12
+                @test r12_st.cp_deltas_2d == d2_r12
+                MeshAmoebaGUI.handle_config_sections!(
+                    r12_st,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "post_smoothing" => Dict("enabled" => false)
                         )
                     )
-                    MeshAmoebaGUI.update_node!(r12_st, "deform_mesh_1")
-                    @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
-                          length(r12_st.config.mesh.zones)
-                    @test r12_st.cp_deltas == d3_r12
-                    @test r12_st.cp_deltas_2d == d2_r12
-                end
+                )
+                @test r12_st.session.post_smoothing_options.enabled == false
 
                 # 5. Round 14: n_negative_jacobian serialized & set_role preserves deformed preview
                 q_r14 = MeshAmoebaGUI.run_volume_quality!(r12_st)

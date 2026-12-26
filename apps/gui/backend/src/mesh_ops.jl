@@ -364,21 +364,7 @@ function _propagate_patch_renames(
                                           sc.origin, sc.normal, sc.ref_plane
                                       )
                                       for sc in cfg.surface_constraints]
-    new_iw = if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
-        iw = cfg.idwarp
-        ew = iw.endwall_follow
-        new_ew = EndwallFollowConfig{Float64}(
-            ew.mode, ew.metric, ew.local_rotation_2d, ew.alpha_2d,
-            _remap_dedup(ew.freeze_u_on_patches, rename_map),
-            _remap_dedup(ew.freeze_theta_on_patches, rename_map)
-        )
-        IDWarpConfig{Float64}(
-            iw.rotation_extractor, iw.a_exp, iw.b_exp, iw.alpha, iw.l_def_factor,
-            iw.leaf_size, iw.error_tol, iw.pushup_mode, iw.n_chunks, new_ew
-        )
-    else
-        cfg.idwarp
-    end
+    new_iw = cfg.idwarp
     new_cons = Vector{GeometricConstraintConfig{Float64}}(undef, length(cfg.constraints))
     for (i, c) in enumerate(cfg.constraints)
         owns = i <= length(constraint_zone_ids) ? (constraint_zone_ids[i] == zone_index) :
@@ -404,8 +390,7 @@ function _propagate_patch_renames(
             _remap_dedup(tc.shroud_tip_patches, rename_map),
             tc.shroud_tip_clearance,
             [TipClearanceConfig(e.endwall, e.clearance, _remap_dedup(e.patches, rename_map))
-             for e in tc.tip_clearances],
-            tc.swirl_preconditioning
+             for e in tc.tip_clearances]
         )
         FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), new_tc)
     else
@@ -788,13 +773,6 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 if (target_n in tc.endwall_patches) ||
                    (target_n in tc.mixing_plane_patches)
                     throw(ArgumentError("Cannot split patch `$target_n`: referenced by turbomachinery settings."))
-                end
-            end
-            if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
-                ew = cfg.idwarp.endwall_follow
-                if (target_n in ew.freeze_u_on_patches) ||
-                   (target_n in ew.freeze_theta_on_patches)
-                    throw(ArgumentError("Cannot split patch `$target_n`: referenced by IDWarp endwall_follow settings."))
                 end
             end
             taken = String[p.name for (i, p) in enumerate(z.patches) if i != pidx]

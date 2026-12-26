@@ -2013,9 +2013,8 @@ function _parse_turbo_spec_dict(td::AbstractDict)::TurbomachineryConfig
             push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
         end
     end
-    swirl_pc = Bool(get(td, "swirl_preconditioning", false))
     return TurbomachineryConfig(
-        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c, tc_entries, swirl_pc
+        tc_val, tc_prof, ew_p, uv_mat, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
     )
 end
 

@@ -3,6 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import { DeformSocketClient } from "../api/client";
 import type { AppStatePayload, Mag1Frame } from "../api/types";
 import {
+  DEFAULT_POST_SMOOTHING,
+  normalizePostSmoothing
+} from "../components/ConfigSectionEditor";
+import {
   addMeasurePoint,
   clearMeasure,
   closeTab,
@@ -1351,5 +1355,44 @@ describe("Round 08 Instant Fix #2 helpers", () => {
     expect(st.stageStateByTab["node:deform_1"].last_quality?.[0].min_scaled_jacobian).toBe(0.85);
     // Isolated non-deform stage must remain untouched
     expect(st.stageStateByTab["node:import_1"].preview_idwarp).toBe(false);
+  });
+
+  it("normalizes PostSmoothingConfig defaults and clamps invalid ranges cleanly", () => {
+    expect(normalizePostSmoothing(null)).toEqual(DEFAULT_POST_SMOOTHING);
+    expect(normalizePostSmoothing(undefined).enabled).toBe(false);
+    expect(
+      normalizePostSmoothing({
+        enabled: true,
+        target_scaled_jacobian: 1.5,
+        bl_weight: -2,
+        untangle_weight: -10,
+        grad_tol: -1,
+        max_newton_iter: 0
+      })
+    ).toEqual({
+      enabled: true,
+      target_scaled_jacobian: 0.99,
+      bl_weight: 0,
+      untangle_weight: 0,
+      grad_tol: 1e-8,
+      max_newton_iter: 1
+    });
+    expect(
+      normalizePostSmoothing({
+        enabled: true,
+        target_scaled_jacobian: 0.15,
+        bl_weight: 2.5,
+        untangle_weight: 250,
+        grad_tol: 1e-9,
+        max_newton_iter: 40
+      })
+    ).toEqual({
+      enabled: true,
+      target_scaled_jacobian: 0.15,
+      bl_weight: 2.5,
+      untangle_weight: 250,
+      grad_tol: 1e-9,
+      max_newton_iter: 40
+    });
   });
 });

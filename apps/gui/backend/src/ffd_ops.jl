@@ -1435,10 +1435,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                         push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
                     end
                 end
-                swirl_pc = Bool(get(body, "swirl_preconditioning", false))
                 TurbomachineryConfig(
                     tc_val, tc_prof, ew_p, uv_mat, mp_p,
-                    ht_p, ht_c, st_p, st_c, tc_entries, swirl_pc
+                    ht_p, ht_c, st_p, st_c, tc_entries
                 )
             end
             ffd_cfg = FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), turbo)

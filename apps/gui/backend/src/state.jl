@@ -875,21 +875,21 @@ end
 
 function _idwarp_dict(iw)
     iw === nothing && return nothing
-    ew = iw.endwall_follow === nothing ? nothing :
-         Dict{String, Any}(
-        "mode" => string(iw.endwall_follow.mode),
-        "metric" => string(iw.endwall_follow.metric),
-        "local_rotation_2d" => iw.endwall_follow.local_rotation_2d,
-        "alpha_2d" => iw.endwall_follow.alpha_2d,
-        "freeze_u_on_patches" => copy(iw.endwall_follow.freeze_u_on_patches),
-        "freeze_theta_on_patches" => copy(iw.endwall_follow.freeze_theta_on_patches)
+    ps = iw.post_smoothing
+    ps_d = Dict{String, Any}(
+        "enabled" => ps.enabled,
+        "target_scaled_jacobian" => ps.target_scaled_jacobian,
+        "bl_weight" => ps.bl_weight,
+        "untangle_weight" => ps.untangle_weight,
+        "grad_tol" => ps.grad_tol,
+        "max_newton_iter" => ps.max_newton_iter
     )
     return Dict{String, Any}(
         "rotation_extractor" => string(iw.rotation_extractor),
         "a_exp" => iw.a_exp, "b_exp" => iw.b_exp, "alpha" => iw.alpha,
         "l_def_factor" => iw.l_def_factor, "leaf_size" => iw.leaf_size,
         "error_tol" => iw.error_tol, "pushup_mode" => string(iw.pushup_mode),
-        "n_chunks" => iw.n_chunks, "endwall_follow" => ew
+        "n_chunks" => iw.n_chunks, "post_smoothing" => ps_d
     )
 end
 
@@ -908,7 +908,6 @@ function _turbomachinery_dict(cfg::DeformationConfig)
                    "clearance" => e.clearance,
                    "patches" => copy(e.patches)
                ) for e in tc.tip_clearances] : Dict{String, Any}[]
-    swirl_pc = hasproperty(tc, :swirl_preconditioning) ? tc.swirl_preconditioning : false
     return Dict{String, Any}(
         "tip_clearance" => tc.tip_clearance,
         "tip_clearance_profile" => copy(tc.tip_clearance_profile),
@@ -919,8 +918,7 @@ function _turbomachinery_dict(cfg::DeformationConfig)
         "hub_tip_clearance" => ht_c,
         "shroud_tip_patches" => st_p,
         "shroud_tip_clearance" => st_c,
-        "tip_clearances" => tc_list,
-        "swirl_preconditioning" => swirl_pc
+        "tip_clearances" => tc_list
     )
 end
 

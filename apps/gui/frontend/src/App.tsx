@@ -1687,6 +1687,23 @@ export function App() {
       dispatch({ type: "SET_NEGATIVE_CELLS", cells: res.negative_cells ?? null });
       const frame = await api.fetchDeformedFrame();
       dispatch({ type: "APPLY_MAG1", frame });
+      if (state.slice.enabled) {
+        try {
+          const sliceData = await api.fetchVolumeSlice({
+            zone_index: state.slice.zoneIndex,
+            axis: state.slice.axis,
+            position: state.slice.position,
+            max_cells: state.slice.maxCells
+          });
+          dispatch({ type: "SET_SLICE_DATA", data: sliceData });
+        } catch (sliceErr) {
+          notify(
+            "warning",
+            "Slice Refresh Failed",
+            sliceErr instanceof Error ? sliceErr.message : String(sliceErr)
+          );
+        }
+      }
       recordStep("Run volume deformation", "runVolumeDeform", {
         max_negative_cells: state.maxNegativeCells
       });

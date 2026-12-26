@@ -54,7 +54,7 @@ import { formatPatchDisplayName } from "../../state/store";
 import { getRoleSwatchColor } from "../../theme/cadTheme";
 import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
-import { ConfigSectionEditor } from "../ConfigSectionEditor";
+import { ConfigSectionEditor, normalizePostSmoothing } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
 import { DesignVarEditor } from "../DesignVarEditor";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
@@ -254,6 +254,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const onPreviewScaleAsyncRef = useRef(props.onPreviewScaleAsync);
   onPreviewScaleAsyncRef.current = props.onPreviewScaleAsync;
   const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const postSmoothing = normalizePostSmoothing(app?.idwarp?.post_smoothing);
 
   useEffect(() => {
     setAnimFrame((prev) => Math.max(0, Math.min(totalAnimFrames, prev)));
@@ -758,6 +759,22 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                     disabled={busy}
                     onChange={(_, d) => props.onTogglePreviewIdwarp(d.checked)}
                   />
+                </div>
+
+                <div className="field-row">
+                  <span className="field-label">Post-Smoothing</span>
+                  <Tooltip
+                    content={
+                      postSmoothing.enabled
+                        ? `Active on run and export (target SJ ${postSmoothing.target_scaled_jacobian})`
+                        : "Configure in the IDWarp section below to enable Stage-2 interior smoothing"
+                    }
+                    relationship="label"
+                  >
+                    <span className={`status-badge ${postSmoothing.enabled ? "ok" : "neutral"}`}>
+                      {postSmoothing.enabled ? "Enabled" : "Off"}
+                    </span>
+                  </Tooltip>
                 </div>
 
                 <div className="field-row">
