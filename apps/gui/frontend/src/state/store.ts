@@ -10,6 +10,7 @@ import type {
   NegativeCellsPayload,
   PeriodicGhostPreview,
   PickedSurfaceHit,
+  PostSmoothingStats,
   ProjectionMode,
   SelectedPatchRef,
   SelectionItem,
@@ -91,6 +92,30 @@ export interface GuiStoreState {
   show2dFfdIn3d: boolean;
   showFeatureEdges: boolean;
   meridionalSliceThetaDeg: number;
+  deformRevision: number;
+  solvedVolumeRevision: number | null;
+  lastVolumeStats: PostSmoothingStats | null;
+}
+
+export type PreviewSyncStatus = "solved" | "draft" | "explicit";
+
+export function derivePreviewSyncStatus(params: {
+  postSmoothingEnabled: boolean;
+  volumeStale: boolean;
+  hasSolvedQuality: boolean;
+  deformRevision: number;
+  solvedVolumeRevision: number | null;
+}): PreviewSyncStatus {
+  if (!params.postSmoothingEnabled) return "explicit";
+  if (
+    params.hasSolvedQuality &&
+    !params.volumeStale &&
+    params.solvedVolumeRevision !== null &&
+    params.solvedVolumeRevision === params.deformRevision
+  ) {
+    return "solved";
+  }
+  return "draft";
 }
 
 const MAX_WORKFLOW_HISTORY = 40;
@@ -169,7 +194,10 @@ export const initialStoreState: GuiStoreState = {
   selectionBoxMode: "local",
   show2dFfdIn3d: true,
   showFeatureEdges: true,
-  meridionalSliceThetaDeg: 90
+  meridionalSliceThetaDeg: 90,
+  deformRevision: 0,
+  solvedVolumeRevision: null,
+  lastVolumeStats: null
 };
 
 export type GuiAction =
@@ -216,7 +244,13 @@ export type GuiAction =
   | { type: "SET_UNIT_MODE"; mode: "dimensionless" | "dimensional" }
   | { type: "SET_SLICE"; patch: Partial<SliceSettings> }
   | { type: "SET_SLICE_DATA"; data: SliceResponse | null }
-  | { type: "SET_QUALITY"; quality: ZoneQualityItem[] }
+  | {
+      type: "SET_QUALITY";
+      quality: ZoneQualityItem[];
+      revision?: number;
+      stats?: PostSmoothingStats | null;
+    }
+  | { type: "BUMP_DEFORM_REVISION" }
   | { type: "SET_STRESS_OPEN"; open: boolean }
   | { type: "SET_STRESS_SAMPLES"; samples: StressSample[] }
   | { type: "SET_ERROR"; error: string | null }
@@ -317,6 +351,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         }
       }
       if (stageChanged) nextStageStateByTab = stageCopy;
+      const nextSolvedRev =
+        p.last_quality === null || p.volume_stale === true ? null : state.solvedVolumeRevision;
       return {
         ...state,
         app: p,
@@ -338,6 +374,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         anyViolated: p.any_violated,
         constraintsStale: p.constraints_stale ?? false,
         negativeCells: p.last_quality ? state.negativeCells : null,
+        solvedVolumeRevision: nextSolvedRev,
+        lastVolumeStats: nextSolvedRev === null ? null : state.lastVolumeStats,
         workflow: applyNodeStatusesToWorkflow(
           p.workflow !== null && p.workflow !== undefined ? p.workflow : state.workflow,
           p.node_statuses
@@ -393,6 +431,9 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         periodicGhostPreview: null,
         negativeCells: null,
         showNegativeCells: true,
+        deformRevision: 0,
+        solvedVolumeRevision: null,
+        lastVolumeStats: null,
         stageStateByTab: {},
         stageSurfaceByTab: {}
       };
@@ -444,6 +485,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         anyViolated: keepExistingConstraints ? state.anyViolated : header.any_violated,
         constraintsStale: isStale,
         negativeCells: header.volume_stale ? null : state.negativeCells,
+        solvedVolumeRevision: header.volume_stale ? null : state.solvedVolumeRevision,
+        lastVolumeStats: header.volume_stale ? null : state.lastVolumeStats,
         alpha: [...header.alpha],
         evalMs: header.eval_ms,
         lastSeq: header.seq > 0 ? header.seq : state.lastSeq
@@ -453,7 +496,12 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       const alphaHistory = action.pushHistory
         ? [...state.alphaHistory.slice(-24), [...state.alpha]]
         : state.alphaHistory;
-      return { ...state, alpha: [...action.alpha], alphaHistory };
+      return {
+        ...state,
+        alpha: [...action.alpha],
+        alphaHistory,
+        deformRevision: state.deformRevision + 1
+      };
     }
     case "UNDO_ALPHA": {
       if (state.alphaHistory.length === 0) return state;
@@ -461,9 +509,12 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return {
         ...state,
         alpha: [...prev],
-        alphaHistory: state.alphaHistory.slice(0, -1)
+        alphaHistory: state.alphaHistory.slice(0, -1),
+        deformRevision: state.deformRevision + 1
       };
     }
+    case "BUMP_DEFORM_REVISION":
+      return { ...state, deformRevision: state.deformRevision + 1 };
     case "SET_WS_STATUS":
       return { ...state, wsStatus: action.status };
     case "SET_TOOL_MODE":
@@ -608,6 +659,11 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, slice: { ...state.slice, data: action.data } };
     case "SET_QUALITY": {
       if (!state.app) return state;
+      // Ignore stale in-flight volume results if newer deformation edits occurred.
+      if (action.revision !== undefined && action.revision !== state.deformRevision) {
+        return state;
+      }
+      const nextSolvedRev = action.revision ?? state.deformRevision;
       let nextStageStateByTab = state.stageStateByTab;
       let changed = false;
       const copy: typeof state.stageStateByTab = { ...state.stageStateByTab };
@@ -621,7 +677,9 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return {
         ...state,
         app: { ...state.app, last_quality: action.quality, volume_stale: false },
-        stageStateByTab: nextStageStateByTab
+        stageStateByTab: nextStageStateByTab,
+        solvedVolumeRevision: nextSolvedRev,
+        lastVolumeStats: action.stats !== undefined ? action.stats : state.lastVolumeStats
       };
     }
     case "SET_STRESS_OPEN":
@@ -765,7 +823,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return {
         ...state,
         liveBlockCpCoords: nextBlockCoords,
-        liveCpCoords: nextLiveCpCoords
+        liveCpCoords: nextLiveCpCoords,
+        deformRevision: state.deformRevision + 1
       };
     }
     case "SET_TAB_STAGE_STATE":

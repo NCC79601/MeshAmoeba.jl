@@ -11,6 +11,7 @@ import {
   clearMeasure,
   closeTab,
   computeMeasureStats,
+  derivePreviewSyncStatus,
   formatPatchDisplayName,
   getPatchVisibility,
   guiReducer,
@@ -1394,5 +1395,126 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       grad_tol: 1e-9,
       max_newton_iter: 40
     });
+  });
+
+  it("tracks Draft vs Solved preview status and rejects stale in-flight volume solves", () => {
+    const quality = [
+      {
+        zone_index: 1,
+        name: "R1",
+        min_scaled_jacobian: 0.12,
+        min_volume: 1e-12,
+        min_angle_deg: 55,
+        n_inverted: 0,
+        eval_ms: 42
+      }
+    ];
+    const stats = {
+      converged: true,
+      grel: 3.1e-9,
+      newton_iters: 18,
+      cg_iters: 640,
+      solve_time_s: 3.85
+    };
+
+    // Post-smoothing OFF always reports explicit mode
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: false,
+        volumeStale: true,
+        hasSolvedQuality: false,
+        deformRevision: 2,
+        solvedVolumeRevision: null
+      })
+    ).toBe("explicit");
+
+    let st = guiReducer(initialStoreState, { type: "SET_APP_STATE", payload: sampleApp });
+    expect(st.deformRevision).toBe(0);
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("draft");
+
+    // Matching solve promotes to Solved (Volume-Synced)
+    st = guiReducer(st, { type: "SET_QUALITY", quality, revision: 0, stats });
+    expect(st.solvedVolumeRevision).toBe(0);
+    expect(st.lastVolumeStats).toEqual(stats);
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("solved");
+
+    // Any CP/alpha edit bumps revision and immediately returns to Draft
+    st = guiReducer(st, { type: "SET_ALPHA_LOCAL", alpha: [0.25], pushHistory: true });
+    expect(st.deformRevision).toBe(1);
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("draft");
+
+    // Stale in-flight solve for revision 0 MUST be ignored
+    const prevQuality = st.app?.last_quality;
+    st = guiReducer(st, {
+      type: "SET_QUALITY",
+      quality: [{ ...quality[0], min_scaled_jacobian: 0.99 }],
+      revision: 0,
+      stats: { ...stats, grel: 1e-12 }
+    });
+    expect(st.app?.last_quality).toBe(prevQuality);
+    expect(st.solvedVolumeRevision).toBe(0);
+    expect(st.lastVolumeStats).toEqual(stats);
+
+    // Fresh solve for revision 1 promotes cleanly
+    st = guiReducer(st, {
+      type: "SET_QUALITY",
+      quality: [{ ...quality[0], min_scaled_jacobian: 0.15 }],
+      revision: 1,
+      stats: { ...stats, solve_time_s: 2.9 }
+    });
+    expect(st.solvedVolumeRevision).toBe(1);
+    expect(st.lastVolumeStats?.solve_time_s).toBe(2.9);
+
+    // Stale MAG1 frame clears solvedVolumeRevision & stats
+    st = guiReducer(st, {
+      type: "APPLY_MAG1",
+      frame: {
+        header: {
+          seq: 20,
+          eval_ms: 1.0,
+          alpha: [0.3],
+          cp_coords: [[0.3, 0, 0]],
+          constraints: [],
+          any_violated: false,
+          volume_stale: true,
+          zones: [{ zone_index: 1, n_verts: 1, byte_offset: 0 }]
+        },
+        zoneCoords: new Map([[1, new Float32Array([0, 0, 0])]])
+      }
+    });
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(st.lastVolumeStats).toBeNull();
+
+    // Reset clears revision tracking cleanly
+    st = guiReducer(st, { type: "BUMP_DEFORM_REVISION" });
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.deformRevision).toBe(0);
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(st.lastVolumeStats).toBeNull();
   });
 });

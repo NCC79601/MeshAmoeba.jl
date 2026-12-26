@@ -258,6 +258,18 @@ export interface ZoneQualityItem {
   eval_ms: number;
 }
 
+export interface PostSmoothingStats {
+  converged: boolean;
+  grel: number;
+  newton_iters: number;
+  cg_iters: number;
+  n_active_corners?: number;
+  ic0_shift?: number;
+  solve_time_s?: number;
+  adj_cg_iters?: number;
+  adj_rel_res?: number;
+}
+
 export interface AppStatePayload {
   ok: true;
   config_path: string;

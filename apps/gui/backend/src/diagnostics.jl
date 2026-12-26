@@ -264,17 +264,46 @@ function run_volume_quality!(st::GUIState)::Vector{Dict{String, Any}}
                 sc.verts[3, k] = z.coords[3, gv]
             end
         end
-        qlist = [Dict{String, Any}(
-                     "zone_index" => iz,
-                     "name" => r.zone_name,
-                     "min_scaled_jacobian" => r.min_scaled_jacobian,
-                     "min_volume" => r.min_volume,
-                     "min_angle_deg" => r.min_angle_deg,
-                     "n_inverted" => r.n_inverted,
-                     "n_negative_jacobian" => r.n_negative_jacobian,
-                     "eval_ms" => eval_ms
-                 )
-                 for (iz, r) in enumerate(reports)]
+        sess = st.session
+        ps_active = sess.post_smoothing_options.enabled &&
+                    any(!isnothing, sess.post_smoothing_plans)
+        qlist = Vector{Dict{String, Any}}(undef, length(reports))
+        for (iz, r) in enumerate(reports)
+            ps_st = iz <= length(sess.post_smoothing_stats) ?
+                    sess.post_smoothing_stats[iz] : nothing
+            ps_dict = if ps_st !== nothing && ps_active
+                grel_f = Float64(ps_st.grel)
+                sh_f = Float64(ps_st.ic0_shift)
+                st_f = Float64(ps_st.solve_time_s)
+                ar_f = Float64(ps_st.adj_rel_res)
+                Dict{String, Any}(
+                    "converged" => ps_st.converged,
+                    "status" => String(ps_st.status),
+                    "grel" => isfinite(grel_f) ? grel_f : 1.0,
+                    "newton_iters" => ps_st.newton_iters,
+                    "cg_iters" => ps_st.cg_iters,
+                    "n_active_corners" => ps_st.n_active_corners,
+                    "ic0_shift" => isfinite(sh_f) ? sh_f : -1.0,
+                    "solve_time_s" => isfinite(st_f) ? st_f : 0.0,
+                    "adj_cg_iters" => ps_st.adj_cg_iters,
+                    "adj_rel_res" => isfinite(ar_f) ? ar_f : 0.0
+                )
+            else
+                nothing
+            end
+            qlist[iz] = Dict{String, Any}(
+                "zone_index" => iz,
+                "name" => r.zone_name,
+                "min_scaled_jacobian" => r.min_scaled_jacobian,
+                "min_volume" => r.min_volume,
+                "min_angle_deg" => r.min_angle_deg,
+                "n_inverted" => r.n_inverted,
+                "n_negative_jacobian" => r.n_negative_jacobian,
+                "eval_ms" => eval_ms,
+                "post_smoothing_active" => ps_active,
+                "post_smoothing_stats" => ps_dict
+            )
+        end
         st.last_quality = qlist
         st.volume_stale = false
         qlist

@@ -441,8 +441,35 @@ function _route_api(
         max_neg = Int(get(body, "max_negative_cells", 200))
         qlist = run_volume_quality!(st)
         neg = extract_negative_cells(st; max_cells = max_neg)
+        ps_active = any(q -> get(q, "post_smoothing_active", false) === true, qlist)
+        ps_items = [q["post_smoothing_stats"]
+                    for q in qlist
+                    if get(q, "post_smoothing_stats", nothing) !== nothing]
+        ps_agg = if ps_active && !isempty(ps_items)
+            Dict{String, Any}(
+                "converged" => all(d -> Bool(d["converged"]), ps_items),
+                "grel" => maximum(d -> Float64(d["grel"]), ps_items),
+                "newton_iters" => sum(d -> Int(d["newton_iters"]), ps_items),
+                "cg_iters" => sum(d -> Int(d["cg_iters"]), ps_items),
+                "n_active_corners" => sum(d -> Int(d["n_active_corners"]), ps_items),
+                "ic0_shift" => maximum(d -> Float64(d["ic0_shift"]), ps_items),
+                "solve_time_s" => sum(d -> Float64(d["solve_time_s"]), ps_items),
+                "adj_cg_iters" => sum(d -> Int(d["adj_cg_iters"]), ps_items),
+                "adj_rel_res" => maximum(d -> Float64(d["adj_rel_res"]), ps_items)
+            )
+        else
+            nothing
+        end
         return _json_resp(
-            200, Dict("ok" => true, "quality" => qlist, "negative_cells" => neg), origin
+            200,
+            Dict(
+                "ok" => true,
+                "quality" => qlist,
+                "negative_cells" => neg,
+                "post_smoothing_active" => ps_active,
+                "post_smoothing_stats" => ps_agg
+            ),
+            origin
         )
     elseif method == "POST" && path == "/api/volume/negative-cells"
         max_cells = Int(get(body, "max_cells", 200))

@@ -111,6 +111,8 @@ export function App() {
   const ffdSaveSeqRef = useRef(0);
   const previewTimerRef = useRef<number | null>(null);
   const workflowViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null);
+  const deformRevisionRef = useRef(state.deformRevision);
+  deformRevisionRef.current = state.deformRevision;
 
   // JS Journal Record & Step-by-Step Replay
   const recorderRef = useRef<JournalRecorder>(new JournalRecorder());
@@ -880,6 +882,7 @@ export function App() {
   const handleCpDelta = useCallback(
     (idx1Based: number, delta: Vec3) => {
       cancelDeferredPreview();
+      dispatch({ type: "BUMP_DEFORM_REVISION" });
       wsRef.current?.sendCpDelta(
         idx1Based,
         delta,
@@ -937,6 +940,7 @@ export function App() {
   const handleCpsBatchDelta = useCallback(
     (updates: Array<{ cp_index: number; delta: Vec3 }>) => {
       cancelDeferredPreview();
+      dispatch({ type: "BUMP_DEFORM_REVISION" });
       wsRef.current?.sendCpsBatch(
         updates,
         state.liveConstraintsEnabled,
@@ -998,6 +1002,7 @@ export function App() {
   const handleCp2dDelta = useCallback(
     (blockIndex: number, cpIndex1Based: number, delta: [number, number]) => {
       cancelDeferredPreview();
+      dispatch({ type: "BUMP_DEFORM_REVISION" });
       wsRef.current?.sendCpDelta(
         cpIndex1Based,
         delta,
@@ -1065,6 +1070,7 @@ export function App() {
 
   const handleResetSingleCp = useCallback(
     (idx1Based: number) => {
+      dispatch({ type: "BUMP_DEFORM_REVISION" });
       wsRef.current?.sendCpDelta(idx1Based, [0, 0, 0], true, state.activeFfdBlockIndex);
       flashInfo(`Reset control point #${idx1Based}.`);
     },
@@ -1076,6 +1082,7 @@ export function App() {
   }, []);
 
   const handleResetAlpha = useCallback(() => {
+    dispatch({ type: "BUMP_DEFORM_REVISION" });
     wsRef.current?.sendReset();
     dispatch({ type: "SET_NEGATIVE_CELLS", cells: null });
     flashInfo("Reset design variables to baseline.");
@@ -1187,6 +1194,7 @@ export function App() {
         notify("success", "Deformation State Saved", res.path);
       } else if (mode === "load_state") {
         const next = await api.loadState(trimmed);
+        dispatch({ type: "BUMP_DEFORM_REVISION" });
         dispatch({ type: "SET_APP_STATE", payload: next });
         if (next.zones.length > 0) {
           const frame = await api.fetchDeformedFrame();
@@ -1680,12 +1688,29 @@ export function App() {
 
   const handleRunVolume = async () => {
     cancelDeferredPreview();
+    const targetRev = deformRevisionRef.current;
     setBusy(true);
     try {
       const res = await api.runVolume(state.maxNegativeCells);
-      dispatch({ type: "SET_QUALITY", quality: res.quality });
+      if (targetRev !== deformRevisionRef.current) {
+        notify(
+          "info",
+          "Volume Solve Outdated",
+          "New edits occurred while solving; re-run volume deformation to sync."
+        );
+        return;
+      }
+      dispatch({
+        type: "SET_QUALITY",
+        quality: res.quality,
+        revision: targetRev,
+        stats: res.post_smoothing_stats ?? null
+      });
       dispatch({ type: "SET_NEGATIVE_CELLS", cells: res.negative_cells ?? null });
       const frame = await api.fetchDeformedFrame();
+      if (targetRev !== deformRevisionRef.current) {
+        return;
+      }
       dispatch({ type: "APPLY_MAG1", frame });
       if (state.slice.enabled) {
         try {
@@ -1695,7 +1720,9 @@ export function App() {
             position: state.slice.position,
             max_cells: state.slice.maxCells
           });
-          dispatch({ type: "SET_SLICE_DATA", data: sliceData });
+          if (targetRev === deformRevisionRef.current) {
+            dispatch({ type: "SET_SLICE_DATA", data: sliceData });
+          }
         } catch (sliceErr) {
           notify(
             "warning",
@@ -2143,10 +2170,18 @@ export function App() {
               typeof body?.max_negative_cells === "number"
                 ? body.max_negative_cells
                 : journalHostRef.current.maxNegativeCells;
+            const targetRev = deformRevisionRef.current;
             const res = await api.runVolume(maxNeg);
-            dispatch({ type: "SET_QUALITY", quality: res.quality });
+            if (targetRev !== deformRevisionRef.current) return;
+            dispatch({
+              type: "SET_QUALITY",
+              quality: res.quality,
+              revision: targetRev,
+              stats: res.post_smoothing_stats ?? null
+            });
             dispatch({ type: "SET_NEGATIVE_CELLS", cells: res.negative_cells ?? null });
             const frame = await api.fetchDeformedFrame();
+            if (targetRev !== deformRevisionRef.current) return;
             dispatch({ type: "APPLY_MAG1", frame });
           }
         }
@@ -2447,6 +2482,9 @@ export function App() {
           evalMs={state.evalMs}
           toastInfo={state.toastInfo}
           busy={busy}
+          deformRevision={state.deformRevision}
+          solvedVolumeRevision={state.solvedVolumeRevision}
+          lastVolumeStats={state.lastVolumeStats}
           onToolMode={(mode) => dispatch({ type: "SET_TOOL_MODE", mode })}
           onRenderModeChange={(mode) => dispatch({ type: "SET_RENDER_MODE", mode })}
           onToggleFfd={() => dispatch({ type: "TOGGLE_FFD" })}
@@ -2497,10 +2535,14 @@ export function App() {
             if (enabled && state.constraintsStale) wsRef.current?.sendEvalConstraints();
           }}
           onEvaluateConstraints={handleEvaluateConstraints}
-          onPreviewScale={(scale) => wsRef.current?.sendPreviewScale(scale)}
-          onPreviewScaleAsync={(scale) =>
-            wsRef.current ? wsRef.current.sendPreviewScaleAndWait(scale, true) : Promise.resolve()
-          }
+          onPreviewScale={(scale) => {
+            dispatch({ type: "BUMP_DEFORM_REVISION" });
+            wsRef.current?.sendPreviewScale(scale);
+          }}
+          onPreviewScaleAsync={(scale) => {
+            dispatch({ type: "BUMP_DEFORM_REVISION" });
+            return wsRef.current ? wsRef.current.sendPreviewScaleAndWait(scale, true) : Promise.resolve();
+          }}
           onSelect={(sel) => dispatch({ type: "SET_SELECTION", selection: sel })}
           onUpdateConfigSection={(b) => void handleUpdateConfigSection(b)}
           onRunVolume={() => void handleRunVolume()}

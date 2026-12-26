@@ -37,6 +37,7 @@ import type {
   NegativeCellsPayload,
   PeriodicGhostPreview,
   PickedSurfaceHit,
+  PostSmoothingStats,
   ProjectionMode,
   SelectedPatchRef,
   SelectionItem,
@@ -50,7 +51,7 @@ import type {
   ViewportContextTarget,
   VisibilityMode
 } from "../../api/types";
-import { formatPatchDisplayName } from "../../state/store";
+import { derivePreviewSyncStatus, formatPatchDisplayName } from "../../state/store";
 import { getRoleSwatchColor } from "../../theme/cadTheme";
 import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
@@ -109,6 +110,9 @@ export interface DeformMeshEditorProps {
   evalMs: number;
   toastInfo: string | null;
   busy?: boolean;
+  deformRevision?: number;
+  solvedVolumeRevision?: number | null;
+  lastVolumeStats?: PostSmoothingStats | null;
   onToolMode: (m: ToolMode) => void;
   onRenderModeChange: (mode: SurfaceRenderMode) => void;
   onToggleFfd: () => void;
@@ -255,6 +259,24 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   onPreviewScaleAsyncRef.current = props.onPreviewScaleAsync;
   const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const postSmoothing = normalizePostSmoothing(app?.idwarp?.post_smoothing);
+  const previewSyncStatus = derivePreviewSyncStatus({
+    postSmoothingEnabled: postSmoothing.enabled,
+    volumeStale: Boolean(app?.volume_stale),
+    hasSolvedQuality: Boolean(app?.last_quality && app.last_quality.length > 0),
+    deformRevision: props.deformRevision ?? 0,
+    solvedVolumeRevision: props.solvedVolumeRevision ?? null
+  });
+  const volStats = props.lastVolumeStats ?? null;
+  const volStatsTooltip = volStats
+    ? [
+        volStats.converged ? "Converged" : "Not converged",
+        volStats.solve_time_s !== undefined ? `${volStats.solve_time_s.toFixed(2)}s` : null,
+        `grel ${volStats.grel.toExponential(1)}`,
+        `${volStats.newton_iters} newt / ${volStats.cg_iters} cg`
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : `Solved volume and endwalls match current geometry (target SJ ${postSmoothing.target_scaled_jacobian})`;
 
   useEffect(() => {
     setAnimFrame((prev) => Math.max(0, Math.min(totalAnimFrames, prev)));
@@ -708,7 +730,20 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                 defaultOpen={true}
                 highlighted
                 statusPill={
-                  app.volume_stale ? (
+                  previewSyncStatus === "draft" ? (
+                    <Tooltip
+                      content="Live drag previews Stage-1 explicit geometry. Click Run Volume Deformation for Stage-2 post-smoothing and sliding endwalls."
+                      relationship="label"
+                    >
+                      <span className="status-badge warn">Draft Preview (Stage 1)</span>
+                    </Tooltip>
+                  ) : previewSyncStatus === "solved" ? (
+                    <Tooltip content={volStatsTooltip} relationship="label">
+                      <span className={`status-badge ${volStats && !volStats.converged ? "warn" : "ok"}`}>
+                        Solved (Volume-Synced)
+                      </span>
+                    </Tooltip>
+                  ) : app.volume_stale ? (
                     <span className="status-badge warn">Volume outdated</span>
                   ) : undefined
                 }
@@ -719,9 +754,21 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                     deformation.
                   </div>
                 )}
-                {app.volume_stale && (
+                {previewSyncStatus === "draft" ? (
+                  <div className="hint-text" style={{ marginBottom: 6, color: "var(--cad-warn)" }}>
+                    Stage-1 draft preview — run volume deformation to solve Stage-2 post-smoothing
+                    and sliding endwalls.
+                  </div>
+                ) : app.volume_stale ? (
                   <div className="hint-text" style={{ marginBottom: 6, color: "var(--cad-warn)" }}>
                     Volume mesh outdated — re-run volume deformation to update interior cells.
+                  </div>
+                ) : null}
+                {previewSyncStatus === "solved" && volStats && (
+                  <div className="hint-text tabular-num" style={{ marginBottom: 6 }}>
+                    {volStats.converged ? "Converged" : "Stopped"}
+                    {volStats.solve_time_s !== undefined ? ` in ${volStats.solve_time_s.toFixed(2)}s` : ""}
+                    {` · ${volStats.newton_iters} newt / ${volStats.cg_iters} cg · grel ${volStats.grel.toExponential(1)}`}
                   </div>
                 )}
                 <div className="field-row">
@@ -754,11 +801,24 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
 
                 <div className="field-row">
                   <span className="field-label">Preview IDWarp Deformation</span>
-                  <Switch
-                    checked={app.preview_idwarp ?? true}
-                    disabled={busy}
-                    onChange={(_, d) => props.onTogglePreviewIdwarp(d.checked)}
-                  />
+                  {postSmoothing.enabled ? (
+                    <Tooltip
+                      content="Live drag previews Stage-1 explicit geometry only. Run Volume Deformation computes Stage-2 post-smoothing and sliding endwalls."
+                      relationship="label"
+                    >
+                      <Switch
+                        checked={app.preview_idwarp ?? true}
+                        disabled={busy}
+                        onChange={(_, d) => props.onTogglePreviewIdwarp(d.checked)}
+                      />
+                    </Tooltip>
+                  ) : (
+                    <Switch
+                      checked={app.preview_idwarp ?? true}
+                      disabled={busy}
+                      onChange={(_, d) => props.onTogglePreviewIdwarp(d.checked)}
+                    />
+                  )}
                 </div>
 
                 <div className="field-row">

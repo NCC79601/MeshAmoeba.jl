@@ -9,6 +9,7 @@ import type {
   NegativeCellsPayload,
   PeriodicityInfo,
   PeriodicInferResponse,
+  PostSmoothingStats,
   RawPatchInfo,
   SliceResponse,
   StressSample,
@@ -301,13 +302,15 @@ export const api = {
     }),
 
   runVolume: (maxNegativeCells = 200) =>
-    jsonRequest<{ quality: ZoneQualityItem[]; negative_cells?: NegativeCellsPayload }>(
-      "/api/volume/run",
-      {
-        method: "POST",
-        body: JSON.stringify({ max_negative_cells: maxNegativeCells })
-      }
-    ),
+    jsonRequest<{
+      quality: ZoneQualityItem[];
+      negative_cells?: NegativeCellsPayload;
+      post_smoothing_active?: boolean;
+      post_smoothing_stats?: PostSmoothingStats | null;
+    }>("/api/volume/run", {
+      method: "POST",
+      body: JSON.stringify({ max_negative_cells: maxNegativeCells })
+    }),
 
   fetchNegativeCells: (maxCells: number) =>
     jsonRequest<NegativeCellsPayload>("/api/volume/negative-cells", {
