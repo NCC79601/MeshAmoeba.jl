@@ -686,6 +686,28 @@ using StaticArrays: SVector
         )
         @test_throws ConfigError MeshAmoeba.validate_component(zc_mix, "zone")
         @test_throws ErrorException MeshAmoeba._apply_patch_aliases(zone, zc_mix)
+
+        # Empty combined cgns_atoms patch (e.g., accidental intersection of disjoint patches) is rejected
+        zc_empty = MeshZoneConfig(
+            "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
+            [
+                PatchConfig(
+                "bad_union",
+                [PatchAtomSpec(["wall_a", "wall_c"], String[])],
+                :moving, ""
+            )
+            ],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        err_empty = try
+            MeshAmoeba._apply_patch_aliases(zone, zc_empty)
+            nothing
+        catch e
+            e
+        end
+        @test err_empty isa ErrorException
+        @test occursin("0 faces", sprint(showerror, err_empty))
+        @test occursin("intersection", sprint(showerror, err_empty))
     end
 
     @testset "Turbomachinery Hub/Shroud Tip Clearances Round-Trip" begin

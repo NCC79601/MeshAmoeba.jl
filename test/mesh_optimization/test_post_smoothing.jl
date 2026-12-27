@@ -87,9 +87,9 @@ function _make_periodic_annulus_zone(; nz::Int = 4, nt::Int = 4, nr::Int = 4, n_
         push!(types, CGNS_HEXA_8)
         append!(nodes,
             (
-                vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k), vid(i, j + 1, k),
-                vid(i, j, k + 1), vid(i + 1, j, k + 1), vid(i + 1, j + 1, k + 1),
-                vid(i, j + 1, k + 1)
+                vid(i, j, k), vid(i, j + 1, k), vid(i + 1, j + 1, k), vid(i + 1, j, k),
+                vid(i, j, k + 1), vid(i, j + 1, k + 1), vid(i + 1, j + 1, k + 1),
+                vid(i + 1, j, k + 1)
             ))
         push!(offs, length(nodes) + 1)
     end
@@ -397,9 +397,9 @@ end
         for k in 1:(nr - 1), j in 1:(nt - 1), i in 1:(nz - 1)
             append!(
                 cnodes,
-                [vid_a(i, j, k), vid_a(i + 1, j, k), vid_a(i + 1, j + 1, k),
-                    vid_a(i, j + 1, k), vid_a(i, j, k + 1), vid_a(i + 1, j, k + 1),
-                    vid_a(i + 1, j + 1, k + 1), vid_a(i, j + 1, k + 1)]
+                [vid_a(i, j, k), vid_a(i, j + 1, k), vid_a(i + 1, j + 1, k),
+                    vid_a(i + 1, j, k), vid_a(i, j, k + 1), vid_a(i, j + 1, k + 1),
+                    vid_a(i + 1, j + 1, k + 1), vid_a(i + 1, j, k + 1)]
             )
             push!(coff, length(cnodes) + 1)
         end
@@ -1169,5 +1169,88 @@ end
             PostSmoothingOptions(; enabled = true, bl_weight = 0.0, untangle_weight = 0.0)
         )
         @test maximum(norm.(stage_core0.rhs_free)) < 1.0e-15
+    end
+
+    @testset "Round 29: P0 Reference Orientation & Prism Correspondence Guards" begin
+        # 1. Reversed-orientation & mixed-orientation PENTA_6 marching (_MO_PEN_TRI_OPP)
+        @test MeshAmoeba._MO_PEN_TRI_OPP == ((4, 5, 6), (1, 3, 2))
+        @test MeshAmoeba._QD_PEN_TRI_OPP == ((4, 5, 6), (1, 3, 2))
+        # Build a 2-layer prism stack whose bottom cell enters via face 2 (4,6,5)
+        # Cell 1 (1,2,3,4,5,6): e1=(0,1,0), e2=(1,0,0), e3=(0,0,-0.5) => det = +0.5 > 0
+        # Wall tri on cell 1 is face 2: (4,6,5) at z=0; cell 2 sits on face 1 (1,2,3) -> (7,8,9)
+        X_rev = [0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0;
+                 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0;
+                 0.5 0.5 0.5 0.0 0.0 0.0 1.2 1.2 1.2]
+        cn_rev = [1, 2, 3, 4, 5, 6, 1, 3, 2, 7, 9, 8]
+        co_rev = [1, 7, 13]
+        p_wall = BoundaryPatch("wall", [CGNS_TRI_3], [4, 6, 5], [1, 4])
+        p_top = BoundaryPatch("top", [CGNS_TRI_3], [7, 8, 9], [1, 4])
+        z_rev = UnstructuredZone{Float64}(
+            "rev_prism", X_rev, [CGNS_PENTA_6, CGNS_PENTA_6], cn_rev, co_rev,
+            Dict("wall" => p_wall, "top" => p_top)
+        )
+        # Verify face-2 marching in _mo_find_next_cell matches (4->1, 6->3, 5->2) directly
+        v_cells = [Int[] for _ in 1:9]
+        for e in 1:2, v in cell_vertices(z_rev, e)
+
+            push!(v_cells[v], e)
+        end
+        ne_r, _, op_r = MeshAmoeba._mo_find_next_cell(z_rev, v_cells, (4, 6, 5, 0), 3, 0)
+        @test ne_r == 1
+        @test op_r[1:3] == (1, 3, 2)
+        plan_rev = build_post_smoothing_plan(
+            z_rev, X_rev, [4, 5, 6];
+            opts = PostSmoothingOptions(; enabled = true, untangle_weight = 10.0)
+        )
+        @test length(plan_rev.bl_edges) == 3
+        @test all(
+            (e.gw, e.gl) in ((4, 1), (5, 2), (6, 3)) for e in plan_rev.bl_edges
+        )
+        # Check quality_diagnostics face-2 height & angle match exact extrusion height 0.5
+        st_rev = wall_boundary_layer_stats(z_rev, [4, 5, 6]; X_base = X_rev)
+        @test isapprox(st_rev.med_h, 0.5; atol = 1.0e-12)
+        @test isapprox(st_rev.med_angle_deg, 90.0; atol = 1.0e-10)
+
+        # 2. Invalid baseline negative corner is rejected with ArgumentError (never flips cor_s)
+        X_bad = copy(X_rev)
+        X_bad[3, 1] = -0.2
+        X_bad[3, 2] = -0.2
+        X_bad[3, 3] = -0.2
+        z_bad = UnstructuredZone{Float64}(
+            "bad_prism", X_bad, [CGNS_PENTA_6, CGNS_PENTA_6], cn_rev, co_rev,
+            Dict("wall" => p_wall, "top" => p_top)
+        )
+        err_bad = try
+            build_post_smoothing_plan(
+                z_bad, X_bad, [4, 5, 6];
+                opts = PostSmoothingOptions(; enabled = true)
+            )
+            nothing
+        catch e
+            e
+        end
+        @test err_bad isa ArgumentError
+        msg_bad = sprint(showerror, err_bad)
+        @test occursin("bad_prism", msg_bad)
+        @test occursin("cell=", msg_bad)
+        @test occursin("corner=", msg_bad)
+
+        # 3. Fully fixed inverted tetrahedron is rejected by P0-2 / P1-1
+        X_fix_inv = [0.0 1.0 0.0 0.0;
+                     0.0 0.0 1.0 0.0;
+                     0.0 0.0 0.0 -1.0]
+        p_all = BoundaryPatch(
+            "all", fill(CGNS_TRI_3, 4),
+            [1, 2, 3, 1, 2, 4, 2, 3, 4, 3, 1, 4],
+            [1, 4, 7, 10, 13]
+        )
+        z_fix_inv = UnstructuredZone{Float64}(
+            "fix_inv_tet", X_fix_inv, [CGNS_TETRA_4], [1, 2, 3, 4], [1, 5],
+            Dict("all" => p_all)
+        )
+        @test_throws ArgumentError build_post_smoothing_plan(
+            z_fix_inv, X_fix_inv, [1, 2, 3, 4];
+            opts = PostSmoothingOptions(; enabled = true)
+        )
     end
 end

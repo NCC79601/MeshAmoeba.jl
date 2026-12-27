@@ -1856,9 +1856,9 @@ end
                 append!(
                     hex_conn,
                     Int32[
-                        vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k),
-                        vid(i, j + 1, k), vid(i, j, k + 1), vid(i + 1, j, k + 1),
-                        vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)
+                        vid(i, j, k), vid(i, j + 1, k), vid(i + 1, j + 1, k),
+                        vid(i + 1, j, k), vid(i, j, k + 1), vid(i, j + 1, k + 1),
+                        vid(i + 1, j + 1, k + 1), vid(i + 1, j, k + 1)
                     ]
                 )
             end

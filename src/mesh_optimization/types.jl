@@ -50,7 +50,7 @@ const _MO_PEN_EDGES = (
     (1, 2), (2, 3), (3, 1), (4, 5), (5, 6), (6, 4), (1, 4), (2, 5), (3, 6)
 )
 const _MO_PEN_TRI_FACES = ((1, 2, 3), (4, 6, 5))
-const _MO_PEN_TRI_OPP = ((4, 5, 6), (1, 2, 3))
+const _MO_PEN_TRI_OPP = ((4, 5, 6), (1, 3, 2))
 const _MO_PEN_QUAD_FACES = ((1, 2, 5, 4), (2, 3, 6, 5), (3, 1, 4, 6))
 const _MO_TET_CORNERS = ((1, 2, 3, 4), (2, 3, 1, 4), (3, 1, 2, 4), (4, 1, 3, 2))
 const _MO_TET_EDGES = ((1, 2), (2, 3), (3, 1), (1, 4), (2, 4), (3, 4))
@@ -1034,10 +1034,8 @@ function build_post_smoothing_plan(
                ct == CGNS_PYRA_5 ? _MO_PYR_CORNERS : ()
         isempty(ctup) && continue
         cv = cell_vertices(zone, e)
-        for (a, b, c, d) in ctup
+        for (ci, (a, b, c, d)) in enumerate(ctup)
             ga, gb, gc, gd = cv[a], cv[b], cv[c], cv[d]
-            fa, fb, fc, fd = raw_v2f[ga], raw_v2f[gb], raw_v2f[gc], raw_v2f[gd]
-            (fa == 0 && fb == 0 && fc == 0 && fd == 0) && continue
             p0 = _mo_get_pt(X0, ga)
             e1 = _mo_get_pt(X0, gb) - p0
             e2 = _mo_get_pt(X0, gc) - p0
@@ -1045,13 +1043,22 @@ function build_post_smoothing_plan(
             l_ref = max((norm(e1) + norm(e2) + norm(e3)) / T(3), T(1.0e-12))
             eps_sq = (T(1.0e-12) * l_ref)^2
             det0 = dot(e1, cross(e2, e3))
-            s_c = det0 >= zero(T) ? one(T) : -one(T)
             den0 = sqrt((dot(e1, e1) + eps_sq) * (dot(e2, e2) + eps_sq) *
                         (dot(e3, e3) + eps_sq))
-            tau0_base = s_c * det0 / max(den0, T(1.0e-30))
+            sj0 = det0 / max(den0, T(1.0e-30))
+            if det0 <= zero(T) || !isfinite(sj0)
+                throw(ArgumentError(
+                    "Invalid baseline reference orientation in zone \"$(zone.name)\": " *
+                    "cell=$(e) cell_type=$(Int(ct)) corner=$(ci) verts=($(ga), $(gb), $(gc), $(gd)) " *
+                    "scaled_jacobian=$(sj0). Post-smoothing requires positive canonical reference " *
+                    "orientation; repair the baseline mesh explicitly before building a smoothing plan."
+                ))
+            end
+            fa, fb, fc, fd = raw_v2f[ga], raw_v2f[gb], raw_v2f[gc], raw_v2f[gd]
+            (fa == 0 && fb == 0 && fc == 0 && fd == 0) && continue
             push!(cor_list_v, (ga, gb, gc, gd))
-            push!(cor_s, s_c)
-            push!(cor_tau0, min(t_sj, max(T(0.5) * tau0_base, T(1.0e-6))))
+            push!(cor_s, one(T))
+            push!(cor_tau0, min(t_sj, max(T(0.5) * sj0, T(1.0e-6))))
             push!(cor_eps_sq, eps_sq)
         end
     end

@@ -11,7 +11,7 @@ const _QD_HEX_OPP = (
 const _QD_PEN_QUAD_FACES = ((1, 4, 5, 2), (2, 5, 6, 3), (3, 6, 4, 1))
 const _QD_PEN_QUAD_OPP = ((3, 6), (1, 4), (2, 5))
 const _QD_PEN_TRI_FACES = ((1, 2, 3), (4, 6, 5))
-const _QD_PEN_TRI_OPP = ((4, 5, 6), (1, 2, 3))
+const _QD_PEN_TRI_OPP = ((4, 5, 6), (1, 3, 2))
 
 @inline function _qd_sorted_quantile(vals::Vector{T}, q::Float64)::T where {T <:
                                                                             AbstractFloat}
