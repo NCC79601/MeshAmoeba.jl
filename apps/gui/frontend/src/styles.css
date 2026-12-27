@@ -1515,6 +1515,19 @@ button:disabled {
   border-color: var(--cad-warn);
 }
 
+.wf-node-error-snippet {
+  padding: 4px 10px 5px;
+  border-top: 1px solid var(--cad-err);
+  border-radius: 0 0 5px 5px;
+  background: var(--cad-err-soft);
+  color: var(--cad-text);
+  font-size: 10.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .wf-node-header {
   display: flex;
   align-items: center;
@@ -2341,13 +2354,40 @@ button:disabled {
   padding: 5px 12px;
   border: 1px solid var(--cad-warn);
   border-radius: 8px;
-  background: var(--cad-warn-soft);
+  background: linear-gradient(var(--cad-warn-soft), var(--cad-warn-soft)), var(--cad-hud-bg);
   backdrop-filter: blur(12px);
   color: var(--cad-text);
   font-size: 11.5px;
-  box-shadow: var(--cad-shadow-md);
+  box-shadow: var(--cad-hud-shadow);
   white-space: nowrap;
   z-index: 22;
+}
+
+.stage-error-bar {
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: min(760px, calc(100% - 48px));
+  padding: 6px 12px;
+  border: 1px solid var(--cad-err);
+  border-radius: 8px;
+  background: linear-gradient(var(--cad-err-soft), var(--cad-err-soft)), var(--cad-hud-bg);
+  backdrop-filter: blur(12px);
+  color: var(--cad-text);
+  font-size: 11.5px;
+  box-shadow: var(--cad-hud-shadow);
+  white-space: normal;
+  z-index: 22;
+}
+
+.stage-error-bar-text {
+  line-height: 1.35;
+  word-break: break-word;
 }
 
 .app-shell:has(.replay-stepper-bar) .meridional-plane-bar {

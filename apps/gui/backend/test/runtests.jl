@@ -3678,4 +3678,148 @@ end
         end
     end
 
+    @testset "Round 30b: Multi-Branch Patch Manager Seeding & Upstream Error Propagation" begin
+        _gui_test_progress(
+            14, 14, "Multi-branch Patch Manager seeding & upstream error propagation"
+        )
+        mktempdir() do tmp
+            src_cgns = normpath(
+                joinpath(
+                @__DIR__, "..", "..", "..", "..", "examples", "SimpleEllipsoid",
+                "meshes", "SimpleEllipsoid_mesh.cgns"
+            )
+            )
+            z1_cgns = joinpath(tmp, "zone1.cgns")
+            z2_cgns = joinpath(tmp, "zone2.cgns")
+            cp(src_cgns, z1_cgns; force = true)
+            cp(src_cgns, z2_cgns; force = true)
+            cfg_path = joinpath(tmp, "multi_branch.yml")
+            write(
+                cfg_path,
+                """
+                metadata:
+                  name: multi_branch_pm
+                  schema_version: 1
+                mesh:
+                  zones:
+                    - name: Z1
+                      cgns_zone: SimpleEllipsoid_mesh
+                      reader: { type: cgns, path: zone1.cgns, unit: m }
+                      patches:
+                        Z1_Body:
+                          cgns_atoms:
+                            - include: [ELLIPSOID_2D]
+                          role: free
+                        Z1_Far:
+                          cgns_atoms:
+                            - include: [FARFIELD_2D]
+                          role: free
+                    - name: Z2
+                      cgns_zone: SimpleEllipsoid_mesh
+                      reader: { type: cgns, path: zone2.cgns, unit: m }
+                      patches:
+                        Z2_All:
+                          cgns_atoms:
+                            - include: [ELLIPSOID_2D]
+                            - include: [FARFIELD_2D]
+                          role: free
+                output:
+                  directory: out
+                  cgns_export: { enabled: false }
+                  vtk_export: { enabled: false }
+                workflow:
+                  version: 1
+                  edge_style: bezier
+                  nodes:
+                    - id: import_mesh_1
+                      type: import_mesh
+                      position: { x: 0, y: 0 }
+                      data: { label: Import Z1, nodeType: import_mesh, phase: 3A }
+                    - id: import_mesh_2
+                      type: import_mesh
+                      position: { x: 0, y: 120 }
+                      data: { label: Import Z2, nodeType: import_mesh, phase: 3A }
+                    - id: patch_rename_1
+                      type: patch_rename
+                      position: { x: 200, y: 0 }
+                      data: { label: Patch Manager 1, nodeType: patch_rename, phase: 3A }
+                    - id: patch_rename_2
+                      type: patch_rename
+                      position: { x: 200, y: 120 }
+                      data: { label: Patch Manager 2, nodeType: patch_rename, phase: 3A }
+                    - id: mesh_assembly_1
+                      type: mesh_assembly
+                      position: { x: 420, y: 60 }
+                      data: { label: Mesh Assembly, nodeType: mesh_assembly, phase: 3A }
+                  edges:
+                    - id: e1
+                      source: import_mesh_1
+                      sourceHandle: mesh-out
+                      target: patch_rename_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e2
+                      source: import_mesh_2
+                      sourceHandle: mesh-out
+                      target: patch_rename_2
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e3
+                      source: patch_rename_1
+                      sourceHandle: mesh-out
+                      target: mesh_assembly_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e4
+                      source: patch_rename_2
+                      sourceHandle: mesh-out
+                      target: mesh_assembly_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                """
+            )
+            st = GUIState()
+            load_case!(st, cfg_path)
+            @test st.node_records["patch_rename_1"].status == "ready"
+            @test st.node_records["patch_rename_2"].status == "ready"
+            @test st.node_records["mesh_assembly_1"].status == "ready"
+            @test st.node_records["mesh_assembly_1"].status_message == "2 zone(s) assembled"
+            pm1_spec = st.node_records["patch_rename_1"].spec
+            pm2_spec = st.node_records["patch_rename_2"].spec
+            @test collect(keys(pm1_spec["loaded_patches"])) == ["1"]
+            @test collect(keys(pm2_spec["loaded_patches"])) == ["1"]
+            @test sort!(
+                String[p["name"] for p in pm1_spec["loaded_patches"]["1"]]
+            ) == ["Z1_Body", "Z1_Far"]
+            @test String[p["name"] for p in pm2_spec["loaded_patches"]["1"]] == ["Z2_All"]
+            @test haskey(pm2_spec["loaded_patches_by_name"], "Z2")
+
+            d2 = update_node!(st, "patch_rename_2")
+            @test d2["node_status"] == "ready"
+            @test d2["zones"][1]["name"] == "Z2"
+            @test String[p["name"] for p in d2["zones"][1]["patches"]] == ["Z2_All"]
+
+            # Intentional error on branch 2 must propagate to mesh_assembly_1
+            st.node_records["patch_rename_2"].spec["loaded_patches_by_name"]["Z2"] = Any[
+                Dict{String, Any}(
+                "name" => "Broken",
+                "role" => "free",
+                "partner" => "",
+                "cgns_atoms" => Dict{String, Any}[
+                    Dict{String, Any}(
+                    "include" => String["MISSING_RAW_PATCH"],
+                    "exclude" => String[]
+                )
+                ]
+            )
+            ]
+            d_bad = update_node!(st, "patch_rename_2")
+            @test d_bad["node_status"] == "error"
+            @test occursin("MISSING_RAW_PATCH", d_bad["status_message"])
+            d_asm = update_node!(st, "mesh_assembly_1")
+            @test d_asm["node_status"] == "error"
+            @test occursin("Patch Manager 2", d_asm["status_message"])
+            @test occursin("MISSING_RAW_PATCH", d_asm["status_message"])
+        end
+    end
 end

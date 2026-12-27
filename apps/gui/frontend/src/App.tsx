@@ -719,14 +719,22 @@ export function App() {
           await refreshBinaryAssets(globalState.obstacles.map((o) => o.index), false);
         }
         recordStep(`Update node ${label ?? nodeId}`, "updateNode", nodeId);
-        flashInfo(`Updated ${label ?? nodeId}.`);
+        if (nodeState.node_status === "error") {
+          notify(
+            "error",
+            `${label ?? nodeId} Failed`,
+            nodeState.status_message || "Stage update failed."
+          );
+        } else {
+          flashInfo(`Updated ${label ?? nodeId}.`);
+        }
       } catch (err) {
         reportError(err);
       } finally {
         setBusy(false);
       }
     },
-    [flushPendingFfdSaves, flushPendingWorkflowSave, refreshBinaryAssets, recordStep, flashInfo, reportError]
+    [flushPendingFfdSaves, flushPendingWorkflowSave, refreshBinaryAssets, recordStep, notify, flashInfo, reportError]
   );
 
   const handleResetNode = useCallback(
@@ -776,8 +784,23 @@ export function App() {
       if (activeTab.nodeId) {
         await loadNodeStage(activeTab.nodeId, false);
       }
+      const failedEntries = Object.entries(next.node_statuses ?? {}).filter(
+        ([, v]) => v.status === "error"
+      );
       recordStep("Update project DAG", "updateAllNodes");
-      notify("success", "Project Updated", "All workflow stages are up to date.");
+      if (failedEntries.length > 0) {
+        const [firstId, firstInfo] = failedEntries[0];
+        const firstLabel =
+          displayWorkflow.nodes.find((n) => n.id === firstId)?.data.label ?? firstId;
+        const extra = failedEntries.length > 1 ? ` (+${failedEntries.length - 1} more)` : "";
+        notify(
+          "error",
+          `Project Update Failed (${failedEntries.length})`,
+          `${firstLabel}: ${firstInfo.message || "Stage error."}${extra}`
+        );
+      } else {
+        notify("success", "Project Updated", "All workflow stages are up to date.");
+      }
     } catch (err) {
       reportError(err);
     } finally {
@@ -790,6 +813,7 @@ export function App() {
     refreshBinaryAssets,
     activeTab.nodeId,
     loadNodeStage,
+    displayWorkflow.nodes,
     recordStep,
     notify,
     reportError
@@ -2247,6 +2271,11 @@ export function App() {
     (activeTab.nodeId ? state.app?.node_statuses?.[activeTab.nodeId]?.status : undefined) ??
     (activeTab.nodeId ? state.stageStateByTab[activeTab.id]?.node_status : undefined) ??
     activeNodeObj?.data.status;
+  const activeNodeStatusMessage: string =
+    (activeTab.nodeId ? state.app?.node_statuses?.[activeTab.nodeId]?.message : undefined) ??
+    (activeTab.nodeId ? state.stageStateByTab[activeTab.id]?.status_message : undefined) ??
+    activeNodeObj?.data.statusMessage ??
+    "";
 
   const renderActiveWorkspace = () => {
     if (activeTab.kind === "workflow") {
@@ -3108,6 +3137,26 @@ export function App() {
                 onClick={() => void handleUpdateNode(activeTab.nodeId!, activeTab.title)}
               >
                 Update
+              </Button>
+            </div>
+          )}
+          {activeTab.nodeId && activeNodeStatus === "error" && (
+            <div className="stage-error-bar" role="alert">
+              <span
+                className="stage-error-bar-text"
+                title={activeNodeStatusMessage || "Stage error"}
+              >
+                {activeNodeStatusMessage ||
+                  "Stage failed — check upstream inputs or patch definitions."}
+              </span>
+              <Button
+                size="small"
+                appearance="secondary"
+                icon={<ArrowSync16Regular />}
+                disabled={busy}
+                onClick={() => void handleUpdateNode(activeTab.nodeId!, activeTab.title)}
+              >
+                Retry
               </Button>
             </div>
           )}

@@ -140,7 +140,7 @@ function sync_node_records!(st::GUIState)
             first.(sig))
         if edge_changed || up_dirty || rec.stage_config === nothing ||
            rec.status == "unconnected"
-            if rec.status != "error" || edge_changed || up_dirty
+            if rec.status != "error" || edge_changed
                 rec.status = "outdated"
                 rec.status_message = edge_changed ?
                                      "Input changed — update required." :
@@ -686,6 +686,17 @@ function _eval_import_node!(rec::NodeRecord)
     return nothing
 end
 
+function _first_upstream_error(
+        st::GUIState, ups::AbstractVector{<:AbstractString}
+)::Union{Nothing, NodeRecord}
+    for uid in ups
+        haskey(st.node_records, uid) || continue
+        urec = st.node_records[uid]
+        urec.status == "error" && return urec
+    end
+    return nothing
+end
+
 function _eval_assembly_node!(st::GUIState, rec::NodeRecord)
     ups = _upstream_ids(st, rec.id; port_kind = "mesh")
     if isempty(ups)
@@ -702,6 +713,13 @@ function _eval_assembly_node!(st::GUIState, rec::NodeRecord)
     ztx = Bool[]
     taken = String[]
     first_cfg = nothing
+    err_up = _first_upstream_error(st, ups)
+    if err_up !== nothing
+        _clear_record_stage!(rec)
+        rec.status = "error"
+        rec.status_message = "Upstream node `$(err_up.label)` failed: $(err_up.status_message)"
+        return nothing
+    end
     for uid in ups
         urec = st.node_records[uid]
         urec.stage_config === nothing && continue
@@ -769,6 +787,13 @@ end
 
 function _eval_patch_rename_node!(st::GUIState, rec::NodeRecord)
     ups = _upstream_ids(st, rec.id; port_kind = "mesh")
+    err_up = _first_upstream_error(st, ups)
+    if err_up !== nothing
+        _clear_record_stage!(rec)
+        rec.status = "error"
+        rec.status_message = "Upstream node `$(err_up.label)` failed: $(err_up.status_message)"
+        return nothing
+    end
     if isempty(ups) || st.node_records[ups[1]].stage_config === nothing
         _clear_record_stage!(rec)
         rec.status = "unconnected"
@@ -805,10 +830,21 @@ function _eval_patch_rename_node!(st::GUIState, rec::NodeRecord)
         pres = (pres_map isa AbstractDict && haskey(pres_map, zkey)) ?
                String[String(x) for x in pres_map[zkey]] : String[]
         loaded_map = get(rec.spec, "loaded_patches", nothing)
+        loaded_by_name = get(rec.spec, "loaded_patches_by_name", nothing)
         parts = partition_cgns_patches(raw_zone; preserved = pres)
-        atoms_init = if loaded_map isa AbstractDict && haskey(loaded_map, zkey) &&
-                        loaded_map[zkey] isa AbstractVector && !isempty(loaded_map[zkey])
-            _parse_loaded_patch_list(loaded_map[zkey])
+        loaded_entry = if loaded_by_name isa AbstractDict &&
+                          haskey(loaded_by_name, zc.name) &&
+                          loaded_by_name[zc.name] isa AbstractVector &&
+                          !isempty(loaded_by_name[zc.name])
+            loaded_by_name[zc.name]
+        elseif loaded_map isa AbstractDict && haskey(loaded_map, zkey) &&
+               loaded_map[zkey] isa AbstractVector && !isempty(loaded_map[zkey])
+            loaded_map[zkey]
+        else
+            nothing
+        end
+        atoms_init = if loaded_entry !== nothing
+            _parse_loaded_patch_list(loaded_entry)
         else
             PatchConfig[PatchConfig(pt.name, PatchAtomSpec[pt.atom], :free, "")
                         for pt in parts]
@@ -1051,6 +1087,34 @@ function _serialize_constraint_entry(cc::GeometricConstraintConfig{Float64})::Di
     return d
 end
 
+function _collect_mesh_import_ancestors(
+        st::GUIState,
+        nid::AbstractString
+)::Vector{String}
+    out = String[]
+    seen_visit = Set{String}()
+    seen_out = Set{String}()
+    function _walk(cur::AbstractString)
+        cur in seen_visit && return nothing
+        push!(seen_visit, String(cur))
+        haskey(st.node_records, cur) || return nothing
+        rec = st.node_records[cur]
+        if rec.kind == "import_mesh"
+            if !(rec.id in seen_out)
+                push!(seen_out, rec.id)
+                push!(out, rec.id)
+            end
+            return nothing
+        end
+        for uid in _upstream_ids(st, cur; port_kind = "mesh")
+            _walk(uid)
+        end
+        return nothing
+    end
+    _walk(nid)
+    return out
+end
+
 function _seed_node_specs_from_config!(st::GUIState)
     cfg = st.config
     cfg === nothing && return nothing
@@ -1058,19 +1122,21 @@ function _seed_node_specs_from_config!(st::GUIState)
     isempty(st.node_records) && return nothing
 
     # Order import_mesh nodes deterministically so multi-zone configs map each
-    # zone to a distinct import_mesh node (assembly incoming edges first, then
-    # any remaining import_mesh nodes in workflow node order).
+    # zone to a distinct import_mesh node (tracing through pre-assembly nodes such
+    # as patch_rename/mesh_transform, then any remaining import_mesh nodes in
+    # workflow node order).
     import_order = String[]
     seen_import = Set{String}()
     for e in _dag_edges(st)
         tgt = String(get(e, "target", ""))
         src = String(get(e, "source", ""))
         (haskey(st.node_records, tgt) && st.node_records[tgt].kind == "mesh_assembly" &&
-         haskey(st.node_records, src) && st.node_records[src].kind == "import_mesh") ||
-            continue
-        if !(src in seen_import)
-            push!(import_order, src)
-            push!(seen_import, src)
+         haskey(st.node_records, src)) || continue
+        for aid in _collect_mesh_import_ancestors(st, src)
+            if !(aid in seen_import)
+                push!(import_order, aid)
+                push!(seen_import, aid)
+            end
         end
     end
     if st.workflow !== nothing
@@ -1085,13 +1151,72 @@ function _seed_node_specs_from_config!(st::GUIState)
             end
         end
     end
-    import_zone_map = Dict{String, Int}(
-        nid => min(iz, length(cfg.mesh.zones)) for (iz, nid) in enumerate(import_order)
-    )
+    import_zone_map = Dict{String, Int}()
+    used_zones = Set{Int}()
+    # Prefer matching existing import_mesh specs by zone_name or normalized path.
+    for nid in import_order
+        rec = st.node_records[nid]
+        isempty(rec.spec) && continue
+        spec_zname = strip(String(get(rec.spec, "zone_name", "")))
+        spec_path = strip(String(get(rec.spec, "path", "")))
+        matched = 0
+        if !isempty(spec_zname)
+            for (iz, z) in enumerate(cfg.mesh.zones)
+                if !(iz in used_zones) && z.name == spec_zname
+                    matched = iz
+                    break
+                end
+            end
+        end
+        if matched == 0 && !isempty(spec_path)
+            norm_p = abspath(spec_path)
+            for (iz, z) in enumerate(cfg.mesh.zones)
+                if !(iz in used_zones) && abspath(z.mesh_file) == norm_p
+                    matched = iz
+                    break
+                end
+            end
+        end
+        if matched > 0
+            import_zone_map[nid] = matched
+            push!(used_zones, matched)
+        end
+    end
+    rem_zones = Int[iz for iz in 1:length(cfg.mesh.zones) if !(iz in used_zones)]
+    rem_idx = 1
+    for nid in import_order
+        haskey(import_zone_map, nid) && continue
+        if rem_idx <= length(rem_zones)
+            import_zone_map[nid] = rem_zones[rem_idx]
+            rem_idx += 1
+        elseif !isempty(cfg.mesh.zones)
+            import_zone_map[nid] = length(cfg.mesh.zones)
+        end
+    end
 
     for rec in values(st.node_records)
-        !isempty(rec.spec) && continue
         k = rec.kind
+        anc_imports = _collect_mesh_import_ancestors(st, rec.id)
+        z_idxs = isempty(anc_imports) ? collect(1:length(cfg.mesh.zones)) :
+                 Int[get(import_zone_map, aid, 1) for aid in anc_imports]
+        # Backfill loaded_patches_by_name for legacy pre-Round-30 patch_rename specs.
+        if k == "patch_rename" && !isempty(rec.spec) &&
+           haskey(rec.spec, "loaded_patches") &&
+           !haskey(rec.spec, "loaded_patches_by_name")
+            lp_fix = Dict{String, Any}()
+            lp_by_name_fix = Dict{String, Any}()
+            for (local_iz, global_iz) in enumerate(z_idxs)
+                z = cfg.mesh.zones[global_iz]
+                ser = Any[_serialize_loaded_patch(p) for p in z.patches]
+                lp_fix[string(local_iz)] = ser
+                lp_by_name_fix[z.name] = deepcopy(ser)
+            end
+            rec.spec["loaded_patches"] = lp_fix
+            rec.spec["loaded_patches_by_name"] = lp_by_name_fix
+            _sync_node_spec_to_workflow!(st, rec)
+            continue
+        end
+        !isempty(rec.spec) && continue
         if k == "import_mesh" && !isempty(cfg.mesh.zones)
             zi = get(import_zone_map, rec.id, 1)
             z = cfg.mesh.zones[zi]
@@ -1102,15 +1227,21 @@ function _seed_node_specs_from_config!(st::GUIState)
             rec.spec["zone_name"] = z.name
         elseif k == "patch_rename"
             lp = Dict{String, Any}()
-            for (iz, z) in enumerate(cfg.mesh.zones)
-                lp[string(iz)] = Any[_serialize_loaded_patch(p) for p in z.patches]
+            lp_by_name = Dict{String, Any}()
+            for (local_iz, global_iz) in enumerate(z_idxs)
+                z = cfg.mesh.zones[global_iz]
+                ser = Any[_serialize_loaded_patch(p) for p in z.patches]
+                lp[string(local_iz)] = ser
+                lp_by_name[z.name] = deepcopy(ser)
             end
             rec.spec["loaded_patches"] = lp
+            rec.spec["loaded_patches_by_name"] = lp_by_name
         elseif k in ("coordinate_system", "coordinate_transform")
             rec.spec["coordinate_system"] = _coord_sys_dict(cfg.mesh.coordinate_system)
         elseif k == "periodic_interfaces"
             zm = Dict{String, Any}()
-            for (iz, z) in enumerate(cfg.mesh.zones)
+            for (local_iz, global_iz) in enumerate(z_idxs)
+                z = cfg.mesh.zones[global_iz]
                 has_per = !(z.periodicity isa NoPeriodicity)
                 has_sym = !isempty(z.symmetry_planes)
                 (has_per || has_sym) || continue
@@ -1136,7 +1267,7 @@ function _seed_node_specs_from_config!(st::GUIState)
                                                     "patches" => copy(sp.patches)
                                                 ) for sp in z.symmetry_planes]
                 end
-                zm[string(iz)] = zd
+                zm[string(local_iz)] = zd
             end
             !isempty(zm) && (rec.spec["zones"] = zm)
         elseif k == "define_reference" && !isempty(cfg.ref_geom)
@@ -1233,6 +1364,13 @@ function _evaluate_node!(st::GUIState, nid::String)
             _eval_patch_rename_node!(st, rec)
         elseif k in ("mesh_transform", "coordinate_system", "coordinate_transform")
             ups = _upstream_ids(st, nid; port_kind = "mesh")
+            err_up = _first_upstream_error(st, ups)
+            if err_up !== nothing
+                _clear_record_stage!(rec)
+                rec.status = "error"
+                rec.status_message = "Upstream node `$(err_up.label)` failed: $(err_up.status_message)"
+                return nothing
+            end
             if isempty(ups) || st.node_records[ups[1]].stage_config === nothing
                 _clear_record_stage!(rec)
                 rec.status = "unconnected"
@@ -1304,6 +1442,13 @@ function _evaluate_node!(st::GUIState, nid::String)
                                  "ready"
         elseif k == "periodic_interfaces"
             ups = _upstream_ids(st, nid; port_kind = "mesh")
+            err_up = _first_upstream_error(st, ups)
+            if err_up !== nothing
+                _clear_record_stage!(rec)
+                rec.status = "error"
+                rec.status_message = "Upstream node `$(err_up.label)` failed: $(err_up.status_message)"
+                return nothing
+            end
             if isempty(ups) || st.node_records[ups[1]].stage_config === nothing
                 _clear_record_stage!(rec)
                 rec.status = "unconnected"
@@ -1588,6 +1733,13 @@ function _evaluate_node!(st::GUIState, nid::String)
             f_ups = _upstream_ids(st, nid; port_kind = "ffd")
             dv_ups = _upstream_ids(st, nid; port_kind = "design_vars")
             c_ups = _upstream_ids(st, nid; port_kind = "constraints")
+            err_up = _first_upstream_error(st, vcat(m_ups, f_ups, dv_ups, c_ups))
+            if err_up !== nothing
+                _clear_record_stage!(rec)
+                rec.status = "error"
+                rec.status_message = "Upstream node `$(err_up.label)` failed: $(err_up.status_message)"
+                return nothing
+            end
             if isempty(m_ups) || st.node_records[m_ups[1]].stage_config === nothing
                 _clear_record_stage!(rec)
                 rec.status = "unconnected"

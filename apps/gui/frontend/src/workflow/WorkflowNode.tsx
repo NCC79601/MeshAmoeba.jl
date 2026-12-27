@@ -163,6 +163,16 @@ export function WorkflowNodeCard(props: NodeProps) {
           })}
         </div>
       </div>
+      {status === "error" && (
+        <Tooltip
+          content={data.statusMessage || defaultStatusLabel(status)}
+          relationship="description"
+        >
+          <div className="wf-node-error-snippet" role="note">
+            {data.statusMessage || defaultStatusLabel(status)}
+          </div>
+        </Tooltip>
+      )}
     </div>
   );
 }
