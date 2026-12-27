@@ -213,12 +213,26 @@ function computeWorldPerPx(camera: THREE.Camera, point: THREE.Vector3, heightPx:
   return (oCam.top - oCam.bottom) / (Math.max(1e-5, oCam.zoom) * h);
 }
 
+export function computeAdaptiveClipPlanes(
+  targetDist: number,
+  distToCenter: number,
+  radius: number
+): { near: number; far: number } {
+  const td = Math.max(1e-4, targetDist);
+  const r = Math.max(1e-3, radius);
+  const safeNearFromSphere = distToCenter - r * 2.5;
+  const near = Math.max(r * 1e-4, Math.min(td * 0.25, Math.max(td * 0.02, safeNearFromSphere)));
+  const far = Math.max(near * 20, distToCenter + r * 4.0, td * 10);
+  return { near, far };
+}
+
 function syncOrthoFrustum(
   ortho: THREE.OrthographicCamera,
   persp: THREE.PerspectiveCamera,
   target: THREE.Vector3,
   width: number,
-  height: number
+  height: number,
+  sceneRadius = 0
 ): void {
   const dist = Math.max(1e-4, persp.position.distanceTo(target));
   const halfH = dist * Math.tan(THREE.MathUtils.degToRad(persp.fov * 0.5));
@@ -228,8 +242,9 @@ function syncOrthoFrustum(
   ortho.top = halfH;
   ortho.bottom = -halfH;
   ortho.zoom = 1;
-  ortho.near = -Math.max(100, dist * 50);
-  ortho.far = Math.max(100, dist * 50);
+  const halfDepth = Math.max(1.0, sceneRadius * 6.0, dist * 4.0);
+  ortho.near = -halfDepth;
+  ortho.far = halfDepth;
   ortho.updateProjectionMatrix();
 }
 
@@ -710,6 +725,7 @@ export function SceneView(props: SceneViewProps) {
     const animQuatScratch = new THREE.Quaternion();
     const animDirScratch = new THREE.Vector3();
     const animUpScratch = new THREE.Vector3();
+    const clipSphereScratch = new THREE.Sphere();
     const renderLoop = (nowMs: number) => {
       const activeCam = activeCameraRef.current ?? initialCam;
       const anim = cameraAnimRef.current;
@@ -736,6 +752,19 @@ export function SceneView(props: SceneViewProps) {
         }
       }
       controls.update();
+      if (activeCam === perspCamera && !baseBoxRef.current.isEmpty()) {
+        baseBoxRef.current.getBoundingSphere(clipSphereScratch);
+        const td = perspCamera.position.distanceTo(controls.target);
+        const dc = perspCamera.position.distanceTo(clipSphereScratch.center);
+        const { near, far } = computeAdaptiveClipPlanes(td, dc, clipSphereScratch.radius);
+        const relNear = Math.abs(near - perspCamera.near) / Math.max(1e-12, perspCamera.near);
+        const relFar = Math.abs(far - perspCamera.far) / Math.max(1e-12, perspCamera.far);
+        if (relNear > 0.02 || relFar > 0.02) {
+          perspCamera.near = near;
+          perspCamera.far = far;
+          perspCamera.updateProjectionMatrix();
+        }
+      }
       const hPx = renderer.domElement.clientHeight || 1;
       if (marker.visible) {
         marker.scale.setScalar(
@@ -1477,8 +1506,9 @@ export function SceneView(props: SceneViewProps) {
     threeCtx.perspCamera.up.set(0, 1, 0);
     threeCtx.orthoCamera.up.set(0, 1, 0);
     threeCtx.perspCamera.position.set(center.x + dist * 0.75, center.y + dist * 0.6, center.z + dist * 0.85);
-    threeCtx.perspCamera.near = Math.max(1e-5, radius * 1e-3);
-    threeCtx.perspCamera.far = Math.max(10, radius * 60);
+    const { near, far } = computeAdaptiveClipPlanes(dist, dist, radius);
+    threeCtx.perspCamera.near = near;
+    threeCtx.perspCamera.far = far;
     threeCtx.perspCamera.updateProjectionMatrix();
     if (containerRef.current) {
       threeCtx.orthoCamera.position.copy(threeCtx.perspCamera.position);
@@ -1487,7 +1517,8 @@ export function SceneView(props: SceneViewProps) {
         threeCtx.perspCamera,
         center,
         Math.max(1, containerRef.current.clientWidth),
-        Math.max(1, containerRef.current.clientHeight)
+        Math.max(1, containerRef.current.clientHeight),
+        radius
       );
     }
     threeCtx.controls.update();

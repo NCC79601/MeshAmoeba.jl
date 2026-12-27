@@ -32,6 +32,7 @@ import {
 } from "../viewport/FFDGizmo";
 import {
   classifyWheelGesture,
+  computeAdaptiveClipPlanes,
   getPatchColorCss,
   getPatchColorHex,
   slerpDirection
@@ -1516,5 +1517,19 @@ describe("Round 08 Instant Fix #2 helpers", () => {
     expect(st.deformRevision).toBe(0);
     expect(st.solvedVolumeRevision).toBeNull();
     expect(st.lastVolumeStats).toBeNull();
+  });
+
+  it("keeps 24-bit depth resolution well below a 0.5 mm tip gap across close and far zoom levels", () => {
+    const r = 0.12;
+    const distances = [0.005, 0.3, 1.0, 2.5, 5.0];
+    for (const d of distances) {
+      const { near, far } = computeAdaptiveClipPlanes(d, d, r);
+      expect(near).toBeGreaterThan(0);
+      expect(far).toBeGreaterThan(near);
+      expect(far / near).toBeLessThan(d >= r ? 600 : 10000);
+      // Approximate 24-bit perspective depth quantum at distance d
+      const dz = (d * d) / (near * 16777216);
+      expect(dz).toBeLessThan(5e-5); // < 0.05 mm (< 1/10 of a 0.5 mm tip gap)
+    }
   });
 });
