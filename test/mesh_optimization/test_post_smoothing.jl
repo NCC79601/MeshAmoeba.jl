@@ -1253,4 +1253,71 @@ end
             opts = PostSmoothingOptions(; enabled = true)
         )
     end
+
+    @testset "Round 29: AD Convergence & Last-Iteration Guards" begin
+        # Unconverged IFT Enzyme AD throws ErrorException, while primal still returns mesh + warning
+        z_ad, wall_ad = _make_hex_cube_zone(4, 4, 4; stretch_y = true)
+        X0_ad = copy(z_ad.coords)
+        XA_ad = copy(X0_ad)
+        for v in axes(XA_ad, 2)
+            # Strong shear so barrier corners activate immediately and 1 Newton step cannot reach 1e-12
+            if 0.0 < X0_ad[2, v] < 1.0
+                XA_ad[1, v] += 0.65 * sin(pi * X0_ad[2, v])
+                XA_ad[3, v] += 0.30 * sin(pi * X0_ad[2, v]) * cos(pi * X0_ad[1, v])
+            end
+        end
+        opts_nc = PostSmoothingOptions(; enabled = true, target_scaled_jacobian = 0.85,
+            bl_weight = 2.0, untangle_weight = 100.0, grad_tol = 1.0e-12,
+            max_newton_iter = 1)
+        plan_ad = build_post_smoothing_plan(z_ad, X0_ad, wall_ad; opts = opts_nc)
+        stage_nc = MeshAmoeba._mo_build_stage_data(XA_ad, plan_ad, opts_nc)
+        @test !isempty(MeshAmoeba._mo_build_active_corners(XA_ad, stage_nc, plan_ad).c_idx)
+        Xo_nc = similar(XA_ad)
+        st_nc = @test_logs (:warn, r"did not reach grad_tol") MeshAmoeba._post_smooth_solve_fixed_stats!(
+            Xo_nc, XA_ad, plan_ad, opts_nc
+        )
+        @test !st_nc.converged
+        @test_throws ErrorException Enzyme.autodiff(
+            Enzyme.Forward,
+            MeshAmoeba._post_smooth_kernel!,
+            Duplicated(copy(XA_ad), zeros(size(XA_ad))),
+            Duplicated(copy(XA_ad), randn(size(XA_ad))),
+            Const(plan_ad),
+            Const(opts_nc)
+        )
+
+        # Verify last-iteration Newton convergence returns :converged (P0-5)
+        opts_full = PostSmoothingOptions(;
+            enabled = true, target_scaled_jacobian = 0.85, bl_weight = 2.0,
+            untangle_weight = 100.0, grad_tol = 1.0e-10, max_newton_iter = 80
+        )
+        plan_full = build_post_smoothing_plan(z_ad, X0_ad, wall_ad; opts = opts_full)
+        Xo_full = similar(XA_ad)
+        st_full = MeshAmoeba._post_smooth_solve_fixed_stats!(
+            Xo_full, XA_ad, plan_full, opts_full
+        )
+        @test st_full.converged && st_full.newton_iters >= 1
+        opts_exact = PostSmoothingOptions(;
+            enabled = true, target_scaled_jacobian = 0.85, bl_weight = 2.0,
+            untangle_weight = 100.0, grad_tol = 1.0e-10,
+            max_newton_iter = st_full.newton_iters
+        )
+        Xo_ex = similar(XA_ad)
+        st_ex = MeshAmoeba._post_smooth_solve_fixed_stats!(
+            Xo_ex, XA_ad, plan_full, opts_exact
+        )
+        @test st_ex.converged && st_ex.status === :converged &&
+              st_ex.newton_iters == st_full.newton_iters
+
+        # Implicit linear-solve convergence guard (P1-3)
+        @test MeshAmoeba._mo_require_linear_converged_for_ad(
+            12, 1.0e-11, 1.0e-10, "unit"
+        ) === nothing
+        @test_throws ErrorException MeshAmoeba._mo_require_linear_converged_for_ad(
+            1000, 1.0e-6, 1.0e-10, "unit"
+        )
+        @test_throws ErrorException MeshAmoeba._mo_require_linear_converged_for_ad(
+            5, NaN, 1.0e-10, "unit"
+        )
+    end
 end

@@ -20,6 +20,37 @@
     end
 end
 
+@inline function _mo_require_converged_for_ad(
+        stats::PostSmoothingStats{T},
+        opts::PostSmoothingOptions,
+        mode::String
+)::Nothing where {T <: AbstractFloat}
+    if !stats.converged
+        error(
+            "Post-smoothing ($mode) did not converge before implicit differentiation " *
+            "(status=$(stats.status), grel=$(stats.grel), gtol=$(opts.grad_tol), " *
+            "newt=$(stats.newton_iters), cg=$(stats.cg_iters), " *
+            "n_act=$(stats.n_active_corners), ic0_shift=$(stats.ic0_shift))."
+        )
+    end
+    return nothing
+end
+
+@inline function _mo_require_linear_converged_for_ad(
+        it::Int,
+        rel::T,
+        tol::T,
+        mode::String
+)::Nothing where {T <: AbstractFloat}
+    if !isfinite(rel) || rel > tol
+        error(
+            "Post-smoothing implicit linear solve ($mode) did not converge " *
+            "(it=$(it), rel=$(rel), tol=$(tol))."
+        )
+    end
+    return nothing
+end
+
 function _mo_grad_det_active_wrt_XA!(
         g_out::Vector{SVector{3, T}},
         XA::AbstractMatrix{T},
@@ -254,11 +285,13 @@ function EnzymeRules.forward(
 ) where {T <: AbstractFloat}
     plan = plan_c.val
     opts = opts_c.val
-    _post_smooth_kernel!(X_out.val, XA.val, plan, opts)
     if !opts.enabled || plan.n_free == 0
+        copyto!(X_out.val, XA.val)
         copyto!(X_out.dval, XA.dval)
         return nothing
     end
+    stats = _post_smooth_solve_fixed_stats!(X_out.val, XA.val, plan, opts)
+    _mo_require_converged_for_ad(stats, opts, "fixed boundary forward AD")
     X_star = X_out.val
     nf = plan.n_free
     X_star_free = Vector{SVector{3, T}}(undef, nf)
@@ -284,8 +317,11 @@ function EnzymeRules.forward(
         rhs[fi] = -dg_dXA[fi]
     end
     dX_free = fill(zero(SVector{3, T}), nf)
-    _mo_solve_adjoint_pcg!(
+    lin_it, lin_rel = _mo_solve_adjoint_pcg!(
         dX_free, rhs, stage, X_star, plan, opts; tol = T(1.0e-10), maxit = 1000
+    )
+    _mo_require_linear_converged_for_ad(
+        lin_it, lin_rel, T(1.0e-10), "fixed boundary forward AD"
     )
     copyto!(X_out.dval, XA.dval)
     @inbounds for fi in 1:nf
@@ -316,7 +352,14 @@ function EnzymeRules.augmented_primal(
         plan_c::Const{<:PostSmoothingPlan{T}},
         opts_c::Const{<:PostSmoothingOptions}
 ) where {T <: AbstractFloat}
-    _post_smooth_kernel!(X_out.val, XA.val, plan_c.val, opts_c.val)
+    plan = plan_c.val
+    opts = opts_c.val
+    if !opts.enabled || plan.n_free == 0
+        copyto!(X_out.val, XA.val)
+        return EnzymeRules.AugmentedReturn(nothing, nothing, copy(X_out.val))
+    end
+    stats = _post_smooth_solve_fixed_stats!(X_out.val, XA.val, plan, opts)
+    _mo_require_converged_for_ad(stats, opts, "fixed boundary reverse AD")
     return EnzymeRules.AugmentedReturn(nothing, nothing, copy(X_out.val))
 end
 
@@ -368,8 +411,11 @@ function _mo_reverse_fixed_ift!(
     end
     stage = _mo_build_stage_data(XA_val, plan, opts)
     lam = fill(zero(SVector{3, T}), nf)
-    _mo_solve_adjoint_pcg!(
+    lin_it, lin_rel = _mo_solve_adjoint_pcg!(
         lam, g_free, stage, X_star, plan, opts; tol = T(1.0e-10), maxit = 1000
+    )
+    _mo_require_linear_converged_for_ad(
+        lin_it, lin_rel, T(1.0e-10), "fixed boundary reverse AD"
     )
     ac = _mo_build_active_corners(X_star, stage, plan)
     g_dummy = Vector{SVector{3, T}}(undef, nf)
@@ -460,7 +506,10 @@ function EnzymeRules.forward(
     cp_val = cp2d_arg.val
     cp_has_d = cp2d_arg isa Duplicated
     cp_dval = cp_has_d ? cp2d_arg.dval : zero(cp_val)
-    u_star, th_star, _ = _post_smooth_solve_slide!(X_out.val, XA.val, cp_val, plan, opts)
+    u_star, th_star, stats = _post_smooth_solve_slide!(
+        X_out.val, XA.val, cp_val, plan, opts
+    )
+    _mo_require_converged_for_ad(stats, opts, "sliding boundary forward AD")
     X_star = X_out.val
     nf = plan.n_free
     X_star_free = Vector{SVector{3, T}}(undef, nf)
@@ -491,8 +540,11 @@ function EnzymeRules.forward(
         rhs[fi] = -dg_act[fi]
     end
     d_zeta = fill(zero(SVector{3, T}), nf)
-    _mo_solve_adjoint_pcg_slide!(
+    lin_it, lin_rel = _mo_solve_adjoint_pcg_slide!(
         d_zeta, rhs, sl, stage, X_star, plan, opts; tol = T(1.0e-12), maxit = 1500
+    )
+    _mo_require_linear_converged_for_ad(
+        lin_it, lin_rel, T(1.0e-12), "sliding boundary forward AD"
     )
 
     copyto!(X_out.dval, XA.dval)
@@ -583,11 +635,14 @@ function EnzymeRules.augmented_primal(
         return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
     end
     if plan.slide_surf === nothing || !any(plan.is_sliding)
-        _post_smooth_kernel!(X_out.val, XA.val, plan, opts)
+        stats_f = _post_smooth_solve_fixed_stats!(X_out.val, XA.val, plan, opts)
+        _mo_require_converged_for_ad(stats_f, opts, "fixed boundary reverse AD")
         return EnzymeRules.AugmentedReturn(nothing, nothing, (copy(X_out.val), T[], T[]))
     end
-    u_star, th_star, _ = _post_smooth_solve_slide!(
-        X_out.val, XA.val, cp2d_arg.val, plan, opts)
+    u_star, th_star, stats = _post_smooth_solve_slide!(
+        X_out.val, XA.val, cp2d_arg.val, plan, opts
+    )
+    _mo_require_converged_for_ad(stats, opts, "sliding boundary reverse AD")
     return EnzymeRules.AugmentedReturn(nothing, nothing, (copy(X_out.val), u_star, th_star))
 end
 
@@ -665,8 +720,11 @@ function _mo_reverse_slide_ift!(
     end
 
     lam = fill(zero(SVector{3, T}), nf)
-    _mo_solve_adjoint_pcg_slide!(
+    lin_it, lin_rel = _mo_solve_adjoint_pcg_slide!(
         lam, g_zeta, sl, stage, X_star, plan, opts; tol = T(1.0e-12), maxit = 1500
+    )
+    _mo_require_linear_converged_for_ad(
+        lin_it, lin_rel, T(1.0e-12), "sliding boundary reverse AD"
     )
     ac = _mo_build_active_corners(X_star, stage, plan)
     g_dummy = Vector{SVector{3, T}}(undef, nf)

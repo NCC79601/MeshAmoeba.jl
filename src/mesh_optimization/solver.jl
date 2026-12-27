@@ -323,8 +323,11 @@ function _mo_newton_stage!(
             damp = damp > T(1.0e-8) ? damp * T(0.25) : zero(T)
         end
     end
+    gnorm_end = _mo_vec_norm(g)
+    grel_end = gnorm_end / g0_norm
+    status_end = gnorm_end <= g_stop ? :converged : :max_iter
     return (
-        :max_iter, it_done, tot_cg, _mo_vec_norm(g) / g0_norm, n_act, ic0_shift,
+        status_end, it_done, tot_cg, grel_end, n_act, ic0_shift,
         t_asm, t_fac, t_spmv, t_sol
     )
 end
@@ -452,8 +455,11 @@ function _mo_newton_stage_slide!(
             damp = damp > T(1.0e-8) ? damp * T(0.25) : zero(T)
         end
     end
+    gnorm_end = _mo_vec_norm(g)
+    grel_end = gnorm_end / g0_norm
+    status_end = gnorm_end <= g_stop ? :converged : :max_iter
     return (
-        :max_iter, it_done, tot_cg, _mo_vec_norm(g) / g0_norm, n_act, ic0_shift,
+        status_end, it_done, tot_cg, grel_end, n_act, ic0_shift,
         t_asm, t_fac, t_spmv, t_sol
     )
 end

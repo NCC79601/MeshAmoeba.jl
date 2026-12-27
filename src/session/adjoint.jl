@@ -424,13 +424,21 @@ function _flowpath_session_vjp!(
                     !isempty(pcs) && _post_vol_zone!(X_vol, pcs)
                     X_sm = similar(X_vol)
                     if ps_plan.slide_surf !== nothing && any(ps_plan.is_sliding)
-                        u_st, th_st, _ = _post_smooth_solve_slide!(
+                        u_st, th_st, st_sl = _post_smooth_solve_slide!(
                             X_sm, X_vol, cp_def_2d, ps_plan, session.post_smoothing_options
+                        )
+                        _mo_require_converged_for_ad(
+                            st_sl, session.post_smoothing_options,
+                            "sliding boundary reverse AD (cached)"
                         )
                         ps_cs_cache[iz] = (X_vol, X_pre_pcs, X_sm, u_st, th_st, true)
                     else
-                        _post_smooth_solve_fixed_stats!(
+                        st_fx = _post_smooth_solve_fixed_stats!(
                             X_sm, X_vol, ps_plan, session.post_smoothing_options
+                        )
+                        _mo_require_converged_for_ad(
+                            st_fx, session.post_smoothing_options,
+                            "fixed boundary reverse AD (cached)"
                         )
                         ps_cs_cache[iz] = (X_vol, X_pre_pcs, X_sm, T[], T[], false)
                     end
@@ -930,7 +938,13 @@ function _nonflowpath_session_ps_vjp!(
         if ps_plan !== nothing && session.post_smoothing_options.enabled
             has_ps_zone[iz] = true
             X_sm = Matrix{T}(undef, size(X_vols[iz]))
-            _post_smooth_kernel!(X_sm, X_vols[iz], ps_plan, session.post_smoothing_options)
+            st_fx = _post_smooth_solve_fixed_stats!(
+                X_sm, X_vols[iz], ps_plan, session.post_smoothing_options
+            )
+            _mo_require_converged_for_ad(
+                st_fx, session.post_smoothing_options,
+                "fixed boundary reverse AD (session)"
+            )
             X_sm_all[iz] = X_sm
             s_idx = session.zone_s2v[iz]
             if g_bar !== nothing && _zone_needs_ps_constraint_sync(session, iz, s_idx)
