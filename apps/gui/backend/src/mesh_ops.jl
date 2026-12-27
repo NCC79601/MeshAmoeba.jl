@@ -62,34 +62,44 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
     zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
-    mov_locals = Vector{Vector{Int}}(undef, n_z)
-    explicit_ew = Set{String}()
-    explicit_mp = Set{String}()
-    for sc in cfg.surface_constraints
-        if sc.kind === :endwall_projection
-            for pn in sc.patch_names
-                push!(explicit_ew, pn)
-            end
-        elseif sc.kind === :mixing_plane
-            for pn in sc.patch_names
-                push!(explicit_mp, pn)
-            end
-        end
-    end
-    ew_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                 String[p
-                        for p in cfg.ffd.turbomachinery.endwall_patches
-                        if !(p in explicit_ew)] : String[]
-    mp_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                 String[p
-                        for p in cfg.ffd.turbomachinery.mixing_plane_patches
-                        if !(p in explicit_mp)] : String[]
-    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
     zone_2d_block_idx = fill(1, n_z)
     mov_locals = Vector{Vector{Int}}(undef, n_z)
+    explicit_ew_specs = String[]
+    explicit_mp_specs = String[]
+    for sc in cfg.surface_constraints
+        if sc.kind === :endwall_projection
+            append!(explicit_ew_specs, sc.patch_names)
+        elseif sc.kind === :mixing_plane
+            append!(explicit_mp_specs, sc.patch_names)
+        end
+    end
+    zone_ew_patches = [String[] for _ in 1:n_z]
+    zone_mp_patches = [String[] for _ in 1:n_z]
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = sess.mesh.zones[iz]
+        role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
+        exp_ew_here = Set{String}(
+            MeshAmoeba._resolve_zone_patch_names(zone, explicit_ew_specs)
+        )
+        exp_mp_here = Set{String}(
+            MeshAmoeba._resolve_zone_patch_names(zone, explicit_mp_specs)
+        )
+        ew_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
+                     String[p
+                            for p in MeshAmoeba._resolve_zone_patch_names(
+                                    zone, cfg.ffd.turbomachinery.endwall_patches
+                                )
+                            if !(p in exp_ew_here)] : String[]
+        mp_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
+                     String[p
+                            for p in MeshAmoeba._resolve_zone_patch_names(
+                                    zone, cfg.ffd.turbomachinery.mixing_plane_patches
+                                )
+                            if !(p in exp_mp_here) &&
+            get(role_by_name, p, :free) !== :internal] : String[]
+        zone_ew_patches[iz] = ew_patches
+        zone_mp_patches[iz] = mp_patches
         stage, s2v, v2s, mov_local = MeshAmoeba._build_zone_stage(
             cfg.mesh, zc, zone, iw_opts, extractor, ew_patches, mp_patches
         )
@@ -135,12 +145,12 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                    zc.periodicity.n_blades : 0
         if cfg.mesh.coordinate_system isa CylindricalCoordSystem &&
-           (old_sm.ffd_2d !== nothing || !isempty(ew_patches) ||
+           (old_sm.ffd_2d !== nothing || !isempty(zone_ew_patches[iz]) ||
             (n_blades > 0 && !isempty(mov_locals[iz])))
             cs_cyl = cfg.mesh.coordinate_system::CylindricalCoordSystem
             blade_pnames, blade_v, hub_v, shr_v,
             io_v = MeshAmoeba._classify_flowpath_patches(
-                zone, zc, ew_patches, mp_patches, cs_cyl
+                zone, zc, zone_ew_patches[iz], zone_mp_patches[iz], cs_cyl
             )
             b2_idx = zone_2d_block_idx[iz]
             blk2_here = old_sm.ffd_2d === nothing ? nothing :
@@ -162,6 +172,58 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
         end
     end
     post_vol_ew = [MeshAmoeba.EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]
+    ps_opts = build_post_smoothing_options(cfg.idwarp)
+    ps_plans = Vector{Union{Nothing, PostSmoothingPlan{Float64}}}(nothing, n_z)
+    if ps_opts.enabled
+        for iz in 1:n_z
+            zone = sess.mesh.zones[iz]
+            zc = cfg.mesh.zones[iz]
+            stage = stages[iz]
+            per_pnames = String[p.name
+                                for p in zc.patches
+                                if (p.role === :periodic || !isempty(p.partner)) &&
+                haskey(zone.patches, p.name)]
+            n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
+                       zc.periodicity.n_blades : 0
+            if flowpath_plans[iz] !== nothing
+                bl_pnames, bl_v, hb_v, sh_v, _ = MeshAmoeba._classify_flowpath_patches(
+                    zone, zc, zone_ew_patches[iz], zone_mp_patches[iz],
+                    cfg.mesh.coordinate_system::CylindricalCoordSystem
+                )
+                sl_pnames = String[pn
+                                   for pn in zone_ew_patches[iz]
+                                   if haskey(zone.patches, pn)]
+                ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                slide_surf = MeshAmoeba._mo_slide_surface_from_flowpath(
+                    flowpath_plans[iz]::FlowpathPlan{Float64}
+                )
+                ps_plans[iz] = build_post_smoothing_plan(
+                    zone, stage.X_vol0, ps_wall_v;
+                    opts = ps_opts,
+                    periodic_patch_names = per_pnames,
+                    coord_sys = cfg.mesh.coordinate_system,
+                    n_blades = n_blades,
+                    fixed_wall_patch_names = bl_pnames,
+                    slide_patch_names = sl_pnames,
+                    slide_surface = slide_surf
+                )
+            else
+                w_v = Int[]
+                for p in zc.patches
+                    haskey(zone.patches, p.name) || continue
+                    p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                end
+                ps_wall_v = sort!(unique!(w_v))
+                ps_plans[iz] = build_post_smoothing_plan(
+                    zone, stage.X_vol0, ps_wall_v;
+                    opts = ps_opts,
+                    periodic_patch_names = per_pnames,
+                    coord_sys = cfg.mesh.coordinate_system,
+                    n_blades = n_blades
+                )
+            end
+        end
+    end
     new_sm = MeshAmoeba._SessionSurfMap(
         old_sm.has_ffd, old_sm.P0, old_sm.cp_offsets, old_sm.n_cps,
         old_sm.clamped_faces, old_sm.dvs, old_sm.surf_constraints, old_sm.ffd_tree,
@@ -181,7 +243,8 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
     st.session = DeformationSession(
         cfg, sess.mesh, sess.ref_registry, sess.ffd_tree, sess.design_vars,
         sess.surface_constraints, pipe, cset, c_zids, c_lmaps, zone_s2v,
-        sess.n_dv, n_total_outputs(cset), sess.ffd_2d, post_vol_ew
+        sess.n_dv, n_total_outputs(cset), sess.ffd_2d, post_vol_ew,
+        ps_plans, ps_opts
     )
     st.surfaces = [_extract_all_zone_surface(
                        st.session.mesh.zones[iz], cfg.mesh.zones[iz], zone_s2v[iz]
@@ -189,6 +252,8 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                    for iz in 1:n_z]
     st.obstacles = _collect_obstacles(st.session)
     st.last_quality = nothing
+    st.volume_stale = false
+    st.volume_solved = false
     eval_surface_and_constraints!(st)
     return nothing
 end

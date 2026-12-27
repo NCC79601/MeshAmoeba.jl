@@ -105,8 +105,10 @@ export function derivePreviewSyncStatus(params: {
   hasSolvedQuality: boolean;
   deformRevision: number;
   solvedVolumeRevision: number | null;
+  previewIdwarp?: boolean;
 }): PreviewSyncStatus {
   if (!params.postSmoothingEnabled) return "explicit";
+  if (params.previewIdwarp === false) return "draft";
   if (
     params.hasSolvedQuality &&
     !params.volumeStale &&

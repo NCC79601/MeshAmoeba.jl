@@ -266,7 +266,13 @@ export const api = {
     }),
 
   exportOutputs: (output_dir: string) =>
-    jsonRequest<{ files: string[] }>("/api/export", {
+    jsonRequest<{
+      files: string[];
+      reused_volume?: boolean;
+      quality?: ZoneQualityItem[] | null;
+      post_smoothing_active?: boolean;
+      post_smoothing_stats?: PostSmoothingStats | null;
+    }>("/api/export", {
       method: "POST",
       body: JSON.stringify({ output_dir })
     }),

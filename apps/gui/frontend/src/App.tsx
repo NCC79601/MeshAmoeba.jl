@@ -1187,8 +1187,48 @@ export function App() {
         const res = await api.saveConfig(trimmed, true, currentWorkflow);
         notify("success", "YAML Saved", `Saved configuration to ${res.path}`);
       } else if (mode === "export") {
+        const targetRev = deformRevisionRef.current;
         const res = await api.exportOutputs(trimmed);
-        notify("success", "Export Complete", `Wrote ${res.files.length} file(s).`);
+        if (targetRev === deformRevisionRef.current) {
+          if (!res.reused_volume && res.quality) {
+            dispatch({
+              type: "SET_QUALITY",
+              quality: res.quality,
+              revision: targetRev,
+              stats: res.post_smoothing_stats ?? null
+            });
+          }
+          const frame = await api.fetchDeformedFrame();
+          if (targetRev === deformRevisionRef.current) {
+            dispatch({ type: "APPLY_MAG1", frame });
+          }
+          if (!res.reused_volume && res.quality && state.slice.enabled) {
+            try {
+              const sliceData = await api.fetchVolumeSlice({
+                zone_index: state.slice.zoneIndex,
+                axis: state.slice.axis,
+                position: state.slice.position,
+                max_cells: state.slice.maxCells
+              });
+              if (targetRev === deformRevisionRef.current) {
+                dispatch({ type: "SET_SLICE_DATA", data: sliceData });
+              }
+            } catch (sliceErr) {
+              notify(
+                "warning",
+                "Slice Refresh Failed",
+                sliceErr instanceof Error ? sliceErr.message : String(sliceErr)
+              );
+            }
+          }
+        }
+        notify(
+          "success",
+          "Export Complete",
+          res.reused_volume
+            ? `Wrote ${res.files.length} file(s) from solved volume mesh.`
+            : `Solved volume mesh and wrote ${res.files.length} file(s).`
+        );
       } else if (mode === "save_state") {
         const res = await api.saveState(trimmed);
         notify("success", "Deformation State Saved", res.path);
@@ -2083,7 +2123,7 @@ export function App() {
                 ]
               });
             }
-            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false, { commit: true });
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, true, { commit: true });
           },
           setCpsBatchDelta: async (
             blockIndex: number,
@@ -2116,7 +2156,7 @@ export function App() {
                 });
               }
             }
-            wsRef.current?.sendCpsBatch(updates, false, blockIndex, false, { commit: true });
+            wsRef.current?.sendCpsBatch(updates, false, blockIndex, true, { commit: true });
           },
           setCp2dDelta: async (blockIndex: number, cpIndex: number, delta: [number, number]) => {
             const blk = blocksRef.current.find((b) => b.index === blockIndex);
@@ -2133,7 +2173,7 @@ export function App() {
                 ]
               });
             }
-            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, false, { commit: true });
+            wsRef.current?.sendCpDelta(cpIndex, delta, false, blockIndex, true, { commit: true });
           },
           setCpBaseline: async (
             blockIndex: number,
@@ -2536,11 +2576,9 @@ export function App() {
           }}
           onEvaluateConstraints={handleEvaluateConstraints}
           onPreviewScale={(scale) => {
-            dispatch({ type: "BUMP_DEFORM_REVISION" });
             wsRef.current?.sendPreviewScale(scale);
           }}
           onPreviewScaleAsync={(scale) => {
-            dispatch({ type: "BUMP_DEFORM_REVISION" });
             return wsRef.current ? wsRef.current.sendPreviewScaleAndWait(scale, true) : Promise.resolve();
           }}
           onSelect={(sel) => dispatch({ type: "SET_SELECTION", selection: sel })}

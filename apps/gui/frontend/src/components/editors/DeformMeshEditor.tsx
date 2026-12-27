@@ -253,6 +253,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const animFrameRef = useRef(24);
   animFrameRef.current = animFrame;
   const lastCommittedFrameRef = useRef<number>(24);
+  const previewScaledRef = useRef(false);
   const onPreviewScaleRef = useRef(props.onPreviewScale);
   onPreviewScaleRef.current = props.onPreviewScale;
   const onPreviewScaleAsyncRef = useRef(props.onPreviewScaleAsync);
@@ -264,7 +265,8 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     volumeStale: Boolean(app?.volume_stale),
     hasSolvedQuality: Boolean(app?.last_quality && app.last_quality.length > 0),
     deformRevision: props.deformRevision ?? 0,
-    solvedVolumeRevision: props.solvedVolumeRevision ?? null
+    solvedVolumeRevision: props.solvedVolumeRevision ?? null,
+    previewIdwarp: app?.preview_idwarp ?? true
   });
   const volStats = props.lastVolumeStats ?? null;
   const volStatsTooltip = volStats
@@ -312,6 +314,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         lastCommittedFrameRef.current = next;
         setAnimFrame(next);
         const scale = totalAnimFrames > 0 ? next / totalAnimFrames : 1;
+        previewScaledRef.current = scale < 1;
         if (onPreviewScaleAsyncRef.current) {
           await onPreviewScaleAsyncRef.current(scale);
         } else {
@@ -345,7 +348,10 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
 
   useEffect(() => {
     return () => {
-      onPreviewScaleRef.current?.(1.0);
+      if (previewScaledRef.current) {
+        previewScaledRef.current = false;
+        onPreviewScaleRef.current?.(1.0);
+      }
     };
   }, []);
 
@@ -1011,14 +1017,18 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                       const f = animFrameRef.current;
                       if (f !== lastCommittedFrameRef.current) {
                         lastCommittedFrameRef.current = f;
-                        props.onPreviewScale?.(totalAnimFrames > 0 ? f / totalAnimFrames : 1);
+                        const sc = totalAnimFrames > 0 ? f / totalAnimFrames : 1;
+                        previewScaledRef.current = sc < 1;
+                        props.onPreviewScale?.(sc);
                       }
                     }}
                     onKeyUp={() => {
                       const f = animFrameRef.current;
                       if (f !== lastCommittedFrameRef.current) {
                         lastCommittedFrameRef.current = f;
-                        props.onPreviewScale?.(totalAnimFrames > 0 ? f / totalAnimFrames : 1);
+                        const sc = totalAnimFrames > 0 ? f / totalAnimFrames : 1;
+                        previewScaledRef.current = sc < 1;
+                        props.onPreviewScale?.(sc);
                       }
                     }}
                   >
@@ -1071,6 +1081,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                       animFrameRef.current = totalAnimFrames;
                       lastCommittedFrameRef.current = totalAnimFrames;
                       setAnimFrame(totalAnimFrames);
+                      previewScaledRef.current = false;
                       props.onPreviewScale?.(1.0);
                     }}
                     title="Restore final frame"

@@ -131,6 +131,7 @@ mutable struct GUIState
     any_violated::Bool
     constraints_stale::Bool
     volume_stale::Bool
+    volume_solved::Bool
     preview_idwarp::Bool
     raw_patches::Vector{Vector{Dict{String, Any}}}
     workflow::Union{Nothing, Dict{String, Any}}
@@ -146,7 +147,7 @@ function GUIState()
         ReentrantLock(), "", nothing, nothing, Float64[], zeros(Float64, 3, 0),
         zeros(Float64, 2, 0), Vector{Float64}[], Vector{Vector{Float64}}[],
         SurfaceZoneCache[], ObstacleCache[], Matrix{Float64}[], Bool[],
-        Dict{String, Any}[], nothing, false, false, false, true,
+        Dict{String, Any}[], nothing, false, false, false, false, true,
         Vector{Dict{String, Any}}[], nothing, Dict{String, NodeRecord}(),
         HistorySnapshot[], HistorySnapshot[],
         Union{Nothing, FFDBlockEmbedding{2, Float64}}[],
@@ -767,6 +768,7 @@ function _install_session!(
     st.obstacles = _collect_obstacles(session)
     st.last_quality = nothing
     st.volume_stale = false
+    st.volume_solved = false
     empty!(st.surf_2d_embs)
     empty!(st.vol_2d_embs)
     if !preserve_baselines || length(st.raw_patches) != n_z
@@ -838,6 +840,7 @@ function reset_session!(st::GUIState)::Dict{String, Any}
         st.any_violated = false
         st.constraints_stale = false
         st.volume_stale = false
+        st.volume_solved = false
         st.preview_idwarp = true
         st.raw_patches = Vector{Dict{String, Any}}[]
         st.workflow = nothing
@@ -1007,7 +1010,7 @@ function _empty_state_dict()::Dict{String, Any}
         "surface_constraints" => [], "constraints" => [], "obstacles" => [],
         "idwarp" => nothing, "output" => nothing, "last_quality" => nothing,
         "any_violated" => false, "constraints_stale" => false,
-        "volume_stale" => false, "preview_idwarp" => true,
+        "volume_stale" => false, "volume_solved" => false, "preview_idwarp" => true,
         "has_moving_patches" => false, "alpha" => Float64[],
         "n_threads" => Threads.nthreads(),
         "workflow" => nothing, "node_statuses" => Dict{String, Any}(),
@@ -1137,6 +1140,7 @@ function state_dict(st::GUIState)::Dict{String, Any}
             "last_quality" => st.last_quality, "any_violated" => st.any_violated,
             "constraints_stale" => st.constraints_stale,
             "volume_stale" => st.volume_stale,
+            "volume_solved" => st.volume_solved,
             "preview_idwarp" => st.preview_idwarp,
             "has_moving_patches" => any(
                 any(p -> p.role == :moving, z.patches) for z in cfg.mesh.zones

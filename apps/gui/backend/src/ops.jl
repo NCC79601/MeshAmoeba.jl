@@ -332,6 +332,23 @@ function _compute_deformed_surfaces(st::GUIState)
     return X_surfs, cp_pts, block_pts
 end
 
+function _sync_surfaces_from_volume!(st::GUIState)
+    sess = st.session
+    sess === nothing && return nothing
+    mesh = sess.mesh
+    for iz in eachindex(st.surfaces)
+        sc = st.surfaces[iz]
+        z = mesh.zones[iz]
+        @inbounds for k in eachindex(sc.vol_indices)
+            gv = sc.vol_indices[k]
+            sc.verts[1, k] = z.coords[1, gv]
+            sc.verts[2, k] = z.coords[2, gv]
+            sc.verts[3, k] = z.coords[3, gv]
+        end
+    end
+    return nothing
+end
+
 function _eval_surface_fast_unlocked!(
         st::GUIState;
         run_preview::Bool = true,
@@ -378,7 +395,24 @@ function _eval_surface_fast_unlocked!(
                 else
                     copyto!(sc.verts, sc.verts0)
                 end
-                if state.has_3d_res && !state.has_2d_def
+                if state.has_3d_res && state.has_2d_def
+                    mov_k = Int[k
+                                for k in eachindex(sc.surf_map_indices)
+                                if sc.surf_map_indices[k] > 0]
+                    if !isempty(mov_k)
+                        mov_vol = Int[sc.vol_indices[k] for k in mov_k]
+                        mov_out = Matrix{Float64}(undef, 3, length(mov_k))
+                        evaluate_mesh!(
+                            mov_out, plan, state, mov_vol; threaded = false
+                        )
+                        @inbounds for j in eachindex(mov_k)
+                            k = mov_k[j]
+                            sc.verts[1, k] = mov_out[1, j]
+                            sc.verts[2, k] = mov_out[2, j]
+                            sc.verts[3, k] = mov_out[3, j]
+                        end
+                    end
+                elseif state.has_3d_res && !state.has_2d_def
                     Xm = X_surfs_mid[iz]
                     @inbounds for k in eachindex(sc.surf_map_indices)
                         si = sc.surf_map_indices[k]
@@ -434,7 +468,10 @@ function _eval_surface_fast_unlocked!(
         end
     end
     st.constraints_stale = true
-    mark_volume_stale && st.last_quality !== nothing && (st.volume_stale = true)
+    if mark_volume_stale
+        st.volume_solved = false
+        st.last_quality !== nothing && (st.volume_stale = true)
+    end
     return (time_ns() - t0) / 1.0e6, X_surfs
 end
 
@@ -742,6 +779,13 @@ function _commit_validated_config!(
                       (invalidate_volume ? (st.last_quality !== nothing) :
                        st.volume_stale) :
                       false
+    saved_vol_solved = preserve_cp_deltas && !invalidate_volume &&
+                       st.volume_solved && !st.volume_stale &&
+                       st.session !== nothing
+    saved_vol_coords = saved_vol_solved ?
+                       [copy(z.coords) for z in st.session.mesh.zones] : nothing
+    saved_ps_stats = saved_vol_solved ?
+                     copy(st.session.post_smoothing_stats) : nothing
     has_tx = preserve_baselines && st.session !== nothing &&
              length(st.zone_transformed) == length(new_cfg.mesh.zones) &&
              any(st.zone_transformed)
@@ -761,10 +805,30 @@ function _commit_validated_config!(
         copyto!(st.cp_deltas_2d, saved_cp_deltas_2d)
         restored_cp = true
     end
-    if restored_cp
+    if restored_cp || (preserve_alpha && any(!iszero, st.alpha))
         eval_surface_and_constraints!(st)
+    end
+    if saved_vol_coords !== nothing && st.session !== nothing &&
+       length(saved_vol_coords) == length(st.session.mesh.zones) &&
+       all(
+           i -> size(saved_vol_coords[i]) == size(st.session.mesh.zones[i].coords),
+           eachindex(saved_vol_coords)
+       )
+        for iz in eachindex(saved_vol_coords)
+            copyto!(st.session.mesh.zones[iz].coords, saved_vol_coords[iz])
+        end
+        if saved_ps_stats !== nothing &&
+           length(saved_ps_stats) == length(st.session.post_smoothing_stats)
+            copyto!(st.session.post_smoothing_stats, saved_ps_stats)
+        end
+        _sync_surfaces_from_volume!(st)
+        st.last_quality = saved_last_quality
+        st.volume_stale = false
+        st.volume_solved = true
+    elseif preserve_cp_deltas
         st.last_quality = saved_last_quality
         st.volume_stale = saved_vol_stale
+        st.volume_solved = false
     end
     snap !== nothing && _commit_undo_snapshot!(st, snap)
     return state_dict(st)

@@ -254,16 +254,7 @@ function run_volume_quality!(st::GUIState)::Vector{Dict{String, Any}}
         mesh = _deform_volume_with_cp_deltas!(st)
         reports = compute_mesh_quality(mesh)
         eval_ms = (time_ns() - t0) / 1.0e6
-        for iz in eachindex(st.surfaces)
-            sc = st.surfaces[iz]
-            z = mesh.zones[iz]
-            @inbounds for k in eachindex(sc.vol_indices)
-                gv = sc.vol_indices[k]
-                sc.verts[1, k] = z.coords[1, gv]
-                sc.verts[2, k] = z.coords[2, gv]
-                sc.verts[3, k] = z.coords[3, gv]
-            end
-        end
+        _sync_surfaces_from_volume!(st)
         sess = st.session
         ps_active = sess.post_smoothing_options.enabled &&
                     any(!isnothing, sess.post_smoothing_plans)
@@ -306,6 +297,7 @@ function run_volume_quality!(st::GUIState)::Vector{Dict{String, Any}}
         end
         st.last_quality = qlist
         st.volume_stale = false
+        st.volume_solved = true
         qlist
     end
 end
@@ -479,6 +471,7 @@ function run_stress_test!(
         alpha_saved = copy(st.alpha)
         coords_saved = [copy(z.coords) for z in sess.mesh.zones]
         vol_stale_saved = st.volume_stale
+        vol_solved_saved = st.volume_solved
         n_dv = sess.n_dv
         lo_vec = fill(-scale, n_dv)
         hi_vec = fill(scale, n_dv)
@@ -539,8 +532,12 @@ function run_stress_test!(
             for iz in eachindex(sess.mesh.zones)
                 copyto!(sess.mesh.zones[iz].coords, coords_saved[iz])
             end
-            eval_surface_and_constraints!(st; run_preview = false)
+            eval_surface_and_constraints!(st; run_preview = st.preview_idwarp)
             st.volume_stale = vol_stale_saved
+            st.volume_solved = vol_solved_saved
+            if vol_solved_saved && !vol_stale_saved
+                _sync_surfaces_from_volume!(st)
+            end
         end
         samples
     end

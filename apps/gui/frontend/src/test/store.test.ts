@@ -1456,6 +1456,18 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       })
     ).toBe("solved");
 
+    // Disabling Preview IDWarp must NOT show green Solved over an un-warped viewport
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision,
+        previewIdwarp: false
+      })
+    ).toBe("draft");
+
     // Any CP/alpha edit bumps revision and immediately returns to Draft
     st = guiReducer(st, { type: "SET_ALPHA_LOCAL", alpha: [0.25], pushHistory: true });
     expect(st.deformRevision).toBe(1);

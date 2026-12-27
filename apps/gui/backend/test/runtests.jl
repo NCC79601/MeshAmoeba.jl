@@ -3399,4 +3399,283 @@ end
             end
         end
     end
+
+    @testset "Round 30: Export Reuses Solved Volume & Preserves State Across Config Edits" begin
+        _gui_test_progress(
+            13, 14, "Export reuses solved volume & preserves state across config edits"
+        )
+        mktempdir() do tmp
+            cfg_path = _write_synth_cube_case(tmp)
+            st = GUIState()
+            load_case!(st, cfg_path)
+            sock = listen(IPv4("127.0.0.1"), 0)
+            _, port_u = getsockname(sock)
+            close(sock)
+            port = Int(port_u)
+            server = MeshAmoebaGUI.start_server(
+                st; host = "127.0.0.1", port = port, dist_dir = tmp
+            )
+            base = "http://127.0.0.1:$port"
+            try
+                # 1. Run Volume -> Export reuses solved coords bit-for-bit without re-solving
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "set_alpha", "seq" => 1, "alpha" => [0.4])
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                end
+                @test !st.volume_solved
+                r_vol = HTTP.post("$base/api/volume/run", [], "{}")
+                @test JSON3.read(String(r_vol.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                solved_coords = copy(st.session.mesh.zones[1].coords)
+                @test maximum(
+                    abs, solved_coords .- st.session.pipeline.zones[1].X_vol0
+                ) > 1.0e-4
+
+                # Inject a sentinel perturbation on one interior vertex to prove /api/export
+                # writes in-memory solved coordinates directly instead of re-solving.
+                orig_sent = solved_coords[1, 1]
+                st.session.mesh.zones[1].coords[1, 1] = orig_sent + 1.234e-6
+                sent_coords = copy(st.session.mesh.zones[1].coords)
+                out_dir_1 = joinpath(tmp, "exp_reused")
+                r_exp1 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_1))
+                )
+                e1 = JSON3.read(String(r_exp1.body))
+                @test e1["ok"] == true
+                @test e1["reused_volume"] == true
+                @test length(e1["files"]) == 1
+                m1 = read_mesh(CGNSReader(), e1["files"][1]; check_conformal = false)
+                @test maximum(abs, m1.zones[1].coords .- sent_coords) == 0.0
+                # Restore clean solved coordinate
+                st.session.mesh.zones[1].coords[1, 1] = orig_sent
+                MeshAmoebaGUI._sync_surfaces_from_volume!(st)
+
+                # 1b. WS preview_scale(0.5), preview_scale(1.0), and eval_preview must NEVER
+                #     corrupt st.surfaces, st.cp_coords, or st.volume_solved.
+                solved_surf_pre = copy(st.surfaces[1].verts)
+                solved_cps_pre = deepcopy(st.cp_coords)
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "preview_scale", "seq" => 10, "scale" => 0.5)
+                        )
+                    )
+                    raw_sc = HTTP.WebSockets.receive(ws)
+                    mg_sc, hd_sc, _ = unpack_mag_frame(Vector{UInt8}(raw_sc))
+                    @test mg_sc == 0x4D414731
+                    @test hd_sc["seq"] == 10
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                    @test st.cp_coords == solved_cps_pre
+
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "preview_scale", "seq" => 11, "scale" => 1.0)
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(Dict("type" => "eval_preview", "seq" => 12))
+                    )
+                    HTTP.WebSockets.receive(ws)
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                end
+
+                # 1c. Turning preview_idwarp OFF and then exporting must reuse solved volume
+                #     AND re-sync st.surfaces back to the exported Stage-2 mesh.
+                r_prev_off = HTTP.post(
+                    "$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => false))
+                )
+                @test JSON3.read(String(r_prev_off.body))["preview_idwarp"] == false
+                out_dir_1c = joinpath(tmp, "exp_prev_off")
+                r_exp1c = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_1c))
+                )
+                e1c = JSON3.read(String(r_exp1c.body))
+                @test e1c["reused_volume"] == true
+                @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                r_prev_on = HTTP.post(
+                    "$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => true))
+                )
+                @test JSON3.read(String(r_prev_on.body))["preview_idwarp"] == true
+
+                # 2. Non-invalidating config edits (output & metadata) preserve solved volume
+                #    coordinates, surface cache, quality, and volume_solved flag.
+                solved_surf = copy(st.surfaces[1].verts)
+                r_out = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "output",
+                        "data" => Dict(
+                            "directory" => joinpath(tmp, "exp_cfg"),
+                            "cgns_export" => true,
+                            "cgns_filename" => "after_out.cgns",
+                            "vtk_export" => false,
+                            "vtk_surface" => true,
+                            "vtk_volume" => false
+                        )
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_out.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test maximum(abs, st.session.mesh.zones[1].coords .- solved_coords) == 0.0
+                @test maximum(abs, st.surfaces[1].verts .- solved_surf) == 0.0
+
+                r_meta = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "metadata",
+                        "data" => Dict("name" => "gui_smoke_v2", "description" => "ok")
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_meta.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test maximum(abs, st.session.mesh.zones[1].coords .- solved_coords) == 0.0
+
+                out_dir_2 = joinpath(tmp, "exp_after_cfg")
+                r_exp2 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_2))
+                )
+                e2 = JSON3.read(String(r_exp2.body))
+                @test e2["ok"] == true
+                @test e2["reused_volume"] == true
+                m2 = read_mesh(CGNSReader(), e2["files"][1]; check_conformal = false)
+                @test maximum(abs, m2.zones[1].coords .- solved_coords) == 0.0
+
+                # 3. Mutating alpha or idwarp invalidates volume_solved; /api/export then solves,
+                #    syncs surfaces & quality, and writes the updated deformed mesh.
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "set_alpha", "seq" => 2, "alpha" => [0.8])
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                end
+                @test st.volume_solved == false
+                @test st.volume_stale == true
+                out_dir_3 = joinpath(tmp, "exp_stale_alpha")
+                r_exp3 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_3))
+                )
+                e3 = JSON3.read(String(r_exp3.body))
+                @test e3["ok"] == true
+                @test e3["reused_volume"] == false
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test length(e3["quality"]) == 1
+                new_coords = copy(st.session.mesh.zones[1].coords)
+                @test maximum(abs, new_coords .- solved_coords) > 1.0e-4
+                m3 = read_mesh(CGNSReader(), e3["files"][1]; check_conformal = false)
+                @test maximum(abs, m3.zones[1].coords .- new_coords) == 0.0
+                @test maximum(
+                    abs,
+                    st.surfaces[1].verts .- new_coords[:, st.surfaces[1].vol_indices]
+                ) == 0.0
+
+                # idwarp section edit also marks volume_solved = false, volume_stale = true
+                r_iw = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "procrustes",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 1,
+                            "post_smoothing" => Dict(
+                                "enabled" => true,
+                                "target_scaled_jacobian" => 0.1,
+                                "bl_weight" => 1.0,
+                                "untangle_weight" => 100.0,
+                                "grad_tol" => 1.0e-8,
+                                "max_newton_iter" => 50
+                            )
+                        )
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_iw.body))["ok"] == true
+                @test st.volume_solved == false
+                @test st.volume_stale == true
+                @test st.session.post_smoothing_options.enabled == true
+
+                # 4. Transformed mesh: /api/export writes zero *_transformed.cgns files, and
+                #    _rebuild_session_with_coords! preserves post_smoothing_options & plans.
+                tx_coords = [copy(s.X_vol0) for s in st.session.pipeline.zones]
+                tx_coords[1][1, :] .+= 0.05
+                st.zone_transformed[1] = true
+                st.baseline_coords = [copy(tx_coords[1])]
+                MeshAmoebaGUI._rebuild_session_with_coords!(st, tx_coords)
+                @test st.session.post_smoothing_options.enabled == true
+                @test st.session.post_smoothing_plans[1] !== nothing
+                @test st.volume_solved == false
+
+                r_vol_tx = HTTP.post("$base/api/volume/run", [], "{}")
+                @test JSON3.read(String(r_vol_tx.body))["ok"] == true
+                @test st.volume_solved == true
+                tx_solved = copy(st.session.mesh.zones[1].coords)
+                out_dir_4 = joinpath(tmp, "exp_transformed")
+                r_exp4 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_4))
+                )
+                e4 = JSON3.read(String(r_exp4.body))
+                @test e4["ok"] == true
+                @test e4["reused_volume"] == true
+                @test length(e4["files"]) == 1
+                @test !any(f -> occursin("_transformed", f), readdir(out_dir_4))
+                m4 = read_mesh(CGNSReader(), e4["files"][1]; check_conformal = false)
+                @test maximum(abs, m4.zones[1].coords .- tx_solved) == 0.0
+            finally
+                close(server)
+            end
+        end
+    end
+
 end
