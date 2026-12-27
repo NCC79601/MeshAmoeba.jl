@@ -1171,7 +1171,7 @@ end
         @test maximum(norm.(stage_core0.rhs_free)) < 1.0e-15
     end
 
-    @testset "Round 29: P0 Reference Orientation & Prism Correspondence Guards" begin
+    @testset "Round 29: P0 Correctness Guards & Target-Normalized D_*" begin
         # 1. Reversed-orientation & mixed-orientation PENTA_6 marching (_MO_PEN_TRI_OPP)
         @test MeshAmoeba._MO_PEN_TRI_OPP == ((4, 5, 6), (1, 3, 2))
         @test MeshAmoeba._QD_PEN_TRI_OPP == ((4, 5, 6), (1, 3, 2))
@@ -1235,27 +1235,7 @@ end
         @test occursin("cell=", msg_bad)
         @test occursin("corner=", msg_bad)
 
-        # 3. Fully fixed inverted tetrahedron is rejected by P0-2 / P1-1
-        X_fix_inv = [0.0 1.0 0.0 0.0;
-                     0.0 0.0 1.0 0.0;
-                     0.0 0.0 0.0 -1.0]
-        p_all = BoundaryPatch(
-            "all", fill(CGNS_TRI_3, 4),
-            [1, 2, 3, 1, 2, 4, 2, 3, 4, 3, 1, 4],
-            [1, 4, 7, 10, 13]
-        )
-        z_fix_inv = UnstructuredZone{Float64}(
-            "fix_inv_tet", X_fix_inv, [CGNS_TETRA_4], [1, 2, 3, 4], [1, 5],
-            Dict("all" => p_all)
-        )
-        @test_throws ArgumentError build_post_smoothing_plan(
-            z_fix_inv, X_fix_inv, [1, 2, 3, 4];
-            opts = PostSmoothingOptions(; enabled = true)
-        )
-    end
-
-    @testset "Round 29: AD Convergence & Last-Iteration Guards" begin
-        # Unconverged IFT Enzyme AD throws ErrorException, while primal still returns mesh + warning
+        # 3. Unconverged IFT Enzyme AD throws ErrorException, while primal still returns mesh + warning
         z_ad, wall_ad = _make_hex_cube_zone(4, 4, 4; stretch_y = true)
         X0_ad = copy(z_ad.coords)
         XA_ad = copy(X0_ad)
@@ -1286,30 +1266,100 @@ end
             Const(opts_nc)
         )
 
+        # 4. Target-normalized D_* determinant scaling + exact Forward/Reverse Enzyme AD vs FD
+        # Stretch Stage-1 BL edge and shear strongly so barrier corners stay active at X_star
+        XA_d = copy(X0_ad)
+        for v in axes(XA_d, 2)
+            if 0.0 < X0_ad[2, v] < 1.0
+                XA_d[2, v] = min(0.95, X0_ad[2, v] * 1.45)
+                XA_d[1, v] += 0.65 * sin(pi * X0_ad[2, v])
+                XA_d[3, v] += 0.20 * sin(pi * X0_ad[1, v]) * sin(pi * X0_ad[2, v])
+            end
+        end
+        opts_d = PostSmoothingOptions(;
+            enabled = true, target_scaled_jacobian = 0.96, bl_weight = 2.0,
+            untangle_weight = 50.0, grad_tol = 1.0e-10, max_newton_iter = 80
+        )
+        plan_d = build_post_smoothing_plan(z_ad, X0_ad, wall_ad; opts = opts_d)
+        @test size(plan_d.cor_edge_agg) == (3, size(plan_d.cor_v, 2))
+        @test any(>(0), plan_d.cor_edge_agg)
+        @test all(==(1.0), plan_d.cor_s)
+        stage_d = MeshAmoeba._mo_build_stage_data(XA_d, plan_d, opts_d)
+        ac_d = MeshAmoeba._mo_build_active_corners(XA_d, stage_d, plan_d)
+        @test !isempty(ac_d.c_idx)
         # Verify last-iteration Newton convergence returns :converged (P0-5)
-        opts_full = PostSmoothingOptions(;
-            enabled = true, target_scaled_jacobian = 0.85, bl_weight = 2.0,
-            untangle_weight = 100.0, grad_tol = 1.0e-10, max_newton_iter = 80
-        )
-        plan_full = build_post_smoothing_plan(z_ad, X0_ad, wall_ad; opts = opts_full)
-        Xo_full = similar(XA_ad)
-        st_full = MeshAmoeba._post_smooth_solve_fixed_stats!(
-            Xo_full, XA_ad, plan_full, opts_full
-        )
+        Xo_full = similar(XA_d)
+        st_full = MeshAmoeba._post_smooth_solve_fixed_stats!(Xo_full, XA_d, plan_d, opts_d)
         @test st_full.converged && st_full.newton_iters >= 1
+        @test !isempty(MeshAmoeba._mo_build_active_corners(Xo_full, stage_d, plan_d).c_idx)
         opts_exact = PostSmoothingOptions(;
-            enabled = true, target_scaled_jacobian = 0.85, bl_weight = 2.0,
-            untangle_weight = 100.0, grad_tol = 1.0e-10,
+            enabled = true, target_scaled_jacobian = 0.96, bl_weight = 2.0,
+            untangle_weight = 50.0, grad_tol = 1.0e-10,
             max_newton_iter = st_full.newton_iters
         )
-        Xo_ex = similar(XA_ad)
-        st_ex = MeshAmoeba._post_smooth_solve_fixed_stats!(
-            Xo_ex, XA_ad, plan_full, opts_exact
-        )
+        Xo_ex = similar(XA_d)
+        st_ex = MeshAmoeba._post_smooth_solve_fixed_stats!(Xo_ex, XA_d, plan_d, opts_exact)
         @test st_ex.converged && st_ex.status === :converged &&
               st_ex.newton_iters == st_full.newton_iters
+        # Verify Forward JVP vs central FD through D_*
+        rng_d = Random.MersenneTwister(29)
+        dXA_d = 0.01 .* randn(rng_d, size(XA_d))
+        for v in axes(XA_d, 2)
+            (0.0 < X0_ad[1, v] < 1.0 && 0.0 < X0_ad[2, v] < 1.0 &&
+             0.0 < X0_ad[3, v] < 1.0) &&
+                (dXA_d[:, v] .= 0.0)
+        end
+        Xo_d = similar(XA_d)
+        dXo_d = zeros(size(XA_d))
+        Enzyme.autodiff(
+            Enzyme.Forward,
+            MeshAmoeba._post_smooth_kernel!,
+            Duplicated(Xo_d, dXo_d),
+            Duplicated(copy(XA_d), copy(dXA_d)),
+            Const(plan_d),
+            Const(opts_d)
+        )
+        h_d = 1.0e-6
+        Xp_d = similar(XA_d)
+        Xm_d = similar(XA_d)
+        MeshAmoeba._post_smooth_kernel!(Xp_d, XA_d .+ h_d .* dXA_d, plan_d, opts_d)
+        MeshAmoeba._post_smooth_kernel!(Xm_d, XA_d .- h_d .* dXA_d, plan_d, opts_d)
+        fd_d = (Xp_d .- Xm_d) ./ (2.0 * h_d)
+        @test norm(dXo_d .- fd_d) / max(norm(fd_d), 1.0e-12) < 1.0e-5
+        # Verify Reverse VJP dot-product consistency through D_*
+        Xo_b = randn(rng_d, size(XA_d))
+        XA_bar = zeros(size(XA_d))
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            MeshAmoeba._post_smooth_kernel!,
+            Duplicated(copy(XA_d), copy(Xo_b)),
+            Duplicated(copy(XA_d), XA_bar),
+            Const(plan_d),
+            Const(opts_d)
+        )
+        lhs_dp = dot(Xo_b, dXo_d)
+        rhs_dp = dot(XA_bar, dXA_d)
+        @test isapprox(lhs_dp, rhs_dp; rtol = 1.0e-6, atol = 1.0e-10)
 
-        # Implicit linear-solve convergence guard (P1-3)
+        # 5. Fully fixed inverted tetrahedron is rejected by P0-2 / P1-1
+        X_fix_inv = [0.0 1.0 0.0 0.0;
+                     0.0 0.0 1.0 0.0;
+                     0.0 0.0 0.0 -1.0]
+        p_all = BoundaryPatch(
+            "all", fill(CGNS_TRI_3, 4),
+            [1, 2, 3, 1, 2, 4, 2, 3, 4, 3, 1, 4],
+            [1, 4, 7, 10, 13]
+        )
+        z_fix_inv = UnstructuredZone{Float64}(
+            "fix_inv_tet", X_fix_inv, [CGNS_TETRA_4], [1, 2, 3, 4], [1, 5],
+            Dict("all" => p_all)
+        )
+        @test_throws ArgumentError build_post_smoothing_plan(
+            z_fix_inv, X_fix_inv, [1, 2, 3, 4];
+            opts = PostSmoothingOptions(; enabled = true)
+        )
+
+        # 6. Implicit linear-solve convergence guard (P1-3)
         @test MeshAmoeba._mo_require_linear_converged_for_ad(
             12, 1.0e-11, 1.0e-10, "unit"
         ) === nothing

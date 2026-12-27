@@ -1,6 +1,7 @@
 # Three-term physical-space energy:
 #   E(X) = E_core(edges \ BL_marched) + E_BL(M_f * e^0) + (w_det / 3) * sum max(0, 1 - tau_c / tau_0c)^3
-# where tau_c(X) = s_c * det(e1, e2, e3) / (||e1^A|| * ||e2^A|| * ||e3^A||) uses fixed Stage-1 scale.
+# where tau_c(X) = s_c * det(e1, e2, e3) / (||t1*|| * ||t2*|| * ||t3*||) uses target-edge scaling
+# (falling back to Stage-1 lengths on fixed-fixed edges).
 # All core and boundary-layer stencils are aggregated onto unique undirected edges (plan.agg_u/v)
 # once per stage build via completing the square:
 #   E_edge = sum_e 0.5 * W_e * ||e - t_e*||^2 + agg_E0,   t_e* = (sum_k w_ek t_ek) / W_e,
@@ -276,12 +277,15 @@ function _mo_build_stage_data(
     cor_denA = Vector{T}(undef, ncor)
     @inbounds for c in 1:ncor
         p0 = _mo_get_pt(XA, plan.cor_v[1, c])
-        e1A = _mo_get_pt(XA, plan.cor_v[2, c]) - p0
-        e2A = _mo_get_pt(XA, plan.cor_v[3, c]) - p0
-        e3A = _mo_get_pt(XA, plan.cor_v[4, c]) - p0
+        k1 = plan.cor_edge_agg[1, c]
+        k2 = plan.cor_edge_agg[2, c]
+        k3 = plan.cor_edge_agg[3, c]
+        t1 = k1 > 0 ? agg_t[k1] : (_mo_get_pt(XA, plan.cor_v[2, c]) - p0)
+        t2 = k2 > 0 ? agg_t[k2] : (_mo_get_pt(XA, plan.cor_v[3, c]) - p0)
+        t3 = k3 > 0 ? agg_t[k3] : (_mo_get_pt(XA, plan.cor_v[4, c]) - p0)
         eps_sq = plan.cor_eps_sq[c]
-        cor_denA[c] = sqrt((dot(e1A, e1A) + eps_sq) * (dot(e2A, e2A) + eps_sq) *
-                           (dot(e3A, e3A) + eps_sq))
+        cor_denA[c] = sqrt((dot(t1, t1) + eps_sq) * (dot(t2, t2) + eps_sq) *
+                           (dot(t3, t3) + eps_sq))
     end
     g_floor = T(8) * eps(T) * T(sqrt(g_floor_sq))
     return _MOStageData{T}(

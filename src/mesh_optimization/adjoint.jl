@@ -55,6 +55,7 @@ function _mo_grad_det_active_wrt_XA!(
         g_out::Vector{SVector{3, T}},
         XA::AbstractMatrix{T},
         X_star_free::AbstractVector{SVector{3, T}},
+        agg_t::Vector{SVector{3, T}},
         active_idx::Vector{Int},
         plan::PostSmoothingPlan{T},
         w_det::T
@@ -70,12 +71,15 @@ function _mo_grad_det_active_wrt_XA!(
         pc = _mo_x_from_XA_and_free(gc, XA, X_star_free, plan)
         pd = _mo_x_from_XA_and_free(gd, XA, X_star_free, plan)
         p0A = _mo_get_pt(XA, ga)
-        e1A = _mo_get_pt(XA, gb) - p0A
-        e2A = _mo_get_pt(XA, gc) - p0A
-        e3A = _mo_get_pt(XA, gd) - p0A
+        k1 = plan.cor_edge_agg[1, c]
+        k2 = plan.cor_edge_agg[2, c]
+        k3 = plan.cor_edge_agg[3, c]
+        t1 = k1 > 0 ? agg_t[k1] : (_mo_get_pt(XA, gb) - p0A)
+        t2 = k2 > 0 ? agg_t[k2] : (_mo_get_pt(XA, gc) - p0A)
+        t3 = k3 > 0 ? agg_t[k3] : (_mo_get_pt(XA, gd) - p0A)
         eps_sq = plan.cor_eps_sq[c]
-        denA = sqrt((dot(e1A, e1A) + eps_sq) * (dot(e2A, e2A) + eps_sq) *
-                    (dot(e3A, e3A) + eps_sq))
+        denA = sqrt((dot(t1, t1) + eps_sq) * (dot(t2, t2) + eps_sq) *
+                    (dot(t3, t3) + eps_sq))
         tau, gt, _, _, _ = _mo_norm_det_val_grad(pa, pb, pc, pd, plan.cor_s[c] / denA)
         tau0 = plan.cor_tau0[c]
         s = one(T) - tau / tau0
@@ -93,6 +97,47 @@ function _mo_grad_det_active_wrt_XA!(
     return nothing
 end
 
+function _mo_build_agg_t_for_ad(
+        XA::AbstractMatrix{T},
+        plan::PostSmoothingPlan{T},
+        opts::PostSmoothingOptions
+)::Vector{SVector{3, T}} where {T <: AbstractFloat}
+    eps_l2 = T(1.0e-24)
+    n_agg = length(plan.agg_u)
+    agg_W = zeros(T, n_agg)
+    agg_t = fill(zero(SVector{3, T}), n_agg)
+    @inbounds for k in eachindex(plan.core_u)
+        u = plan.core_u[k]
+        v = plan.core_v[k]
+        agg_t[plan.core_to_agg[k]] = _mo_get_pt(XA, v) - _mo_get_pt(XA, u)
+    end
+    w_bl = T(opts.bl_weight)
+    n_refs = length(plan.bl_refs)
+    bl_M = Vector{SMatrix{3, 3, T, 9}}(undef, n_refs)
+    @inbounds for ri in 1:n_refs
+        bl_M[ri] = _mo_ref_frame_M(plan.bl_refs[ri], XA)
+    end
+    @inbounds for bi in eachindex(plan.bl_edges)
+        be = plan.bl_edges[bi]
+        bf = plan.bl_refs[be.ref_idx]
+        n0 = SVector{3, T}(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
+        b = _mo_get_pt(XA, be.gl) - _mo_get_pt(XA, be.gw)
+        t_ij, we = _mo_bl_edge_target_weight(
+            bl_M[be.ref_idx], n0, be.e0, b, be.l0_sq, be.h_a,
+            be.s_blend, w_bl, be.inv_deg, eps_l2
+        )
+        t_or = plan.bl_flip[bi] ? -t_ij : t_ij
+        ai = plan.bl_to_agg[bi]
+        agg_W[ai] += we
+        agg_t[ai] += we * t_or
+    end
+    n_core = length(plan.core_u)
+    @inbounds for k in (n_core + 1):n_agg
+        agg_t[k] = agg_t[k] / agg_W[k]
+    end
+    return agg_t
+end
+
 function _mo_grad_full_wrt_XA!(
         g_out::Vector{SVector{3, T}},
         XA::AbstractMatrix{T},
@@ -102,9 +147,13 @@ function _mo_grad_full_wrt_XA!(
         opts::PostSmoothingOptions
 )::Nothing where {T <: AbstractFloat}
     _mo_grad_core_bl_wrt_XA!(g_out, XA, X_star_free, plan, opts)
-    _mo_grad_det_active_wrt_XA!(
-        g_out, XA, X_star_free, active_idx, plan, T(opts.untangle_weight)
-    )
+    w_det = T(opts.untangle_weight)
+    if w_det > zero(T) && !isempty(active_idx)
+        agg_t = _mo_build_agg_t_for_ad(XA, plan, opts)
+        _mo_grad_det_active_wrt_XA!(
+            g_out, XA, X_star_free, agg_t, active_idx, plan, w_det
+        )
+    end
     return nothing
 end
 
@@ -166,12 +215,18 @@ function _mo_grad_full_wrt_active!(
 
     gX = fill(z3, nv)
     eps_l2 = T(1.0e-24)
+    w_det = T(opts.untangle_weight)
+    need_agg_t = w_det > zero(T) && !isempty(active_idx)
+    n_agg = need_agg_t ? length(plan.agg_u) : 0
+    agg_W = zeros(T, n_agg)
+    agg_t = fill(z3, n_agg)
     @inbounds for k in eachindex(plan.core_u)
         u = plan.core_u[k]
         v = plan.core_v[k]
         xAu = _mo_get_pt(XA, u)
         xAv = _mo_get_pt(XA, v)
         dA = xAv - xAu
+        need_agg_t && (agg_t[plan.core_to_agg[k]] = dA)
         w = one(T) / (dot(dA, dA) + eps_l2)
         diff = (X_cur[u] - xAu) - (X_cur[v] - xAv)
         fd = w * diff
@@ -195,25 +250,37 @@ function _mo_grad_full_wrt_active!(
             bl_M[be.ref_idx], n0, be.e0, b, be.l0_sq, be.h_a,
             be.s_blend, w_bl, be.inv_deg, eps_l2
         )
+        if need_agg_t
+            t_or = plan.bl_flip[bi] ? -t_ij : t_ij
+            ai = plan.bl_to_agg[bi]
+            agg_W[ai] += we
+            agg_t[ai] += we * t_or
+        end
         res = (X_cur[gl] - X_cur[gw]) - t_ij
         fr = we * res
         gX[gl] += fr
         gX[gw] -= fr
     end
-    w_det = T(opts.untangle_weight)
-    if w_det > zero(T) && !isempty(active_idx)
+    if need_agg_t
+        n_core = length(plan.core_u)
+        @inbounds for k in (n_core + 1):n_agg
+            agg_t[k] = agg_t[k] / agg_W[k]
+        end
         @inbounds for c in active_idx
             ga = plan.cor_v[1, c]
             gb = plan.cor_v[2, c]
             gc = plan.cor_v[3, c]
             gd = plan.cor_v[4, c]
             p0A = _mo_get_pt(XA, ga)
-            e1A = _mo_get_pt(XA, gb) - p0A
-            e2A = _mo_get_pt(XA, gc) - p0A
-            e3A = _mo_get_pt(XA, gd) - p0A
+            k1 = plan.cor_edge_agg[1, c]
+            k2 = plan.cor_edge_agg[2, c]
+            k3 = plan.cor_edge_agg[3, c]
+            t1 = k1 > 0 ? agg_t[k1] : (_mo_get_pt(XA, gb) - p0A)
+            t2 = k2 > 0 ? agg_t[k2] : (_mo_get_pt(XA, gc) - p0A)
+            t3 = k3 > 0 ? agg_t[k3] : (_mo_get_pt(XA, gd) - p0A)
             eps_sq = plan.cor_eps_sq[c]
-            denA = sqrt((dot(e1A, e1A) + eps_sq) * (dot(e2A, e2A) + eps_sq) *
-                        (dot(e3A, e3A) + eps_sq))
+            denA = sqrt((dot(t1, t1) + eps_sq) * (dot(t2, t2) + eps_sq) *
+                        (dot(t3, t3) + eps_sq))
             tau, gt, _, _, _ = _mo_norm_det_val_grad(
                 X_cur[ga], X_cur[gb], X_cur[gc], X_cur[gd], plan.cor_s[c] / denA
             )

@@ -171,6 +171,7 @@ struct PostSmoothingPlan{T <: AbstractFloat, S}
     bl_flip::BitVector
     # Corner validity table (all Hex8/Penta6/Tetra4/Pyra5 corners touching >= 1 moving DOF)
     cor_v::Matrix{Int}
+    cor_edge_agg::Matrix{Int}
     cor_s::Vector{T}
     cor_tau0::Vector{T}
     cor_eps_sq::Vector{T}
@@ -1193,12 +1194,32 @@ function build_post_smoothing_plan(
         end
     end
 
+    # Map each corner edge (cor_v[1,c] -> cor_v[j+1,c]) to its aggregated target index
+    # (0 for fixed-fixed edges absent from agg_u/agg_v).
+    agg_edge_lookup = Dict{Tuple{Int, Int}, Int}()
+    sizehint!(agg_edge_lookup, 2 * length(agg_u))
+    @inbounds for k in eachindex(agg_u)
+        u = agg_u[k]
+        v = agg_v[k]
+        ek = u <= v ? (u, v) : (v, u)
+        agg_edge_lookup[ek] = k
+    end
+    cor_edge_agg = zeros(Int, 3, nc)
+    @inbounds for c in 1:nc
+        ga = cor_v[1, c]
+        for j in 1:3
+            gb = cor_v[j + 1, c]
+            ek = ga <= gb ? (ga, gb) : (gb, ga)
+            cor_edge_agg[j, c] = get(agg_edge_lookup, ek, 0)
+        end
+    end
+
     return PostSmoothingPlan{T, S}(
         nv, n_free, free_verts, v2dof, is_slave, is_sliding, v_rot,
         slave_verts, slave_master, slave_rot, slave_dth, slide_surface,
         core_u, core_v, bl_refs, bl_edges,
         agg_u, agg_v, agg_slots, core_to_agg, bl_to_agg, bl_flip,
-        cor_v, cor_s, cor_tau0, cor_eps_sq,
+        cor_v, cor_edge_agg, cor_s, cor_tau0, cor_eps_sq,
         csr_colptr, csr_rowval, cor_slots,
         Matrix{T}(X0), n_bl, t_sj
     )
