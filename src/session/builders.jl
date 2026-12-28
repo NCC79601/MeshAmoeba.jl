@@ -577,8 +577,30 @@ function _classify_flowpath_patches(
     )
 end
 
+function _resolve_zone_wall_patches(
+        zone::UnstructuredZone,
+        zc::MeshZoneConfig,
+        explicit_wp::AbstractVector{<:AbstractString}
+)::Vector{String}
+    resolved = String[]
+    isempty(explicit_wp) && return resolved
+    zprefix = zc.name * ":"
+    for raw_wp in explicit_wp
+        if occursin(":", raw_wp)
+            if startswith(raw_wp, zprefix)
+                pn = raw_wp[(length(zprefix) + 1):end]
+                haskey(zone.patches, pn) && push!(resolved, pn)
+            end
+        elseif haskey(zone.patches, raw_wp)
+            push!(resolved, raw_wp)
+        end
+    end
+    unique!(resolved)
+    return resolved
+end
+
 """
-    build_session(cfg::DeformationConfig; method = :tree, threaded = true) -> DeformationSession
+    build_session(cfg::DeformationConfig; method = :tree, threaded = true, zone_coords = nothing) -> DeformationSession
     build_session(cfg_path::AbstractString; method = :tree, threaded = true) -> DeformationSession
 
 Construct a ready-to-use [`DeformationSession`](@ref) from a validated
@@ -589,9 +611,17 @@ FFD, rotational blade periodicity, or configured endwall patches compile a unifi
 function build_session(
         cfg::DeformationConfig;
         method::Symbol = :tree,
-        threaded::Bool = true
+        threaded::Bool = true,
+        zone_coords::Union{Nothing, AbstractVector{<:AbstractMatrix{Float64}}} = nothing
 )::DeformationSession
     mesh = read_mesh(cfg)
+    if zone_coords !== nothing && length(zone_coords) == n_zones(mesh)
+        for iz in 1:n_zones(mesh)
+            if size(zone_coords[iz]) == size(mesh.zones[iz].coords)
+                copyto!(mesh.zones[iz].coords, zone_coords[iz])
+            end
+        end
+    end
     ref_reg = _build_ref_registry(cfg.ref_geom)
     ffd_tree, ffd_2d, merid_parents_3d = _build_ffd_trees_from_config(cfg.ffd)
     has_2d_parent = any(>(0), merid_parents_3d)
@@ -775,8 +805,14 @@ function build_session(
                                 for p in zc.patches
                                 if (p.role === :periodic || !isempty(p.partner)) &&
                 haskey(zone.patches, p.name)]
+            int_pnames = String[p.name
+                                for p in zc.patches
+                                if p.role === :internal && haskey(zone.patches, p.name)]
             n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                        zc.periodicity.n_blades : 0
+            explicit_wp = cfg.idwarp !== nothing ?
+                          cfg.idwarp.post_smoothing.wall_patches : String[]
+            resolved_wp = _resolve_zone_wall_patches(zone, zc, explicit_wp)
             if flowpath_plans[iz] !== nothing
                 bl_pnames, bl_v, hb_v, sh_v, _ = _classify_flowpath_patches(
                     zone, zc, zone_ew_patches[iz], zone_mp_patches[iz],
@@ -785,7 +821,19 @@ function build_session(
                 sl_pnames = String[pn
                                    for pn in zone_ew_patches[iz]
                                    if haskey(zone.patches, pn)]
-                ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                if !isempty(resolved_wp)
+                    sl_set = Set(sl_pnames)
+                    fx_pnames = String[pn for pn in resolved_wp if !(pn in sl_set)]
+                    sl_pnames = String[pn for pn in resolved_wp if pn in sl_set]
+                    ps_wall_v = Int[]
+                    for pn in resolved_wp
+                        append!(ps_wall_v, zone.patches[pn].face_nodes)
+                    end
+                    sort!(unique!(ps_wall_v))
+                else
+                    fx_pnames = bl_pnames
+                    ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                end
                 slide_surf = _mo_slide_surface_from_flowpath(
                     flowpath_plans[iz]::FlowpathPlan{Float64}
                 )
@@ -793,25 +841,34 @@ function build_session(
                     zone, stage.X_vol0, ps_wall_v;
                     opts = ps_opts,
                     periodic_patch_names = per_pnames,
+                    internal_patch_names = int_pnames,
                     coord_sys = cfg.mesh.coordinate_system,
                     n_blades = n_blades,
-                    fixed_wall_patch_names = bl_pnames,
+                    fixed_wall_patch_names = fx_pnames,
                     slide_patch_names = sl_pnames,
                     slide_surface = slide_surf
                 )
             else
                 w_v = Int[]
-                for p in zc.patches
-                    haskey(zone.patches, p.name) || continue
-                    p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                if !isempty(resolved_wp)
+                    for pn in resolved_wp
+                        append!(w_v, zone.patches[pn].face_nodes)
+                    end
+                else
+                    for p in zc.patches
+                        haskey(zone.patches, p.name) || continue
+                        p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                    end
                 end
                 ps_wall_v = sort!(unique!(w_v))
                 ps_plans[iz] = build_post_smoothing_plan(
                     zone, stage.X_vol0, ps_wall_v;
                     opts = ps_opts,
                     periodic_patch_names = per_pnames,
+                    internal_patch_names = int_pnames,
                     coord_sys = cfg.mesh.coordinate_system,
-                    n_blades = n_blades
+                    n_blades = n_blades,
+                    fixed_wall_patch_names = resolved_wp
                 )
             end
         end

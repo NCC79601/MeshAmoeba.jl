@@ -269,7 +269,7 @@ function _idwarp_to_dict(iw::IDWarpConfig)::Dict{String, Any}
     )
     if !_is_default_post_smoothing(iw.post_smoothing)
         ps = iw.post_smoothing
-        d["post_smoothing"] = Dict{String, Any}(
+        psd = Dict{String, Any}(
             "enabled" => ps.enabled,
             "target_scaled_jacobian" => ps.target_scaled_jacobian,
             "bl_weight" => ps.bl_weight,
@@ -277,6 +277,8 @@ function _idwarp_to_dict(iw::IDWarpConfig)::Dict{String, Any}
             "grad_tol" => ps.grad_tol,
             "max_newton_iter" => ps.max_newton_iter
         )
+        !isempty(ps.wall_patches) && (psd["wall_patches"] = copy(ps.wall_patches))
+        d["post_smoothing"] = psd
     end
     return d
 end
