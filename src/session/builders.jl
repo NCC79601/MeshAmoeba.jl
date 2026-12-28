@@ -50,18 +50,7 @@ function _build_ffd_block(b::FFDBlockConfig)
 end
 
 function _build_ffd_trees_from_config(ffd_cfg::Union{Nothing, FFDConfig})
-    ffd_cfg === nothing && return (nothing, nothing, Int[])
-    if isempty(ffd_cfg.blocks)
-        if ffd_cfg.turbomachinery !== nothing &&
-           isempty(ffd_cfg.turbomachinery.endwall_patches)
-            throw(
-                ConfigError(
-                "`build_session` requires a 2D `meridional_2d` FFD block or non-empty `turbomachinery.endwall_patches` when `ffd.turbomachinery` is configured."
-            )
-            )
-        end
-        return (nothing, nothing, Int[])
-    end
+    (ffd_cfg === nothing || isempty(ffd_cfg.blocks)) && return (nothing, nothing, Int[])
 
     blocks_3d = BSplineFFD{3, Float64}[]
     blocks_2d = BSplineFFD{2, Float64}[]
@@ -124,14 +113,6 @@ function _build_ffd_trees_from_config(ffd_cfg::Union{Nothing, FFDConfig})
              build_nested_ffd_tree(blocks_3d, parents_3d, modes_3d)
     ffd_2d = isempty(blocks_2d) ? nothing :
              build_nested_ffd_tree(blocks_2d, parents_2d, modes_2d)
-    if ffd_cfg.turbomachinery !== nothing && ffd_2d === nothing &&
-       isempty(ffd_cfg.turbomachinery.endwall_patches)
-        throw(
-            ConfigError(
-            "`build_session` requires a 2D `meridional_2d` FFD block or non-empty `turbomachinery.endwall_patches` when `ffd.turbomachinery` is configured."
-        )
-        )
-    end
     return (ffd_3d, ffd_2d, merid_parents_3d)
 end
 
@@ -210,61 +191,25 @@ end
 function _select_zone_2d_block_idx(
         ffd_cfg::Union{Nothing, FFDConfig},
         ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
-        zone::UnstructuredZone{Float64},
-        cs::AbstractCoordinateSystem,
-        mov_local::Vector{Int},
-        X_surf0::Matrix{Float64}
+        zone::UnstructuredZone{Float64}
 )::Int
-    ffd_2d === nothing && return 1
-    nb = length(ffd_2d.nodes)
-    nb == 1 && return 1
-    b2_cfgs = ffd_cfg === nothing ? FFDBlockConfig[] :
-              FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 2]
-    if length(b2_cfgs) == nb
-        for (idx, b) in enumerate(b2_cfgs)
-            if !isempty(b.target_zones) && (zone.name in b.target_zones)
-                return idx
-            end
+    (ffd_2d === nothing || ffd_cfg === nothing) && return 0
+    b2_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 2]
+    for (idx, b) in enumerate(b2_cfgs)
+        if b.bind.kind === :zones && (zone.name in b.bind.targets)
+            return idx
         end
     end
-    pts = if !isempty(mov_local)
-        _coords_to_2d(cs, X_surf0, mov_local)
-    elseif cs isa CylindricalCoordSystem
-        _coords_to_2d(cs, zone.coords, collect(1:size(zone.coords, 2)))
-    else
-        return 1
-    end
-    best_idx = 1
-    best_score = -1
-    best_area = Inf
-    for idx in 1:nb
-        cp = ffd_2d.nodes[idx].base_cp_flat
-        u0, u1 = minimum(@view cp[1, :]), maximum(@view cp[1, :])
-        v0, v1 = minimum(@view cp[2, :]), maximum(@view cp[2, :])
-        area = max(u1 - u0, 0.0) * max(v1 - v0, 0.0)
-        pad_u = 1.0e-6 * max(1.0, u1 - u0)
-        pad_v = 1.0e-6 * max(1.0, v1 - v0)
-        inside = count(
-            j -> (u0 - pad_u <= pts[1, j] <= u1 + pad_u) &&
-                 (v0 - pad_v <= pts[2, j] <= v1 + pad_v),
-            axes(pts, 2)
-        )
-        if inside > best_score || (inside == best_score && area < best_area)
-            best_score = inside
-            best_area = area
-            best_idx = idx
-        end
-    end
-    return best_idx
+    return 0
 end
 
 function _build_zone_3d_embeddings(
         ffd_tree::NestedFFDTree{3, Float64},
         X_surf0::Matrix{Float64},
-        mov_local::Vector{Int};
-        ffd_cfg::Union{Nothing, FFDConfig} = nothing,
-        zone::Union{Nothing, UnstructuredZone{Float64}} = nothing,
-        s2v::Union{Nothing, Vector{Int}} = nothing
+        mov_local::Vector{Int},
+        ffd_cfg::FFDConfig,
+        zone::UnstructuredZone{Float64},
+        s2v::Vector{Int}
 )
     nodes = ffd_tree.nodes
     nb = length(nodes)
@@ -272,102 +217,38 @@ function _build_zone_3d_embeddings(
     par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     isempty(mov_local) && return (pt_embs, par_embs)
 
-    b3_cfgs = ffd_cfg === nothing ? FFDBlockConfig[] :
-              FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
-    is_container = length(b3_cfgs) == nb ? Bool[b.container_only for b in b3_cfgs] :
-                   falses(nb)
-    has_explicit_filter = length(b3_cfgs) == nb &&
-                          any(
-        b -> !isempty(b.target_zones) || !isempty(b.target_patches) || b.container_only,
-        b3_cfgs
-    )
+    b3_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
     depths = _nested_3d_depths(ffd_tree)
     boxes = [_node_aabb_3d(n) for n in nodes]
-    assigned = [Int[] for _ in 1:nb]
+    block_patch_sets = Vector{Union{Nothing, Set{Int}}}(nothing, nb)
+    for nid in 1:nb
+        b = b3_cfgs[nid]
+        b.bind.kind === :patches || continue
+        vset = Set{Int}()
+        for pn in _resolve_zone_patch_names(zone, b.bind.targets)
+            union!(vset, zone.patches[pn].face_nodes)
+        end
+        !isempty(vset) && (block_patch_sets[nid] = vset)
+    end
 
-    if has_explicit_filter && zone !== nothing && s2v !== nothing
-        block_zone_ok = Bool[isempty(b.target_zones) || (zone.name in b.target_zones)
-                             for b in b3_cfgs]
-        block_patch_sets = Vector{Union{Nothing, Set{Int}}}(nothing, nb)
+    assigned = [Int[] for _ in 1:nb]
+    for si in mov_local
+        vi = s2v[si]
+        best_nid = 0
+        best_depth = -1
+        best_vol = Inf
         for nid in 1:nb
-            is_container[nid] && continue
-            b = b3_cfgs[nid]
-            if !isempty(b.target_patches)
-                vset = Set{Int}()
-                for pn in _resolve_zone_patch_names(zone, b.target_patches)
-                    union!(vset, zone.patches[pn].face_nodes)
-                end
-                block_patch_sets[nid] = vset
+            pset = block_patch_sets[nid]
+            pset === nothing && continue
+            vi in pset || continue
+            vol = boxes[nid][3]
+            if depths[nid] > best_depth || (depths[nid] == best_depth && vol < best_vol)
+                best_nid = nid
+                best_depth = depths[nid]
+                best_vol = vol
             end
         end
-        for si in mov_local
-            vi = s2v[si]
-            x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
-            best_nid = 0
-            best_depth = -1
-            best_vol = Inf
-            best_explicit = false
-            for nid in 1:nb
-                is_container[nid] && continue
-                block_zone_ok[nid] || continue
-                pset = block_patch_sets[nid]
-                is_exp = !isempty(b3_cfgs[nid].target_zones) || pset !== nothing
-                (pset !== nothing && !(vi in pset)) && continue
-                if is_exp
-                    if !best_explicit || depths[nid] > best_depth ||
-                       (depths[nid] == best_depth && boxes[nid][3] < best_vol)
-                        best_nid = nid
-                        best_depth = depths[nid]
-                        best_vol = boxes[nid][3]
-                        best_explicit = true
-                    end
-                elseif !best_explicit
-                    bmin, bmax, vol = boxes[nid]
-                    inside = (bmin[1] <= x1 <= bmax[1]) &&
-                             (bmin[2] <= x2 <= bmax[2]) &&
-                             (bmin[3] <= x3 <= bmax[3])
-                    if inside && (depths[nid] > best_depth ||
-                        (depths[nid] == best_depth && vol < best_vol))
-                        best_nid = nid
-                        best_depth = depths[nid]
-                        best_vol = vol
-                    end
-                end
-            end
-            best_nid > 0 && push!(assigned[best_nid], si)
-        end
-    elseif nb == 1
-        is_container[1] && return (pt_embs, par_embs)
-        assigned[1] = copy(mov_local)
-    else
-        fallback_nid = 0
-        for nid in ffd_tree.eval_order
-            if !is_container[nid]
-                fallback_nid = nid
-                break
-            end
-        end
-        for si in mov_local
-            x1, x2, x3 = X_surf0[1, si], X_surf0[2, si], X_surf0[3, si]
-            best_nid = 0
-            best_depth = -1
-            best_vol = Inf
-            for nid in 1:nb
-                is_container[nid] && continue
-                bmin, bmax, vol = boxes[nid]
-                inside = (bmin[1] <= x1 <= bmax[1]) &&
-                         (bmin[2] <= x2 <= bmax[2]) &&
-                         (bmin[3] <= x3 <= bmax[3])
-                if inside && (depths[nid] > best_depth ||
-                    (depths[nid] == best_depth && vol < best_vol))
-                    best_nid = nid
-                    best_depth = depths[nid]
-                    best_vol = vol
-                end
-            end
-            target_nid = best_nid == 0 ? fallback_nid : best_nid
-            target_nid > 0 && push!(assigned[target_nid], si)
-        end
+        best_nid > 0 && push!(assigned[best_nid], si)
     end
 
     for nid in 1:nb
@@ -410,20 +291,17 @@ end
 
 function _extract_zone_idwarp_surface(
         zone::UnstructuredZone{Float64},
-        zc::MeshZoneConfig,
-        ew_patches::Vector{String} = String[],
-        mp_patches::Vector{String} = String[]
+        zc::MeshZoneConfig
 )
-    ew_set = Set{String}(_resolve_zone_patch_names(zone, ew_patches))
-    mp_set = Set{String}(_resolve_zone_patch_names(zone, mp_patches))
     surf_patches = String[p.name
                           for p in zc.patches
-                          if p.role !== :internal &&
-                                 (p.role in (:moving, :fixed) || p.name in ew_set ||
-                                  p.name in mp_set) && haskey(zone.patches, p.name)]
+                          if p.kind !== :internal && p.kind !== :periodic &&
+                                 (p.motion in (:deform, :fixed, :slide) ||
+                                  p.kind === :mixing_plane) && haskey(zone.patches, p.name)]
     if isempty(surf_patches)
-        internal_set = Set{String}(p.name for p in zc.patches if p.role === :internal)
+        internal_set = Set{String}(p.name for p in zc.patches if p.kind === :internal)
         surf_patches = sort!(String[k for k in keys(zone.patches) if !(k in internal_set)])
+        isempty(surf_patches) && (surf_patches = sort!(collect(keys(zone.patches))))
     end
     node_set = Set{Int}()
     tris_list = NTuple{3, Int}[]
@@ -456,18 +334,12 @@ function _extract_zone_idwarp_surface(
     end
     mov_set = Set{Int}()
     fix_set = Set{Int}()
-    has_non_ew_mov = any(
-        p -> p.role === :moving && !(p.name in ew_set) && !(p.name in mp_set) &&
-             haskey(zone.patches, p.name),
-        zc.patches
-    )
     for p in zc.patches
         haskey(zone.patches, p.name) || continue
-        if p.role === :moving
-            if !has_non_ew_mov || (!(p.name in ew_set) && !(p.name in mp_set))
-                union!(mov_set, zone.patches[p.name].face_nodes)
-            end
-        elseif p.role === :fixed
+        (p.kind === :internal || p.kind === :periodic) && continue
+        if p.motion === :deform
+            union!(mov_set, zone.patches[p.name].face_nodes)
+        elseif p.motion === :fixed
             union!(fix_set, zone.patches[p.name].face_nodes)
         end
     end
@@ -478,13 +350,9 @@ end
 
 function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
-        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor,
-        ew_patches::Vector{String} = String[],
-        mp_patches::Vector{String} = String[]
+        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor
 )
-    s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(
-        zone, zc, ew_patches, mp_patches
-    )
+    s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(zone, zc)
     n_s = size(x_surf0, 2)
     areas = zeros(Float64, n_s)
     normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), n_s)
@@ -501,66 +369,23 @@ end
 
 function _classify_flowpath_patches(
         zone::UnstructuredZone{Float64},
-        zc::MeshZoneConfig,
-        ew_patches::Vector{String},
-        mp_patches::Vector{String},
-        cs::CylindricalCoordSystem
+        zc::MeshZoneConfig
 )
-    ew_set = Set{String}(ew_patches)
-    mp_set = Set{String}(mp_patches)
     blade_pnames = String[p.name
                           for p in zc.patches
-                          if p.role === :moving && !(p.name in ew_set) &&
-                                 !(p.name in mp_set) && haskey(zone.patches, p.name)]
-    hub_pnames = String[]
-    shr_pnames = String[]
-    ambig_ew = String[]
-    for pn in ew_patches
-        lp = lowercase(pn)
-        if occursin("shroud", lp) || occursin("casing", lp)
-            push!(shr_pnames, pn)
-        elseif occursin("hub", lp) || occursin("root", lp)
-            push!(hub_pnames, pn)
-        else
-            push!(ambig_ew, pn)
-        end
-    end
-    if !isempty(ambig_ew)
-        origin = SVector{3, Float64}(cs.origin)
-        e1, e2, _ = orthonormal_frame(SVector{3, Float64}(cs.axis))
-        if length(ambig_ew) >= 2 && isempty(hub_pnames) && isempty(shr_pnames)
-            means = Pair{String, Float64}[]
-            for pn in ambig_ew
-                ns = unique(zone.patches[pn].face_nodes)
-                rsum = sum(
-                    hypot(
-                        dot(
-                            SVector(zone.coords[1, v], zone.coords[2, v],
-                                zone.coords[3, v]) - origin, e1),
-                        dot(
-                            SVector(zone.coords[1, v], zone.coords[2, v],
-                                zone.coords[3, v]) - origin, e2)
-                    ) for v in ns
-                )
-                push!(means, pn => rsum / max(1, length(ns)))
-            end
-            r_mid = 0.5 * (minimum(last, means) + maximum(last, means))
-            for (pn, rm) in means
-                rm <= r_mid ? push!(hub_pnames, pn) : push!(shr_pnames, pn)
-            end
-        else
-            append!(hub_pnames, ambig_ew)
-        end
-    end
-    io_pnames = copy(mp_patches)
-    for p in zc.patches
-        haskey(zone.patches, p.name) || continue
-        if p.role === :fixed && !(p.name in ew_set) && !(p.name in mp_set) &&
-           !occursin("periodic", lowercase(p.name))
-            push!(io_pnames, p.name)
-        end
-    end
-    unique!(io_pnames)
+                          if p.kind === :wall && p.motion === :deform &&
+                                 haskey(zone.patches, p.name)]
+    hub_pnames = String[p.name
+                        for p in zc.patches
+                        if p.kind === :hub && haskey(zone.patches, p.name)]
+    shr_pnames = String[p.name
+                        for p in zc.patches
+                        if p.kind === :shroud && haskey(zone.patches, p.name)]
+    io_pnames = String[p.name
+                       for p in zc.patches
+                       if (p.kind === :mixing_plane ||
+                           (p.kind === :boundary && p.motion === :fixed)) &&
+                              haskey(zone.patches, p.name)]
     collect_verts(pns) = begin
         vs = Set{Int}()
         for pn in pns
@@ -577,26 +402,18 @@ function _classify_flowpath_patches(
     )
 end
 
-function _resolve_zone_wall_patches(
-        zone::UnstructuredZone,
-        zc::MeshZoneConfig,
-        explicit_wp::AbstractVector{<:AbstractString}
-)::Vector{String}
-    resolved = String[]
-    isempty(explicit_wp) && return resolved
-    zprefix = zc.name * ":"
-    for raw_wp in explicit_wp
-        if occursin(":", raw_wp)
-            if startswith(raw_wp, zprefix)
-                pn = raw_wp[(length(zprefix) + 1):end]
-                haskey(zone.patches, pn) && push!(resolved, pn)
-            end
-        elseif haskey(zone.patches, raw_wp)
-            push!(resolved, raw_wp)
+function _clearance_overrides(zc::MeshZoneConfig)
+    tip_ovr = nothing
+    hub_ovr = nothing
+    for cl in zc.clearances
+        cl.mode === :prescribed || continue
+        if cl.endwall === :shroud
+            tip_ovr = cl.clearance
+        elseif cl.endwall === :hub
+            hub_ovr = cl.clearance
         end
     end
-    unique!(resolved)
-    return resolved
+    return tip_ovr, hub_ovr
 end
 
 """
@@ -636,15 +453,6 @@ function build_session(
     iw_opts = cfg.idwarp === nothing ? IDWarpOptions() : build_idwarp_options(cfg.idwarp)
     extractor = cfg.idwarp === nothing ? ProcrustesRotationExtractor() :
                 build_rotation_extractor(cfg.idwarp)
-    explicit_ew_specs = String[]
-    explicit_mp_specs = String[]
-    for sc in cfg.surface_constraints
-        if sc.kind === :endwall_projection
-            append!(explicit_ew_specs, sc.patch_names)
-        elseif sc.kind === :mixing_plane
-            append!(explicit_mp_specs, sc.patch_names)
-        end
-    end
 
     n_z = n_zones(mesh)
     stages = Vector{Any}(undef, n_z)
@@ -652,37 +460,18 @@ function build_session(
     zone_v2s = Vector{Dict{Int, Int}}(undef, n_z)
     zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
-    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
-    zone_2d_block_idx = fill(1, n_z)
+    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(nothing, n_z)
+    zone_2d_block_idx = fill(0, n_z)
     mov_locals = Vector{Vector{Int}}(undef, n_z)
     flowpath_plans = Vector{Union{Nothing, FlowpathPlan{Float64}}}(nothing, n_z)
     flowpath_states = Vector{Union{Nothing, FlowpathState{Float64}}}(nothing, n_z)
     zone_blade_surf_locals = [Int[] for _ in 1:n_z]
-    zone_ew_patches = [String[] for _ in 1:n_z]
-    zone_mp_patches = [String[] for _ in 1:n_z]
 
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = mesh.zones[iz]
-        role_by_name = Dict{String, Symbol}(p.name => p.role for p in zc.patches)
-        exp_ew_here = Set{String}(_resolve_zone_patch_names(zone, explicit_ew_specs))
-        exp_mp_here = Set{String}(_resolve_zone_patch_names(zone, explicit_mp_specs))
-        ew_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                     String[p
-                            for p in _resolve_zone_patch_names(
-                                    zone, cfg.ffd.turbomachinery.endwall_patches
-                                )
-                            if !(p in exp_ew_here)] : String[]
-        mp_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                     String[p
-                            for p in _resolve_zone_patch_names(
-                                    zone, cfg.ffd.turbomachinery.mixing_plane_patches
-                                )
-                            if !(p in exp_mp_here) &&
-            get(role_by_name, p, :free) !== :internal] : String[]
-
         stage, s2v, v2s, mov_local = _build_zone_stage(
-            cfg.mesh, zc, zone, iw_opts, extractor, ew_patches, mp_patches
+            cfg.mesh, zc, zone, iw_opts, extractor
         )
         stages[iz] = stage
         zone_s2v[iz] = s2v
@@ -690,8 +479,7 @@ function build_session(
         mov_locals[iz] = mov_local
         if ffd_tree !== nothing
             pt_e, par_e = _build_zone_3d_embeddings(
-                ffd_tree, stage.X_surf0, mov_local;
-                ffd_cfg = cfg.ffd, zone = zone, s2v = s2v
+                ffd_tree, stage.X_surf0, mov_local, cfg.ffd::FFDConfig, zone, s2v
             )
             zone_pt_embs[iz] = pt_e
             zone_par_embs[iz] = par_e
@@ -699,33 +487,27 @@ function build_session(
             zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
             zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
         end
-        b2_idx = _select_zone_2d_block_idx(
-            cfg.ffd, ffd_2d, zone, cfg.mesh.coordinate_system, mov_local, stage.X_surf0
-        )
+        b2_idx = _select_zone_2d_block_idx(cfg.ffd, ffd_2d, zone)
         zone_2d_block_idx[iz] = b2_idx
-        if ffd_2d !== nothing && !isempty(mov_local)
+        if ffd_2d !== nothing && b2_idx > 0 && !isempty(mov_local)
             pts2 = _coords_to_2d(cfg.mesh.coordinate_system, stage.X_surf0, mov_local)
             zone_embs_2d[iz] = embed_points(
                 ffd_2d.nodes[b2_idx].block, pts2;
                 point_indices = mov_local, check_residual = false
             )
-        else
-            zone_embs_2d[iz] = nothing
         end
 
-        zone_ew_patches[iz] = ew_patches
-        zone_mp_patches[iz] = mp_patches
         n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                    zc.periodicity.n_blades : 0
+        has_endwalls = any(is_endwall_patch, zc.patches)
         if cfg.mesh.coordinate_system isa CylindricalCoordSystem &&
-           (ffd_2d !== nothing || !isempty(ew_patches) ||
-            (n_blades > 0 && !isempty(mov_local)))
+           (b2_idx > 0 || has_endwalls || (n_blades > 0 && !isempty(mov_local)))
             cs_cyl = cfg.mesh.coordinate_system::CylindricalCoordSystem
-            blade_pnames, blade_v, hub_v, shr_v, io_v = _classify_flowpath_patches(
-                zone, zc, ew_patches, mp_patches, cs_cyl
-            )
-            blk2_here = ffd_2d === nothing ? nothing : ffd_2d.nodes[b2_idx].block
-            per_pnames = String[p.name for p in zc.patches if p.role === :periodic]
+            blade_pnames, blade_v, hub_v, shr_v, io_v = _classify_flowpath_patches(zone, zc)
+            blk2_here = (ffd_2d === nothing || b2_idx == 0) ? nothing :
+                        ffd_2d.nodes[b2_idx].block
+            per_pnames = String[p.name for p in zc.patches if p.kind === :periodic]
+            tip_ovr, hub_ovr = _clearance_overrides(zc)
             plan = build_flowpath_plan(
                 zone, stage.X_vol0, blk2_here, cs_cyl;
                 blade_verts = blade_v,
@@ -736,7 +518,9 @@ function build_session(
                 outlet_verts = Int[],
                 n_blades = n_blades,
                 idw_options = iw_opts,
-                periodic_patch_names = per_pnames
+                periodic_patch_names = per_pnames,
+                tip_clearance_override = tip_ovr,
+                hub_clearance_override = hub_ovr
             )
             flowpath_plans[iz] = plan
             flowpath_states[iz] = FlowpathState(plan)
@@ -782,14 +566,10 @@ function build_session(
             else
                 push!(scs_vec, build_planar_constraint(sc; ref_registry = ref_reg))
             end
-        elseif sc.kind in (:endwall_projection, :mixing_plane)
-            push!(
-                scs_vec, _build_turbo_surface_constraint(sc, cfg, ffd_2d, mesh, zone_v2s)
-            )
         else
             throw(
                 ConfigError(
-                "`build_session` does not yet support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
+                "`build_session` does not support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
             )
             )
         end
@@ -805,37 +585,29 @@ function build_session(
             stage = stages[iz]
             per_pnames = String[p.name
                                 for p in zc.patches
-                                if (p.role === :periodic || !isempty(p.partner)) &&
-                haskey(zone.patches, p.name)]
+                                if p.kind === :periodic && haskey(zone.patches, p.name)]
             int_pnames = String[p.name
                                 for p in zc.patches
-                                if p.role === :internal && haskey(zone.patches, p.name)]
+                                if p.kind === :internal && haskey(zone.patches, p.name)]
             n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                        zc.periodicity.n_blades : 0
-            explicit_wp = cfg.idwarp !== nothing ?
-                          cfg.idwarp.post_smoothing.wall_patches : String[]
-            resolved_wp = _resolve_zone_wall_patches(zone, zc, explicit_wp)
-            if flowpath_plans[iz] !== nothing
-                bl_pnames, bl_v, hb_v, sh_v, _ = _classify_flowpath_patches(
-                    zone, zc, zone_ew_patches[iz], zone_mp_patches[iz],
-                    cfg.mesh.coordinate_system::CylindricalCoordSystem
-                )
-                sl_pnames = String[pn
-                                   for pn in zone_ew_patches[iz]
-                                   if haskey(zone.patches, pn)]
-                if !isempty(resolved_wp)
-                    sl_set = Set(sl_pnames)
-                    fx_pnames = String[pn for pn in resolved_wp if !(pn in sl_set)]
-                    sl_pnames = String[pn for pn in resolved_wp if pn in sl_set]
-                    ps_wall_v = Int[]
-                    for pn in resolved_wp
-                        append!(ps_wall_v, zone.patches[pn].face_nodes)
-                    end
-                    sort!(unique!(ps_wall_v))
-                else
-                    fx_pnames = bl_pnames
-                    ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+            sl_pnames = String[p.name
+                               for p in zc.patches
+                               if is_endwall_patch(p) && p.motion === :slide &&
+                                      haskey(zone.patches, p.name)]
+            fx_pnames = String[p.name
+                               for p in zc.patches
+                               if is_wall_patch(p) &&
+                                      !(is_endwall_patch(p) && p.motion === :slide) &&
+                                      haskey(zone.patches, p.name)]
+            wall_v_set = Set{Int}()
+            for p in zc.patches
+                if is_wall_patch(p) && haskey(zone.patches, p.name)
+                    union!(wall_v_set, zone.patches[p.name].face_nodes)
                 end
+            end
+            ps_wall_v = sort!(collect(wall_v_set))
+            if flowpath_plans[iz] !== nothing
                 slide_surf = _mo_slide_surface_from_flowpath(
                     flowpath_plans[iz]::FlowpathPlan{Float64}
                 )
@@ -851,18 +623,6 @@ function build_session(
                     slide_surface = slide_surf
                 )
             else
-                w_v = Int[]
-                if !isempty(resolved_wp)
-                    for pn in resolved_wp
-                        append!(w_v, zone.patches[pn].face_nodes)
-                    end
-                else
-                    for p in zc.patches
-                        haskey(zone.patches, p.name) || continue
-                        p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
-                    end
-                end
-                ps_wall_v = sort!(unique!(w_v))
                 ps_plans[iz] = build_post_smoothing_plan(
                     zone, stage.X_vol0, ps_wall_v;
                     opts = ps_opts,
@@ -870,7 +630,7 @@ function build_session(
                     internal_patch_names = int_pnames,
                     coord_sys = cfg.mesh.coordinate_system,
                     n_blades = n_blades,
-                    fixed_wall_patch_names = resolved_wp
+                    fixed_wall_patch_names = fx_pnames
                 )
             end
         end

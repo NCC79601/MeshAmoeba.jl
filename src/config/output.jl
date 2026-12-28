@@ -13,7 +13,7 @@ function MetadataConfig(d::AbstractDict)
     return MetadataConfig(
         _optional_string(d, "name", "mesh_amoeba_case"),
         _optional_string(d, "description", ""),
-        _optional_int(d, "schema_version", 1, "metadata.schema_version")
+        _optional_int(d, "schema_version", 2, "metadata.schema_version")
     )
 end
 

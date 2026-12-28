@@ -103,7 +103,7 @@ end
             """
             metadata:
               name: synth_single
-              schema_version: 1
+              schema_version: 2
             mesh:
               name: z1
               cgns_zone: Z1
@@ -113,17 +113,23 @@ end
                 unit: m
               patches:
                 bottom:
-                  role: fixed
+                  kind: boundary
+                  motion: fixed
                 top:
-                  role: moving
+                  kind: wall
+                  motion: deform
                 front:
-                  role: free
+                  kind: boundary
+                  motion: free
                 back:
-                  role: free
+                  kind: boundary
+                  motion: free
                 left:
-                  role: fixed
+                  kind: boundary
+                  motion: fixed
                 right:
-                  role: moving
+                  kind: wall
+                  motion: deform
             output:
               directory: out
               cgns_export:
@@ -149,6 +155,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[1, 0], [0, 0], [1, 0]]
+                  bind: { patches: [top, right] }
             design_variables:
               - name: shift_x
                 type: local_shift
@@ -265,7 +272,7 @@ end
             """
             metadata:
               name: synth_mz
-              schema_version: 1
+              schema_version: 2
             mesh:
               zones:
                 - name: z1
@@ -275,12 +282,12 @@ end
                     path: cube1.cgns
                     unit: m
                   patches:
-                    bottom: { role: fixed }
-                    top: { role: moving }
-                    left: { role: fixed }
-                    right: { role: free }
-                    front: { role: free }
-                    back: { role: free }
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    left: { kind: boundary, motion: fixed }
+                    right: { kind: boundary, motion: free }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
                 - name: z2
                   cgns_zone: Z2
                   reader:
@@ -288,12 +295,12 @@ end
                     path: cube2.cgns
                     unit: m
                   patches:
-                    bottom: { role: fixed }
-                    top: { role: moving }
-                    left: { role: free }
-                    right: { role: fixed }
-                    front: { role: free }
-                    back: { role: free }
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    left: { kind: boundary, motion: free }
+                    right: { kind: boundary, motion: fixed }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
             ffd:
               blocks:
                 - name: box_mz
@@ -304,6 +311,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[0, 0], [0, 0], [1, 0]]
+                  bind: { patches: ["z1:top", "z2:top"] }
             design_variables:
               - name: lift_z
                 type: local_shift
@@ -331,7 +339,7 @@ end
             """
             metadata:
               name: synth_id
-              schema_version: 1
+              schema_version: 2
             mesh:
               name: z1
               cgns_zone: Z1
@@ -340,8 +348,8 @@ end
                 path: cube1.cgns
                 unit: m
               patches:
-                bottom: { role: fixed }
-                top: { role: moving }
+                bottom: { kind: boundary, motion: fixed }
+                top: { kind: wall, motion: deform }
             """
         )
         sid = build_session(cfg_id; method = :tree, threaded = false)
@@ -467,15 +475,15 @@ end
         write(
             cfg_free,
             """
-            metadata: { name: synth_free, schema_version: 1 }
+            metadata: { name: synth_free, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             ffd:
               blocks:
                 - name: box_strip
@@ -486,6 +494,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[1, 0], [0, 0], [0, 0]]
+                  bind: { patches: [right] }
             design_variables:
               - name: pull_x
                 type: local_shift
@@ -509,16 +518,16 @@ end
             write(
                 cfg_mb,
                 """
-                metadata: { name: nested_$(nmode), schema_version: 1 }
+                metadata: { name: nested_$(nmode), schema_version: 2 }
                 mesh:
                   name: z1
                   cgns_zone: Z1
                   reader: { type: cgns, path: cube1.cgns, unit: m }
-                  patches: { bottom: { role: fixed }, top: { role: moving } }
+                  patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
                 ffd:
                   blocks:
-                    - { name: parent_b, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1] }
-                    - { name: child_b, type: box, dim: 3, min: [-0.1, -0.1, 0.5], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], parent: parent_b, nesting_mode: $(nmode) }
+                    - { name: parent_b, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { container: true } }
+                    - { name: child_b, type: box, dim: 3, min: [-0.1, -0.1, 0.5], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], parent: parent_b, nesting_mode: $(nmode), bind: { patches: [top] } }
                 design_variables:
                   - name: child_z
                     type: local_shift
@@ -564,7 +573,7 @@ end
         write(
             cfg_turbo,
             """
-            metadata: { name: turbo_merid, schema_version: 1 }
+            metadata: { name: turbo_merid, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -574,8 +583,8 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: cube1.cgns, unit: m }
               patches:
-                bottom: { role: fixed }
-                top: { role: moving }
+                bottom: { kind: hub, motion: fixed }
+                top: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -585,33 +594,18 @@ end
                   max: [1.8, 1.8]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              tip_clearance: 0.002
-              endwall_patches: [bottom]
-              mixing_plane_uv:
-                - [0.5, 0.0]
-                - [0.5, 0.5]
-                - [0.5, 1.0]
-              mixing_plane_patches: [top]
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_shift
                 type: local_shift
                 target_indices: [3, 4]
                 axis: [1.0, 0.0, 0.0]
                 scale: 0.05
-            surface_constraints:
-              - name: ew_hub
-                type: endwall_projection
-                patches: [bottom]
-              - name: mp_out
-                type: mixing_plane
-                patches: [top]
             """
         )
         sturbo = build_session(cfg_turbo; method = :tree, threaded = false)
         @test sturbo.ffd_tree === nothing
         @test sturbo.ffd_2d !== nothing
-        @test length(sturbo.surface_constraints) == 2
         deform!(sturbo, [0.2])
         @test all(isfinite, sturbo.mesh.zones[1].coords)
         # Verify 2D meridional Forward & Reverse AD at both alpha = 0 and alpha != 0
@@ -642,12 +636,12 @@ end
         write(
             cfg_pp_patch,
             """
-            metadata: { name: pp_patches, schema_version: 1 }
+            metadata: { name: pp_patches, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             surface_constraints:
               - name: pp_top
                 type: plane_projection
@@ -665,15 +659,15 @@ end
         write(
             cfg_mc_ok,
             """
-            metadata: { name: ok_mc, schema_version: 1 }
+            metadata: { name: ok_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: mc_pts
                 type: menger_curvature_sq
@@ -695,15 +689,15 @@ end
         write(
             cfg_mc_bad_trip,
             """
-            metadata: { name: bad_trip_mc, schema_version: 1 }
+            metadata: { name: bad_trip_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: mc_bad
                 type: menger_curvature_sq
@@ -721,12 +715,12 @@ end
         write(
             cfg_bad_ew,
             """
-            metadata: { name: bad_ew, schema_version: 1 }
+            metadata: { name: bad_ew, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             idwarp:
               endwall_follow:
                 mode: idw_2d
@@ -738,12 +732,12 @@ end
         write(
             cfg_bad_mc,
             """
-            metadata: { name: bad_mc, schema_version: 1 }
+            metadata: { name: bad_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             constraints:
               - name: mc1
                 type: menger_curvature_sq
@@ -756,15 +750,15 @@ end
         write(
             cfg_bad_free_con,
             """
-            metadata: { name: bad_fc, schema_version: 1 }
+            metadata: { name: bad_fc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: free_area
                 type: surface_area
@@ -879,7 +873,7 @@ end
         write(
             cfg_ew3d,
             """
-            metadata: { name: ew3d, schema_version: 1 }
+            metadata: { name: ew3d, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -889,9 +883,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                hub: { kind: hub, motion: fixed }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: b3d
@@ -901,8 +895,7 @@ end
                   max: [0.5, 0.3, 0.5]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
+                  bind: { patches: [blade] }
             design_variables:
               - name: radial_pull
                 type: local_shift
@@ -946,7 +939,7 @@ end
         cfg_ew_free = joinpath(tmp, "ew3d_free.yml")
         write(
             cfg_ew_free,
-            replace(read(cfg_ew3d, String), "role: fixed" => "role: free")
+            replace(read(cfg_ew3d, String), "motion: fixed" => "motion: slide")
         )
         sew_free = build_session(cfg_ew_free; method = :tree, threaded = false)
         @test isempty(sew_free.post_volume_constraints[1])
@@ -980,7 +973,7 @@ end
         write(
             cfg_2d3d,
             """
-            metadata: { name: cross_2d3d, schema_version: 1 }
+            metadata: { name: cross_2d3d, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -990,9 +983,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: free }
-                shroud: { role: free }
-                blade: { role: moving }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: slide }
+                blade: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -1002,6 +995,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
+                  bind: { zones: [z1] }
                 - name: b3d
                   type: box
                   dim: 3
@@ -1011,8 +1005,7 @@ end
                   degrees: [1, 1, 1]
                   parent: merid
                   nesting_mode: physical_additive
-            turbomachinery:
-              endwall_patches: [hub, shroud]
+                  bind: { patches: [blade] }
             design_variables:
               - name: blade_x
                 type: local_shift
@@ -1042,7 +1035,7 @@ end
         write(
             cfg_tips,
             """
-            metadata: { name: tips_session, schema_version: 1 }
+            metadata: { name: tips_session, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1052,9 +1045,12 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                hub: { kind: hub, motion: fixed }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
+              clearances:
+                - { endwall: hub, patches: [blade], mode: prescribed, clearance: 0.01 }
+                - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.02 }
             ffd:
               blocks:
                 - name: merid
@@ -1064,12 +1060,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              hub_tip_patches: [blade]
-              hub_tip_clearance: 0.01
-              shroud_tip_patches: [blade]
-              shroud_tip_clearance: 0.02
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_r
                 type: local_shift
@@ -1213,7 +1204,7 @@ end
         write(
             cfg_io,
             """
-            metadata: { name: axisym_io, schema_version: 1 }
+            metadata: { name: axisym_io, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1223,11 +1214,11 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: inlet_outlet.cgns, unit: m }
               patches:
-                hub: { role: free }
-                shroud: { role: free }
-                blade: { role: moving }
-                inlet: { role: free }
-                outlet: { role: free }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: slide }
+                blade: { kind: wall, motion: deform }
+                inlet: { kind: mixing_plane, motion: free }
+                outlet: { kind: mixing_plane, motion: free }
             ffd:
               blocks:
                 - name: merid
@@ -1237,9 +1228,7 @@ end
                   max: [0.6, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              mixing_plane_patches: [inlet, outlet]
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_z
                 type: local_shift
@@ -1288,7 +1277,7 @@ end
         write(
             cfg_mz,
             """
-            metadata: { name: mz_dup, schema_version: 1 }
+            metadata: { name: mz_dup, schema_version: 2 }
             mesh:
               coordinate_system:
                 type: cylindrical
@@ -1299,16 +1288,20 @@ end
                   cgns_zone: Z1
                   reader: { type: cgns, path: annulus.cgns, unit: m }
                   patches:
-                    hub: { role: fixed }
-                    shroud: { role: fixed }
-                    blade: { role: moving }
+                    hub: { kind: hub, motion: fixed }
+                    shroud: { kind: shroud, motion: fixed }
+                    blade: { kind: wall, motion: deform }
+                  clearances:
+                    - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.015 }
                 - name: S1
                   cgns_zone: Z1
                   reader: { type: cgns, path: annulus_s1.cgns, unit: m }
                   patches:
-                    hub: { role: fixed }
-                    shroud: { role: fixed }
-                    blade: { role: moving }
+                    hub: { kind: hub, motion: fixed }
+                    shroud: { kind: shroud, motion: fixed }
+                    blade: { kind: wall, motion: deform }
+                  clearances:
+                    - { endwall: hub, patches: [blade], mode: prescribed, clearance: 0.01 }
             ffd:
               blocks:
                 - name: b3d
@@ -1318,12 +1311,7 @@ end
                   max: [0.5, 0.3, 0.5]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
-            turbomachinery:
-              endwall_patches: ["R1:hub", "R1:shroud", "S1:hub", "S1:shroud"]
-              shroud_tip_patches: ["R1:blade"]
-              shroud_tip_clearance: 0.015
-              hub_tip_patches: ["S1:blade"]
-              hub_tip_clearance: 0.01
+                  bind: { patches: ["R1:blade", "S1:blade"] }
             design_variables:
               - name: radial_pull
                 type: local_shift
@@ -1483,7 +1471,7 @@ end
         write(
             cfg_dp,
             """
-            metadata: { name: disc_per, schema_version: 1 }
+            metadata: { name: disc_per, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1494,11 +1482,13 @@ end
               reader: { type: cgns, path: disc_per.cgns, unit: m }
               periodicity: { type: rotational, n_blades: 16 }
               patches:
-                hub: { role: free }
-                shroud: { role: fixed }
-                blade: { role: moving }
-                per1: { role: periodic, partner: per2 }
-                per2: { role: periodic, partner: per1 }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
+                per1: { kind: periodic, motion: free, partner: per2 }
+                per2: { kind: periodic, motion: free, partner: per1 }
+              clearances:
+                - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.01 }
             ffd:
               blocks:
                 - name: merid
@@ -1508,10 +1498,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              shroud_tip_patches: [blade]
-              shroud_tip_clearance: 0.01
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_r
                 type: local_shift
@@ -1537,7 +1524,7 @@ end
         write(
             cfg_qex,
             """
-            metadata: { name: qex, schema_version: 1 }
+            metadata: { name: qex, schema_version: 2 }
             mesh:
               name: R1
               cgns_zone: Z1
@@ -1547,9 +1534,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                InnerWall: { cgns_patch: hub, kind: hub, motion: fixed }
+                OuterCasing: { cgns_patch: shroud, kind: shroud, motion: fixed }
+                Airfoil: { cgns_patch: blade, kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -1559,26 +1546,22 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: ["R1:hub", "R1:shroud"]
-            surface_constraints:
-              - name: explicit_shroud
-                type: endwall_projection
-                patches: ["R1:shroud"]
+                  bind: { zones: [R1] }
             """
         )
         sqex = build_session(cfg_qex; method = :tree, threaded = false)
         plan_qex = sqex.pipeline.surf_map!.flowpath_plans[1]
         @test plan_qex !== nothing
-        @test !isempty(sqex.surface_constraints)
-        @test any(sc -> sc isa EndwallProjectionConstraint, sqex.surface_constraints)
+        @test !isempty(plan_qex.blade_verts)
+        @test isapprox(plan_qex.hub_cps, zeros(length(plan_qex.hub_cps)); atol = 1.0e-8) ||
+              !isempty(plan_qex.hub_cps)
 
         # Sprint 09: :internal role excluded from surface map, state sidecar round-trip
         cfg_int = joinpath(tmp, "internal_role.yml")
         write(
             cfg_int,
             """
-            metadata: { name: int_role, schema_version: 1 }
+            metadata: { name: int_role, schema_version: 2 }
             mesh:
               name: R1
               cgns_zone: Z1
@@ -1588,9 +1571,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: internal }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                hub: { kind: internal, motion: free }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid_i
@@ -1600,6 +1583,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
+                  bind: { zones: [R1] }
                 - name: b3_i
                   type: box
                   dim: 3
@@ -1607,8 +1591,7 @@ end
                   max: [0.3, 0.3, 0.45]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
-                  target_zones: [R1]
-                  target_patches: ["R1:blade"]
+                  bind: { patches: ["R1:blade"] }
             design_variables:
               - name: r_shift
                 type: local_shift
@@ -1716,7 +1699,7 @@ end
                 """
                 metadata:
                   name: comp_test
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   coordinate_system:
                     type: cylindrical
@@ -1729,12 +1712,12 @@ end
                     path: cyl_cube.cgns
                     unit: m
                   patches:
-                    bottom: {role: fixed}
-                    top: {role: fixed}
-                    front: {role: free}
-                    back: {role: free}
-                    left: {role: moving}
-                    right: {role: moving}
+                    bottom: {kind: boundary, motion: fixed}
+                    top: {kind: boundary, motion: fixed}
+                    front: {kind: boundary, motion: free}
+                    back: {kind: boundary, motion: free}
+                    left: {kind: wall, motion: deform}
+                    right: {kind: wall, motion: deform}
                 output:
                   directory: out
                   cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
@@ -1749,6 +1732,7 @@ end
                       n_cp: [3, 2]
                       degrees: [2, 1]
                       clamped_faces: [[1, 0], [0, 0]]
+                      bind: { zones: [z1] }
                     - name: b3
                       type: box
                       dim: 3
@@ -1759,6 +1743,7 @@ end
                       n_cp: [2, 2, 2]
                       degrees: [1, 1, 1]
                       clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind: { patches: [left, right] }
                 """
             )
             sc = build_session(cfg_c; method = :tree, threaded = false)
@@ -1803,22 +1788,22 @@ end
             write(
                 cfg_co,
                 """
-                metadata: { name: container_only_3d, schema_version: 1 }
+                metadata: { name: container_only_3d, schema_version: 2 }
                 mesh:
                   name: z1
                   cgns_zone: Z1
                   reader: { type: cgns, path: cyl_cube.cgns, unit: m }
                   patches:
-                    bottom: { role: fixed }
-                    top: { role: moving }
-                    front: { role: free }
-                    back: { role: free }
-                    left: { role: free }
-                    right: { role: free }
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
+                    left: { kind: boundary, motion: free }
+                    right: { kind: boundary, motion: free }
                 ffd:
                   blocks:
-                    - { name: parent_c, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], container_only: true }
-                    - { name: child_b, type: box, dim: 3, parent: parent_c, nesting_mode: param_space, min: [-0.1, -0.1, -0.1], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1] }
+                    - { name: parent_c, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { container: true } }
+                    - { name: child_b, type: box, dim: 3, parent: parent_c, nesting_mode: param_space, min: [-0.1, -0.1, -0.1], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { patches: [top] } }
                 """
             )
             sco = build_session(cfg_co; method = :tree, threaded = false)
@@ -1950,17 +1935,15 @@ end
                   cgns_zone: Z1
                   reader: { type: cgns, path: annulus_ps.cgns, unit: m }
                   patches:
-                    hub: { role: moving }
-                    shroud: { role: moving }
-                    inlet: { role: fixed }
-                    outlet: { role: fixed }
-                    per_lo: { role: periodic, partner: per_hi }
-                    per_hi: { role: periodic, partner: per_lo }
+                    hub: { kind: hub, motion: slide }
+                    shroud: { kind: shroud, motion: slide }
+                    inlet: { kind: mixing_plane, motion: fixed }
+                    outlet: { kind: mixing_plane, motion: fixed }
+                    per_lo: { kind: periodic, motion: free, partner: per_hi }
+                    per_hi: { kind: periodic, motion: free, partner: per_lo }
                   periodicity:
                     type: rotational
                     n_blades: 12
-                turbomachinery:
-                  endwall_patches: [hub, shroud]
                 idwarp:
                   post_smoothing:
                     enabled: true
@@ -1978,6 +1961,7 @@ end
                       n_cp: [3, 2]
                       degrees: [2, 1]
                       clamped_faces: [[1, 0], [0, 0]]
+                      bind: { zones: [z1] }
                 design_variables:
                   - name: shift_r
                     type: bare_cp

@@ -21,7 +21,10 @@ end
 function _zone_to_dict(z::MeshZoneConfig, base_dir::AbstractString)::Dict{String, Any}
     patches = Dict{String, Any}()
     for p in z.patches
-        pd = Dict{String, Any}("role" => string(p.role))
+        pd = Dict{String, Any}(
+            "kind" => string(p.kind),
+            "motion" => string(p.motion)
+        )
         if !isempty(p.cgns_atoms)
             pd["cgns_atoms"] = [begin
                                     ad = Dict{String, Any}(
@@ -76,6 +79,21 @@ function _zone_to_dict(z::MeshZoneConfig, base_dir::AbstractString)::Dict{String
                                     sd
                                 end
                                 for sp in z.symmetry_planes]
+    end
+    if !isempty(z.clearances)
+        d["clearances"] = [begin
+                               cd = Dict{String, Any}(
+                                   "endwall" => string(cl.endwall),
+                                   "patches" => copy(cl.patches),
+                                   "mode" => string(cl.mode)
+                               )
+                               !isempty(cl.endwall_patch) &&
+                                   (cd["endwall_patch"] = cl.endwall_patch)
+                               cl.mode === :prescribed && cl.clearance !== nothing &&
+                                   (cd["clearance"] = cl.clearance)
+                               cd
+                           end
+                           for cl in z.clearances]
     end
     return d
 end
@@ -169,38 +187,16 @@ function _ffd_to_dict(ffd::FFDConfig)::Dict{String, Any}
             (!isempty(c.parent_name) || c.mode !== :root) &&
                 (d["nesting_mode"] = string(c.mode))
         end
-        !isempty(b.target_zones) && (d["target_zones"] = copy(b.target_zones))
-        !isempty(b.target_patches) && (d["target_patches"] = copy(b.target_patches))
-        b.container_only && (d["container_only"] = true)
+        if b.bind.kind === :zones
+            d["bind"] = Dict{String, Any}("zones" => copy(b.bind.targets))
+        elseif b.bind.kind === :patches
+            d["bind"] = Dict{String, Any}("patches" => copy(b.bind.targets))
+        elseif b.bind.kind === :container
+            d["bind"] = Dict{String, Any}("container" => true)
+        end
         push!(blocks, d)
     end
     return Dict{String, Any}("blocks" => blocks)
-end
-
-function _turbo_to_dict(tc::TurbomachineryConfig)::Dict{String, Any}
-    d = Dict{String, Any}()
-    tc.tip_clearance !== nothing && (d["tip_clearance"] = tc.tip_clearance)
-    !isempty(tc.tip_clearance_profile) &&
-        (d["tip_clearance_profile"] = copy(tc.tip_clearance_profile))
-    !isempty(tc.endwall_patches) && (d["endwall_patches"] = copy(tc.endwall_patches))
-    size(tc.mixing_plane_uv, 2) > 0 &&
-        (d["mixing_plane_uv"] = _mat_cols_to_rows(tc.mixing_plane_uv))
-    !isempty(tc.mixing_plane_patches) &&
-        (d["mixing_plane_patches"] = copy(tc.mixing_plane_patches))
-    !isempty(tc.hub_tip_patches) && (d["hub_tip_patches"] = copy(tc.hub_tip_patches))
-    tc.hub_tip_clearance !== nothing && (d["hub_tip_clearance"] = tc.hub_tip_clearance)
-    !isempty(tc.shroud_tip_patches) &&
-        (d["shroud_tip_patches"] = copy(tc.shroud_tip_patches))
-    tc.shroud_tip_clearance !== nothing &&
-        (d["shroud_tip_clearance"] = tc.shroud_tip_clearance)
-    if !isempty(tc.tip_clearances)
-        d["tip_clearances"] = [Dict{String, Any}(
-                                   "endwall" => string(e.endwall),
-                                   "clearance" => e.clearance,
-                                   "patches" => copy(e.patches)
-                               ) for e in tc.tip_clearances]
-    end
-    return d
 end
 
 function _dvs_to_vec(dvs::Vector{DesignVarConfig})::Vector{Dict{String, Any}}
@@ -277,7 +273,6 @@ function _idwarp_to_dict(iw::IDWarpConfig)::Dict{String, Any}
             "grad_tol" => ps.grad_tol,
             "max_newton_iter" => ps.max_newton_iter
         )
-        !isempty(ps.wall_patches) && (psd["wall_patches"] = copy(ps.wall_patches))
         d["post_smoothing"] = psd
     end
     return d
@@ -341,10 +336,8 @@ function config_to_dict(
         "output" => _output_to_dict(cfg.output, base_dir)
     )
     !isempty(cfg.ref_geom) && (root["ref_geom"] = _ref_geom_to_vec(cfg.ref_geom))
-    if cfg.ffd !== nothing
-        !isempty(cfg.ffd.blocks) && (root["ffd"] = _ffd_to_dict(cfg.ffd))
-        cfg.ffd.turbomachinery !== nothing &&
-            (root["turbomachinery"] = _turbo_to_dict(cfg.ffd.turbomachinery))
+    if cfg.ffd !== nothing && !isempty(cfg.ffd.blocks)
+        root["ffd"] = _ffd_to_dict(cfg.ffd)
     end
     !isempty(cfg.design_variables) &&
         (root["design_variables"] = _dvs_to_vec(cfg.design_variables))

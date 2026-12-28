@@ -316,7 +316,8 @@ using MeshAmoeba
                     unit: m
                   patches:
                     wing:
-                      role: moving
+                      kind: wall
+                      motion: deform
                 constraints:
                   - name: rel_obs
                     type: obstacle_containment

@@ -107,8 +107,15 @@ function load_config(path::AbstractString)::DeformationConfig
     out_raw isa AbstractDict || throw(ConfigError("Expected mapping for `output`."))
     output = OutputConfig(out_raw; base_dir = base_dir, case_name = metadata.name)
 
+    if haskey(raw, "turbomachinery")
+        throw(
+            ConfigError(
+            "Legacy top-level `turbomachinery` section is no longer supported; classify `hub`, `shroud`, and `mixing_plane` in `mesh.zones[].patches` and declare gaps in `mesh.zones[].clearances`."
+        )
+        )
+    end
     ref_geom = parse_ref_geom_config(get(raw, "ref_geom", nothing))
-    ffd = parse_ffd_config(get(raw, "ffd", nothing), get(raw, "turbomachinery", nothing))
+    ffd = parse_ffd_config(get(raw, "ffd", nothing))
     dvs = parse_design_variables_config(get(raw, "design_variables", nothing))
     scs = parse_surface_constraints_config(get(raw, "surface_constraints", nothing))
     idwarp = parse_idwarp_config(raw)
@@ -162,10 +169,86 @@ function validate_config(cfg::DeformationConfig)
         end
     end
 
+    known_zones = Set{String}(z.name for z in cfg.mesh.zones)
+    patch_by_qualified = Dict{String, PatchConfig}()
+    patch_matches_unqual = Dict{String, Vector{Tuple{String, PatchConfig}}}()
     known_patches = Set{String}()
     for z in cfg.mesh.zones
         for p in z.patches
             push!(known_patches, p.name)
+            push!(known_patches, "$(z.name):$(p.name)")
+            patch_by_qualified["$(z.name):$(p.name)"] = p
+            push!(get!(patch_matches_unqual, p.name, Tuple{String, PatchConfig}[]), (z.name, p))
+        end
+    end
+
+    if cfg.ffd !== nothing
+        bound_2d_zones = Dict{String, String}()
+        for b in cfg.ffd.blocks
+            if b.bind.kind === :zones
+                b.dim == 2 || throw(
+                    ConfigError("FFD block `$(b.name)`: `bind.zones` requires `dim: 2`.")
+                )
+                isempty(b.bind.targets) && throw(
+                    ConfigError("FFD block `$(b.name)`: `bind.zones` must not be empty.")
+                )
+                for zn in b.bind.targets
+                    zn in known_zones || throw(
+                        ConfigError(
+                        "FFD block `$(b.name)` binds unknown zone `$zn`."
+                    )
+                    )
+                    if haskey(bound_2d_zones, zn)
+                        throw(
+                            ConfigError(
+                            "Zone `$zn` is bound by multiple 2D FFD blocks (`$(bound_2d_zones[zn])` and `$(b.name)`)."
+                        )
+                        )
+                    end
+                    bound_2d_zones[zn] = b.name
+                end
+            elseif b.bind.kind === :patches
+                b.dim == 3 || throw(
+                    ConfigError("FFD block `$(b.name)`: `bind.patches` requires `dim: 3`.")
+                )
+                isempty(b.bind.targets) && throw(
+                    ConfigError("FFD block `$(b.name)`: `bind.patches` must not be empty.")
+                )
+                for spec in b.bind.targets
+                    pc = if occursin(":", spec)
+                        haskey(patch_by_qualified, spec) || throw(
+                            ConfigError(
+                            "FFD block `$(b.name)` binds unknown patch `$spec`."
+                        )
+                        )
+                        patch_by_qualified[spec]
+                    else
+                        ms = get(patch_matches_unqual, spec, Tuple{String, PatchConfig}[])
+                        isempty(ms) && throw(
+                            ConfigError(
+                            "FFD block `$(b.name)` binds unknown patch `$spec`."
+                        )
+                        )
+                        length(ms) > 1 && throw(
+                            ConfigError(
+                            "FFD block `$(b.name)` binds ambiguous patch `$spec` across zones $([m[1] for m in ms]); qualify as `Zone:Patch`."
+                        )
+                        )
+                        ms[1][2]
+                    end
+                    pc.motion === :deform || throw(
+                        ConfigError(
+                        "FFD block `$(b.name)` binds patch `$spec` with `motion: $(pc.motion)`; only `motion: deform` patches can be bound to a 3D FFD block."
+                    )
+                    )
+                end
+            elseif b.bind.kind === :container
+                b.dim == 3 || throw(
+                    ConfigError("FFD block `$(b.name)`: `bind.container` requires `dim: 3`.")
+                )
+            else
+                throw(ConfigError("FFD block `$(b.name)`: invalid bind kind `:$(b.bind.kind)`."))
+            end
         end
     end
 

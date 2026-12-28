@@ -13,7 +13,6 @@ struct PostSmoothingConfig{T <: AbstractFloat}
     untangle_weight::T
     grad_tol::T
     max_newton_iter::Int
-    wall_patches::Vector{String}
 end
 
 function PostSmoothingConfig(;
@@ -22,12 +21,11 @@ function PostSmoothingConfig(;
         bl_weight::Float64 = 1.0,
         untangle_weight::Float64 = 100.0,
         grad_tol::Float64 = 1.0e-8,
-        max_newton_iter::Int = 50,
-        wall_patches::Vector{String} = String[]
+        max_newton_iter::Int = 50
 )
     return PostSmoothingConfig{Float64}(
         enabled, target_scaled_jacobian, bl_weight, untangle_weight, grad_tol,
-        max_newton_iter, copy(wall_patches)
+        max_newton_iter
     )
 end
 
@@ -37,8 +35,7 @@ end
            ps.bl_weight == 1.0 &&
            ps.untangle_weight == 100.0 &&
            ps.grad_tol == 1.0e-8 &&
-           ps.max_newton_iter == 50 &&
-           isempty(ps.wall_patches)
+           ps.max_newton_iter == 50
 end
 
 """
@@ -66,12 +63,19 @@ const _IDWARP_KEYS = Set{String}([
 ])
 const _POST_SMOOTHING_KEYS = Set{String}([
     "enabled", "target_scaled_jacobian", "bl_weight", "untangle_weight",
-    "grad_tol", "max_newton_iter", "wall_patches"
+    "grad_tol", "max_newton_iter"
 ])
 
 function _parse_post_smoothing_config(val)::PostSmoothingConfig{Float64}
     val isa AbstractDict ||
         throw(ConfigError("Expected a YAML mapping for `idwarp.post_smoothing`."))
+    if haskey(val, "wall_patches")
+        throw(
+            ConfigError(
+            "Legacy key `idwarp.post_smoothing.wall_patches` is no longer supported; classify walls via `kind: wall | hub | shroud` on `mesh.zones[].patches`."
+        )
+        )
+    end
     _reject_unknown_keys(val, _POST_SMOOTHING_KEYS, "`idwarp.post_smoothing`")
 
     enabled = _optional_bool(val, "enabled", false, "idwarp.post_smoothing.enabled")
@@ -86,10 +90,6 @@ function _parse_post_smoothing_config(val)::PostSmoothingConfig{Float64}
     max_newton_iter = _optional_int(
         val, "max_newton_iter", 50, "idwarp.post_smoothing.max_newton_iter"
     )
-    wall_patches = haskey(val, "wall_patches") && val["wall_patches"] !== nothing ?
-                   _parse_string_vec(
-        val["wall_patches"], "idwarp.post_smoothing.wall_patches"
-    ) : String[]
 
     0.0 < target_sj < 1.0 || throw(
         ConfigError(
@@ -115,8 +115,7 @@ function _parse_post_smoothing_config(val)::PostSmoothingConfig{Float64}
     )
     )
     return PostSmoothingConfig{Float64}(
-        enabled, target_sj, bl_weight, untangle_weight, grad_tol, max_newton_iter,
-        wall_patches
+        enabled, target_sj, bl_weight, untangle_weight, grad_tol, max_newton_iter
     )
 end
 

@@ -14,10 +14,29 @@ struct RefGeomEntryConfig
 end
 
 """
+    FFDBlockBind(kind::Symbol, targets::Vector{String})
+
+Explicit non-empty target binding for an FFD block (`:zones` for 2D meridional blocks,
+`:patches` for active 3D blocks, or `:container` for container-only 3D parent blocks).
+"""
+struct FFDBlockBind
+    kind::Symbol
+    targets::Vector{String}
+end
+
+function Base.:(==)(a::FFDBlockBind, b::FFDBlockBind)
+    return a.kind === b.kind && a.targets == b.targets
+end
+
+function Base.hash(a::FFDBlockBind, h::UInt)
+    return hash(a.targets, hash(a.kind, hash(:FFDBlockBind, h)))
+end
+
+"""
     FFDBlockConfig
 
 Immutable configuration for a single 2D or 3D B-spline FFD control block (`:box`,
-`:control_points`, or `:meridional_2d`).
+`:control_points`, or `:meridional_2d`) with explicit [`FFDBlockBind`](@ref).
 """
 struct FFDBlockConfig
     name::String
@@ -29,85 +48,34 @@ struct FFDBlockConfig
     degrees::Vector{Int}
     clamped_faces::Vector{Tuple{Int, Int}}
     control_points::Union{Nothing, Array{Float64}}
-    target_zones::Vector{String}
-    target_patches::Vector{String}
-    container_only::Bool
-end
-
-# Backward-compatible 9-argument constructor (defaults empty target filters, container_only=false).
-function FFDBlockConfig(
-        name::String,
-        kind::Symbol,
-        dim::Int,
-        bmin::Vector{Float64},
-        bmax::Vector{Float64},
-        n_cp::Vector{Int},
-        degrees::Vector{Int},
-        clamped_faces::Vector{Tuple{Int, Int}},
-        control_points::Union{Nothing, Array{Float64}}
-)
-    return FFDBlockConfig(
-        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        String[], String[], false
-    )
-end
-
-# Backward-compatible 11-argument constructor (defaults container_only=false).
-function FFDBlockConfig(
-        name::String,
-        kind::Symbol,
-        dim::Int,
-        bmin::Vector{Float64},
-        bmax::Vector{Float64},
-        n_cp::Vector{Int},
-        degrees::Vector{Int},
-        clamped_faces::Vector{Tuple{Int, Int}},
-        control_points::Union{Nothing, Array{Float64}},
-        target_zones::Vector{String},
-        target_patches::Vector{String}
-)
-    return FFDBlockConfig(
-        name, kind, dim, bmin, bmax, n_cp, degrees, clamped_faces, control_points,
-        target_zones, target_patches, false
-    )
+    bind::FFDBlockBind
 end
 
 function Base.:(==)(a::FFDBlockConfig, b::FFDBlockConfig)
-    return a.name == b.name && a.kind == b.kind && a.dim == b.dim &&
+    return a.name == b.name && a.kind === b.kind && a.dim == b.dim &&
            a.bmin == b.bmin && a.bmax == b.bmax && a.n_cp == b.n_cp &&
            a.degrees == b.degrees && a.clamped_faces == b.clamped_faces &&
-           a.control_points == b.control_points &&
-           a.target_zones == b.target_zones && a.target_patches == b.target_patches &&
-           a.container_only == b.container_only
+           a.control_points == b.control_points && a.bind == b.bind
 end
 
 function Base.hash(a::FFDBlockConfig, h::UInt)
     return hash(
-        a.container_only,
+        a.bind,
         hash(
-            a.target_patches,
+            a.control_points,
             hash(
-                a.target_zones,
+                a.clamped_faces,
                 hash(
-                    a.control_points,
+                    a.degrees,
                     hash(
-                        a.clamped_faces,
+                        a.n_cp,
                         hash(
-                            a.degrees,
+                            a.bmax,
                             hash(
-                                a.n_cp,
+                                a.bmin,
                                 hash(
-                                    a.bmax,
-                                    hash(
-                                        a.bmin,
-                                        hash(
-                                            a.dim,
-                                            hash(
-                                                a.kind,
-                                                hash(a.name, hash(:FFDBlockConfig, h))
-                                            )
-                                        )
-                                    )
+                                    a.dim,
+                                    hash(a.kind, hash(a.name, hash(:FFDBlockConfig, h)))
                                 )
                             )
                         )
@@ -132,80 +100,6 @@ struct NestedCouplingConfig
 end
 
 """
-    TipClearanceConfig
-
-Immutable configuration entry specifying an endwall clearance (`:hub` or `:shroud`),
-physical clearance value (`>= 0`), and the target blade patch names (supporting
-`"Patch"` or `"Zone:Patch"`).
-"""
-struct TipClearanceConfig
-    endwall::Symbol
-    clearance::Float64
-    patches::Vector{String}
-end
-
-function Base.:(==)(a::TipClearanceConfig, b::TipClearanceConfig)
-    return a.endwall === b.endwall && a.clearance == b.clearance && a.patches == b.patches
-end
-
-function Base.hash(a::TipClearanceConfig, h::UInt)
-    return hash(a.patches, hash(a.clearance, hash(a.endwall, hash(:TipClearanceConfig, h))))
-end
-
-"""
-    TurbomachineryConfig
-
-Immutable optional configuration for constant physical tip-clearance offset, axisymmetric
-endwall projection, and parametric `(u, v)` mixing-plane curves.
-"""
-struct TurbomachineryConfig
-    tip_clearance::Union{Nothing, Float64}
-    tip_clearance_profile::Vector{Float64}
-    endwall_patches::Vector{String}
-    mixing_plane_uv::Matrix{Float64}
-    mixing_plane_patches::Vector{String}
-    hub_tip_patches::Vector{String}
-    hub_tip_clearance::Union{Nothing, Float64}
-    shroud_tip_patches::Vector{String}
-    shroud_tip_clearance::Union{Nothing, Float64}
-    tip_clearances::Vector{TipClearanceConfig}
-end
-
-# Backward-compatible 5-argument constructor.
-function TurbomachineryConfig(
-        tip_clearance::Union{Nothing, Float64},
-        tip_clearance_profile::Vector{Float64},
-        endwall_patches::Vector{String},
-        mixing_plane_uv::Matrix{Float64},
-        mixing_plane_patches::Vector{String}
-)
-    return TurbomachineryConfig(
-        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
-        mixing_plane_patches, String[], nothing, String[], nothing,
-        TipClearanceConfig[]
-    )
-end
-
-# Backward-compatible 9-argument constructor.
-function TurbomachineryConfig(
-        tip_clearance::Union{Nothing, Float64},
-        tip_clearance_profile::Vector{Float64},
-        endwall_patches::Vector{String},
-        mixing_plane_uv::Matrix{Float64},
-        mixing_plane_patches::Vector{String},
-        hub_tip_patches::Vector{String},
-        hub_tip_clearance::Union{Nothing, Float64},
-        shroud_tip_patches::Vector{String},
-        shroud_tip_clearance::Union{Nothing, Float64}
-)
-    return TurbomachineryConfig(
-        tip_clearance, tip_clearance_profile, endwall_patches, mixing_plane_uv,
-        mixing_plane_patches, hub_tip_patches, hub_tip_clearance,
-        shroud_tip_patches, shroud_tip_clearance, TipClearanceConfig[]
-    )
-end
-
-"""
     FFDConfig
 
 Top-level optional FFD parameterization configuration.
@@ -213,15 +107,14 @@ Top-level optional FFD parameterization configuration.
 struct FFDConfig
     blocks::Vector{FFDBlockConfig}
     couplings::Vector{NestedCouplingConfig}
-    turbomachinery::Union{Nothing, TurbomachineryConfig}
 end
 
 const _VALID_REF_KINDS = Set([:point, :axis, :plane, :curve])
 const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
-    "control_points", "parent", "nesting_mode", "target_zones", "target_patches",
-    "container_only"
+    "control_points", "parent", "nesting_mode", "bind"
 ])
+const _VALID_BIND_KEYS = Set(["zones", "patches", "container"])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
 function _reject_unknown_keys(d::AbstractDict, allowed::Set{String}, ctx::AbstractString)
@@ -324,100 +217,68 @@ function parse_ref_geom_config(raw)::Vector{RefGeomEntryConfig}
     return entries
 end
 
-function _parse_turbomachinery_config(raw)::TurbomachineryConfig
-    allowed = Set([
-        "tip_clearance", "tip_clearance_profile", "endwall_patches",
-        "mixing_plane_uv", "mixing_plane_patches",
-        "hub_tip_patches", "hub_tip_clearance",
-        "shroud_tip_patches", "shroud_tip_clearance",
-        "tip_clearances"
-    ])
-    raw isa AbstractDict || throw(ConfigError("Expected mapping for `turbomachinery`."))
-    _reject_unknown_keys(raw, allowed, "turbomachinery")
-    tc = haskey(raw, "tip_clearance") && raw["tip_clearance"] !== nothing ?
-         _parse_float(raw["tip_clearance"], "turbomachinery.tip_clearance") : nothing
-    tc !== nothing && tc < 0.0 &&
-        throw(ConfigError("`turbomachinery.tip_clearance` must be >= 0."))
-    tc_prof = haskey(raw, "tip_clearance_profile") ?
-              _parse_float_vec(
-        raw["tip_clearance_profile"], "turbomachinery.tip_clearance_profile"
-    ) : Float64[]
-    any(x -> x < 0.0, tc_prof) &&
-        throw(ConfigError("`turbomachinery.tip_clearance_profile` entries must be >= 0."))
-    ew = haskey(raw, "endwall_patches") ?
-         _parse_string_vec(raw["endwall_patches"], "turbomachinery.endwall_patches") :
-         String[]
-    mp_uv = haskey(raw, "mixing_plane_uv") ?
-            _parse_float_matrix(raw["mixing_plane_uv"], 2, "turbomachinery.mixing_plane_uv") :
-            zeros(Float64, 2, 0)
-    if size(mp_uv, 2) > 0
-        (size(mp_uv, 2) >= 2 && all(x -> 0.0 <= x <= 1.0, mp_uv)) || throw(
-            ConfigError("`turbomachinery.mixing_plane_uv` requires >= 2 points inside [0, 1]^2.")
-        )
-    end
-    mp_p = haskey(raw, "mixing_plane_patches") ?
-           _parse_string_vec(
-        raw["mixing_plane_patches"], "turbomachinery.mixing_plane_patches"
-    ) : String[]
-    ht_p = haskey(raw, "hub_tip_patches") ?
-           _parse_string_vec(raw["hub_tip_patches"], "turbomachinery.hub_tip_patches") :
-           String[]
-    ht_c = haskey(raw, "hub_tip_clearance") && raw["hub_tip_clearance"] !== nothing ?
-           _parse_float(raw["hub_tip_clearance"], "turbomachinery.hub_tip_clearance") :
-           nothing
-    ht_c !== nothing && ht_c < 0.0 &&
-        throw(ConfigError("`turbomachinery.hub_tip_clearance` must be >= 0."))
-    st_p = haskey(raw, "shroud_tip_patches") ?
-           _parse_string_vec(
-        raw["shroud_tip_patches"], "turbomachinery.shroud_tip_patches"
-    ) : String[]
-    st_c = haskey(raw, "shroud_tip_clearance") && raw["shroud_tip_clearance"] !== nothing ?
-           _parse_float(
-        raw["shroud_tip_clearance"], "turbomachinery.shroud_tip_clearance"
-    ) : nothing
-    st_c !== nothing && st_c < 0.0 &&
-        throw(ConfigError("`turbomachinery.shroud_tip_clearance` must be >= 0."))
-    tc_entries = TipClearanceConfig[]
-    if haskey(raw, "tip_clearances") && raw["tip_clearances"] !== nothing
-        raw_tcs = raw["tip_clearances"]
-        raw_tcs isa AbstractVector ||
-            throw(ConfigError("Expected sequence for `turbomachinery.tip_clearances`."))
-        for (i, item) in enumerate(raw_tcs)
-            item isa AbstractDict || throw(
-                ConfigError("Expected mapping for `turbomachinery.tip_clearances[$i]`.")
-            )
-            _reject_unknown_keys(
-                item, Set(["endwall", "clearance", "patches"]),
-                "turbomachinery.tip_clearances[$i]"
-            )
-            ew_sym = Symbol(lowercase(_optional_string(item, "endwall", "shroud")))
-            ew_sym in (:hub, :shroud) || throw(
-                ConfigError(
-                "`turbomachinery.tip_clearances[$i].endwall` must be `hub` or `shroud`."
-            )
-            )
-            cl_val = _parse_float(
-                get(item, "clearance", 0.0),
-                "turbomachinery.tip_clearances[$i].clearance"
-            )
-            cl_val >= 0.0 || throw(
-                ConfigError(
-                "`turbomachinery.tip_clearances[$i].clearance` must be >= 0."
-            )
-            )
-            p_list = haskey(item, "patches") && item["patches"] !== nothing ?
-                     _parse_string_vec(
-                item["patches"], "turbomachinery.tip_clearances[$i].patches"
-            ) : String[]
-            push!(tc_entries, TipClearanceConfig(ew_sym, cl_val, p_list))
-        end
-    end
-    return TurbomachineryConfig(
-        tc, tc_prof, ew, mp_uv, mp_p, ht_p, ht_c, st_p, st_c, tc_entries
+function _parse_ffd_bind(raw, dim::Int, name::String, ctx::AbstractString)::FFDBlockBind
+    raw isa AbstractDict || throw(
+        ConfigError("Expected mapping for `$ctx.bind` on FFD block `$name`.")
     )
+    _reject_unknown_keys(raw, _VALID_BIND_KEYS, "$ctx.bind")
+    length(raw) == 1 || throw(
+        ConfigError(
+        "`$ctx.bind` on FFD block `$name` must specify exactly one of `zones`, `patches`, or `container`."
+    )
+    )
+    if haskey(raw, "zones")
+        dim == 2 || throw(
+            ConfigError("Block `$name`: `bind.zones` is only valid for 2D meridional FFD blocks.")
+        )
+        zs = _parse_string_vec(raw["zones"], "$ctx.bind.zones")
+        isempty(zs) && throw(
+            ConfigError("Block `$name`: `bind.zones` must not be empty.")
+        )
+        all(s -> !isempty(strip(s)), zs) || throw(
+            ConfigError("Block `$name`: `bind.zones` contains an empty entry.")
+        )
+        length(unique(zs)) == length(zs) || throw(
+            ConfigError("Block `$name`: `bind.zones` contains duplicate entries.")
+        )
+        return FFDBlockBind(:zones, zs)
+    elseif haskey(raw, "patches")
+        dim == 3 || throw(
+            ConfigError("Block `$name`: `bind.patches` is only valid for 3D FFD blocks.")
+        )
+        ps = _parse_string_vec(raw["patches"], "$ctx.bind.patches")
+        isempty(ps) && throw(
+            ConfigError("Block `$name`: `bind.patches` must not be empty.")
+        )
+        all(s -> !isempty(strip(s)), ps) || throw(
+            ConfigError("Block `$name`: `bind.patches` contains an empty entry.")
+        )
+        length(unique(ps)) == length(ps) || throw(
+            ConfigError("Block `$name`: `bind.patches` contains duplicate entries.")
+        )
+        return FFDBlockBind(:patches, ps)
+    else
+        dim == 3 || throw(
+            ConfigError("Block `$name`: `bind.container` is only valid for 3D FFD blocks.")
+        )
+        val = raw["container"]
+        (val isa Bool && val) || throw(
+            ConfigError("Block `$name`: `bind.container` must be boolean `true`.")
+        )
+        return FFDBlockBind(:container, String[])
+    end
 end
 
 function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
+    for leg in ("target_zones", "target_patches", "container_only")
+        if haskey(item, leg)
+            throw(
+                ConfigError(
+                "Legacy key `$leg` in `$ctx` is no longer supported; use explicit `bind: { zones: [...] }`, `bind: { patches: [...] }`, or `bind: { container: true }`."
+            )
+            )
+        end
+    end
     _reject_unknown_keys(item, _VALID_FFD_BLOCK_KEYS, ctx)
     name = _optional_string(item, "name", "")
     isempty(name) && throw(ConfigError("Missing `name` in `$ctx`."))
@@ -500,72 +361,46 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
         )
         cp_arr = reshape(mat, dim, n_cp...)
     end
-    target_zones = haskey(item, "target_zones") && item["target_zones"] !== nothing ?
-                   _parse_string_vec(item["target_zones"], "$ctx.target_zones") : String[]
-    target_patches = haskey(item, "target_patches") && item["target_patches"] !== nothing ?
-                     _parse_string_vec(item["target_patches"], "$ctx.target_patches") :
-                     String[]
-    container_only = if haskey(item, "container_only") && item["container_only"] !== nothing
-        item["container_only"] isa Bool || throw(
-            ConfigError("Expected boolean for `$ctx.container_only`.")
-        )
-        item["container_only"]::Bool
-    else
-        false
-    end
-    if container_only && dim != 3
-        throw(
-            ConfigError(
-            "Block `$name`: `container_only: true` is only supported for 3D FFD blocks."
-        )
-        )
-    end
-    blk = FFDBlockConfig(
-        name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr,
-        target_zones, target_patches, container_only
-    )
+    bind = _parse_ffd_bind(_require_key(item, "bind", ctx), dim, name, ctx)
+    blk = FFDBlockConfig(name, kind, dim, bmin, bmax, n_cp, degs, clamped, cp_arr, bind)
     cpl = NestedCouplingConfig(name, parent_name, mode)
     return blk, cpl
 end
 
 """
-    parse_ffd_config(raw_ffd, raw_turbo = nothing) -> Union{Nothing, FFDConfig}
+    parse_ffd_config(raw_ffd) -> Union{Nothing, FFDConfig}
 
-Parse and validate optional `ffd` and `turbomachinery` YAML sections. Returns `nothing`
-when both are absent.
+Parse and validate the optional `ffd` YAML section. Returns `nothing` when absent.
 """
-function parse_ffd_config(raw_ffd, raw_turbo = nothing)::Union{Nothing, FFDConfig}
-    (raw_ffd === nothing && raw_turbo === nothing) && return nothing
+function parse_ffd_config(raw_ffd)::Union{Nothing, FFDConfig}
+    raw_ffd === nothing && return nothing
+    raw_ffd isa AbstractDict || throw(ConfigError("Expected mapping for `ffd`."))
+    _reject_unknown_keys(raw_ffd, Set(["blocks", "type"]), "ffd")
+    blist = get(raw_ffd, "blocks", nothing)
+    blist isa AbstractVector ||
+        throw(ConfigError("Expected sequence for `ffd.blocks`."))
     blocks = FFDBlockConfig[]
     couplings = NestedCouplingConfig[]
-    if raw_ffd !== nothing
-        raw_ffd isa AbstractDict || throw(ConfigError("Expected mapping for `ffd`."))
-        _reject_unknown_keys(raw_ffd, Set(["blocks", "type"]), "ffd")
-        blist = get(raw_ffd, "blocks", nothing)
-        blist isa AbstractVector ||
-            throw(ConfigError("Expected sequence for `ffd.blocks`."))
-        seen = Set{String}()
-        for (i, item) in enumerate(blist)
-            item isa AbstractDict ||
-                throw(ConfigError("Expected mapping for `ffd.blocks[$i]`."))
-            blk, cpl = _parse_ffd_block(item, "ffd.blocks[$i]")
-            blk.name in seen &&
-                throw(ConfigError("Duplicate FFD block name `$(blk.name)`."))
-            push!(seen, blk.name)
-            push!(blocks, blk)
-            push!(couplings, cpl)
-        end
-        for cpl in couplings
-            if !isempty(cpl.parent_name)
-                cpl.parent_name in seen || throw(
-                    ConfigError("FFD block `$(cpl.block_name)` references unknown parent `$(cpl.parent_name)`.")
-                )
-                cpl.parent_name != cpl.block_name || throw(
-                    ConfigError("FFD block `$(cpl.block_name)` cannot be its own parent.")
-                )
-            end
+    seen = Set{String}()
+    for (i, item) in enumerate(blist)
+        item isa AbstractDict ||
+            throw(ConfigError("Expected mapping for `ffd.blocks[$i]`."))
+        blk, cpl = _parse_ffd_block(item, "ffd.blocks[$i]")
+        blk.name in seen &&
+            throw(ConfigError("Duplicate FFD block name `$(blk.name)`."))
+        push!(seen, blk.name)
+        push!(blocks, blk)
+        push!(couplings, cpl)
+    end
+    for cpl in couplings
+        if !isempty(cpl.parent_name)
+            cpl.parent_name in seen || throw(
+                ConfigError("FFD block `$(cpl.block_name)` references unknown parent `$(cpl.parent_name)`.")
+            )
+            cpl.parent_name != cpl.block_name || throw(
+                ConfigError("FFD block `$(cpl.block_name)` cannot be its own parent.")
+            )
         end
     end
-    turbo = raw_turbo === nothing ? nothing : _parse_turbomachinery_config(raw_turbo)
-    return FFDConfig(blocks, couplings, turbo)
+    return FFDConfig(blocks, couplings)
 end

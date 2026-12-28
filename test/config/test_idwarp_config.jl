@@ -24,7 +24,6 @@ using MeshAmoeba
         @test cfg.post_smoothing.untangle_weight == 100.0
         @test cfg.post_smoothing.grad_tol == 1.0e-8
         @test cfg.post_smoothing.max_newton_iter == 50
-        @test isempty(cfg.post_smoothing.wall_patches)
 
         opts = build_idwarp_options(cfg)
         @test opts isa IDWarpOptions{Float64}
@@ -53,9 +52,6 @@ using MeshAmoeba
             untangle_weight: 250.0
             grad_tol: 1.0e-9
             max_newton_iter: 40
-            wall_patches:
-              - "R1:Blade"
-              - "R1:Hub"
         """)
         cfg = parse_idwarp_config(raw)
         @test cfg.rotation_extractor === :rodrigues
@@ -67,12 +63,11 @@ using MeshAmoeba
         @test cfg.post_smoothing.untangle_weight == 250.0
         @test cfg.post_smoothing.grad_tol == 1.0e-9
         @test cfg.post_smoothing.max_newton_iter == 40
-        @test cfg.post_smoothing.wall_patches == ["R1:Blade", "R1:Hub"]
 
         d = MeshAmoeba._idwarp_to_dict(cfg)
         @test haskey(d, "post_smoothing")
         @test d["post_smoothing"]["enabled"] == true
-        @test d["post_smoothing"]["wall_patches"] == ["R1:Blade", "R1:Hub"]
+        @test !haskey(d["post_smoothing"], "wall_patches")
 
         ps_opts = build_post_smoothing_options(cfg)
         @test ps_opts.enabled && ps_opts.max_newton_iter == 40
@@ -114,6 +109,9 @@ using MeshAmoeba
             Dict("idwarp" => Dict("n_chunks" => -2)))
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" => Dict("post_smoothing" => Dict("bogus" => true))))
+        @test_throws ConfigError parse_idwarp_config(
+            Dict("idwarp" =>
+            Dict("post_smoothing" => Dict("wall_patches" => ["Blade"]))))
         @test_throws ConfigError parse_idwarp_config(
             Dict("idwarp" =>
             Dict("post_smoothing" => Dict("target_scaled_jacobian" => 1.2))))

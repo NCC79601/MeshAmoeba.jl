@@ -1,7 +1,7 @@
 metadata:
   name: Cascade
   description: Linear compressor cascade with x-direction translational periodicity (pitch = 0.2).
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: Cascade_mesh
@@ -19,26 +19,33 @@ mesh:
   patches:
     blade:
       cgns_patch: BLADE_2D
-      role: moving
+      kind: wall
+      motion: deform
     hub:
       cgns_patch: HUB_2D
-      role: free
+      kind: boundary
+      motion: free
     shroud:
       cgns_patch: SHROUD_2D
-      role: free
+      kind: boundary
+      motion: free
     inlet:
       cgns_patch: INLET_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     outlet:
       cgns_patch: OUTLET_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     periodic_low:
       cgns_patch: PERIODICLOW_2D
-      role: periodic
+      kind: periodic
+      motion: free
       partner: periodic_high
     periodic_high:
       cgns_patch: PERIODICHIGH_2D
-      role: periodic
+      kind: periodic
+      motion: free
       partner: periodic_low
 
 output:

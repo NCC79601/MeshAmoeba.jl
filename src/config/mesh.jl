@@ -120,7 +120,35 @@ function validate_component(p::TranslationalPeriodicityConfig, ctx::AbstractStri
     return nothing
 end
 
-const _VALID_PATCH_ROLES = (:moving, :fixed, :free, :periodic, :symmetry, :internal)
+const _VALID_GENERAL_PATCH_KINDS = (:wall, :boundary, :symmetry, :periodic, :internal)
+const _VALID_CYL_PATCH_KINDS = (:hub, :shroud, :mixing_plane)
+const _VALID_PATCH_KINDS = (
+    :wall, :boundary, :symmetry, :periodic, :internal, :hub, :shroud, :mixing_plane
+)
+const _VALID_PATCH_MOTIONS = (:deform, :fixed, :slide, :free)
+const _ALLOWED_MOTIONS_BY_KIND = Dict{Symbol, Tuple{Vararg{Symbol}}}(
+    :wall => (:deform, :fixed),
+    :boundary => (:fixed, :free, :deform),
+    :symmetry => (:slide, :fixed),
+    :periodic => (:free,),
+    :internal => (:free,),
+    :hub => (:slide, :fixed),
+    :shroud => (:slide, :fixed),
+    :mixing_plane => (:free, :fixed)
+)
+const _DEFAULT_MOTION_BY_KIND = Dict{Symbol, Symbol}(
+    :wall => :fixed,
+    :boundary => :fixed,
+    :symmetry => :slide,
+    :periodic => :free,
+    :internal => :free,
+    :hub => :slide,
+    :shroud => :slide,
+    :mixing_plane => :free
+)
+const _VALID_PATCH_ENTRY_KEYS = Set{String}([
+    "kind", "motion", "partner", "cgns_patch", "cgns_patches", "cgns_atoms"
+])
 
 """
     PatchAtomSpec(include_all::Vector{String}, exclude_any::Vector{String})
@@ -142,29 +170,42 @@ function Base.hash(a::PatchAtomSpec, h::UInt)
 end
 
 """
-    PatchConfig(name::String, cgns_patch::String, role::Symbol, partner::String)
-    PatchConfig(name::String, cgns_patches::Vector{String}, role::Symbol, partner::String)
-    PatchConfig(name::String, cgns_atoms::Vector{PatchAtomSpec}, role::Symbol, partner::String)
-    PatchConfig(name::String, role::Symbol, partner::String)
+    PatchConfig(name, cgns_patch, kind, motion, partner, cgns_patches, cgns_atoms)
 
-Boundary patch deformation role (`:moving`, `:fixed`, `:free`, `:periodic`, or `:symmetry`),
-optional source `cgns_patch` name (or `cgns_patches` union / `cgns_atoms` exact Venn
-partition specs), and optional periodic `partner` name (referencing the configured alias
-`name`).
+Boundary patch physical classification (`kind`: `:wall`, `:boundary`, `:symmetry`,
+`:periodic`, `:internal`, and in cylindrical coordinates `:hub`, `:shroud`, `:mixing_plane`),
+orthogonal kinematic behavior (`motion`: `:deform`, `:fixed`, `:slide`, `:free`),
+optional source CGNS selectors (`cgns_patch`, `cgns_patches`, or `cgns_atoms`), and
+optional periodic `partner` name (referencing the configured alias `name`).
 """
 struct PatchConfig
     name::String
     cgns_patch::String
-    role::Symbol
+    kind::Symbol
+    motion::Symbol
     partner::String
     cgns_patches::Vector{String}
     cgns_atoms::Vector{PatchAtomSpec}
 end
 
+"""
+    is_wall_patch(p::PatchConfig) -> Bool
+
+Return `true` when `p` is a physical wall (`:wall`, `:hub`, or `:shroud`).
+"""
+@inline is_wall_patch(p::PatchConfig)::Bool = p.kind in (:wall, :hub, :shroud)
+
+"""
+    is_endwall_patch(p::PatchConfig) -> Bool
+
+Return `true` when `p` is a cylindrical endwall (`:hub` or `:shroud`).
+"""
+@inline is_endwall_patch(p::PatchConfig)::Bool = p.kind in (:hub, :shroud)
+
 function Base.:(==)(a::PatchConfig, b::PatchConfig)
-    return a.name == b.name && a.cgns_patch == b.cgns_patch && a.role == b.role &&
-           a.partner == b.partner && a.cgns_patches == b.cgns_patches &&
-           a.cgns_atoms == b.cgns_atoms
+    return a.name == b.name && a.cgns_patch == b.cgns_patch && a.kind === b.kind &&
+           a.motion === b.motion && a.partner == b.partner &&
+           a.cgns_patches == b.cgns_patches && a.cgns_atoms == b.cgns_atoms
 end
 
 function Base.hash(a::PatchConfig, h::UInt)
@@ -174,39 +215,51 @@ function Base.hash(a::PatchConfig, h::UInt)
             a.cgns_patches,
             hash(
                 a.partner,
-                hash(a.role, hash(a.cgns_patch, hash(a.name, hash(:PatchConfig, h))))
+                hash(
+                    a.motion,
+                    hash(a.kind, hash(a.cgns_patch, hash(a.name, hash(:PatchConfig, h))))
+                )
             )
         )
     )
 end
 
 function PatchConfig(
-        name::String, cgns_patch::String, role::Symbol, partner::String,
+        name::String, cgns_patch::String, kind::Symbol, motion::Symbol, partner::String,
         cgns_patches::Vector{String}
 )
-    return PatchConfig(name, cgns_patch, role, partner, cgns_patches, PatchAtomSpec[])
-end
-
-function PatchConfig(name::String, cgns_patch::String, role::Symbol, partner::String)
-    srcs = isempty(cgns_patch) ? String[] : String[cgns_patch]
-    return PatchConfig(name, cgns_patch, role, partner, srcs, PatchAtomSpec[])
-end
-
-function PatchConfig(name::String, role::Symbol, partner::String)
-    return PatchConfig(name, "", role, partner, String[], PatchAtomSpec[])
+    return PatchConfig(name, cgns_patch, kind, motion, partner, cgns_patches, PatchAtomSpec[])
 end
 
 function PatchConfig(
-        name::String, cgns_patches::Vector{String}, role::Symbol, partner::String
+        name::String, cgns_patch::String, kind::Symbol, motion::Symbol,
+        partner::String = ""
+)
+    srcs = isempty(cgns_patch) ? String[] : String[cgns_patch]
+    return PatchConfig(name, cgns_patch, kind, motion, partner, srcs, PatchAtomSpec[])
+end
+
+function PatchConfig(
+        name::String, kind::Symbol, motion::Symbol, partner::String = ""
+)
+    return PatchConfig(name, "", kind, motion, partner, String[], PatchAtomSpec[])
+end
+
+function PatchConfig(
+        name::String, cgns_patches::Vector{String}, kind::Symbol, motion::Symbol,
+        partner::String = ""
 )
     first_src = isempty(cgns_patches) ? "" : cgns_patches[1]
-    return PatchConfig(name, first_src, role, partner, copy(cgns_patches), PatchAtomSpec[])
+    return PatchConfig(
+        name, first_src, kind, motion, partner, copy(cgns_patches), PatchAtomSpec[]
+    )
 end
 
 function PatchConfig(
-        name::String, cgns_atoms::Vector{PatchAtomSpec}, role::Symbol, partner::String
+        name::String, cgns_atoms::Vector{PatchAtomSpec}, kind::Symbol, motion::Symbol,
+        partner::String = ""
 )
-    return PatchConfig(name, "", role, partner, String[], copy(cgns_atoms))
+    return PatchConfig(name, "", kind, motion, partner, String[], copy(cgns_atoms))
 end
 
 """
@@ -238,6 +291,14 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
         entry = raw[key]
         entry isa AbstractDict ||
             throw(ConfigError("Expected a YAML mapping for patch `$pname` in `$(ctx)`."))
+        if haskey(entry, "role")
+            throw(
+                ConfigError(
+                "Legacy key `role` on patch `$pname` in `$(ctx)` is no longer supported; specify `kind` and `motion`."
+            )
+            )
+        end
+        _reject_unknown_keys(entry, _VALID_PATCH_ENTRY_KEYS, "$(ctx).patches.$(pname)")
         has_single = haskey(entry, "cgns_patch") && entry["cgns_patch"] !== nothing &&
                      !isempty(strip(String(entry["cgns_patch"])))
         has_multi = haskey(entry, "cgns_patches") && entry["cgns_patches"] !== nothing
@@ -249,13 +310,31 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
             )
             )
         end
-        role_str = lowercase(
-            strip(String(_require_key(entry, "role", "$(ctx).patches.$(pname)")))
+        kind_str = lowercase(
+            strip(String(_require_key(entry, "kind", "$(ctx).patches.$(pname)")))
         )
-        role = Symbol(role_str)
-        role in _VALID_PATCH_ROLES || throw(
+        kind = Symbol(kind_str)
+        kind in _VALID_PATCH_KINDS || throw(
             ConfigError(
-            "Invalid role \"$role_str\" for patch `$pname`. Supported: $(_VALID_PATCH_ROLES)."
+            "Invalid kind \"$kind_str\" for patch `$pname`. Supported: $(_VALID_PATCH_KINDS)."
+        )
+        )
+        motion = if haskey(entry, "motion") && entry["motion"] !== nothing
+            motion_str = lowercase(strip(String(entry["motion"])))
+            m_sym = Symbol(motion_str)
+            m_sym in _VALID_PATCH_MOTIONS || throw(
+                ConfigError(
+                "Invalid motion \"$motion_str\" for patch `$pname`. Supported: $(_VALID_PATCH_MOTIONS)."
+            )
+            )
+            m_sym
+        else
+            _DEFAULT_MOTION_BY_KIND[kind]
+        end
+        allowed_m = _ALLOWED_MOTIONS_BY_KIND[kind]
+        motion in allowed_m || throw(
+            ConfigError(
+            "Patch `$pname` in `$(ctx)` has incompatible (`kind: $kind`, `motion: $motion`). Allowed motions for `$kind`: $allowed_m."
         )
         )
         partner = _optional_string(entry, "partner", "")
@@ -286,7 +365,7 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
                     throw(ConfigError("`$actx.exclude` contains an empty entry."))
                 push!(atoms, PatchAtomSpec(inc, exc))
             end
-            push!(patches, PatchConfig(pname, atoms, role, partner))
+            push!(patches, PatchConfig(pname, atoms, kind, motion, partner))
         elseif has_multi
             srcs = _parse_string_vec(
                 entry["cgns_patches"], "$(ctx).patches.$(pname).cgns_patches"
@@ -304,10 +383,10 @@ function _parse_patches(raw, ctx::AbstractString)::Vector{PatchConfig}
                 "Patch `$pname` in `$(ctx)` contains duplicate entries in `cgns_patches`."
             )
             )
-            push!(patches, PatchConfig(pname, srcs, role, partner))
+            push!(patches, PatchConfig(pname, srcs, kind, motion, partner))
         else
             cgns_patch = _optional_string(entry, "cgns_patch", "")
-            push!(patches, PatchConfig(pname, cgns_patch, role, partner))
+            push!(patches, PatchConfig(pname, cgns_patch, kind, motion, partner))
         end
     end
     return patches
@@ -357,10 +436,101 @@ function _parse_symmetry_planes(raw, ctx::AbstractString)::Vector{SymmetryPlaneC
 end
 
 """
+    ZoneClearanceConfig(endwall, endwall_patch, patches, mode, clearance)
+
+Per-zone cylindrical tip/hub clearance declaration referencing zone-local patch names.
+`mode` is `:preserve_baseline` (with `clearance === nothing`) or `:prescribed`
+(with finite `clearance >= 0.0`).
+"""
+struct ZoneClearanceConfig
+    endwall::Symbol
+    endwall_patch::String
+    patches::Vector{String}
+    mode::Symbol
+    clearance::Union{Nothing, Float64}
+end
+
+function Base.:(==)(a::ZoneClearanceConfig, b::ZoneClearanceConfig)
+    return a.endwall === b.endwall && a.endwall_patch == b.endwall_patch &&
+           a.patches == b.patches && a.mode === b.mode && a.clearance == b.clearance
+end
+
+function Base.hash(a::ZoneClearanceConfig, h::UInt)
+    return hash(
+        a.clearance,
+        hash(
+            a.mode,
+            hash(
+                a.patches,
+                hash(a.endwall_patch, hash(a.endwall, hash(:ZoneClearanceConfig, h)))
+            )
+        )
+    )
+end
+
+const _VALID_CLEARANCE_KEYS = Set{String}([
+    "endwall", "endwall_patch", "patches", "mode", "clearance"
+])
+
+function _parse_zone_clearances(raw, ctx::AbstractString)::Vector{ZoneClearanceConfig}
+    raw === nothing && return ZoneClearanceConfig[]
+    raw isa AbstractVector ||
+        throw(ConfigError("Expected a YAML sequence for `$(ctx).clearances`."))
+    out = ZoneClearanceConfig[]
+    for (idx, item) in enumerate(raw)
+        cctx = "$(ctx).clearances[$idx]"
+        item isa AbstractDict || throw(ConfigError("Expected a mapping for `$cctx`."))
+        _reject_unknown_keys(item, _VALID_CLEARANCE_KEYS, cctx)
+        ew_s = lowercase(strip(String(_require_key(item, "endwall", cctx))))
+        ew = Symbol(ew_s)
+        ew in (:hub, :shroud) ||
+            throw(ConfigError("`$cctx.endwall` must be `hub` or `shroud`, got \"$ew_s\"."))
+        ew_patch = _optional_string(item, "endwall_patch", "")
+        patches = _parse_string_vec(_require_key(item, "patches", cctx), "$cctx.patches")
+        isempty(patches) && throw(ConfigError("`$cctx.patches` must not be empty."))
+        all(s -> !isempty(strip(s)), patches) ||
+            throw(ConfigError("`$cctx.patches` contains an empty entry."))
+        length(unique(patches)) == length(patches) ||
+            throw(ConfigError("`$cctx.patches` contains duplicate entries."))
+
+        has_cl = haskey(item, "clearance") && item["clearance"] !== nothing
+        mode = if haskey(item, "mode") && item["mode"] !== nothing
+            ms = lowercase(strip(String(item["mode"])))
+            m_sym = Symbol(ms)
+            m_sym in (:preserve_baseline, :prescribed) || throw(
+                ConfigError(
+                "`$cctx.mode` must be `preserve_baseline` or `prescribed`, got \"$ms\"."
+            )
+            )
+            m_sym
+        else
+            has_cl ? :prescribed : :preserve_baseline
+        end
+        cl_val = if mode === :prescribed
+            has_cl || throw(
+                ConfigError("`$cctx` with `mode: prescribed` requires `clearance`.")
+            )
+            v = _parse_float(item["clearance"], "$cctx.clearance")
+            v >= 0.0 || throw(ConfigError("`$cctx.clearance` must be >= 0, got $v."))
+            v
+        else
+            has_cl && throw(
+                ConfigError(
+                "`$cctx` with `mode: preserve_baseline` must not specify `clearance`."
+            )
+            )
+            nothing
+        end
+        push!(out, ZoneClearanceConfig(ew, ew_patch, patches, mode, cl_val))
+    end
+    return out
+end
+
+"""
     MeshZoneConfig
 
 Configuration for a single unstructured mesh zone, including file source, unit scaling,
-patch roles, periodicity, and symmetry planes.
+patch classifications, periodicity, symmetry planes, and cylindrical tip/hub clearances.
 """
 struct MeshZoneConfig
     name::String
@@ -371,6 +541,23 @@ struct MeshZoneConfig
     patches::Vector{PatchConfig}
     periodicity::AbstractPeriodicityConfig
     symmetry_planes::Vector{SymmetryPlaneConfig}
+    clearances::Vector{ZoneClearanceConfig}
+end
+
+function MeshZoneConfig(
+        name::String,
+        cgns_zone::String,
+        reader::AbstractMeshReader,
+        mesh_file::String,
+        unit_scale::Float64,
+        patches::Vector{PatchConfig},
+        periodicity::AbstractPeriodicityConfig,
+        symmetry_planes::Vector{SymmetryPlaneConfig}
+)
+    return MeshZoneConfig(
+        name, cgns_zone, reader, mesh_file, unit_scale, patches,
+        periodicity, symmetry_planes, ZoneClearanceConfig[]
+    )
 end
 
 function _parse_reader_spec(
@@ -419,9 +606,11 @@ function _parse_zone_config(
         NoPeriodicity()
     end
     sym_planes = _parse_symmetry_planes(get(d, "symmetry_planes", nothing), ctx)
+    clearances = _parse_zone_clearances(get(d, "clearances", nothing), ctx)
 
     return MeshZoneConfig(
-        name, cgns_zone, reader, mesh_file, unit_scale, patches, periodicity, sym_planes
+        name, cgns_zone, reader, mesh_file, unit_scale, patches, periodicity,
+        sym_planes, clearances
     )
 end
 
@@ -492,7 +681,19 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
 
     n_periodic = 0
     for p in z.patches
-        if p.role == :periodic
+        p.kind in _VALID_PATCH_KINDS || throw(
+            ConfigError("$(ctx): invalid kind `:$(p.kind)` on patch `$(p.name)`.")
+        )
+        p.motion in _VALID_PATCH_MOTIONS || throw(
+            ConfigError("$(ctx): invalid motion `:$(p.motion)` on patch `$(p.name)`.")
+        )
+        allowed_m = _ALLOWED_MOTIONS_BY_KIND[p.kind]
+        p.motion in allowed_m || throw(
+            ConfigError(
+            "$(ctx): patch `$(p.name)` has incompatible (`kind: $(p.kind)`, `motion: $(p.motion)`). Allowed: $allowed_m."
+        )
+        )
+        if p.kind === :periodic
             n_periodic += 1
             isempty(p.partner) &&
                 throw(ConfigError("$(ctx): periodic patch `$(p.name)` requires `partner`."))
@@ -505,9 +706,9 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
             )
             )
             partner_cfg = patch_map[p.partner]
-            partner_cfg.role == :periodic || throw(
+            partner_cfg.kind === :periodic || throw(
                 ConfigError(
-                "$(ctx): partner `$(p.partner)` of `$(p.name)` must have role `periodic`."
+                "$(ctx): partner `$(p.partner)` of `$(p.name)` must have kind `periodic`."
             )
             )
             partner_cfg.partner == p.name || throw(
@@ -533,7 +734,7 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
     elseif n_periodic == 0 && !(z.periodicity isa NoPeriodicity)
         throw(
             ConfigError(
-            "$(ctx): `periodicity` configured without any patches of role `periodic`."
+            "$(ctx): `periodicity` configured without any patches of kind `periodic`."
         )
         )
     end
@@ -565,9 +766,9 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
                 "$(ctx): symmetry plane `$(sp.name)` references unknown patch `$pname`."
             )
             )
-            patch_map[pname].role == :symmetry || throw(
+            patch_map[pname].kind === :symmetry || throw(
                 ConfigError(
-                "$(ctx): patch `$pname` in symmetry plane `$(sp.name)` must have role `symmetry`."
+                "$(ctx): patch `$pname` in symmetry plane `$(sp.name)` must have kind `symmetry`."
             )
             )
             pname in seen_sym_patches && throw(
@@ -576,6 +777,71 @@ function validate_component(z::MeshZoneConfig, ctx::AbstractString = "")
             )
             )
             push!(seen_sym_patches, pname)
+        end
+    end
+
+    seen_clearances = Set{Tuple{Symbol, String, String}}()
+    for (ci, cl) in enumerate(z.clearances)
+        cctx = "$(ctx).clearances[$ci]"
+        cl.endwall in (:hub, :shroud) || throw(
+            ConfigError("$cctx: `endwall` must be `:hub` or `:shroud`.")
+        )
+        cl.mode in (:preserve_baseline, :prescribed) || throw(
+            ConfigError("$cctx: `mode` must be `:preserve_baseline` or `:prescribed`.")
+        )
+        if cl.mode === :prescribed
+            (cl.clearance !== nothing && cl.clearance >= 0.0) || throw(
+                ConfigError("$cctx: `mode: prescribed` requires `clearance >= 0`.")
+            )
+        elseif cl.clearance !== nothing
+            throw(
+                ConfigError(
+                "$cctx: `mode: preserve_baseline` must not specify `clearance`."
+            )
+            )
+        end
+        isempty(cl.patches) && throw(ConfigError("$cctx: `patches` must not be empty."))
+        ew_name = if !isempty(cl.endwall_patch)
+            haskey(patch_map, cl.endwall_patch) || throw(
+                ConfigError("$cctx: unknown `endwall_patch` `$(cl.endwall_patch)`.")
+            )
+            patch_map[cl.endwall_patch].kind === cl.endwall || throw(
+                ConfigError(
+                "$cctx: `endwall_patch` `$(cl.endwall_patch)` must have kind `$(cl.endwall)`."
+            )
+            )
+            cl.endwall_patch
+        else
+            matches = String[p.name for p in z.patches if p.kind === cl.endwall]
+            isempty(matches) && throw(
+                ConfigError(
+                "$cctx: no patch with kind `$(cl.endwall)` exists in zone `$(z.name)`."
+            )
+            )
+            length(matches) > 1 && throw(
+                ConfigError(
+                "$cctx: multiple patches with kind `$(cl.endwall)` exist in zone `$(z.name)` ($(matches)); specify `endwall_patch`."
+            )
+            )
+            matches[1]
+        end
+        for pn in cl.patches
+            haskey(patch_map, pn) || throw(
+                ConfigError("$cctx: unknown patch `$pn` in zone `$(z.name)`.")
+            )
+            pc = patch_map[pn]
+            (pc.kind === :wall && pc.motion === :deform) || throw(
+                ConfigError(
+                "$cctx: clearance patch `$pn` must have `kind: wall` and `motion: deform` (got `$(pc.kind)`, `$(pc.motion)`)."
+            )
+            )
+            key = (cl.endwall, ew_name, pn)
+            key in seen_clearances && throw(
+                ConfigError(
+                "$cctx: duplicate clearance entry for (`$(cl.endwall)`, `$ew_name`, `$pn`)."
+            )
+            )
+            push!(seen_clearances, key)
         end
     end
     return nothing
@@ -668,6 +934,24 @@ function validate_component(mc::MeshConfig, ctx::AbstractString = "")
                 "$(ctx).zones[$idx]: `rotational` periodicity requires `mesh.coordinate_system.type: cylindrical`."
             )
             )
+        end
+        if !(mc.coordinate_system isa CylindricalCoordSystem)
+            for p in z.patches
+                if p.kind in _VALID_CYL_PATCH_KINDS
+                    throw(
+                        ConfigError(
+                        "$(ctx).zones[$idx]: patch `$(p.name)` with kind `$(p.kind)` requires `mesh.coordinate_system.type: cylindrical`."
+                    )
+                    )
+                end
+            end
+            if !isempty(z.clearances)
+                throw(
+                    ConfigError(
+                    "$(ctx).zones[$idx]: `clearances` requires `mesh.coordinate_system.type: cylindrical`."
+                )
+                )
+            end
         end
         push!(get!(file_zones, abspath(z.mesh_file), String[]), z.cgns_zone)
     end

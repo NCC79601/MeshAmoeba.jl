@@ -23,6 +23,7 @@ function _assert_cfg_eq(a::DeformationConfig, b::DeformationConfig)
             @test pa == pb
         end
         @test typeof(za.periodicity) == typeof(zb.periodicity)
+        @test za.clearances == zb.clearances
         @test length(za.symmetry_planes) == length(zb.symmetry_planes)
         for (sa, sb) in zip(za.symmetry_planes, zb.symmetry_planes)
             @test sa.name == sb.name
@@ -72,17 +73,9 @@ function _assert_cfg_eq(a::DeformationConfig, b::DeformationConfig)
             if ba.control_points !== nothing
                 @test ba.control_points ≈ bb.control_points
             end
+            @test ba.bind == bb.bind
         end
         @test a.ffd.couplings == b.ffd.couplings
-        @test (a.ffd.turbomachinery === nothing) == (b.ffd.turbomachinery === nothing)
-        if a.ffd.turbomachinery !== nothing
-            ta, tb = a.ffd.turbomachinery, b.ffd.turbomachinery
-            @test ta.tip_clearance == tb.tip_clearance
-            @test ta.tip_clearance_profile ≈ tb.tip_clearance_profile
-            @test ta.endwall_patches == tb.endwall_patches
-            @test ta.mixing_plane_uv ≈ tb.mixing_plane_uv
-            @test ta.mixing_plane_patches == tb.mixing_plane_patches
-        end
     end
     @test (a.idwarp === nothing) == (b.idwarp === nothing)
     if a.idwarp !== nothing
@@ -149,7 +142,7 @@ end
                 metadata:
                   name: full_multizone
                   description: Exercises every YAML subsystem.
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   coordinate_system:
                     type: cylindrical
@@ -168,17 +161,30 @@ end
                       patches:
                         blade:
                           cgns_patch: BLADE_RAW
-                          role: moving
+                          kind: wall
+                          motion: deform
                         per1:
-                          role: periodic
+                          kind: periodic
+                          motion: free
                           partner: per2
                         per2:
-                          role: periodic
+                          kind: periodic
+                          motion: free
                           partner: per1
                         sym:
-                          role: symmetry
+                          kind: symmetry
+                          motion: slide
                         inlet:
-                          role: fixed
+                          kind: mixing_plane
+                          motion: fixed
+                        shroud:
+                          kind: shroud
+                          motion: slide
+                      clearances:
+                        - endwall: shroud
+                          patches: [blade]
+                          mode: prescribed
+                          clearance: 0.0005
                       symmetry_planes:
                         - name: z_sym
                           origin: [0.0, 0.0, 0.0]
@@ -196,12 +202,15 @@ end
                         window_periods: 2
                       patches:
                         wall:
-                          role: free
+                          kind: wall
+                          motion: deform
                         p1:
-                          role: periodic
+                          kind: periodic
+                          motion: free
                           partner: p2
                         p2:
-                          role: periodic
+                          kind: periodic
+                          motion: free
                           partner: p1
                 output:
                   directory: out
@@ -240,6 +249,8 @@ end
                       n_cp: [4, 3]
                       degrees: [2, 2]
                       clamped_faces: [[1, 1], [0, 0]]
+                      bind:
+                        zones: [rotor]
                     - name: blade_box
                       type: box
                       dim: 3
@@ -249,11 +260,15 @@ end
                       degrees: [2, 2, 1]
                       parent: merid
                       nesting_mode: physical_additive
+                      bind:
+                        patches: ["rotor:blade"]
                     - name: explicit_cp
                       type: control_points
                       dim: 3
                       n_cp: [2, 2, 2]
                       degrees: [1, 1, 1]
+                      bind:
+                        container: true
                       control_points:
                         - [0.0, 0.0, 0.0]
                         - [1.0, 0.0, 0.0]
@@ -263,13 +278,6 @@ end
                         - [1.0, 0.0, 1.0]
                         - [0.0, 1.0, 1.0]
                         - [1.0, 1.0, 1.0]
-                turbomachinery:
-                  tip_clearance: 0.0005
-                  endwall_patches: [inlet]
-                  mixing_plane_uv:
-                    - [0.5, 0.0]
-                    - [0.5, 1.0]
-                  mixing_plane_patches: [wall]
                 design_variables:
                   - name: dv_bare
                     type: bare_cp
@@ -306,12 +314,6 @@ end
                     type: plane_projection
                     node_indices: [1, 2]
                     ref_plane: mid_plane
-                  - name: sc_ew
-                    type: endwall_projection
-                    patches: [inlet]
-                  - name: sc_mp
-                    type: mixing_plane
-                    patches: [wall]
                 idwarp:
                   rotation_extractor: procrustes
                   a_exp: 3.0

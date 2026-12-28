@@ -31,39 +31,6 @@ function _resolve_sc_node_indices(
     return idxs
 end
 
-function _build_turbo_surface_constraint(
-        sc::SurfaceConstraintConfig,
-        cfg::DeformationConfig,
-        ffd_2d::Union{Nothing, NestedFFDTree{2, Float64}},
-        mesh::DeformableMesh{Float64},
-        zone_v2s::Vector{Dict{Int, Int}}
-)::AbstractBoundaryConstraint
-    cs = cfg.mesh.coordinate_system
-    cs isa CylindricalCoordSystem || throw(
-        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a cylindrical coordinate system.")
-    )
-    ffd_2d !== nothing || throw(
-        ConfigError("Surface constraint `$(sc.name)` (`:$(sc.kind)`) requires a 2D `meridional_2d` FFD block.")
-    )
-    n_zones(mesh) == 1 || throw(
-        ConfigError("`build_session` supports `:$(sc.kind)` constraint `$(sc.name)` only on single-zone meshes (got $(n_zones(mesh)) zones).")
-    )
-    nidx = _resolve_sc_node_indices(sc, mesh.zones[1], zone_v2s[1])
-    ffd2d_block = ffd_2d.nodes[1].block
-    if sc.kind === :endwall_projection
-        side = any(p -> occursin("shroud", lowercase(p)), sc.patch_names) ? :shroud : :hub
-        return EndwallProjectionConstraint(sc.name, cs, nidx, ffd2d_block; side = side)
-    else
-        tc = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
-        (tc !== nothing && size(tc.mixing_plane_uv, 2) >= 2) || throw(
-            ConfigError("`mixing_plane` constraint `$(sc.name)` requires `ffd.turbomachinery.mixing_plane_uv` with >= 2 points.")
-        )
-        return MixingPlaneConstraint(
-            sc.name, cs, nidx, ffd2d_block, copy(tc.mixing_plane_uv)
-        )
-    end
-end
-
 function _find_owning_zone(
         mesh::DeformableMesh, patches::Vector{String}, cname::String
 )::Int
@@ -137,11 +104,10 @@ function _validate_session_config_and_indices(
         stages
 )
     for sc in cfg.surface_constraints
-        if !(sc.kind in
-             (:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane))
+        if !(sc.kind in (:mirrored_cp, :plane_projection))
             throw(
                 ConfigError(
-                "`build_session` does not yet support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
+                "`build_session` does not support surface constraint `$(sc.name)` of kind `:$(sc.kind)`."
             )
             )
         end

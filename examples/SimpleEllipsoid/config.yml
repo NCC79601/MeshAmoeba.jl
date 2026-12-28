@@ -1,7 +1,7 @@
 metadata:
   name: SimpleEllipsoid
   description: Benchmark external-flow ellipsoid/sphere tetrahedral mesh (in-repo CI smoke case).
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: SimpleEllipsoid_mesh
@@ -15,10 +15,12 @@ mesh:
   patches:
     ellipsoid:
       cgns_patch: ELLIPSOID_2D
-      role: moving
+      kind: wall
+      motion: deform
     farfield:
       cgns_patch: FARFIELD_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
 
 output:
   directory: output

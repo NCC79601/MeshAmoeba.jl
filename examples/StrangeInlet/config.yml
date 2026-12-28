@@ -1,7 +1,7 @@
 metadata:
   name: StrangeInlet
   description: Half-model fuselage/nacelle inlet configuration with y = 0 symmetry plane.
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: StrangeInlet_mesh
@@ -15,37 +15,48 @@ mesh:
   patches:
     centerbody:
       cgns_patch: CENTERBODY_2D
-      role: moving
+      kind: wall
+      motion: deform
     core_cowl:
       cgns_patch: CORECOWL_2D
-      role: moving
+      kind: wall
+      motion: deform
     engine_inlet:
       cgns_patch: ENGINEINLET_2D
-      role: free
+      kind: boundary
+      motion: free
     engine_outlet_core:
       cgns_patch: ENGINEOUTLETCORE_2D
-      role: free
+      kind: boundary
+      motion: free
     engine_outlet_fan:
       cgns_patch: ENGINEOUTLETFAN_2D
-      role: free
+      kind: boundary
+      motion: free
     fan_cowl:
       cgns_patch: FANCOWL_2D
-      role: moving
+      kind: wall
+      motion: deform
     fan_nozzle:
       cgns_patch: FANNOZZLE_2D
-      role: moving
+      kind: wall
+      motion: deform
     farfield:
       cgns_patch: FARFIELD_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     fuselage:
       cgns_patch: FUSELAGE_2D
-      role: moving
+      kind: wall
+      motion: deform
     nacelle:
       cgns_patch: NACELLE_2D
-      role: moving
+      kind: wall
+      motion: deform
     symmetry:
       cgns_patch: SYMMETRY_2D
-      role: symmetry
+      kind: symmetry
+      motion: slide
   symmetry_planes:
     - name: y_symmetry
       origin: [0.0, 0.0, 0.0]

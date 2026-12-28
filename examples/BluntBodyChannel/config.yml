@@ -1,7 +1,7 @@
 metadata:
   name: BluntBodyChannel
   description: Blunt body mounted on a planar channel floor (z = 0) with mixed TETRA_4/PENTA_6 cells.
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: BluntBodyChannel_mesh
@@ -15,25 +15,32 @@ mesh:
   patches:
     blunt_body:
       cgns_patch: BLUNTBODY_2D
-      role: moving
+      kind: wall
+      motion: deform
     bottom:
       cgns_patch: BOTTOM_2D
-      role: free
+      kind: boundary
+      motion: free
     inlet:
       cgns_patch: INLET_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     outlet:
       cgns_patch: OUTLET_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     side_1:
       cgns_patch: SIDE1_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     side_2:
       cgns_patch: SIDE2_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
     top:
       cgns_patch: TOP_2D
-      role: fixed
+      kind: boundary
+      motion: fixed
 
 output:
   directory: output

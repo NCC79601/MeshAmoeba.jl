@@ -1,7 +1,7 @@
 metadata:
   name: STARCompressor
   description: Multi-zone axial compressor stage (R1.FlowpathR1 + S1.FlowpathS1) in a single HDF5 CGNS file.
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   coordinate_system:
@@ -21,30 +21,38 @@ mesh:
       patches:
         blade:
           cgns_patch: R1Blade
-          role: moving
+          kind: wall
+          motion: deform
         hub:
           cgns_patch: R1Hub
-          role: free
+          kind: hub
+          motion: slide
         inlet:
           cgns_patch: R1Inlet
-          role: fixed
+          kind: mixing_plane
+          motion: fixed
         outlet:
           cgns_patch: R1Outlet
-          role: free
+          kind: mixing_plane
+          motion: free
         periodic_high:
           cgns_patch: R1PeriodicHigh
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_low
         periodic_low:
           cgns_patch: R1PeriodicLow
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_high
         shroud:
           cgns_patch: R1Shroud
-          role: free
+          kind: shroud
+          motion: slide
         tip:
           cgns_patch: R1Tip
-          role: moving
+          kind: wall
+          motion: deform
     - name: S1
       cgns_zone: S1.FlowpathS1
       periodicity:
@@ -53,27 +61,34 @@ mesh:
       patches:
         blade:
           cgns_patch: S1Blade
-          role: moving
+          kind: wall
+          motion: deform
         hub:
           cgns_patch: S1Hub
-          role: free
+          kind: hub
+          motion: slide
         inlet:
           cgns_patch: S1Inlet
-          role: free
+          kind: mixing_plane
+          motion: free
         outlet:
           cgns_patch: S1Outlet
-          role: fixed
+          kind: mixing_plane
+          motion: fixed
         periodic_high:
           cgns_patch: S1PeriodicHigh
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_low
         periodic_low:
           cgns_patch: S1PeriodicLow
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_high
         shroud:
           cgns_patch: S1Shroud
-          role: free
+          kind: shroud
+          motion: slide
 
 output:
   directory: output

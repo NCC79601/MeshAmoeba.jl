@@ -634,7 +634,9 @@ function build_flowpath_plan(
         outlet_verts::Vector{Int} = Int[],
         n_blades::Int = 0,
         idw_options::IDWarpOptions = IDWarpOptions(),
-        periodic_patch_names::Vector{String} = String[]
+        periodic_patch_names::Vector{String} = String[],
+        tip_clearance_override::Union{Nothing, T} = nothing,
+        hub_clearance_override::Union{Nothing, T} = nothing
 )::FlowpathPlan{T} where {T <: AbstractFloat}
     nv = size(X_vol0, 2)
     origin = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
@@ -885,19 +887,51 @@ function build_flowpath_plan(
         u_hat_b, h_b, u0_hat, h0, L_m, H_m
     )
 
-    # Exact baseline physical tip/hub clearance delta and per-vertex reference span a_0(u_0)
-    delta_tip0, a_tip0 = has_tip_gap ?
-                         _detect_baseline_gap(
-        X_vol0, blade_verts, h0, h_tip0, u0, origin, e3, r0_vec,
-        cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
-        is_bf, u_min, u_max; is_tip = true
-    ) : (zero(T), T[])
-    delta_hub0, a_hub0 = has_hub_gap ?
-                         _detect_baseline_gap(
-        X_vol0, blade_verts, h0, h_hub0, u0, origin, e3, r0_vec,
-        cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
-        is_bf, u_min, u_max; is_tip = false
-    ) : (zero(T), T[])
+    # Exact baseline or prescribed physical tip/hub clearance delta and reference span a_0(u_0)
+    delta_tip0, a_tip0 = if has_tip_gap
+        d_det, a_det = _detect_baseline_gap(
+            X_vol0, blade_verts, h0, h_tip0, u0, origin, e3, r0_vec,
+            cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+            is_bf, u_min, u_max; is_tip = true
+        )
+        if tip_clearance_override !== nothing
+            d_ovr = max(tip_clearance_override, zero(T))
+            a_ovr = Vector{T}(undef, nv)
+            Threads.@threads :static for v in 1:nv
+                a_ovr[v] = _exact_gap_h_at_u(
+                    cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+                    is_bf, u_min, u_max, u0[v], d_ovr; is_tip = true
+                )
+            end
+            (d_ovr, a_ovr)
+        else
+            (d_det, a_det)
+        end
+    else
+        (zero(T), T[])
+    end
+    delta_hub0, a_hub0 = if has_hub_gap
+        d_det, a_det = _detect_baseline_gap(
+            X_vol0, blade_verts, h0, h_hub0, u0, origin, e3, r0_vec,
+            cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+            is_bf, u_min, u_max; is_tip = false
+        )
+        if hub_clearance_override !== nothing
+            d_ovr = max(hub_clearance_override, zero(T))
+            a_ovr = Vector{T}(undef, nv)
+            Threads.@threads :static for v in 1:nv
+                a_ovr[v] = _exact_gap_h_at_u(
+                    cp0_2d, degs_2d, knots_2d, hub_cps, shr_cps, ew_deg, ew_knots,
+                    is_bf, u_min, u_max, u0[v], d_ovr; is_tip = false
+                )
+            end
+            (d_ovr, a_ovr)
+        else
+            (d_det, a_det)
+        end
+    else
+        (zero(T), T[])
+    end
 
     # Stage B blade-only condensed k-d tree + exact dual-wall damping scales s_u, s_h
     s_u = ones(T, nv)

@@ -155,12 +155,12 @@ end
                 "name" => "Z1",
                 "reader" => Dict("type" => "cgns", "path" => p1),
                 "patches" => Dict(
-                    "Inlet" => Dict("role" => "fixed"),
-                    "Outlet" => Dict("role" => "fixed"),
-                    "Hub" => Dict("role" => "free"),
-                    "Shroud" => Dict("role" => "free"),
-                    "Blade" => Dict("role" => "moving"),
-                    "PerHigh" => Dict("role" => "fixed")
+                    "Inlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                    "Outlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                    "Hub" => Dict("kind" => "hub", "motion" => "slide"),
+                    "Shroud" => Dict("kind" => "shroud", "motion" => "slide"),
+                    "Blade" => Dict("kind" => "wall", "motion" => "deform"),
+                    "PerHigh" => Dict("kind" => "boundary", "motion" => "fixed")
                 )
             )]
             if two_zones
@@ -170,12 +170,12 @@ end
                         "name" => "Z2",
                         "reader" => Dict("type" => "cgns", "path" => p2),
                         "patches" => Dict(
-                            "Inlet" => Dict("role" => "fixed"),
-                            "Outlet" => Dict("role" => "fixed"),
-                            "Hub" => Dict("role" => "fixed"),
-                            "Shroud" => Dict("role" => "fixed"),
-                            "Blade2" => Dict("role" => "fixed"),
-                            "PerHigh" => Dict("role" => "fixed")
+                            "Inlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                            "Outlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                            "Hub" => Dict("kind" => "hub", "motion" => "fixed"),
+                            "Shroud" => Dict("kind" => "shroud", "motion" => "fixed"),
+                            "Blade2" => Dict("kind" => "wall", "motion" => "fixed"),
+                            "PerHigh" => Dict("kind" => "boundary", "motion" => "fixed")
                         )
                     )
                 )
@@ -189,7 +189,7 @@ end
                         "name" => "m2d", "dim" => 2, "type" => "box",
                         "min" => [-0.005, 0.075], "max" => [zmax, 0.125],
                         "n_cp" => [3, 3], "degrees" => [2, 2],
-                        "target_zones" => two_zones ? ["Z1", "Z2"] : ["Z1"]
+                        "bind" => Dict("zones" => two_zones ? ["Z1", "Z2"] : ["Z1"])
                     )
                 )
                 push!(
@@ -207,7 +207,7 @@ end
                         "name" => "b3d", "dim" => 3, "type" => "box",
                         "min" => [0.07, -0.01, -0.005], "max" => [0.13, 0.07, 0.045],
                         "n_cp" => [3, 3, 3], "degrees" => [2, 2, 2],
-                        "target_zones" => ["Z1"]
+                        "bind" => Dict("patches" => ["Z1:Blade"])
                     )
                 )
                 push!(
@@ -219,7 +219,7 @@ end
                 )
             end
             d = Dict{String, Any}(
-                "metadata" => Dict("schema_version" => 1, "name" => "ad_test"),
+                "metadata" => Dict("schema_version" => 2, "name" => "ad_test"),
                 "mesh" => Dict(
                     "coordinate_system" => Dict(
                         "type" => "cylindrical",
@@ -240,11 +240,6 @@ end
                     "sense" => "min",
                     "min_value" => 0.0
                 )]
-            end
-            if swirl
-                d["turbomachinery"] = Dict(
-                    "endwall_patches" => ["Z1:Hub", "Z1:Shroud"]
-                )
             end
             yp = joinpath(
                 tmp, "c_$(with_2d)_$(with_3d)_$(swirl)_$(two_zones)_$(ext_2d).yml"
