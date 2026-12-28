@@ -39,15 +39,9 @@ function buildTree(blocks: FFDBlockInfo[]): TreeNode[] {
 }
 
 function targetSummary(b: FFDBlockInfo): string {
-  if (b.container_only) return "Container Only";
-  const parts: string[] = [];
-  if (b.target_zones && b.target_zones.length > 0) {
-    parts.push(b.target_zones.join(", "));
-  }
-  if (b.target_patches && b.target_patches.length > 0) {
-    parts.push(b.target_patches.join(", "));
-  }
-  return parts.length > 0 ? parts.join(" · ") : "Auto (AABB)";
+  if (b.bind.kind === "container") return "Container Only";
+  if (b.bind.targets.length > 0) return b.bind.targets.join(", ");
+  return "Unbound";
 }
 
 export function FfdHierarchyTree(props: FfdHierarchyTreeProps) {

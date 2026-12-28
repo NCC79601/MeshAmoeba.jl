@@ -18,6 +18,7 @@ import type {
   WorkflowGraph,
   WsClientMessage,
   WsStatus,
+  ZoneClearanceInfo,
   ZoneQualityItem
 } from "./types";
 
@@ -136,7 +137,8 @@ export const api = {
   patchAction: (body: {
     zone_index: number;
     action:
-      | "set_role"
+      | "set_bc"
+      | "set_clearances"
       | "rename_alias"
       | "batch_alias_prefix"
       | "merge_patches"
@@ -146,11 +148,13 @@ export const api = {
     cgns_patches?: string[];
     raw_patch?: string;
     preserved?: boolean;
-    role?: string;
+    kind?: string;
+    motion?: string;
     partner?: string;
     new_name?: string;
     prefix?: string;
     periodicity?: PeriodicityInfo;
+    clearances?: ZoneClearanceInfo[];
     node_id?: string;
   }) =>
     jsonRequest<AppStatePayload>("/api/mesh/patches", {

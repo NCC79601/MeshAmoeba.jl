@@ -26,23 +26,15 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-const ROLE_COLORS_LIGHT: Record<string, number> = {
-  moving: 0xe8641b, // Vivid Deforming Orange
-  fixed: 0xcbd5e1, // Mist Grey
-  free: 0x60a5fa, // Sky Blue
-  periodic: 0x8b5cf6, // Violet
-  symmetry: 0xf59e0b, // Amber
-  internal: 0x64748b // Slate Grey
-};
+import { getPatchKindColor } from "../theme/cadTheme";
 
-const ROLE_COLORS_DARK: Record<string, number> = {
-  moving: 0xfb923c, // Vivid Deforming Amber-Orange
-  fixed: 0x475569,
-  free: 0x38bdf8,
-  periodic: 0xa78bfa,
-  symmetry: 0xfbbf24,
-  internal: 0x94a3b8
-};
+function patchKindColorHex(kind: string, motion: string, theme: ThemeMode): number {
+  const css = getPatchKindColor(kind, motion, theme);
+  if (kind === "boundary" && motion === "fixed" && theme === "light") return 0xcbd5e1;
+  if (kind === "boundary" && motion === "fixed" && theme === "dark") return 0x475569;
+  if (kind === "boundary" && motion === "free" && theme === "light") return 0x60a5fa;
+  return parseInt(css.replace("#", ""), 16);
+}
 
 const PATCH_PALETTE_LIGHT: number[] = [
   0x3b82f6, // Blue
@@ -332,7 +324,8 @@ function extractZoneFeatureEdgePairs(zone: Mag2ZoneForEdges): number[] {
 interface PatchEntry {
   zoneIndex: number;
   patchName: string;
-  role: string;
+  kind: string;
+  motion: string;
   globalPatchIndex: number;
   key: string;
   pickable: boolean;
@@ -1535,9 +1528,8 @@ export function SceneView(props: SceneViewProps) {
     hasMovingRef.current = false;
 
     if (surface) {
-      const hasMoving = surface.zones.some((z) => z.meta.patches.some((p) => p.role === "moving"));
+      const hasMoving = surface.zones.some((z) => z.meta.patches.some((p) => p.motion === "deform"));
       hasMovingRef.current = hasMoving;
-      const palette = theme === "light" ? ROLE_COLORS_LIGHT : ROLE_COLORS_DARK;
       const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
       const nextEntries: PatchEntry[] = [];
       let globalPatchIdx = 0;
@@ -1557,7 +1549,7 @@ export function SceneView(props: SceneViewProps) {
           geo.computeBoundsTree?.();
           if (geo.boundingBox) baseBoxRef.current.union(geo.boundingBox);
 
-          const roleColor = palette[patch.role] ?? 0x64748b;
+          const roleColor = patchKindColorHex(patch.kind, patch.motion, theme);
           const mat = new THREE.MeshStandardMaterial({
             color: roleColor,
             roughness: 0.52,
@@ -1613,7 +1605,8 @@ export function SceneView(props: SceneViewProps) {
           nextEntries.push({
             zoneIndex: zone.meta.zone_index,
             patchName: patch.name,
-            role: patch.role,
+            kind: patch.kind,
+            motion: patch.motion,
             globalPatchIndex: patchIdx,
             key: `patch:${zone.meta.zone_index}:${patch.name}`,
             pickable: true,
@@ -1840,7 +1833,6 @@ export function SceneView(props: SceneViewProps) {
 
   // Update 3-state visibility, Surface/Surface+Edges/Wireframe renderMode, theme color & selection.
   useEffect(() => {
-    const palette = theme === "light" ? ROLE_COLORS_LIGHT : ROLE_COLORS_DARK;
     const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
     const activeEdgeColor = theme === "light" ? 0x0284c7 : 0x38bdf8;
     const selectedKeySet = new Set(selectedPatches.map((p) => `patch:${p.zoneIndex}:${p.name}`));
@@ -1865,7 +1857,7 @@ export function SceneView(props: SceneViewProps) {
       const baseColor =
         surfaceColorMode === "patch"
           ? getPatchColorHex(entry.globalPatchIndex, theme)
-          : palette[entry.role] ?? 0x64748b;
+          : patchKindColorHex(entry.kind, entry.motion, theme);
       const prevVisible = entry.mesh.visible;
       const prevTransparent = mat.transparent;
       const prevPolygonOffset = mat.polygonOffset;

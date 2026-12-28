@@ -92,7 +92,7 @@ const NODE_TYPES: NodeTypes = {
   coordinate_system: WorkflowNodeCard,
   mesh_transform: WorkflowNodeCard,
   coordinate_transform: WorkflowNodeCard,
-  periodic_interfaces: WorkflowNodeCard,
+  boundary_conditions: WorkflowNodeCard,
   define_2d_ffd: WorkflowNodeCard,
   define_3d_ffd: WorkflowNodeCard,
   surface_projection: WorkflowNodeCard,

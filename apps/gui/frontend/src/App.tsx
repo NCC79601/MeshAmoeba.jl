@@ -35,7 +35,8 @@ import type {
   WorkflowEdge,
   WorkflowGraph,
   WorkflowNode,
-  WorkflowNodeStatus
+  WorkflowNodeStatus,
+  ZoneClearanceInfo
 } from "./api/types";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { MenuBar } from "./components/MenuBar";
@@ -52,7 +53,7 @@ import { ImportMeshEditor } from "./components/editors/ImportMeshEditor";
 import { MeshAssemblyEditor } from "./components/editors/MeshAssemblyEditor";
 import { MeshTransformEditor } from "./components/editors/MeshTransformEditor";
 import { PatchRenameEditor } from "./components/editors/PatchRenameEditor";
-import { PeriodicInterfacesEditor } from "./components/editors/PeriodicInterfacesEditor";
+import { BoundaryConditionsEditor } from "./components/editors/BoundaryConditionsEditor";
 import { SurfaceProjectionEditor } from "./components/editors/SurfaceProjectionEditor";
 import { JournalPlayer } from "./journal/journalPlayer";
 import { JournalRecorder, serializeJournalScript } from "./journal/journalRecorder";
@@ -1462,7 +1463,8 @@ export function App() {
   const handlePatchAction = async (body: {
     zone_index: number;
     action:
-      | "set_role"
+      | "set_bc"
+      | "set_clearances"
       | "rename_alias"
       | "batch_alias_prefix"
       | "merge_patches"
@@ -1472,11 +1474,13 @@ export function App() {
     cgns_patches?: string[];
     raw_patch?: string;
     preserved?: boolean;
-    role?: string;
+    kind?: string;
+    motion?: string;
     partner?: string;
     new_name?: string;
     prefix?: string;
     periodicity?: PeriodicityInfo;
+    clearances?: ZoneClearanceInfo[];
   }): Promise<boolean> => {
     await flushPendingWorkflowSave();
     setBusy(true);
@@ -1935,7 +1939,7 @@ export function App() {
 
   // Clear periodic ±1 pitch ghost preview when leaving the Periodic Interfaces tab
   useEffect(() => {
-    if (activeTab.kind !== "periodic_interfaces" && state.periodicGhostPreview !== null) {
+    if (activeTab.kind !== "boundary_conditions" && state.periodicGhostPreview !== null) {
       dispatch({ type: "SET_PERIODIC_GHOST", preview: null });
     }
   }, [activeTab.kind, state.periodicGhostPreview]);
@@ -2632,7 +2636,6 @@ export function App() {
           onResetAlpha={handleResetAlpha}
           onDvAction={(b) => handleDvAction(b)}
           onConstraintAction={(b) => handleConstraintAction(b)}
-          onPatchAction={handlePatchAction}
           onToggleLiveConstraints={(enabled) => {
             dispatch({ type: "SET_LIVE_CONSTRAINTS", enabled });
             if (enabled && state.constraintsStale) wsRef.current?.sendEvalConstraints();
@@ -2667,9 +2670,9 @@ export function App() {
       );
     }
 
-    if (activeTab.kind === "periodic_interfaces") {
+    if (activeTab.kind === "boundary_conditions") {
       return (
-        <PeriodicInterfacesEditor
+        <BoundaryConditionsEditor
           tabId={activeTab.id}
           theme={state.theme}
           app={stageApp}
@@ -2824,7 +2827,6 @@ export function App() {
           onFfdAction={(b) => void handleFfdAction(b)}
           onResetCps={() => void handleResetCps()}
           onSetSurfaceMode={(key, mode) => dispatch({ type: "SET_SURFACE_MODE", key, mode })}
-          onPatchAction={handlePatchAction}
           onViewportContextMenu={handleViewportContextMenu}
         />
       );
@@ -2858,7 +2860,6 @@ export function App() {
           onCameraChange={handleTabCameraChange}
           onFitView={handleFitView}
           onViewportContextMenu={handleViewportContextMenu}
-          onFfdAction={(b) => void handleFfdAction(b)}
           onSurfaceConstraintAction={handleSurfaceConstraintAction}
         />
       );
@@ -3249,9 +3250,10 @@ export function App() {
           onSetPatchRole={(zoneIndex, patchNames, role) =>
             void handlePatchAction({
               zone_index: zoneIndex,
-              action: "set_role",
+              action: "set_bc",
               patch_names: patchNames,
-              role
+              kind: role === "moving" ? "wall" : role === "symmetry" ? "symmetry" : role === "internal" ? "internal" : role === "periodic" ? "periodic" : "boundary",
+              motion: role === "moving" ? "deform" : role === "symmetry" ? "slide" : role === "free" || role === "internal" || role === "periodic" ? "free" : "fixed"
             })
           }
           onCreateRefAtPoint={(kind, point, normal) =>

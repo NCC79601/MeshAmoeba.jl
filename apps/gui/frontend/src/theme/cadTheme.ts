@@ -116,55 +116,73 @@ export const cadDarkTheme: Theme = {
   borderRadiusLarge: "6px"
 };
 
-export interface RoleVisualMeta {
+export interface PatchKindVisualMeta {
   code: string;
   label: string;
   description: string;
   color: string;
 }
 
-export const PATCH_ROLE_META: Record<string, RoleVisualMeta> = {
-  moving: {
-    code: "Deforming",
-    label: "Deforming",
-    description: "Driven by FFD parameterization",
+export const PATCH_KIND_META: Record<string, PatchKindVisualMeta> = {
+  wall: {
+    code: "Wall",
+    label: "Wall",
+    description: "Solid wall boundary (deform or fixed)",
     color: "#E8641B"
   },
-  fixed: {
-    code: "Fixed",
-    label: "Fixed",
-    description: "Held stationary during deformation",
+  hub: {
+    code: "Hub",
+    label: "Hub",
+    description: "Cylindrical hub endwall (slide or fixed)",
+    color: "#0d9488"
+  },
+  shroud: {
+    code: "Shroud",
+    label: "Shroud",
+    description: "Cylindrical shroud endwall (slide or fixed)",
+    color: "#0284c7"
+  },
+  mixing_plane: {
+    code: "Mix",
+    label: "Mixing Plane",
+    description: "Cylindrical axisymmetric inlet/outlet interface",
+    color: "#ca8a04"
+  },
+  boundary: {
+    code: "Bnd",
+    label: "Boundary",
+    description: "General domain boundary",
     color: "#94a3b8"
   },
-  free: {
-    code: "Volume-Follow",
-    label: "Volume-Follow",
-    description: "Deforms freely via IDWarp volume solver",
-    color: "#38bdf8"
-  },
   periodic: {
-    code: "Periodic",
+    code: "Per",
     label: "Periodic",
     description: "Matched rotational or translational periodic pair",
     color: "#8b5cf6"
   },
   symmetry: {
-    code: "Symmetry",
+    code: "Sym",
     label: "Symmetry",
     description: "Slides tangentially on a symmetry plane",
     color: "#f59e0b"
   },
   internal: {
-    code: "Internal",
-    label: "Internal (Ignored)",
+    code: "Int",
+    label: "Internal",
     description: "Interior block interface; follows volume mesh freely",
     color: "#64748b"
   }
 };
 
-export function getRoleSwatchColor(role: string, theme: "light" | "dark" = "light"): string {
-  if (role === "moving") return theme === "dark" ? "#FB923C" : "#E8641B";
-  return (PATCH_ROLE_META[role] ?? PATCH_ROLE_META.free).color;
+export function getPatchKindColor(
+  kind: string,
+  motion: string = "fixed",
+  theme: "light" | "dark" = "light"
+): string {
+  if (motion === "deform") return theme === "dark" ? "#FB923C" : "#E8641B";
+  if (kind === "boundary" && motion === "free") return "#38bdf8";
+  if (kind === "wall" && motion === "fixed") return "#64748b";
+  return (PATCH_KIND_META[kind] ?? PATCH_KIND_META.boundary).color;
 }
 
 export const PORT_KIND_META: Record<string, { label: string; color: string }> = {

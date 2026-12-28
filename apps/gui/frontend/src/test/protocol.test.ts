@@ -84,7 +84,7 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
           n_tris: 1,
           verts_byte_offset: vOff,
           tris_byte_offset: tOff,
-          patches: [{ name: "wall", role: "moving", tri_start: 0, tri_count: 1 }]
+          patches: [{ name: "wall", kind: "wall", motion: "deform", tri_start: 0, tri_count: 1 }]
         }
       ]
     });
@@ -96,7 +96,8 @@ describe("MAG1/MAG2/MAG3 binary protocol decoders", () => {
     const buf = buildFrame(MAGIC_MAG2, hdr, payload);
     const parsed = parseMag2Surface(buf);
     expect(parsed.zones).toHaveLength(1);
-    expect(parsed.zones[0].meta.patches[0].role).toBe("moving");
+    expect(parsed.zones[0].meta.patches[0].kind).toBe("wall");
+    expect(parsed.zones[0].meta.patches[0].motion).toBe("deform");
     expect(Array.from(parsed.zones[0].positions)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
     expect(Array.from(parsed.zones[0].indices)).toEqual([0, 1, 2]);
   });

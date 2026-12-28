@@ -32,7 +32,7 @@ import type {
   VisibilityMode
 } from "../../api/types";
 import { computeMeasureStats, formatPatchDisplayName, getPatchVisibility } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchKindColor } from "../../theme/cadTheme";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
@@ -685,7 +685,7 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
                         const swatchColor =
                           surfaceColorMode === "patch"
                             ? getPatchColorCss(flatIdx, theme)
-                            : getRoleSwatchColor(p.role, theme);
+                            : getPatchKindColor(p.kind, p.motion, theme);
                         const disp = formatPatchDisplayName(z.name, p.name, app.zones);
                         return (
                           <div

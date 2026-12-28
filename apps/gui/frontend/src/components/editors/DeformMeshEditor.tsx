@@ -51,10 +51,9 @@ import type {
   ViewportContextTarget,
   VisibilityMode
 } from "../../api/types";
-import { derivePreviewSyncStatus, formatPatchDisplayName } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { derivePreviewSyncStatus } from "../../state/store";
 import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
-import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
+import { SceneView } from "../../viewport/SceneView";
 import { ConfigSectionEditor, normalizePostSmoothing } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
 import { DesignVarEditor } from "../DesignVarEditor";
@@ -144,15 +143,6 @@ export interface DeformMeshEditorProps {
   onResetAlpha: () => void;
   onDvAction: (body: Record<string, unknown>) => Promise<boolean>;
   onConstraintAction: (body: Record<string, unknown>) => Promise<boolean>;
-  onPatchAction: (body: {
-    zone_index: number;
-    action: "set_role" | "rename_alias" | "batch_alias_prefix" | "merge_patches" | "split_patch";
-    patch_names: string[];
-    role?: string;
-    partner?: string;
-    new_name?: string;
-    prefix?: string;
-  }) => Promise<boolean>;
   onToggleLiveConstraints: (enabled: boolean) => void;
   onEvaluateConstraints: () => void;
   onPreviewScale?: (scale: number) => void;
@@ -179,14 +169,6 @@ export interface DeformMeshEditorProps {
   onLoadState?: () => void;
   onExport: () => void;
 }
-
-const ASSIGNABLE_ROLE_OPTIONS = [
-  { value: "moving", label: "Deforming" },
-  { value: "fixed", label: "Fixed" },
-  { value: "free", label: "Volume-Follow" },
-  { value: "symmetry", label: "Symmetry" },
-  { value: "internal", label: "Internal (Ignored)" }
-];
 
 const SLICE_AXIS_OPTIONS = [
   { value: "x", label: "X" },
@@ -234,10 +216,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     onToggleSoloActiveFfd,
     soloActiveFfd
   } = props;
-  const [selectedRolePatch, setSelectedRolePatch] = useState<{
-    zoneIndex: number;
-    patchName: string;
-  } | null>(null);
   const [slicePosDraft, setSlicePosDraft] = useState<string>(String(slice.position));
   const [maxNegDraft, setMaxNegDraft] = useState<string>(String(props.maxNegativeCells));
   const [showPeriodicGhost, setShowPeriodicGhost] = useState(false);
@@ -259,7 +237,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   onPreviewScaleRef.current = props.onPreviewScale;
   const onPreviewScaleAsyncRef = useRef(props.onPreviewScaleAsync);
   onPreviewScaleAsyncRef.current = props.onPreviewScaleAsync;
-  const roleRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const postSmoothing = normalizePostSmoothing(app?.idwarp?.post_smoothing);
   const previewSyncStatus = derivePreviewSyncStatus({
     postSmoothingEnabled: postSmoothing.enabled,
@@ -426,7 +403,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   const hasZones = Boolean(app && app.zones.length > 0);
   const hasFfd = Boolean(app?.ffd || ffdBlocks.length > 0);
   const hasMovingPatches = useMemo(
-    () => Boolean(app?.zones.some((z) => z.patches.some((p) => p.role === "moving"))),
+    () => Boolean(app?.zones.some((z) => z.patches.some((p) => p.motion === "deform"))),
     [app?.zones]
   );
 
@@ -440,45 +417,15 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     [app, showPeriodicGhost]
   );
 
-  const flatPatchIndexMap = useMemo(() => {
-    const map = new Map<string, number>();
-    let idx = 0;
-    for (const z of app?.zones ?? []) {
-      for (const p of z.patches) {
-        map.set(`${z.zone_index}:${p.name}`, idx);
-        idx += 1;
-      }
-    }
-    return map;
-  }, [app?.zones]);
-
   useEffect(() => {
     setSlicePosDraft(String(slice.position));
   }, [slice.position]);
-
-  useEffect(() => {
-    if (!selectedRolePatch) return;
-    const stillExists = Boolean(
-      app?.zones.some(
-        (z) =>
-          z.zone_index === selectedRolePatch.zoneIndex &&
-          z.patches.some((p) => p.name === selectedRolePatch.patchName)
-      )
-    );
-    if (!stillExists) setSelectedRolePatch(null);
-  }, [app, selectedRolePatch]);
 
   useEffect(() => {
     if (ffdBlocks.length <= 1 && soloActiveFfd) {
       onToggleSoloActiveFfd(false);
     }
   }, [ffdBlocks.length, soloActiveFfd, onToggleSoloActiveFfd]);
-
-  useEffect(() => {
-    if (!selectedRolePatch) return;
-    const key = `role:${selectedRolePatch.zoneIndex}:${selectedRolePatch.patchName}`;
-    roleRowRefs.current[key]?.scrollIntoView?.({ block: "nearest" });
-  }, [selectedRolePatch]);
 
   const constraintStatusPill = props.constraintsStale ? (
     <span className="status-badge warn">Stale</span>
@@ -627,9 +574,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     </div>
   );
 
-  const combinedSelectedPatches = selectedRolePatch
-    ? [{ zoneIndex: selectedRolePatch.zoneIndex, name: selectedRolePatch.patchName }]
-    : props.selectedPatches;
+  const combinedSelectedPatches = props.selectedPatches;
 
   return (
     <div className="editor-workspace">
@@ -696,8 +641,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           surfaceModes={props.surfaceModes}
           hiddenKeys={props.hiddenKeys}
           selectedPatches={combinedSelectedPatches}
-          activePatchSelection={selectedRolePatch}
-          onSelectPatch={setSelectedRolePatch}
           toolMode={props.toolMode}
           selection={props.selection}
           constraints={props.liveConstraints}
@@ -1143,79 +1086,40 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                 />
               </FloatingMicaCard>
 
-              <FloatingMicaCard title="Boundary Roles" defaultOpen={!hasMovingPatches}>
-                <div className="mica-scroll-list mica-scroll-fade">
-                  {app.zones.map((z) => (
-                    <div key={z.zone_index} style={{ marginBottom: 6 }}>
-                      {app.zones.length > 1 && (
-                        <div className="insp-subtitle" style={{ marginTop: 2 }}>
-                          {z.name}
-                        </div>
-                      )}
-                      {z.patches.map((p) => {
-                        const rowKey = `role:${z.zone_index}:${p.name}`;
-                        const isSel =
-                          selectedRolePatch?.zoneIndex === z.zone_index &&
-                          selectedRolePatch?.patchName === p.name;
-                        const flatIdx = flatPatchIndexMap.get(`${z.zone_index}:${p.name}`) ?? 0;
-                        const swatchColor =
-                          surfaceColorMode === "patch"
-                            ? getPatchColorCss(flatIdx, theme)
-                            : getRoleSwatchColor(p.role, theme);
-                        const disp = formatPatchDisplayName(z.name, p.name, app.zones);
-                        const isPeriodic = p.role === "periodic";
-                        return (
-                          <div
-                            key={rowKey}
-                            ref={(el) => {
-                              roleRowRefs.current[rowKey] = el;
-                            }}
-                            className={`role-assign-row ${isSel ? "selected" : ""}`}
-                            onClick={() =>
-                              setSelectedRolePatch({ zoneIndex: z.zone_index, patchName: p.name })
-                            }
-                          >
-                            <span className="tree-label">
-                              <span className="role-swatch" style={{ background: swatchColor }} />
-                              <span className="tree-label-text" title={p.name}>
-                                {disp.name}
+              <FloatingMicaCard title="Resolved Boundaries" defaultOpen={!hasMovingPatches}>
+                {app.resolved_boundaries ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
+                    {(
+                      [
+                        ["Deforming", app.resolved_boundaries.deforming],
+                        ["Sliding", app.resolved_boundaries.sliding],
+                        ["Fixed", app.resolved_boundaries.fixed],
+                        ["Periodic", app.resolved_boundaries.periodic],
+                        ["Symmetry", app.resolved_boundaries.symmetry],
+                        ["Mixing Plane", app.resolved_boundaries.mixing_plane],
+                        ["Walls (BL Smooth)", app.resolved_boundaries.walls]
+                      ] as const
+                    )
+                      .filter(([, list]) => list.length > 0)
+                      .map(([label, list]) => (
+                        <div key={label} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <span className="field-label" style={{ fontSize: 11 }}>{label} ({list.length})</span>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {list.map((item) => (
+                              <span key={`${label}-${item}`} className="role-pill">
+                                {item}
                               </span>
-                              {disp.zoneTag && (
-                                <span className="zone-tag-muted">{disp.zoneTag}</span>
-                              )}
-                            </span>
-                            {isPeriodic ? (
-                              <Tooltip
-                                content="Periodic pairs are configured in Periodic & Symmetry"
-                                relationship="label"
-                              >
-                                <span className="role-pill">Periodic</span>
-                              </Tooltip>
-                            ) : (
-                              <div onClick={(e) => e.stopPropagation()}>
-                                <FluentDropdown
-                                  ariaLabel={`Role for ${p.name}`}
-                                  className="role-inline-select"
-                                  disabled={busy}
-                                  value={p.role}
-                                  options={ASSIGNABLE_ROLE_OPTIONS}
-                                  onChange={(val) =>
-                                    void props.onPatchAction({
-                                      zone_index: z.zone_index,
-                                      action: "set_role",
-                                      patch_names: [p.name],
-                                      role: val
-                                    })
-                                  }
-                                />
-                              </div>
-                            )}
+                            ))}
                           </div>
-                        );
-                      })}
+                        </div>
+                      ))}
+                    <div className="hint-text" style={{ marginTop: 2 }}>
+                      Read-only summary derived from Boundary Conditions. Edit patch kind, motion, periodicity, or clearances upstream.
                     </div>
-                  ))}
-                </div>
+                  </div>
+                ) : (
+                  <div className="hint-text">No resolved boundary summary available.</div>
+                )}
               </FloatingMicaCard>
 
               <FloatingMicaCard

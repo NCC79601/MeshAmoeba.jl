@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Button, Input, Spinner, Switch, ToggleButton } from "@fluentui/react-components";
+import { useMemo, useState } from "react";
+import { Button, Input, Spinner, ToggleButton } from "@fluentui/react-components";
 import {
   Add16Regular,
   Cursor16Regular,
@@ -7,10 +7,8 @@ import {
   Dismiss12Regular,
   Search16Regular
 } from "@fluentui/react-icons";
-import { api } from "../../api/client";
 import type {
   AppStatePayload,
-  FlowpathResponse,
   Mag2SurfaceBundle,
   ProjectionMode,
   SelectedPatchRef,
@@ -54,36 +52,7 @@ export interface SurfaceProjectionEditorProps {
   onCameraChange: (cam: TabCameraState) => void;
   onFitView: () => void;
   onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
-  onFfdAction: (body: Record<string, unknown>) => void;
   onSurfaceConstraintAction: (body: Record<string, unknown>) => Promise<boolean>;
-}
-
-const UNIT_SCALE_TO_METERS: Record<string, number> = {
-  m: 1,
-  cm: 0.01,
-  mm: 0.001,
-  in: 0.0254
-};
-
-const CLEARANCE_UNIT_OPTIONS = [
-  { value: "mm", label: "mm" },
-  { value: "cm", label: "cm" },
-  { value: "m", label: "m" },
-  { value: "in", label: "in" }
-];
-
-const CLEARANCE_ENDWALL_OPTIONS = [
-  { value: "shroud", label: "Shroud" },
-  { value: "hub", label: "Hub" }
-];
-
-interface ClearanceRowState {
-  id: string;
-  endwall: "hub" | "shroud";
-  clearance: string;
-  unit: "m" | "mm" | "cm" | "in";
-  patches: string[];
-  search: string;
 }
 
 const SC_KIND_OPTIONS = [
@@ -102,8 +71,6 @@ function numVal(raw: string, fallback: number): number {
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : fallback;
 }
-
-type PickTarget = null | "endwall" | "mixing" | "plane_sc" | `clearance:${string}`;
 
 export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   const { app, surface, busy } = props;
@@ -132,17 +99,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
     [app?.ref_geom]
   );
 
-  const [flowpath, setFlowpath] = useState<FlowpathResponse | null>(null);
-
-  const [turboEnabled, setTurboEnabled] = useState(false);
-  const [clearanceRows, setClearanceRows] = useState<ClearanceRowState[]>([]);
-
-  const [endwallPatches, setEndwallPatches] = useState<string[]>([]);
-  const [endwallSearch, setEndwallSearch] = useState("");
-  const [mixingPatches, setMixingPatches] = useState<string[]>([]);
-  const [mixingSearch, setMixingSearch] = useState("");
-  const [pickTarget, setPickTarget] = useState<PickTarget>(null);
-
+  const [pickingPatches, setPickingPatches] = useState(false);
   const [scOpen, setScOpen] = useState(false);
   const [scKind, setScKind] = useState<"plane_projection" | "mirrored_cp">("plane_projection");
   const [scName, setScName] = useState("");
@@ -156,141 +113,9 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   const [scClampIdx, setScClampIdx] = useState("");
   const [scError, setScError] = useState<string | null>(null);
 
-  const hasFfdBlocks = (app?.ffd_blocks?.length ?? 0) > 0;
-
-  const nodeId = props.tabId.startsWith("node:") ? props.tabId.slice(5) : undefined;
-
-  useEffect(() => {
-    if (!hasZones) return;
-    void api
-      .fetchFlowpath({ zone_index: 0, node_id: nodeId })
-      .then((res) => setFlowpath(res))
-      .catch(() => undefined);
-  }, [hasZones, app?.zones, nodeId]);
-
-  useEffect(() => {
-    const t = app?.turbomachinery;
-    setTurboEnabled(Boolean(t));
-    const rows: ClearanceRowState[] = [];
-    if (t?.tip_clearances && t.tip_clearances.length > 0) {
-      t.tip_clearances.forEach((entry, idx) => {
-        const val = entry.clearance;
-        rows.push({
-          id: `tc-${idx}-${entry.endwall}`,
-          endwall: entry.endwall === "hub" ? "hub" : "shroud",
-          clearance: val !== null && val !== undefined ? String(Number((val / 0.001).toPrecision(5))) : "",
-          unit: "mm",
-          patches: [...(entry.patches ?? [])],
-          search: ""
-        });
-      });
-    } else {
-      const hVal = t?.hub_tip_clearance ?? null;
-      const hPatches = t?.hub_tip_patches ?? [];
-      if (hVal !== null || hPatches.length > 0) {
-        rows.push({
-          id: "tc-legacy-hub",
-          endwall: "hub",
-          clearance: hVal !== null ? String(Number((hVal / 0.001).toPrecision(5))) : "",
-          unit: "mm",
-          patches: [...hPatches],
-          search: ""
-        });
-      }
-      const sVal = t?.shroud_tip_clearance ?? t?.tip_clearance ?? null;
-      const sPatches = t?.shroud_tip_patches ?? [];
-      if (sVal !== null || sPatches.length > 0) {
-        rows.push({
-          id: "tc-legacy-shroud",
-          endwall: "shroud",
-          clearance: sVal !== null ? String(Number((sVal / 0.001).toPrecision(5))) : "",
-          unit: "mm",
-          patches: [...sPatches],
-          search: ""
-        });
-      }
-    }
-    setClearanceRows(rows);
-    setEndwallPatches(t ? [...t.endwall_patches] : []);
-    setMixingPatches(t ? [...t.mixing_plane_patches] : []);
-  }, [app?.turbomachinery]);
-
   const handleToolModeChange = (mode: ToolMode) => {
-    if (mode !== "select") setPickTarget(null);
+    if (mode !== "select") setPickingPatches(false);
     props.onToolMode(mode);
-  };
-
-  const updateClearanceRow = (
-    id: string,
-    updater: (row: ClearanceRowState) => ClearanceRowState
-  ) => {
-    setClearanceRows((prev) => prev.map((r) => (r.id === id ? updater(r) : r)));
-  };
-
-  const handleClearanceUnitChange = (id: string, nextUnit: "m" | "mm" | "cm" | "in") => {
-    updateClearanceRow(id, (row) => {
-      const oldScale = UNIT_SCALE_TO_METERS[row.unit] ?? 1;
-      const newScale = UNIT_SCALE_TO_METERS[nextUnit] ?? 1;
-      const parsed = parseFloat(row.clearance);
-      const nextVal = Number.isFinite(parsed)
-        ? String(Number(((parsed * oldScale) / newScale).toPrecision(6)))
-        : row.clearance;
-      return { ...row, unit: nextUnit, clearance: nextVal };
-    });
-  };
-
-  const handleAddClearance = () => {
-    const id = `tc-${Date.now()}-${clearanceRows.length}`;
-    setClearanceRows((prev) => [
-      ...prev,
-      { id, endwall: "shroud", clearance: "", unit: "mm", patches: [], search: "" }
-    ]);
-  };
-
-  const handleRemoveClearance = (id: string) => {
-    setClearanceRows((prev) => prev.filter((r) => r.id !== id));
-    if (pickTarget === `clearance:${id}`) setPickTarget(null);
-  };
-
-  const handleSaveTurbo = (forceEnable = turboEnabled) => {
-    if (!hasFfdBlocks) return;
-    if (!forceEnable) {
-      props.onFfdAction({ action: "set_turbomachinery", enabled: false });
-      return;
-    }
-    const parseMeters = (raw: string, unit: string): number | null => {
-      const trimmed = raw.trim();
-      if (!trimmed) return null;
-      const p = parseFloat(trimmed);
-      return Number.isFinite(p) ? p * (UNIT_SCALE_TO_METERS[unit] ?? 1) : null;
-    };
-    const tipClearances = clearanceRows.map((row) => ({
-      endwall: row.endwall,
-      clearance: parseMeters(row.clearance, row.unit) ?? 0,
-      patches: [...row.patches]
-    }));
-    const firstHub = tipClearances.find((r) => r.endwall === "hub");
-    const firstShroud = tipClearances.find((r) => r.endwall === "shroud");
-    const allHubPatches = Array.from(
-      new Set(tipClearances.filter((r) => r.endwall === "hub").flatMap((r) => r.patches))
-    );
-    const allShroudPatches = Array.from(
-      new Set(tipClearances.filter((r) => r.endwall === "shroud").flatMap((r) => r.patches))
-    );
-    props.onFfdAction({
-      action: "set_turbomachinery",
-      enabled: true,
-      tip_clearances: tipClearances,
-      tip_clearance: firstShroud ? firstShroud.clearance : null,
-      tip_clearance_profile: app?.turbomachinery?.tip_clearance_profile ?? [],
-      hub_tip_patches: allHubPatches,
-      hub_tip_clearance: firstHub ? firstHub.clearance : null,
-      shroud_tip_patches: allShroudPatches,
-      shroud_tip_clearance: firstShroud ? firstShroud.clearance : null,
-      endwall_patches: endwallPatches,
-      mixing_plane_patches: mixingPatches,
-      mixing_plane_uv: app?.turbomachinery?.mixing_plane_uv ?? []
-    });
   };
 
   const handleCreateSc = async () => {
@@ -332,6 +157,7 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
       setScName("");
       setScPatches([]);
       setScError(null);
+      setPickingPatches(false);
     }
   };
 
@@ -359,107 +185,24 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
   };
 
   const selectedPatches: SelectedPatchRef[] = useMemo(() => {
-    const clearanceId = pickTarget?.startsWith("clearance:") ? pickTarget.slice(10) : null;
-    const activeKeys = clearanceId
-      ? (clearanceRows.find((r) => r.id === clearanceId)?.patches ?? [])
-      : pickTarget === "mixing"
-        ? mixingPatches
-        : pickTarget === "plane_sc"
-          ? scPatches
-          : endwallPatches;
     const out: SelectedPatchRef[] = [];
     const fallbackZone = app?.zones[0]?.zone_index ?? 1;
-    for (const k of activeKeys) {
+    for (const k of scPatches) {
       const hit = patchEntries.find((e) => e.key === k || e.patchName === k);
       if (hit) out.push({ zoneIndex: hit.zoneIndex, name: hit.patchName });
       else out.push({ zoneIndex: fallbackZone, name: k });
     }
     return out;
-  }, [
-    app?.zones,
-    patchEntries,
-    pickTarget,
-    clearanceRows,
-    endwallPatches,
-    mixingPatches,
-    scPatches
-  ]);
+  }, [app?.zones, patchEntries, scPatches]);
 
-  const addUnique = (list: string[], name: string) =>
-    list.includes(name) ? list : [...list, name];
-
-  const renderPatchChipPicker = (opts: {
-    selected: string[];
-    setSelected: (next: string[]) => void;
-    search: string;
-    setSearch: (s: string) => void;
-    target: Exclude<PickTarget, null>;
-  }) => {
-    const q = opts.search.trim().toLowerCase();
-    const candidates = patchEntries.filter(
+  const filteredCandidates = useMemo(() => {
+    const q = scSearch.trim().toLowerCase();
+    return patchEntries.filter(
       (e) =>
-        !opts.selected.includes(e.key) &&
+        !scPatches.includes(e.key) &&
         (!q || e.label.toLowerCase().includes(q) || e.key.toLowerCase().includes(q))
     );
-    return (
-      <div className="field-stack">
-        <div className="path-row">
-          <Input
-            size="small"
-            style={{ flex: 1 }}
-            placeholder="Search patch..."
-            contentBefore={<Search16Regular />}
-            value={opts.search}
-            onChange={(_, d) => opts.setSearch(d.value)}
-          />
-          <ToggleButton
-            size="small"
-            appearance="subtle"
-            icon={<Cursor16Regular />}
-            checked={pickTarget === opts.target}
-            onClick={() => {
-              setPickTarget((prev) => (prev === opts.target ? null : opts.target));
-              props.onToolMode("select");
-            }}
-          >
-            3D Pick
-          </ToggleButton>
-        </div>
-        <FluentDropdown
-          ariaLabel="Add patch"
-          style={{ width: "100%" }}
-          value=""
-          placeholder={
-            candidates.length > 0 ? `Add patch (${candidates.length} available)...` : "No matching patches"
-          }
-          options={candidates.map((e) => ({ value: e.key, label: e.label }))}
-          onChange={(val) => {
-            if (val) opts.setSelected(addUnique(opts.selected, val));
-          }}
-        />
-        {opts.selected.length > 0 && (
-          <div className="chip-list">
-            {opts.selected.map((pn) => {
-              const entry = patchEntries.find((e) => e.key === pn);
-              return (
-                <span key={pn} className="patch-chip">
-                  {entry ? entry.label : pn}
-                  <button
-                    type="button"
-                    className="chip-remove"
-                    aria-label={`Remove ${pn}`}
-                    onClick={() => opts.setSelected(opts.selected.filter((x) => x !== pn))}
-                  >
-                    <Dismiss12Regular />
-                  </button>
-                </span>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    );
-  };
+  }, [patchEntries, scPatches, scSearch]);
 
   return (
     <div className="editor-workspace">
@@ -498,44 +241,29 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
           surfaceModes={props.surfaceModes}
           hiddenKeys={props.hiddenKeys}
           selectedPatches={selectedPatches}
-          xrayUnselectedOnSelect={true}
-          brushSelect={true}
+          xrayUnselectedOnSelect={pickingPatches}
+          brushSelect={pickingPatches}
           onSelectPatches={(patches, additive) => {
-            if (!pickTarget) return;
+            if (!pickingPatches) return;
             const keys = patches.map((p) => resolvePatchKey(p.zoneIndex, p.name));
-            const merge = (prev: string[]) =>
-              additive ? Array.from(new Set([...prev, ...keys])) : Array.from(new Set(keys));
-            if (pickTarget.startsWith("clearance:")) {
-              const cid = pickTarget.slice(10);
-              updateClearanceRow(cid, (r) => ({ ...r, patches: merge(r.patches) }));
-            } else if (pickTarget === "endwall") setEndwallPatches(merge);
-            else if (pickTarget === "mixing") setMixingPatches(merge);
-            else if (pickTarget === "plane_sc") setScPatches(merge);
+            setScPatches((prev) =>
+              additive ? Array.from(new Set([...prev, ...keys])) : Array.from(new Set(keys))
+            );
           }}
           onTogglePatchSelection={(patch) => {
-            if (!pickTarget) return;
+            if (!pickingPatches) return;
             const key = resolvePatchKey(patch.zoneIndex, patch.name);
-            const toggle = (prev: string[]) =>
-              prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key];
-            if (pickTarget.startsWith("clearance:")) {
-              const cid = pickTarget.slice(10);
-              updateClearanceRow(cid, (r) => ({ ...r, patches: toggle(r.patches) }));
-            } else if (pickTarget === "endwall") setEndwallPatches(toggle);
-            else if (pickTarget === "mixing") setMixingPatches(toggle);
-            else if (pickTarget === "plane_sc") setScPatches(toggle);
+            setScPatches((prev) =>
+              prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]
+            );
           }}
           onSelectPatch={(sel) => {
-            if (!sel || !pickTarget) return;
+            if (!sel || !pickingPatches) return;
             const key = resolvePatchKey(sel.zoneIndex, sel.patchName);
-            if (pickTarget.startsWith("clearance:")) {
-              const cid = pickTarget.slice(10);
-              updateClearanceRow(cid, (r) => ({ ...r, patches: addUnique(r.patches, key) }));
-            } else if (pickTarget === "endwall") setEndwallPatches((prev) => addUnique(prev, key));
-            else if (pickTarget === "mixing") setMixingPatches((prev) => addUnique(prev, key));
-            else if (pickTarget === "plane_sc") setScPatches((prev) => addUnique(prev, key));
+            setScPatches((prev) => (prev.includes(key) ? prev : [...prev, key]));
           }}
-          toolMode={pickTarget ? "select" : props.toolMode}
-          selection={{ kind: "turbomachinery" }}
+          toolMode={pickingPatches ? "select" : props.toolMode}
+          selection={{ kind: "none" }}
           constraints={[]}
           anyViolated={false}
           showFfdControls={false}
@@ -550,358 +278,265 @@ export function SurfaceProjectionEditor(props: SurfaceProjectionEditorProps) {
 
         <FloatingMicaRail railLabel="Surface Projection Panels" width={348}>
           {!hasZones || !app ? (
-            <FloatingMicaCard title="Turbomachinery Projection" defaultOpen={true}>
-              <div className="hint-text">Import a mesh first to configure surface projections.</div>
+            <FloatingMicaCard title="Surface Projection" defaultOpen={true}>
+              <div className="hint-text">Import a mesh first to configure surface constraints.</div>
             </FloatingMicaCard>
           ) : (
-            <>
-              <FloatingMicaCard
-                title="Turbomachinery Projection"
-                defaultOpen={true}
-                highlighted
-                statusPill={
-                  <span className={`status-badge ${flowpath ? "ok" : "neutral"}`}>
-                    {flowpath ? "Auto Hub/Shroud" : "Pending"}
-                  </span>
-                }
-                headerActions={
-                  <Switch
-                    checked={turboEnabled}
-                    onChange={(_, d) => setTurboEnabled(d.checked)}
-                  />
-                }
-              >
-                {!hasFfdBlocks && (
-                  <div className="hint-text" style={{ marginBottom: 6 }}>
-                    Create a 2D or 3D FFD block before saving turbomachinery projections.
+            <FloatingMicaCard
+              title="Surface Constraints"
+              defaultOpen={true}
+              highlighted
+              headerActions={
+                <Button
+                  size="small"
+                  appearance="subtle"
+                  icon={<Add16Regular />}
+                  onClick={() => setScOpen((v) => !v)}
+                >
+                  New
+                </Button>
+              }
+            >
+              <div className="hint-text" style={{ marginBottom: 6 }}>
+                Optional post-FFD <strong>Plane Projection</strong> and{" "}
+                <strong>Mirrored Control Points</strong> constraints. Configure endwalls,
+                periodicity, and tip clearances in <strong>Boundary Conditions</strong>.
+              </div>
+
+              {scOpen && (
+                <div className="mica-subform" style={{ marginBottom: 8 }}>
+                  <div className="field-row">
+                    <span className="field-label">Type</span>
+                    <FluentDropdown
+                      ariaLabel="Surface Constraint Type"
+                      style={{ width: 176 }}
+                      value={scKind}
+                      options={SC_KIND_OPTIONS}
+                      onChange={(v) => setScKind(v as "plane_projection" | "mirrored_cp")}
+                    />
                   </div>
-                )}
+                  <div className="field-row">
+                    <span className="field-label">Name</span>
+                    <Input
+                      size="small"
+                      style={{ width: 176 }}
+                      placeholder="Auto"
+                      value={scName}
+                      onChange={(_, d) => setScName(d.value)}
+                    />
+                  </div>
+                  <div className="field-row">
+                    <span className="field-label">Reference Plane</span>
+                    <FluentDropdown
+                      ariaLabel="Reference Plane"
+                      style={{ width: 176 }}
+                      value={scRefPlane}
+                      options={refPlaneOptions}
+                      onChange={setScRefPlane}
+                    />
+                  </div>
 
-                {turboEnabled && (
-                  <>
-                    <div className="insp-subtitle" style={{ marginTop: 2 }}>
-                      Endwall Patches
-                    </div>
-                    {renderPatchChipPicker({
-                      selected: endwallPatches,
-                      setSelected: setEndwallPatches,
-                      search: endwallSearch,
-                      setSearch: setEndwallSearch,
-                      target: "endwall"
-                    })}
-
-                    <div
-                      className="field-row"
-                      style={{ marginTop: 8, marginBottom: 4, justifyContent: "space-between" }}
-                    >
-                      <div className="insp-subtitle" style={{ marginTop: 0 }}>
-                        Tip Clearances ({clearanceRows.length})
-                      </div>
-                      <Button
-                        size="small"
-                        appearance="subtle"
-                        icon={<Add16Regular />}
-                        onClick={handleAddClearance}
-                      >
-                        Add Clearance
-                      </Button>
-                    </div>
-                    {clearanceRows.length === 0 ? (
-                      <div className="hint-text" style={{ marginBottom: 4 }}>
-                        No clearance entries configured. Add one per shrouded/cantilevered row.
-                      </div>
-                    ) : (
-                      clearanceRows.map((row, idx) => (
-                        <div key={row.id} className="mica-subform" style={{ marginTop: 4 }}>
-                          <div className="field-row" style={{ marginBottom: 4 }}>
-                            <span className="field-label">#{idx + 1} Endwall</span>
-                            <div className="path-row" style={{ width: 174, gap: 4 }}>
-                              <FluentDropdown
-                                ariaLabel={`Clearance ${idx + 1} Endwall`}
-                                style={{ flex: 1 }}
-                                value={row.endwall}
-                                options={CLEARANCE_ENDWALL_OPTIONS}
-                                onChange={(v) =>
-                                  updateClearanceRow(row.id, (r) => ({
-                                    ...r,
-                                    endwall: v === "hub" ? "hub" : "shroud"
-                                  }))
-                                }
-                              />
-                              <Button
-                                size="small"
-                                appearance="subtle"
-                                icon={<Delete16Regular />}
-                                aria-label={`Remove clearance ${idx + 1}`}
-                                onClick={() => handleRemoveClearance(row.id)}
-                              />
-                            </div>
-                          </div>
-                          <div className="field-row" style={{ marginBottom: 4 }}>
-                            <span className="field-label">Clearance</span>
-                            <div className="path-row" style={{ width: 174 }}>
+                  {!scRefPlane && (
+                    <>
+                      <div className="field-stack">
+                        <span className="field-label">Origin (x, y, z)</span>
+                        <div className="vec3-grid">
+                          {(["X", "Y", "Z"] as const).map((ax, i) => (
+                            <div key={ax} className="vec3-cell">
+                              <span className="vec3-axis">{ax}</span>
                               <input
                                 className="cad-input"
                                 type="number"
                                 step="0.01"
-                                min="0"
-                                placeholder="0.0"
-                                value={row.clearance}
-                                onChange={(e) =>
-                                  updateClearanceRow(row.id, (r) => ({
-                                    ...r,
-                                    clearance: e.target.value
-                                  }))
-                                }
-                              />
-                              <FluentDropdown
-                                ariaLabel={`Clearance ${idx + 1} Unit`}
-                                style={{ width: 72 }}
-                                value={row.unit}
-                                options={CLEARANCE_UNIT_OPTIONS}
-                                onChange={(v) =>
-                                  handleClearanceUnitChange(
-                                    row.id,
-                                    v as "m" | "mm" | "cm" | "in"
-                                  )
-                                }
+                                value={scOrigin[i]}
+                                onChange={(e) => {
+                                  const next: [string, string, string] = [...scOrigin];
+                                  next[i] = e.target.value;
+                                  setScOrigin(next);
+                                }}
                               />
                             </div>
-                          </div>
-                          {renderPatchChipPicker({
-                            selected: row.patches,
-                            setSelected: (next) =>
-                              updateClearanceRow(row.id, (r) => ({ ...r, patches: next })),
-                            search: row.search,
-                            setSearch: (s) =>
-                              updateClearanceRow(row.id, (r) => ({ ...r, search: s })),
-                            target: `clearance:${row.id}`
-                          })}
+                          ))}
                         </div>
-                      ))
-                    )}
+                      </div>
+                      <div className="field-stack">
+                        <span className="field-label">Normal (nx, ny, nz)</span>
+                        <div className="vec3-grid">
+                          {(["X", "Y", "Z"] as const).map((ax, i) => (
+                            <div key={ax} className="vec3-cell">
+                              <span className="vec3-axis">{ax}</span>
+                              <input
+                                className="cad-input"
+                                type="number"
+                                step="0.01"
+                                value={scNormal[i]}
+                                onChange={(e) => {
+                                  const next: [string, string, string] = [...scNormal];
+                                  next[i] = e.target.value;
+                                  setScNormal(next);
+                                }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
 
-                    <div className="insp-subtitle" style={{ marginTop: 8 }}>
-                      Axisymmetric Boundaries (Inlet / Outlet)
-                    </div>
-                    {renderPatchChipPicker({
-                      selected: mixingPatches,
-                      setSelected: setMixingPatches,
-                      search: mixingSearch,
-                      setSearch: setMixingSearch,
-                      target: "mixing"
-                    })}
-                  </>
-                )}
-
-                <Button
-                  size="small"
-                  appearance="primary"
-                  className="fluent-cta-btn"
-                  style={{ width: "100%", marginTop: 8 }}
-                  icon={busy ? <Spinner size="tiny" /> : undefined}
-                  disabled={busy || !hasFfdBlocks}
-                  onClick={() => handleSaveTurbo(turboEnabled)}
-                >
-                  Save Turbomachinery Projection
-                </Button>
-              </FloatingMicaCard>
-
-              <FloatingMicaCard
-                title="General Projections & Mirrors"
-                defaultOpen={true}
-                headerActions={
-                  <Button
-                    size="small"
-                    appearance="subtle"
-                    icon={<Add16Regular />}
-                    onClick={() => setScOpen((v) => !v)}
-                  >
-                    Add
-                  </Button>
-                }
-              >
-                {scOpen && (
-                  <div className="mica-subform">
-                    <div className="field-row">
-                      <span className="field-label">Type</span>
-                      <FluentDropdown
-                        ariaLabel="Constraint Type"
-                        style={{ width: 176 }}
-                        value={scKind}
-                        options={SC_KIND_OPTIONS}
-                        onChange={(v) => setScKind(v as "plane_projection" | "mirrored_cp")}
-                      />
-                    </div>
-                    <div className="field-row">
-                      <span className="field-label">Name</span>
+                  {scKind === "plane_projection" ? (
+                    <div className="field-stack" style={{ marginTop: 4 }}>
+                      <div className="field-row" style={{ marginBottom: 2 }}>
+                        <span className="field-label">Target Patches</span>
+                        <ToggleButton
+                          size="small"
+                          appearance={pickingPatches ? "primary" : "subtle"}
+                          checked={pickingPatches}
+                          icon={<Cursor16Regular />}
+                          onClick={() => {
+                            const next = !pickingPatches;
+                            setPickingPatches(next);
+                            if (next) props.onToolMode("select");
+                          }}
+                        >
+                          {pickingPatches ? "Picking…" : "Pick 3D"}
+                        </ToggleButton>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 4 }}>
+                        {scPatches.map((k) => (
+                          <span
+                            key={k}
+                            className="role-pill"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                          >
+                            {k}
+                            <button
+                              type="button"
+                              className="vis-btn"
+                              style={{ padding: 0 }}
+                              onClick={() => setScPatches((prev) => prev.filter((x) => x !== k))}
+                            >
+                              <Dismiss12Regular />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
                       <Input
                         size="small"
-                        style={{ width: 176 }}
-                        placeholder="Auto"
-                        value={scName}
-                        onChange={(_, d) => setScName(d.value)}
+                        contentBefore={<Search16Regular />}
+                        placeholder="Search patches..."
+                        value={scSearch}
+                        onChange={(_, d) => setScSearch(d.value)}
                       />
-                    </div>
-                    <div className="field-row">
-                      <span className="field-label">Reference Plane</span>
-                      <FluentDropdown
-                        ariaLabel="Reference Plane"
-                        style={{ width: 176 }}
-                        value={scRefPlane}
-                        options={refPlaneOptions}
-                        onChange={setScRefPlane}
-                      />
-                    </div>
-
-                    {!scRefPlane && (
-                      <>
-                        <div className="field-stack">
-                          <span className="field-label">Origin (x, y, z)</span>
-                          <div className="vec3-grid">
-                            {(["X", "Y", "Z"] as const).map((ax, i) => (
-                              <div key={ax} className="vec3-cell">
-                                <span className="vec3-axis">{ax}</span>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  step="0.01"
-                                  value={scOrigin[i]}
-                                  onChange={(e) => {
-                                    const next: [string, string, string] = [...scOrigin];
-                                    next[i] = e.target.value;
-                                    setScOrigin(next);
-                                  }}
-                                />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="field-stack">
-                          <span className="field-label">Normal (nx, ny, nz)</span>
-                          <div className="vec3-grid">
-                            {(["X", "Y", "Z"] as const).map((ax, i) => (
-                              <div key={ax} className="vec3-cell">
-                                <span className="vec3-axis">{ax}</span>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  step="0.01"
-                                  value={scNormal[i]}
-                                  onChange={(e) => {
-                                    const next: [string, string, string] = [...scNormal];
-                                    next[i] = e.target.value;
-                                    setScNormal(next);
-                                  }}
-                                />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </>
-                    )}
-
-                    {scKind === "plane_projection" ? (
-                      renderPatchChipPicker({
-                        selected: scPatches,
-                        setSelected: setScPatches,
-                        search: scSearch,
-                        setSearch: setScSearch,
-                        target: "plane_sc"
-                      })
-                    ) : (
-                      <>
-                        <div className="field-row">
-                          <span className="field-label">Source CPs</span>
-                          <Input
-                            size="small"
-                            style={{ width: 156 }}
-                            placeholder="1, 3"
-                            value={scSrcIdx}
-                            onChange={(_, d) => setScSrcIdx(d.value)}
-                          />
-                        </div>
-                        <div className="field-row">
-                          <span className="field-label">Mirror CPs</span>
-                          <Input
-                            size="small"
-                            style={{ width: 156 }}
-                            placeholder="2, 4"
-                            value={scMirIdx}
-                            onChange={(_, d) => setScMirIdx(d.value)}
-                          />
-                        </div>
-                        <div className="field-row">
-                          <span className="field-label">Clamped CPs</span>
-                          <Input
-                            size="small"
-                            style={{ width: 156 }}
-                            placeholder="Optional"
-                            value={scClampIdx}
-                            onChange={(_, d) => setScClampIdx(d.value)}
-                          />
-                        </div>
-                      </>
-                    )}
-
-                    {scError && (
-                      <div className="cad-warn-banner" style={{ marginTop: 6, marginBottom: 0 }}>
-                        {scError}
-                      </div>
-                    )}
-
-                    <div className="field-row" style={{ marginTop: 6, marginBottom: 0 }}>
-                      <Button
-                        size="small"
-                        appearance="primary"
-                        className="fluent-cta-btn"
-                        style={{ flex: 1 }}
-                        icon={busy ? <Spinner size="tiny" /> : undefined}
-                        disabled={busy}
-                        onClick={() => void handleCreateSc()}
-                      >
-                        Create
-                      </Button>
-                      <Button size="small" appearance="secondary" onClick={() => setScOpen(false)}>
-                        Cancel
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {planeAndMirror.length === 0 ? (
-                  <div className="hint-text">No plane projection or mirror constraints configured.</div>
-                ) : (
-                  <div className="mica-scroll-list mica-scroll-fade">
-                    {planeAndMirror.map((sc) => (
-                      <div key={sc.name} className="tree-row" style={{ paddingLeft: 6 }}>
-                        <span className="tree-label">
-                          <span className="tree-label-text">{sc.name}</span>
-                        </span>
-                        <span className="tree-actions">
-                          <span className="role-pill">
-                            {sc.kind === "plane_projection" ? "Plane" : "Mirror"}
-                          </span>
+                      <div style={{ maxHeight: 110, overflowY: "auto", marginTop: 4 }}>
+                        {filteredCandidates.slice(0, 40).map((e) => (
                           <button
+                            key={e.key}
                             type="button"
-                            className="vis-btn"
-                            title={`Delete ${sc.name}`}
+                            className="tree-row"
+                            style={{ width: "100%", textAlign: "left", paddingLeft: 6 }}
                             onClick={() =>
-                              void props.onSurfaceConstraintAction({
-                                action: "delete",
-                                name: sc.name
-                              })
+                              setScPatches((prev) =>
+                                prev.includes(e.key) ? prev : [...prev, e.key]
+                              )
                             }
                           >
-                            <Delete16Regular />
+                            <span className="tree-label-text">{e.label}</span>
                           </button>
-                        </span>
+                        ))}
                       </div>
-                    ))}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="field-row">
+                        <span className="field-label">Source CPs</span>
+                        <Input
+                          size="small"
+                          style={{ width: 156 }}
+                          placeholder="1, 3"
+                          value={scSrcIdx}
+                          onChange={(_, d) => setScSrcIdx(d.value)}
+                        />
+                      </div>
+                      <div className="field-row">
+                        <span className="field-label">Mirror CPs</span>
+                        <Input
+                          size="small"
+                          style={{ width: 156 }}
+                          placeholder="2, 4"
+                          value={scMirIdx}
+                          onChange={(_, d) => setScMirIdx(d.value)}
+                        />
+                      </div>
+                      <div className="field-row">
+                        <span className="field-label">Clamped CPs</span>
+                        <Input
+                          size="small"
+                          style={{ width: 156 }}
+                          placeholder="Optional"
+                          value={scClampIdx}
+                          onChange={(_, d) => setScClampIdx(d.value)}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {scError && (
+                    <div className="cad-warn-banner" style={{ marginTop: 6, marginBottom: 0 }}>
+                      {scError}
+                    </div>
+                  )}
+
+                  <div className="field-row" style={{ marginTop: 6, marginBottom: 0 }}>
+                    <Button
+                      size="small"
+                      appearance="primary"
+                      className="fluent-cta-btn"
+                      style={{ flex: 1 }}
+                      icon={busy ? <Spinner size="tiny" /> : undefined}
+                      disabled={busy}
+                      onClick={() => void handleCreateSc()}
+                    >
+                      Create
+                    </Button>
+                    <Button size="small" appearance="secondary" onClick={() => setScOpen(false)}>
+                      Cancel
+                    </Button>
                   </div>
-                )}
-              </FloatingMicaCard>
-            </>
+                </div>
+              )}
+
+              {planeAndMirror.length === 0 ? (
+                <div className="hint-text">No plane projection or mirror constraints configured.</div>
+              ) : (
+                <div className="mica-scroll-list mica-scroll-fade">
+                  {planeAndMirror.map((sc) => (
+                    <div key={sc.name} className="tree-row" style={{ paddingLeft: 6 }}>
+                      <span className="tree-label">
+                        <span className="tree-label-text">{sc.name}</span>
+                      </span>
+                      <span className="tree-actions">
+                        <span className="role-pill">
+                          {sc.kind === "plane_projection" ? "Plane" : "Mirror"}
+                        </span>
+                        <button
+                          type="button"
+                          className="vis-btn"
+                          title={`Delete ${sc.name}`}
+                          onClick={() =>
+                            void props.onSurfaceConstraintAction({
+                              action: "delete",
+                              name: sc.name
+                            })
+                          }
+                        >
+                          <Delete16Regular />
+                        </button>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </FloatingMicaCard>
           )}
         </FloatingMicaRail>
       </div>

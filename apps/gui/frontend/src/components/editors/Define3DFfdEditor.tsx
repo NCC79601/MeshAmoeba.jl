@@ -11,7 +11,6 @@ import {
   Input,
   SpinButton,
   Spinner,
-  Switch,
   ToggleButton,
   Tooltip
 } from "@fluentui/react-components";
@@ -42,7 +41,7 @@ import type {
   VisibilityMode
 } from "../../api/types";
 import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchKindColor } from "../../theme/cadTheme";
 import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
@@ -97,13 +96,6 @@ export interface Define3DFfdEditorProps {
   onFfdAction: (body: Record<string, unknown>) => void;
   onResetCps: () => void;
   onSetSurfaceMode: (key: string, mode: VisibilityMode) => void;
-  onPatchAction?: (body: {
-    zone_index: number;
-    action: "set_role" | "rename_alias" | "batch_alias_prefix" | "merge_patches" | "split_patch";
-    patch_names: string[];
-    role?: string;
-    partner?: string;
-  }) => Promise<boolean>;
   onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
 }
 
@@ -112,14 +104,10 @@ const COORD_DEF_OPTIONS = [
   { value: "physical_additive", label: "World Cartesian (Additive)" }
 ];
 
-const ROLE_BADGE_LABELS: Record<string, string> = {
-  moving: "Deforming",
-  fixed: "Fixed",
-  free: "Volume-Follow",
-  periodic: "Periodic",
-  symmetry: "Symmetry",
-  internal: "Internal (Ignored)"
-};
+const BIND_MODE_OPTIONS = [
+  { value: "patches", label: "Bind Deforming Patches" },
+  { value: "container", label: "Container Only" }
+];
 
 function nextVis(m: VisibilityMode): VisibilityMode {
   return m === "solid" ? "ghost" : m === "ghost" ? "hidden" : "solid";
@@ -243,7 +231,6 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
-  const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
   const [newTargetPatches, setNewTargetPatches] = useState<string[]>([]);
   const [newContainerOnly, setNewContainerOnly] = useState(false);
 
@@ -257,7 +244,6 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   ]);
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
-  const [editTargetZones, setEditTargetZones] = useState<string[]>([]);
   const [editTargetPatches, setEditTargetPatches] = useState<string[]>([]);
   const [editContainerOnly, setEditContainerOnly] = useState(false);
 
@@ -318,9 +304,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     setEditNesting(
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
-    setEditTargetZones(activeBlock.target_zones ?? []);
-    setEditTargetPatches(activeBlock.target_patches ?? []);
-    setEditContainerOnly(Boolean(activeBlock.container_only));
+    setEditTargetPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
+    setEditContainerOnly(activeBlock.bind.kind === "container");
   }, [activeBlock]);
 
   useEffect(() => {
@@ -336,12 +321,18 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const targetPatchOptions = useMemo(() => {
     const zones = app?.zones ?? [];
     const multiZone = zones.length > 1;
-    const opts: Array<{ value: string; label: string }> = [];
+    const opts: Array<{ value: string; label: string; isDeform: boolean; kind: string; motion: string }> = [];
     for (const z of zones) {
       for (const p of z.patches) {
-        if (p.role === "internal") continue;
+        if (p.kind === "internal") continue;
         const val = multiZone ? `${z.name}:${p.name}` : p.name;
-        opts.push({ value: val, label: val });
+        opts.push({
+          value: val,
+          label: val,
+          isDeform: p.motion === "deform",
+          kind: p.kind,
+          motion: p.motion
+        });
       }
     }
     return opts;
@@ -352,6 +343,12 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const handleCreate3DBlock = () => {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
+    const deformDefaults = targetPatchOptions.filter((o) => o.isDeform).map((o) => o.value);
+    const resolvedPatches = newTargetPatches.length > 0 ? newTargetPatches : deformDefaults;
+    const bindPayload =
+      newContainerOnly || resolvedPatches.length === 0
+        ? { kind: "container", targets: [] as string[] }
+        : { kind: "patches", targets: [...resolvedPatches] };
     const payload = {
       action: "create_block",
       name: newName.trim(),
@@ -361,15 +358,12 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       degrees: degs,
       parent: newParent || "",
       nesting_mode: newParent ? newNesting : "root",
-      container_only: newContainerOnly,
-      target_zones: newContainerOnly ? [] : [...newTargetZones],
-      target_patches: newContainerOnly ? [] : [...newTargetPatches]
+      bind: bindPayload
     };
     confirmIfHighRes(newNcp, () => {
       props.onFfdAction(payload);
       setNewName("");
       setNewContainerOnly(false);
-      setNewTargetZones([]);
       setNewTargetPatches([]);
       setCreateOpen(false);
     });
@@ -382,6 +376,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clampInt(parseInt(lo, 10), 0, 5),
       clampInt(parseInt(hi, 10), 0, 5)
     ]);
+    const bindPayload = editContainerOnly
+      ? { kind: "container", targets: [] as string[] }
+      : { kind: "patches", targets: [...editTargetPatches] };
     const payload = {
       action: "update_block",
       block_index: activeBlock.index,
@@ -394,9 +391,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clamped_faces: parsedClamp,
       parent: editParent || "",
       nesting_mode: editParent ? editNesting : "root",
-      container_only: editContainerOnly,
-      target_zones: editContainerOnly ? [] : [...editTargetZones],
-      target_patches: editContainerOnly ? [] : [...editTargetPatches]
+      bind: bindPayload
     };
     confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
   };
@@ -686,11 +681,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       </>
                     )}
                     <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
-                      <span className="field-label">Container Only</span>
-                      <Switch
-                        aria-label="New Block Container Only"
-                        checked={newContainerOnly}
-                        onChange={(_, d) => setNewContainerOnly(d.checked)}
+                      <span className="field-label">Bind Mode</span>
+                      <FluentDropdown
+                        ariaLabel="New Block Bind Mode"
+                        style={{ width: 176 }}
+                        value={newContainerOnly ? "container" : "patches"}
+                        options={BIND_MODE_OPTIONS}
+                        onChange={(v) => setNewContainerOnly(v === "container")}
                       />
                     </div>
                     {newContainerOnly && (
@@ -698,44 +695,32 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         Drives child FFD blocks only; no direct mesh vertices bound.
                       </div>
                     )}
-                    {(app?.zones.length ?? 0) > 1 && (
-                      <div className="field-stack" style={{ opacity: newContainerOnly ? 0.45 : 1 }}>
-                        <span className="field-label">Target Zones (empty = all)</span>
-                        <div className="bounds-check-list" style={{ maxHeight: 72 }}>
-                          {(app?.zones ?? []).map((z) => (
-                            <Checkbox
-                              key={`ntz-${z.zone_index}`}
-                              size="medium"
-                              label={z.name}
-                              disabled={newContainerOnly}
-                              checked={newTargetZones.includes(z.name)}
-                              onChange={(_, d) =>
-                                setNewTargetZones((prev) =>
-                                  toggleItem(prev, z.name, Boolean(d.checked))
-                                )
-                              }
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {targetPatchOptions.length > 0 && (
-                      <div className="field-stack" style={{ opacity: newContainerOnly ? 0.45 : 1 }}>
-                        <span className="field-label">Target Patches (empty = auto)</span>
+                    {!newContainerOnly && targetPatchOptions.length > 0 && (
+                      <div className="field-stack">
+                        <span className="field-label">Deforming Patches</span>
                         <div className="bounds-check-list" style={{ maxHeight: 112 }}>
                           {targetPatchOptions.map((opt) => (
-                            <Checkbox
+                            <Tooltip
                               key={`ntp-${opt.value}`}
-                              size="medium"
-                              label={opt.label}
-                              disabled={newContainerOnly}
-                              checked={newTargetPatches.includes(opt.value)}
-                              onChange={(_, d) =>
-                                setNewTargetPatches((prev) =>
-                                  toggleItem(prev, opt.value, Boolean(d.checked))
-                                )
+                              content={
+                                opt.isDeform
+                                  ? `${opt.kind} / ${opt.motion}`
+                                  : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
                               }
-                            />
+                              relationship="label"
+                            >
+                              <Checkbox
+                                size="medium"
+                                label={opt.label}
+                                disabled={!opt.isDeform}
+                                checked={newTargetPatches.includes(opt.value)}
+                                onChange={(_, d) =>
+                                  setNewTargetPatches((prev) =>
+                                    toggleItem(prev, opt.value, Boolean(d.checked))
+                                  )
+                                }
+                              />
+                            </Tooltip>
                           ))}
                         </div>
                       </div>
@@ -791,7 +776,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                               </span>
                             </span>
                             <span className="tree-actions">
-                              {b.container_only && (
+                              {b.bind.kind === "container" && (
                                 <span className="role-pill" style={{ color: "var(--accent)" }}>
                                   Container
                                 </span>
@@ -941,11 +926,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         )}
 
                         <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
-                          <span className="field-label">Container Only</span>
-                          <Switch
-                            aria-label="Edit Block Container Only"
-                            checked={editContainerOnly}
-                            onChange={(_, d) => setEditContainerOnly(d.checked)}
+                          <span className="field-label">Bind Mode</span>
+                          <FluentDropdown
+                            ariaLabel="Edit Block Bind Mode"
+                            style={{ width: 176 }}
+                            value={editContainerOnly ? "container" : "patches"}
+                            options={BIND_MODE_OPTIONS}
+                            onChange={(v) => setEditContainerOnly(v === "container")}
                           />
                         </div>
                         {editContainerOnly && (
@@ -954,51 +941,32 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           </div>
                         )}
 
-                        {(app?.zones.length ?? 0) > 1 && (
-                          <div
-                            className="field-stack"
-                            style={{ opacity: editContainerOnly ? 0.45 : 1 }}
-                          >
-                            <span className="field-label">Target Zones (empty = all)</span>
-                            <div className="bounds-check-list" style={{ maxHeight: 72 }}>
-                              {(app?.zones ?? []).map((z) => (
-                                <Checkbox
-                                  key={`etz-${z.zone_index}`}
-                                  size="medium"
-                                  label={z.name}
-                                  disabled={editContainerOnly}
-                                  checked={editTargetZones.includes(z.name)}
-                                  onChange={(_, d) =>
-                                    setEditTargetZones((prev) =>
-                                      toggleItem(prev, z.name, Boolean(d.checked))
-                                    )
-                                  }
-                                />
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {targetPatchOptions.length > 0 && (
-                          <div
-                            className="field-stack"
-                            style={{ opacity: editContainerOnly ? 0.45 : 1 }}
-                          >
-                            <span className="field-label">Target Patches (empty = auto)</span>
+                        {!editContainerOnly && targetPatchOptions.length > 0 && (
+                          <div className="field-stack">
+                            <span className="field-label">Deforming Patches</span>
                             <div className="bounds-check-list" style={{ maxHeight: 112 }}>
                               {targetPatchOptions.map((opt) => (
-                                <Checkbox
+                                <Tooltip
                                   key={`etp-${opt.value}`}
-                                  size="medium"
-                                  label={opt.label}
-                                  disabled={editContainerOnly}
-                                  checked={editTargetPatches.includes(opt.value)}
-                                  onChange={(_, d) =>
-                                    setEditTargetPatches((prev) =>
-                                      toggleItem(prev, opt.value, Boolean(d.checked))
-                                    )
+                                  content={
+                                    opt.isDeform
+                                      ? `${opt.kind} / ${opt.motion}`
+                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
                                   }
-                                />
+                                  relationship="label"
+                                >
+                                  <Checkbox
+                                    size="medium"
+                                    label={opt.label}
+                                    disabled={!opt.isDeform}
+                                    checked={editTargetPatches.includes(opt.value)}
+                                    onChange={(_, d) =>
+                                      setEditTargetPatches((prev) =>
+                                        toggleItem(prev, opt.value, Boolean(d.checked))
+                                      )
+                                    }
+                                  />
+                                </Tooltip>
                               ))}
                             </div>
                           </div>
@@ -1085,8 +1053,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   clamped_faces: parsedClamp,
                                   parent: editParent || "",
                                   nesting_mode: editParent ? editNesting : "root",
-                                  target_zones: [...editTargetZones],
-                                  target_patches: [...editTargetPatches]
+                                  bind: editContainerOnly
+                                    ? { kind: "container", targets: [] as string[] }
+                                    : { kind: "patches", targets: [...editTargetPatches] }
                                 };
                                 confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
                               }}
@@ -1273,9 +1242,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       const swatchColor =
                         surfaceColorMode === "patch"
                           ? getPatchColorCss(flatIdx, theme)
-                          : getRoleSwatchColor(p.role, theme);
+                          : getPatchKindColor(p.kind, p.motion, theme);
                       const disp = formatPatchDisplayName(z.name, p.name, app.zones);
-                      const roleLabel = ROLE_BADGE_LABELS[p.role] ?? p.role;
+                      const roleLabel = `${p.kind} / ${p.motion}`;
                       return (
                         <div key={visKey} className="role-assign-row">
                           <span className="tree-label">
@@ -1302,11 +1271,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             </span>
                           </span>
                           <Tooltip
-                            content={
-                              p.role === "periodic"
-                                ? "Periodic pairs are configured in Periodic Interfaces"
-                                : "Assign deformation Boundary Roles in Deform Mesh"
-                            }
+                            content="Edit patch kind, motion, periodicity, or clearances in Boundary Conditions"
                             relationship="label"
                           >
                             <span className="role-pill">{roleLabel}</span>
@@ -1318,7 +1283,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                 ))}
               </div>
               <div className="hint-text" style={{ marginTop: 4 }}>
-                Assign deformation Boundary Roles in Deform Mesh (periodic pairs in Periodic Interfaces).
+                Edit patch kind, motion, periodicity, and clearances in Boundary Conditions.
               </div>
             </FloatingMicaCard>
           )}

@@ -274,7 +274,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       [String(activeBlock.clamped_faces[0]?.[0] ?? 0), String(activeBlock.clamped_faces[0]?.[1] ?? 0)],
       [String(activeBlock.clamped_faces[1]?.[0] ?? 0), String(activeBlock.clamped_faces[1]?.[1] ?? 0)]
     ]);
-    setEditTargetZones(activeBlock.target_zones ?? []);
+    setEditTargetZones(activeBlock.bind.kind === "zones" ? [...activeBlock.bind.targets] : []);
     const nPts = activeBlock.cp_coords0.length;
     setSelectedCp((prev) => Math.min(Math.max(1, prev), Math.max(1, nPts)));
     setLocalSelectedCpIndices((prev) => prev.filter((i) => i >= 1 && i <= nPts));
@@ -314,6 +314,12 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       Math.min(intVal(newDeg[0], 3, 1), Math.min(ncp[0] - 1, 3)),
       Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))
     ];
+    const resolvedZones =
+      newTargetZones.length > 0 ? newTargetZones : (app?.zones ?? []).map((z) => z.name);
+    if (resolvedZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
     const body: Record<string, unknown> = {
       action: "create_block",
       name: newName.trim(),
@@ -323,7 +329,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       degrees: deg,
       parent: "",
       nesting_mode: "root",
-      target_zones: [...newTargetZones]
+      bind: { kind: "zones", targets: [...resolvedZones] }
     };
     if (flowpath) {
       body.bmin = [flowpath.bounds.z_min, flowpath.bounds.r_min];
@@ -348,6 +354,10 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
       [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
     ];
+    if (editTargetZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
     const payload = {
       action: "update_block",
       block_index: activeBlock.index,
@@ -360,7 +370,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       clamped_faces: clamped,
       parent: "",
       nesting_mode: "root",
-      target_zones: [...editTargetZones]
+      bind: { kind: "zones", targets: [...editTargetZones] }
     };
     confirmIfHighRes(ncp, () => onFfdAction(payload));
   };
@@ -376,6 +386,10 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
       [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
     ];
+    if (editTargetZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
     const payload = {
       action: "reinit_block",
       block_index: activeBlock.index,
@@ -384,7 +398,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       clamped_faces: clamped,
       parent: "",
       nesting_mode: "root",
-      target_zones: [...editTargetZones]
+      bind: { kind: "zones", targets: [...editTargetZones] }
     };
     confirmIfHighRes(ncp, () => onFfdAction(payload));
   };
@@ -663,26 +677,24 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                         />
                       </div>
                     </div>
-                    {multiZone && (
-                      <div className="field-stack">
-                        <span className="field-label">Target Zones (empty = all)</span>
-                        <div className="bounds-check-list" style={{ maxHeight: 72 }}>
-                          {(app?.zones ?? []).map((z) => (
-                            <Checkbox
-                              key={`n2tz-${z.zone_index}`}
-                              size="medium"
-                              label={z.name}
-                              checked={newTargetZones.includes(z.name)}
-                              onChange={(_, d) =>
-                                setNewTargetZones((prev) =>
-                                  toggleItem(prev, z.name, Boolean(d.checked))
-                                )
-                              }
-                            />
-                          ))}
-                        </div>
+                    <div className="field-stack">
+                      <span className="field-label">Bound Zones (required)</span>
+                      <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                        {(app?.zones ?? []).map((z) => (
+                          <Checkbox
+                            key={`n2tz-${z.zone_index}`}
+                            size="medium"
+                            label={z.name}
+                            checked={newTargetZones.includes(z.name)}
+                            onChange={(_, d) =>
+                              setNewTargetZones((prev) =>
+                                toggleItem(prev, z.name, Boolean(d.checked))
+                              )
+                            }
+                          />
+                        ))}
                       </div>
-                    )}
+                    </div>
                     <div className="field-row" style={{ marginBottom: 0 }}>
                       <Button
                         size="small"
@@ -834,26 +846,24 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             />
                           </div>
                         </div>
-                        {multiZone && (
-                          <div className="field-stack">
-                            <span className="field-label">Target Zones (empty = all)</span>
-                            <div className="bounds-check-list" style={{ maxHeight: 72 }}>
-                              {(app?.zones ?? []).map((z) => (
-                                <Checkbox
-                                  key={`e2tz-${z.zone_index}`}
-                                  size="medium"
-                                  label={z.name}
-                                  checked={editTargetZones.includes(z.name)}
-                                  onChange={(_, d) =>
-                                    setEditTargetZones((prev) =>
-                                      toggleItem(prev, z.name, Boolean(d.checked))
-                                    )
-                                  }
-                                />
-                              ))}
-                            </div>
+                        <div className="field-stack">
+                          <span className="field-label">Bound Zones (required)</span>
+                          <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                            {(app?.zones ?? []).map((z) => (
+                              <Checkbox
+                                key={`e2tz-${z.zone_index}`}
+                                size="medium"
+                                label={z.name}
+                                checked={editTargetZones.includes(z.name)}
+                                onChange={(_, d) =>
+                                  setEditTargetZones((prev) =>
+                                    toggleItem(prev, z.name, Boolean(d.checked))
+                                  )
+                                }
+                              />
+                            ))}
                           </div>
-                        )}
+                        </div>
                         <div className="field-row" style={{ gap: 4, marginBottom: 4 }}>
                           <ToggleButton
                             size="small"
@@ -1018,7 +1028,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             {z.name}
                           </div>
                           {z.patches
-                            .filter((p) => p.role !== "internal")
+                            .filter((p) => p.kind !== "internal")
                             .map((p) => {
                               const qual = `${z.name}:${p.name}`;
                               return (
@@ -1061,7 +1071,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             {z.name}
                           </div>
                           {z.patches
-                            .filter((p) => p.role !== "internal")
+                            .filter((p) => p.kind !== "internal")
                             .map((p) => {
                               const qual = `${z.name}:${p.name}`;
                               return (

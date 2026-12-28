@@ -27,7 +27,7 @@ import type {
   VisibilityMode
 } from "../../api/types";
 import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchKindColor } from "../../theme/cadTheme";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
@@ -67,7 +67,7 @@ export interface PatchRenameEditorProps {
   onPatchAction: (body: {
     zone_index: number;
     action:
-      | "set_role"
+      | "set_bc"
       | "rename_alias"
       | "batch_alias_prefix"
       | "merge_patches"
@@ -682,7 +682,7 @@ export function PatchRenameEditor(props: PatchRenameEditorProps) {
                           const swatchColor =
                             surfaceColorMode === "patch"
                               ? getPatchColorCss(flatIdx, theme)
-                              : getRoleSwatchColor(p.role, theme);
+                              : getPatchKindColor(p.kind, p.motion, theme);
                           const disp = formatPatchDisplayName(z.name, p.name, app.zones);
                           const vis = getPatchVisibility(
                             props.globalSurfaceMode,

@@ -20,7 +20,7 @@ import {
   reorderTabs,
   setTabCamera
 } from "../state/store";
-import { getRoleSwatchColor } from "../theme/cadTheme";
+import { getPatchKindColor } from "../theme/cadTheme";
 import { validateConnection } from "../workflow/dagValidation";
 import {
   applyGroupTransform,
@@ -56,7 +56,7 @@ const sampleApp: AppStatePayload = {
   ok: true,
   config_path: "examples/SimpleEllipsoid/config.yml",
   metadata: { name: "SimpleEllipsoid", description: "test case" },
-  zones: [{ zone_index: 1, name: "z1", n_nodes: 4, n_cells: 1, patches: [{ name: "wall", role: "moving" }] }],
+  zones: [{ zone_index: 1, name: "z1", n_nodes: 4, n_cells: 1, patches: [{ name: "wall", kind: "wall", motion: "deform" }] }],
   ref_geom: [],
   ffd: {
     name: "box",
@@ -289,7 +289,8 @@ describe("guiReducer store transitions", () => {
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, {
       type: "SET_APP_STATE",
@@ -329,7 +330,8 @@ describe("guiReducer store transitions", () => {
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, {
       type: "SET_APP_STATE",
@@ -771,7 +773,10 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: dim === 2
+        ? { kind: "zones" as const, targets: ["z1"] }
+        : { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, { type: "SET_ACTIVE_FFD_BLOCK", index: 1 });
     st = guiReducer(st, {
@@ -885,7 +890,8 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
     const mkPatch = (name: string) => ({
       name,
       cgns_patch: name,
-      role: "free" as const,
+      kind: "boundary" as const,
+      motion: "free" as const,
       partner: ""
     });
     const singleZone = [
@@ -940,8 +946,8 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
     expect(st.stageStateByTab).toEqual({});
     expect(st.stageSurfaceByTab).toEqual({});
 
-    expect(getRoleSwatchColor("moving", "light")).toBe("#E8641B");
-    expect(getRoleSwatchColor("moving", "dark")).toBe("#FB923C");
+    expect(getPatchKindColor("wall", "deform", "light")).toBe("#E8641B");
+    expect(getPatchKindColor("wall", "deform", "dark")).toBe("#FB923C");
 
     // Verify split coordinate_system and mesh_transform nodes are rejected downstream of FFD
     const ffdNode = {
@@ -1377,8 +1383,7 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       bl_weight: 0,
       untangle_weight: 0,
       grad_tol: 1e-8,
-      max_newton_iter: 1,
-      wall_patches: []
+      max_newton_iter: 1
     });
     expect(
       normalizePostSmoothing({
@@ -1387,8 +1392,7 @@ describe("Round 08 Instant Fix #2 helpers", () => {
         bl_weight: 2.5,
         untangle_weight: 250,
         grad_tol: 1e-9,
-        max_newton_iter: 40,
-        wall_patches: [" R1:Blade ", "R1:Hub", "R1:Blade", ""]
+        max_newton_iter: 40
       })
     ).toEqual({
       enabled: true,
@@ -1396,8 +1400,7 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       bl_weight: 2.5,
       untangle_weight: 250,
       grad_tol: 1e-9,
-      max_newton_iter: 40,
-      wall_patches: ["R1:Blade", "R1:Hub"]
+      max_newton_iter: 40
     });
   });
 

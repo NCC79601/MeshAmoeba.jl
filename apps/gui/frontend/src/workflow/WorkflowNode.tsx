@@ -36,7 +36,7 @@ export function renderNodeIcon(kind: WorkflowNodeKind) {
     case "mesh_transform":
     case "coordinate_transform":
       return <ArrowMove20Regular />;
-    case "periodic_interfaces":
+    case "boundary_conditions":
       return <ArrowSync20Regular />;
     case "define_2d_ffd":
       return <Grid20Regular />;

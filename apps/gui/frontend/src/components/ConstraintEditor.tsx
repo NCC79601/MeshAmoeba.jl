@@ -176,7 +176,7 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
 
   const openCreateForm = () => {
     const movingPatches = app.zones.flatMap((z) =>
-      z.patches.filter((p) => p.role === "moving").map((p) => p.name)
+      z.patches.filter((p) => p.motion === "deform").map((p) => p.name)
     );
     setEditingName(null);
     setName("");

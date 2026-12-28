@@ -49,6 +49,42 @@ export interface SymmetryPlaneInfo {
   patches: string[];
 }
 
+export type PatchKind =
+  | "wall"
+  | "boundary"
+  | "symmetry"
+  | "periodic"
+  | "internal"
+  | "hub"
+  | "shroud"
+  | "mixing_plane";
+
+export type PatchMotion = "deform" | "fixed" | "slide" | "free";
+
+export type FfdBlockBind = {
+  kind: "zones" | "patches" | "container";
+  targets: string[];
+};
+
+export interface ZoneClearanceInfo {
+  endwall: "hub" | "shroud";
+  endwall_patch?: string;
+  patches: string[];
+  mode: "preserve_baseline" | "prescribed";
+  clearance?: number | null;
+}
+
+export interface ResolvedBoundariesInfo {
+  deforming: string[];
+  sliding: string[];
+  fixed: string[];
+  periodic: string[];
+  symmetry: string[];
+  mixing_plane: string[];
+  internal: string[];
+  walls: string[];
+}
+
 export interface PostSmoothingInfo {
   enabled: boolean;
   target_scaled_jacobian: number;
@@ -56,7 +92,6 @@ export interface PostSmoothingInfo {
   untangle_weight: number;
   grad_tol: number;
   max_newton_iter: number;
-  wall_patches?: string[];
 }
 
 export interface BaselineQualityInfo {
@@ -117,7 +152,8 @@ export interface RawPatchInfo {
 
 export interface PatchInfo {
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   n_faces?: number;
   cgns_patch?: string;
   cgns_patches?: string[];
@@ -140,6 +176,7 @@ export interface ZoneInfo {
   periodicity?: PeriodicityInfo;
   periodicity_applied?: boolean;
   symmetry_planes?: SymmetryPlaneInfo[];
+  clearances?: ZoneClearanceInfo[];
 }
 
 export interface RefGeomItem {
@@ -180,28 +217,7 @@ export interface FFDBlockInfo {
   edges: [number, number][];
   boundary_curves?: number[][][];
   cp_offset: number;
-  target_zones?: string[];
-  target_patches?: string[];
-  container_only?: boolean;
-}
-
-export interface TipClearanceEntry {
-  endwall: "hub" | "shroud";
-  clearance: number | null;
-  patches: string[];
-}
-
-export interface TurbomachineryInfo {
-  tip_clearance: number | null;
-  tip_clearance_profile: number[];
-  endwall_patches: string[];
-  mixing_plane_patches: string[];
-  mixing_plane_uv: [number, number][];
-  hub_tip_patches?: string[];
-  hub_tip_clearance?: number | null;
-  shroud_tip_patches?: string[];
-  shroud_tip_clearance?: number | null;
-  tip_clearances?: TipClearanceEntry[];
+  bind: FfdBlockBind;
 }
 
 export interface DesignVarItem {
@@ -307,7 +323,7 @@ export interface AppStatePayload {
   ref_geom: RefGeomItem[];
   ffd: FFDInfo | null;
   ffd_blocks?: FFDBlockInfo[];
-  turbomachinery?: TurbomachineryInfo | null;
+  resolved_boundaries?: ResolvedBoundariesInfo;
   design_variables: DesignVarItem[];
   surface_constraints: SurfaceConstraintItem[];
   constraints: ConstraintItem[];
@@ -390,7 +406,7 @@ export type WorkflowNodeKind =
   | "coordinate_system"
   | "mesh_transform"
   | "coordinate_transform"
-  | "periodic_interfaces"
+  | "boundary_conditions"
   | "define_2d_ffd"
   | "define_3d_ffd"
   | "surface_projection"
@@ -472,7 +488,8 @@ export interface PeriodicInferResponse {
 export interface FlowpathPatch {
   zone_index: number;
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   segments: [number, number, number, number][];
 }
 
@@ -519,7 +536,8 @@ export interface EditorTab {
 
 export interface Mag2PatchRange {
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   tri_start: number;
   tri_count: number;
   edge_start?: number;
@@ -588,7 +606,6 @@ export type SelectionItem =
   | { kind: "ref_geom"; name: string }
   | { kind: "ffd" }
   | { kind: "ffd_block"; index: number }
-  | { kind: "turbomachinery" }
   | { kind: "cp"; index: number }
   | { kind: "dv"; name: string }
   | { kind: "constraint"; name: string }

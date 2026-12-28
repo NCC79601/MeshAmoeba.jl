@@ -99,7 +99,9 @@ export function MeridionalMiniOverlay(props: MeridionalMiniOverlayProps) {
   const embeddedZones = useMemo<EmbeddedZone[]>(() => {
     if (!flowpath) return [];
     const targetSet =
-      block.target_zones && block.target_zones.length > 0 ? new Set(block.target_zones) : null;
+      block.bind.kind === "zones" && block.bind.targets.length > 0
+        ? new Set(block.bind.targets)
+        : null;
     const cp0 = block.cp_coords0;
     const nCp = [block.n_cp[0] ?? 2, block.n_cp[1] ?? 2];
     const deg = [block.degrees[0] ?? 1, block.degrees[1] ?? 1];
@@ -151,7 +153,7 @@ export function MeridionalMiniOverlay(props: MeridionalMiniOverlayProps) {
         shroudPts: zd.shroud_curve.map((pt) => embed(pt[0], pt[1], allowWarp))
       };
     });
-  }, [flowpath, block.cp_coords0, block.n_cp, block.degrees, block.target_zones]);
+  }, [flowpath, block.cp_coords0, block.n_cp, block.degrees, block.bind]);
 
   const computeTransform = useCallback(() => {
     let minZ = Infinity;
