@@ -200,28 +200,67 @@ function _build_blade_ift_cache(
                 tan = SVector{2, T}(J0[1, ax], J0[2, ax])
                 t_val = xi_b[ax]
                 if t_val > eps_b && t_val < one(T) - eps_b
-                    tp = min(one(T), t_val + eps_t)
-                    tm = max(zero(T), t_val - eps_t)
-                    if tp > tm
-                        xip = ax == 1 ? SVector{2, T}(tp, xi_b[2]) :
-                              SVector{2, T}(xi_b[1], tp)
-                        xim = ax == 1 ? SVector{2, T}(tm, xi_b[2]) :
-                              SVector{2, T}(xi_b[1], tm)
-                        _, Jp = _eval_ffd_val_and_jac(plan.blk0, xip)
-                        _, Jm = _eval_ffd_val_and_jac(plan.blk0, xim)
-                        d2p = (SVector{2, T}(Jp[1, ax], Jp[2, ax]) -
-                               SVector{2, T}(Jm[1, ax], Jm[2, ax])) / (tp - tm)
-                        tan_sq = dot(tan, tan)
-                        denom = tan_sq - dot(q - p0, d2p)
-                        if tan_sq > T(1.0e-24) && abs(denom) > T(1.0e-12) * tan_sq
-                            g_t_b[k] = tan / denom
-                        end
+                    d2p = _eval_ffd_d2_axis(plan.blk0, xi_b, ax)
+                    tan_sq = dot(tan, tan)
+                    denom = tan_sq - dot(q - p0, d2p)
+                    if tan_sq > T(1.0e-24) && abs(denom) > T(1.0e-12) * tan_sq
+                        g_t_b[k] = tan / denom
                     end
                 end
             end
         end
     end
     return _F2DIFTCache{T}(q_star, xi_star, is_ext, ext_ax, J0_inv, g_t_b)
+end
+
+@inline function _eval_ffd_d2_axis(
+        ffd::BSplineFFD{2, T}, xi::SVector{2, T}, ax::Int
+)::SVector{2, T} where {T <: AbstractFloat}
+    pu, pv = ffd.degrees[1], ffd.degrees[2]
+    ku, kv = ffd.knots[1], ffd.knots[2]
+    cp = ffd.control_points
+    nu, nv = size(cp, 2), size(cp, 3)
+    su = find_span(nu, pu, xi[1], ku)
+    sv = find_span(nv, pv, xi[2], kv)
+    if ax == 1
+        pu < 2 && return zero(SVector{2, T})
+        du = MMatrix{3, _MAX_BSPLINE_DEGREE + 1, T}(undef)
+        Nv = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
+        ders_basis_funs!(du, su, xi[1], pu, 2, ku)
+        basis_funs!(Nv, sv, xi[2], pv, kv)
+        d2x = zero(T)
+        d2y = zero(T)
+        @inbounds for j in 0:pv
+            nj = Nv[j + 1]
+            ij = sv - pv + j
+            for i in 0:pu
+                w = du[3, i + 1] * nj
+                ii = su - pu + i
+                d2x += w * cp[1, ii, ij]
+                d2y += w * cp[2, ii, ij]
+            end
+        end
+        return SVector{2, T}(d2x, d2y)
+    else
+        pv < 2 && return zero(SVector{2, T})
+        Nu = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
+        dv = MMatrix{3, _MAX_BSPLINE_DEGREE + 1, T}(undef)
+        basis_funs!(Nu, su, xi[1], pu, ku)
+        ders_basis_funs!(dv, sv, xi[2], pv, 2, kv)
+        d2x = zero(T)
+        d2y = zero(T)
+        @inbounds for j in 0:pv
+            dj = dv[3, j + 1]
+            ij = sv - pv + j
+            for i in 0:pu
+                w = Nu[i + 1] * dj
+                ii = su - pu + i
+                d2x += w * cp[1, ii, ij]
+                d2y += w * cp[2, ii, ij]
+            end
+        end
+        return SVector{2, T}(d2x, d2y)
+    end
 end
 
 @inline function _compute_blade_dh(

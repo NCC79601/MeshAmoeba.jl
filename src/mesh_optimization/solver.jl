@@ -242,9 +242,8 @@ function _mo_newton_stage!(
     similar(H_blocks)
     t_asm = t_fac = t_spmv = t_sol = zero(T)
     ts = time_ns()
-    _mo_eval_energy_grad!(g, X_buf, fill(zero(SVector{3, T}), nf), stage, plan, w_det)
-    g0_norm = max(_mo_vec_norm(g), _mo_vec_norm(stage.rhs_free), T(1.0e-30))
     E, n_act = _mo_eval_energy_grad!(g, X_buf, d, stage, plan, w_det)
+    g0_norm = max(_mo_vec_norm(g), _mo_vec_norm(stage.rhs_free), T(1.0e-30))
     t_asm += T((time_ns() - ts) * 1.0e-9)
     g_stop = max(gtol * g0_norm, stage.g_floor)
     damp = ic0_shift = zero(T)
@@ -640,10 +639,18 @@ function _post_smooth_solve_slide!(
     H_blocks = Vector{SMatrix{3, 3, T, 9}}(undef, length(plan.csr_rowval))
 
     g0 = Vector{SVector{3, T}}(undef, nf)
-    _, n_act0 = _mo_eval_energy_grad_slide!(
-        g0, X_out, sl, d, u_cur, th_cur, stage, plan, w_det
+    # Compute Stage-0 reference norm purely at wd = 0 so a large barrier gradient at XA
+    # cannot short-circuit the warm-up solve or cause barrier stages to exit prematurely.
+    _mo_eval_energy_grad_slide!(
+        g0, X_out, sl, d, u_cur, th_cur, stage, plan, zero(T)
     )
-    g0_ref = max(_mo_vec_norm(g0), T(1.0e-30))
+    g0_warm = max(_mo_vec_norm(g0), T(1.0e-30))
+    n_act0 = 0
+    if w_det > zero(T)
+        _, n_act0 = _mo_eval_energy_grad_slide!(
+            g0, X_out, sl, d, u_cur, th_cur, stage, plan, w_det
+        )
+    end
     _mo_assemble_L_slide_blocks!(sl, stage, plan)
     ras = _mo_build_block_ras(sl.L_slide_blocks, plan, XA; n_subdomains = n_subdomains)
     kw = _mo_alloc_krylov_work(nf, ras)
@@ -653,7 +660,7 @@ function _post_smooth_solve_slide!(
     status, tot_newt, tot_cg, grel, n_act_last, ic0_shift, t_asm,
     t_fac, t_spmv, t_sol = _mo_newton_stage_slide!(
         d, u_cur, th_cur, sl, stage, ras, kw, H_blocks, plan, zero(T);
-        g0_ref = g0_ref, gtol = warm_gtol, max_newton = warm_max
+        g0_ref = g0_warm, gtol = warm_gtol, max_newton = warm_max
     )
     if w_det > zero(T)
         _, n_act = _mo_eval_energy_grad_slide!(
@@ -667,11 +674,14 @@ function _post_smooth_solve_slide!(
                 (w_det, gtol, opts.max_newton_iter, 300)) :
                      ((w_det, gtol, opts.max_newton_iter, 300),)
             for (wd_s, gt_s, mn_s, mc_s) in stages
+                # Use stage-local normalization on intermediate stages so barrier ramp-up
+                # starts cleanly; normalize the final stage against the barrier-free g0_warm.
+                gref_s = (wd_s < w_det) ? zero(T) : g0_warm
                 status, ni, ci, grel, n_act_last, ic0_shift, ta,
                 tf, tsp,
                 tso = _mo_newton_stage_slide!(
                     d, u_cur, th_cur, sl, stage, ras, kw, H_blocks, plan, wd_s;
-                    g0_ref = g0_ref, gtol = gt_s, max_newton = mn_s, max_cg = mc_s
+                    g0_ref = gref_s, gtol = gt_s, max_newton = mn_s, max_cg = mc_s
                 )
                 tot_newt += ni
                 tot_cg += ci

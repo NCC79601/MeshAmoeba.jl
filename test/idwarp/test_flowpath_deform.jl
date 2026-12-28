@@ -685,4 +685,31 @@ end
             b2 + ((1.0 - b2) / (1.0 - a2)) * (0.95 - a2); atol = 1.0e-14
         )
     end
+
+    @testset "Analytic _eval_ffd_d2_axis matches central FD" begin
+        blk2 = create_box_ffd(
+            "d2test", SVector(-0.1, 0.1), SVector(0.5, 0.6), (4, 4); degrees = (3, 3)
+        )
+        cp = copy(blk2.control_points)
+        for j in axes(cp, 3), i in axes(cp, 2)
+            u_f = (i - 1) / (size(cp, 2) - 1)
+            v_f = (j - 1) / (size(cp, 3) - 1)
+            cp[1, i, j] += 0.04 * sin(pi * u_f) * (0.5 + v_f)
+            cp[2, i, j] += 0.05 * cos(pi * v_f) * u_f^2
+        end
+        blk_c = BSplineFFD{2, Float64}(
+            blk2.name, blk2.degrees, blk2.knots, cp, blk2.clamped_faces
+        )
+        xi = SVector(0.37, 0.62)
+        h = 1.0e-6
+        for ax in (1, 2)
+            d2_an = MeshAmoeba._eval_ffd_d2_axis(blk_c, xi, ax)
+            xip = ax == 1 ? SVector(xi[1] + h, xi[2]) : SVector(xi[1], xi[2] + h)
+            xim = ax == 1 ? SVector(xi[1] - h, xi[2]) : SVector(xi[1], xi[2] - h)
+            _, Jp = MeshAmoeba._eval_ffd_val_and_jac(blk_c, xip)
+            _, Jm = MeshAmoeba._eval_ffd_val_and_jac(blk_c, xim)
+            d2_fd = (SVector(Jp[1, ax], Jp[2, ax]) - SVector(Jm[1, ax], Jm[2, ax])) / (2h)
+            @test isapprox(d2_an, d2_fd; atol = 1.0e-8, rtol = 1.0e-8)
+        end
+    end
 end

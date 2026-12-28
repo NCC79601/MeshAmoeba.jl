@@ -19,7 +19,8 @@
     sym = topo.symmetry
     n_grp = n_group_elements(sym)
 
-    stack = MVector{64, Int}(undef)
+    stack_nid = MVector{64, Int}(undef)
+    stack_w = MVector{64, T}(undef)
     num_acc = zero(SVector{Dim, T})
     dnum_acc = zero(SVector{Dim, T})
     den_acc = zero(T)
@@ -29,59 +30,71 @@
         num_g = zero(SVector{Dim, T})
         dnum_g = zero(SVector{Dim, T})
         sp = 1
-        stack[1] = 1
+        stack_nid[1] = 1
+        stack_w[1] = one(T)
         while sp > 0
-            nid = stack[sp]
+            nid = stack_nid[sp]
+            w_cur = stack_w[sp]
             sp -= 1
             c = tree_centroid[nid]
             dc = xq - c
             d_sq = dot(dc, dc)
-            l = left[nid]
-            if l == 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                for idx in sidx[nid]:eidx[nid]
-                    s = perm[idx]
-                    xs0 = _load_col_sv(x_surf0, s, Val(Dim))
-                    dx = xq - xs0
-                    dp_sq = dot(dx, dx)
-                    if dp_sq <= floatmin(T)
-                        disp = M_surf[s] * xs0 + b_surf[s] - xs0
-                        ddisp = (dM_surf === nothing ? zero(SMatrix{Dim, Dim, T, D2}) :
-                                 dM_surf[s]) * xs0 +
-                                (db_surf === nothing ? zero(SVector{Dim, T}) : db_surf[s])
-                        return (x0 + group_rotate_numerator(sym, g, disp),
-                            group_rotate_numerator(sym, g, ddisp), -one(T))
+            s_lump = _idw_tree_lump_weight(d_sq, tree_rcut_sq[nid])
+            if s_lump > zero(T)
+                win = group_window_weight(sym, g, x0, c)
+                if win > zero(T)
+                    w = (w_cur * s_lump) *
+                        (weighted ? tree_area[nid] : T(tree_count[nid])) *
+                        win * idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
+                    num_g += w * (M_tree[nid] * xq + b_tree[nid] - xq)
+                    if dM_tree !== nothing
+                        dnum_g += w * (dM_tree[nid] * xq)
                     end
-                    win = group_window_weight(sym, g, x0, xs0)
-                    win <= zero(T) && continue
-                    w = (weighted ? area0[s] : one(T)) * win *
-                        idw_distance_weight(dp_sq, L_def, alpha, a_exp, b_exp)
-                    num_g += w * (M_surf[s] * xq + b_surf[s] - xq)
-                    if dM_surf !== nothing
-                        dnum_g += w * (dM_surf[s] * xq)
-                    end
-                    if db_surf !== nothing
-                        dnum_g += w * db_surf[s]
+                    if db_tree !== nothing
+                        dnum_g += w * db_tree[nid]
                     end
                     den_acc += w
                 end
-            elseif l != 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                sp += 1
-                stack[sp] = right[nid]
-                sp += 1
-                stack[sp] = l
-            else
-                win = group_window_weight(sym, g, x0, c)
-                win <= zero(T) && continue
-                w = (weighted ? tree_area[nid] : T(tree_count[nid])) * win *
-                    idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
-                num_g += w * (M_tree[nid] * xq + b_tree[nid] - xq)
-                if dM_tree !== nothing
-                    dnum_g += w * (dM_tree[nid] * xq)
+            end
+            w_rem = w_cur * (one(T) - s_lump)
+            if w_rem > zero(T)
+                l = left[nid]
+                if l == 0
+                    for idx in sidx[nid]:eidx[nid]
+                        s = perm[idx]
+                        xs0 = _load_col_sv(x_surf0, s, Val(Dim))
+                        dx = xq - xs0
+                        dp_sq = dot(dx, dx)
+                        if dp_sq <= floatmin(T)
+                            disp = M_surf[s] * xs0 + b_surf[s] - xs0
+                            ddisp = (dM_surf === nothing ? zero(SMatrix{Dim, Dim, T, D2}) :
+                                     dM_surf[s]) * xs0 +
+                                    (db_surf === nothing ? zero(SVector{Dim, T}) :
+                                     db_surf[s])
+                            return (x0 + group_rotate_numerator(sym, g, disp),
+                                group_rotate_numerator(sym, g, ddisp), -one(T))
+                        end
+                        win = group_window_weight(sym, g, x0, xs0)
+                        win <= zero(T) && continue
+                        w = w_rem * (weighted ? area0[s] : one(T)) * win *
+                            idw_distance_weight(dp_sq, L_def, alpha, a_exp, b_exp)
+                        num_g += w * (M_surf[s] * xq + b_surf[s] - xq)
+                        if dM_surf !== nothing
+                            dnum_g += w * (dM_surf[s] * xq)
+                        end
+                        if db_surf !== nothing
+                            dnum_g += w * db_surf[s]
+                        end
+                        den_acc += w
+                    end
+                else
+                    sp += 1
+                    stack_nid[sp] = right[nid]
+                    stack_w[sp] = w_rem
+                    sp += 1
+                    stack_nid[sp] = l
+                    stack_w[sp] = w_rem
                 end
-                if db_tree !== nothing
-                    dnum_g += w * db_tree[nid]
-                end
-                den_acc += w
             end
         end
         num_acc += group_rotate_numerator(sym, g, num_g)
@@ -113,9 +126,10 @@ end
     weighted = topo.pushup_mode == :area_weighted
     sym = topo.symmetry
     n_grp = n_group_elements(sym)
-    stack = MVector{64, Int}(undef)
+    shell_mul = T(_IDW_TREE_SHELL_MUL)
 
     if den_v < zero(T)
+        stack = MVector{64, Int}(undef)
         @inbounds for g in 1:n_grp
             xq = group_transform_query(sym, g, x0)
             sp = 1
@@ -127,69 +141,84 @@ end
                 dc = xq - c
                 d_sq = dot(dc, dc)
                 l = left[nid]
-                if l == 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                    for idx in sidx[nid]:eidx[nid]
-                        s = perm[idx]
-                        xs0 = _load_col_sv(x_surf0, s, Val(Dim))
-                        dx = xq - xs0
-                        if dot(dx, dx) <= floatmin(T)
-                            gg = group_rotate_numerator_adj(sym, g, gx)
-                            dM_surf !== nothing && (dM_surf[s] += gg * transpose(xs0))
-                            db_surf !== nothing && (db_surf[s] += gg)
-                            return nothing
+                if d_sq <= floatmin(T) || d_sq < shell_mul * tree_rcut_sq[nid]
+                    if l == 0
+                        for idx in sidx[nid]:eidx[nid]
+                            s = perm[idx]
+                            xs0 = _load_col_sv(x_surf0, s, Val(Dim))
+                            dx = xq - xs0
+                            if dot(dx, dx) <= floatmin(T)
+                                gg = group_rotate_numerator_adj(sym, g, gx)
+                                dM_surf !== nothing && (dM_surf[s] += gg * transpose(xs0))
+                                db_surf !== nothing && (db_surf[s] += gg)
+                                return nothing
+                            end
                         end
+                    else
+                        sp += 1
+                        stack[sp] = right[nid]
+                        sp += 1
+                        stack[sp] = l
                     end
-                elseif l != 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                    sp += 1
-                    stack[sp] = right[nid]
-                    sp += 1
-                    stack[sp] = l
                 end
             end
         end
         return nothing
     end
 
+    stack_nid = MVector{64, Int}(undef)
+    stack_w = MVector{64, T}(undef)
     g_num = gx / den_v
     @inbounds for g in 1:n_grp
         xq = group_transform_query(sym, g, x0)
         gg = group_rotate_numerator_adj(sym, g, g_num)
         sp = 1
-        stack[1] = 1
+        stack_nid[1] = 1
+        stack_w[1] = one(T)
         while sp > 0
-            nid = stack[sp]
+            nid = stack_nid[sp]
+            w_cur = stack_w[sp]
             sp -= 1
             c = tree_centroid[nid]
             dc = xq - c
             d_sq = dot(dc, dc)
-            l = left[nid]
-            if l == 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                for idx in sidx[nid]:eidx[nid]
-                    s = perm[idx]
-                    xs0 = _load_col_sv(x_surf0, s, Val(Dim))
-                    dx = xq - xs0
-                    dp_sq = dot(dx, dx)
-                    win = group_window_weight(sym, g, x0, xs0)
-                    win <= zero(T) && continue
-                    w = (weighted ? area0[s] : one(T)) * win *
-                        idw_distance_weight(dp_sq, L_def, alpha, a_exp, b_exp)
-                    wg = w * gg
-                    dM_surf !== nothing && (dM_surf[s] += wg * transpose(xq))
-                    db_surf !== nothing && (db_surf[s] += wg)
-                end
-            elseif l != 0 && (d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid])
-                sp += 1
-                stack[sp] = right[nid]
-                sp += 1
-                stack[sp] = l
-            else
+            s_lump = _idw_tree_lump_weight(d_sq, tree_rcut_sq[nid])
+            if s_lump > zero(T)
                 win = group_window_weight(sym, g, x0, c)
-                win <= zero(T) && continue
-                w = (weighted ? tree_area[nid] : T(tree_count[nid])) * win *
-                    idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
-                wg = w * gg
-                dM_tree !== nothing && (dM_tree[nid] += wg * transpose(xq))
-                db_tree !== nothing && (db_tree[nid] += wg)
+                if win > zero(T)
+                    w = (w_cur * s_lump) *
+                        (weighted ? tree_area[nid] : T(tree_count[nid])) *
+                        win * idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
+                    wg = w * gg
+                    dM_tree !== nothing && (dM_tree[nid] += wg * transpose(xq))
+                    db_tree !== nothing && (db_tree[nid] += wg)
+                end
+            end
+            w_rem = w_cur * (one(T) - s_lump)
+            if w_rem > zero(T)
+                l = left[nid]
+                if l == 0
+                    for idx in sidx[nid]:eidx[nid]
+                        s = perm[idx]
+                        xs0 = _load_col_sv(x_surf0, s, Val(Dim))
+                        dx = xq - xs0
+                        dp_sq = dot(dx, dx)
+                        win = group_window_weight(sym, g, x0, xs0)
+                        win <= zero(T) && continue
+                        w = w_rem * (weighted ? area0[s] : one(T)) * win *
+                            idw_distance_weight(dp_sq, L_def, alpha, a_exp, b_exp)
+                        wg = w * gg
+                        dM_surf !== nothing && (dM_surf[s] += wg * transpose(xq))
+                        db_surf !== nothing && (db_surf[s] += wg)
+                    end
+                else
+                    sp += 1
+                    stack_nid[sp] = right[nid]
+                    stack_w[sp] = w_rem
+                    sp += 1
+                    stack_nid[sp] = l
+                    stack_w[sp] = w_rem
+                end
             end
         end
     end

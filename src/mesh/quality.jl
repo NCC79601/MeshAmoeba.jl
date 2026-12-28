@@ -344,3 +344,233 @@ Compute `ZoneQualityReport{T}` for every zone in `mesh`.
 function compute_mesh_quality(mesh::DeformableMesh{T}) where {T <: AbstractFloat}
     return ZoneQualityReport{T}[compute_zone_quality(z) for z in mesh.zones]
 end
+
+"""
+    BaselineRepairReport{T <: AbstractFloat}
+
+Summary returned by [`repair_baseline_mesh!`](@ref).
+"""
+struct BaselineRepairReport{T <: AbstractFloat}
+    n_bad_cells_before::Int
+    n_bad_cells_after::Int
+    min_sj_before::T
+    min_sj_after::T
+    n_moved_verts::Int
+    max_disp::T
+    repaired::Bool
+end
+
+function _incident_min_sj(
+        zone::UnstructuredZone{T}, inc::Vector{Int}
+)::Tuple{T, Bool} where {T <: AbstractFloat}
+    msj = typemax(T)
+    all_pos_vol = true
+    @inbounds for c in inc
+        sj, _ = _cell_corner_stats(zone, c)
+        sj < msj && (msj = sj)
+        if cell_volume(zone, c) <= zero(T)
+            all_pos_vol = false
+        end
+    end
+    return msj, all_pos_vol
+end
+
+"""
+    repair_baseline_mesh!(zone::UnstructuredZone{T}; max_iters=30, target_sj=T(0.02)) -> BaselineRepairReport{T}
+
+Repair isolated non-positive baseline cells (`min_sj <= 0` or `cell_volume <= 0`) by
+adjusting strictly interior vertices in the 1-ring of invalid cells while leaving all
+boundary patch vertices untouched. Each accepted vertex move strictly improves the
+worst corner scaled Jacobian over its incident cells and preserves strictly positive
+signed cell volumes.
+"""
+function repair_baseline_mesh!(
+        zone::UnstructuredZone{T};
+        max_iters::Int = 30,
+        target_sj::T = T(0.02)
+)::BaselineRepairReport{T} where {T <: AbstractFloat}
+    nv = n_nodes(zone)
+    nc = n_cells(zone)
+    if nc == 0 || nv == 0
+        return BaselineRepairReport{T}(0, 0, zero(T), zero(T), 0, zero(T), true)
+    end
+
+    is_bnd = falses(nv)
+    for (_, patch) in zone.patches
+        @inbounds for v in patch.face_nodes
+            1 <= v <= nv && (is_bnd[v] = true)
+        end
+    end
+
+    v_cells = [Int[] for _ in 1:nv]
+    bad_cells = Int[]
+    min_sj_before = typemax(T)
+    @inbounds for c in 1:nc
+        for v in cell_vertices(zone, c)
+            push!(v_cells[v], c)
+        end
+        sj, _ = _cell_corner_stats(zone, c)
+        sj < min_sj_before && (min_sj_before = sj)
+        if sj <= zero(T) || cell_volume(zone, c) <= zero(T)
+            push!(bad_cells, c)
+        end
+    end
+    n_bad_before = length(bad_cells)
+    if n_bad_before == 0
+        return BaselineRepairReport{T}(
+            0, 0, min_sj_before, min_sj_before, 0, zero(T), true
+        )
+    end
+
+    X0 = copy(zone.coords)
+    cand_set = Set{Int}()
+    for c in bad_cells
+        for v in cell_vertices(zone, c)
+            !is_bnd[v] && push!(cand_set, v)
+        end
+    end
+    cands = sort!(collect(cand_set))
+    v_nbrs = Dict{Int, Vector{Int}}()
+    for v in cands
+        ns = Set{Int}()
+        for c in v_cells[v]
+            for u in cell_vertices(zone, c)
+                u != v && push!(ns, u)
+            end
+        end
+        v_nbrs[v] = sort!(collect(ns))
+    end
+
+    X = zone.coords
+    for _ in 1:max_iters
+        still_bad = 0
+        for c in bad_cells
+            sj, _ = _cell_corner_stats(zone, c)
+            if sj < target_sj || cell_volume(zone, c) <= zero(T)
+                still_bad += 1
+            end
+        end
+        still_bad == 0 && break
+
+        any_improved = false
+        for v in cands
+            inc = v_cells[v]
+            nbrs = v_nbrs[v]
+            isempty(nbrs) && continue
+            cur_sj, cur_pos_vol = _incident_min_sj(zone, inc)
+            (cur_sj >= target_sj && cur_pos_vol) && continue
+
+            p_cur = SVector{3, T}(X[1, v], X[2, v], X[3, v])
+            p_avg = zero(SVector{3, T})
+            h_scale = typemax(T)
+            @inbounds for u in nbrs
+                pu = SVector{3, T}(X[1, u], X[2, u], X[3, u])
+                p_avg += pu
+                d = norm(pu - p_cur)
+                d > zero(T) && d < h_scale && (h_scale = d)
+            end
+            p_avg /= T(length(nbrs))
+            if !isfinite(h_scale) || h_scale == typemax(T)
+                h_scale = max(norm(p_avg - p_cur), T(1.0e-6))
+            end
+
+            best_sj = cur_sj
+            best_vol_ok = cur_pos_vol
+            best_p = p_cur
+
+            # Try damped pull toward neighbor centroid.
+            dc = p_avg - p_cur
+            if norm(dc) > T(1.0e-30)
+                for alpha in (T(0.5), T(0.25), T(0.1), T(0.05), T(0.01))
+                    pt = p_cur + alpha * dc
+                    X[1, v] = pt[1]
+                    X[2, v] = pt[2]
+                    X[3, v] = pt[3]
+                    tsj, tvol = _incident_min_sj(zone, inc)
+                    if (tvol && !best_vol_ok) || (tvol == best_vol_ok && tsj > best_sj)
+                        best_sj = tsj
+                        best_vol_ok = tvol
+                        best_p = pt
+                    end
+                end
+                X[1, v] = p_cur[1]
+                X[2, v] = p_cur[2]
+                X[3, v] = p_cur[3]
+            end
+
+            # Try central finite-difference ascent of the worst incident corner Jacobian.
+            eps_fd = max(T(1.0e-5) * h_scale, T(1.0e-9))
+            g = zero(SVector{3, T})
+            gx = zero(T)
+            gy = zero(T)
+            gz = zero(T)
+            for ax in 1:3
+                X[ax, v] = p_cur[ax] + eps_fd
+                sp, _ = _incident_min_sj(zone, inc)
+                X[ax, v] = p_cur[ax] - eps_fd
+                sm, _ = _incident_min_sj(zone, inc)
+                X[ax, v] = p_cur[ax]
+                da = (sp - sm) / (T(2) * eps_fd)
+                ax == 1 && (gx = da)
+                ax == 2 && (gy = da)
+                ax == 3 && (gz = da)
+            end
+            g = SVector{3, T}(gx, gy, gz)
+            gn = norm(g)
+            if gn > T(1.0e-30)
+                dir = g / gn
+                for frac in (T(0.25), T(0.1), T(0.05), T(0.02), T(0.005), T(0.001))
+                    pt = p_cur + (frac * h_scale) * dir
+                    X[1, v] = pt[1]
+                    X[2, v] = pt[2]
+                    X[3, v] = pt[3]
+                    tsj, tvol = _incident_min_sj(zone, inc)
+                    if (tvol && !best_vol_ok) || (tvol == best_vol_ok && tsj > best_sj)
+                        best_sj = tsj
+                        best_vol_ok = tvol
+                        best_p = pt
+                    end
+                end
+            end
+
+            if (best_vol_ok && !cur_pos_vol) ||
+               (best_vol_ok == cur_pos_vol && best_sj > cur_sj + T(1.0e-12))
+                X[1, v] = best_p[1]
+                X[2, v] = best_p[2]
+                X[3, v] = best_p[3]
+                any_improved = true
+            else
+                X[1, v] = p_cur[1]
+                X[2, v] = p_cur[2]
+                X[3, v] = p_cur[3]
+            end
+        end
+        any_improved || break
+    end
+
+    n_bad_after = 0
+    min_sj_after = typemax(T)
+    @inbounds for c in 1:nc
+        sj, _ = _cell_corner_stats(zone, c)
+        sj < min_sj_after && (min_sj_after = sj)
+        if sj <= zero(T) || cell_volume(zone, c) <= zero(T)
+            n_bad_after += 1
+        end
+    end
+    n_moved = 0
+    max_disp = zero(T)
+    @inbounds for v in cands
+        dx = X[1, v] - X0[1, v]
+        dy = X[2, v] - X0[2, v]
+        dz = X[3, v] - X0[3, v]
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d > zero(T)
+            n_moved += 1
+            d > max_disp && (max_disp = d)
+        end
+    end
+    return BaselineRepairReport{T}(
+        n_bad_before, n_bad_after, min_sj_before, min_sj_after,
+        n_moved, max_disp, n_bad_after == 0
+    )
+end

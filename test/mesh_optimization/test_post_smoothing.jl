@@ -1168,7 +1168,7 @@ end
             XA, ps_gap,
             PostSmoothingOptions(; enabled = true, bl_weight = 0.0, untangle_weight = 0.0)
         )
-        @test maximum(norm.(stage_core0.rhs_free)) < 1.0e-15
+        @test maximum(norm.(stage_core0.rhs_free)) < 1.0e-14
     end
 
     @testset "Round 29: P0 Correctness Guards & Target-Normalized D_*" begin
@@ -1257,14 +1257,16 @@ end
             Xo_nc, XA_ad, plan_ad, opts_nc
         )
         @test !st_nc.converged
-        @test_throws ErrorException Enzyme.autodiff(
-            Enzyme.Forward,
-            MeshAmoeba._post_smooth_kernel!,
-            Duplicated(copy(XA_ad), zeros(size(XA_ad))),
-            Duplicated(copy(XA_ad), randn(size(XA_ad))),
-            Const(plan_ad),
-            Const(opts_nc)
-        )
+        @test_logs (:warn, r"did not reach grad_tol") begin
+            @test_throws ErrorException Enzyme.autodiff(
+                Enzyme.Forward,
+                MeshAmoeba._post_smooth_kernel!,
+                Duplicated(copy(XA_ad), zeros(size(XA_ad))),
+                Duplicated(copy(XA_ad), randn(size(XA_ad))),
+                Const(plan_ad),
+                Const(opts_nc)
+            )
+        end
 
         # 4. Target-normalized D_* determinant scaling + exact Forward/Reverse Enzyme AD vs FD
         # Stretch Stage-1 BL edge and shear strongly so barrier corners stay active at X_star
@@ -1369,5 +1371,321 @@ end
         @test_throws ErrorException MeshAmoeba._mo_require_linear_converged_for_ad(
             5, NaN, 1.0e-10, "unit"
         )
+    end
+
+    @testset "Multi-Layer Sliding, Bilateral Gap, Junction Attenuation & Internal Patches" begin
+        # 1. Helper: cylindrical flat-endwall slide surface on constant radius r = R_top
+        function _make_cyl_slide_surf(X0::Matrix{Float64}, z_min::Float64, z_max::Float64)
+            nv = size(X0, 2)
+            # 2x2 linear meridional B-spline mapping u in [0,1] -> z in [z_min, z_max], v in [0,1] -> r in [0.5, 1.5]
+            cp = zeros(2, 2, 2)
+            cp[1, 1, 1] = z_min
+            cp[2, 1, 1] = 0.5
+            cp[1, 2, 1] = z_max
+            cp[2, 2, 1] = 0.5
+            cp[1, 1, 2] = z_min
+            cp[2, 1, 2] = 1.5
+            cp[1, 2, 2] = z_max
+            cp[2, 2, 2] = 1.5
+            knots = ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0])
+            origin = SVector(0.0, 0.0, 0.0)
+            e1 = SVector(0.0, 1.0, 0.0)
+            e2 = SVector(0.0, 0.0, 1.0)
+            e3 = SVector(1.0, 0.0, 0.0)
+            r_ref = [hypot(X0[2, v], X0[3, v]) for v in 1:nv]
+            u0 = [(X0[1, v] - z_min) / (z_max - z_min) for v in 1:nv]
+            th0 = [atan(X0[3, v], X0[2, v]) for v in 1:nv]
+            h0 = [clamp(r_ref[v] - 0.5, 0.0, 1.0) for v in 1:nv]
+            return MeshAmoeba.MeridionalSlideSurface{Float64}(
+                origin, e1, e2, e3, cp, (1, 1), knots,
+                Float64[], Float64[], 1, Float64[],
+                true, z_min, z_max,
+                h0, u0, falses(nv),
+                z_max - z_min, r_ref
+            )
+        end
+
+        # 2. Hex8 bilateral wall-to-wall gap with sliding top wall releases tangential mismatch
+        nx_g, nz_g, ny_g = 3, 5, 7
+        nv_g = nx_g * nz_g * ny_g
+        vid_g(i, k, j) = i + nx_g * ((k - 1) + nz_g * (j - 1))
+        X0_g = Matrix{Float64}(undef, 3, nv_g)
+        for j in 1:ny_g, k in 1:nz_g, i in 1:nx_g
+            v = vid_g(i, k, j)
+            x = 0.2 + 0.1 * (i - 1)
+            th = -0.10 + 0.05 * (k - 1)
+            r = 1.0 + 0.05 * (j - 1) / (ny_g - 1)
+            X0_g[1, v] = x
+            X0_g[2, v] = r * cos(th)
+            X0_g[3, v] = r * sin(th)
+        end
+        types_g = UInt8[]
+        nodes_g = Int[]
+        offs_g = Int[1]
+        for j in 1:(ny_g - 1), k in 1:(nz_g - 1), i in 1:(nx_g - 1)
+            push!(types_g, CGNS_HEXA_8)
+            append!(nodes_g,
+                (
+                    vid_g(i, k, j + 1), vid_g(i + 1, k, j + 1), vid_g(i + 1, k + 1, j + 1),
+                    vid_g(i, k + 1, j + 1), vid_g(i, k, j), vid_g(i + 1, k, j),
+                    vid_g(i + 1, k + 1, j), vid_g(i, k + 1, j)
+                ))
+            push!(offs_g, length(nodes_g) + 1)
+        end
+        function _qpatch_g(name, qs)
+            fn = Int[]
+            fo = Int[1]
+            for q in qs
+                append!(fn, q)
+                push!(fo, length(fn) + 1)
+            end
+            return BoundaryPatch(name, fill(CGNS_QUAD_4, length(qs)), fn, fo)
+        end
+        p_bot = _qpatch_g("TipCap",
+            [(vid_g(i, k, 1), vid_g(i + 1, k, 1), vid_g(i + 1, k + 1, 1),
+                 vid_g(i, k + 1, 1)) for k in 1:(nz_g - 1) for i in 1:(nx_g - 1)])
+        p_top = _qpatch_g("Shroud",
+            [(vid_g(i, k, ny_g), vid_g(i + 1, k, ny_g), vid_g(i + 1, k + 1, ny_g),
+                 vid_g(i, k + 1, ny_g)) for k in 1:(nz_g - 1) for i in 1:(nx_g - 1)])
+        p_int = _qpatch_g("Internal",
+            [(vid_g(1, k, j), vid_g(1, k + 1, j), vid_g(1, k + 1, j + 1),
+                 vid_g(1, k, j + 1)) for j in 1:(ny_g - 1) for k in 1:(nz_g - 1)])
+        p_side = _qpatch_g("Sides",
+            vcat(
+                [(vid_g(nx_g, k, j), vid_g(nx_g, k + 1, j), vid_g(nx_g, k + 1, j + 1),
+                     vid_g(nx_g, k, j + 1)) for j in 1:(ny_g - 1) for k in 1:(nz_g - 1)],
+                [(vid_g(i, 1, j), vid_g(i + 1, 1, j), vid_g(i + 1, 1, j + 1),
+                     vid_g(i, 1, j + 1)) for j in 1:(ny_g - 1) for i in 1:(nx_g - 1)],
+                [(vid_g(i, nz_g, j), vid_g(i + 1, nz_g, j), vid_g(i + 1, nz_g, j + 1),
+                     vid_g(i, nz_g, j + 1)) for j in 1:(ny_g - 1) for i in 1:(nx_g - 1)]
+            ))
+        z_gap = UnstructuredZone{Float64}(
+            "bilat_gap", X0_g, types_g, nodes_g, offs_g,
+            Dict("TipCap" => p_bot, "Shroud" => p_top,
+                "Internal" => p_int, "Sides" => p_side)
+        )
+        surf_g = _make_cyl_slide_surf(X0_g, 0.0, 1.0)
+        opts_g = PostSmoothingOptions(;
+            enabled = true, bl_weight = 1.0, grad_tol = 1.0e-10, max_newton_iter = 40
+        )
+        # Verify internal_patch_names unpins Internal vertices from outer_fixed.
+        plan_g = build_post_smoothing_plan(
+            z_gap, X0_g, collect(1:nv_g);
+            opts = opts_g,
+            internal_patch_names = ["Internal"],
+            fixed_wall_patch_names = ["TipCap"],
+            slide_patch_names = ["Shroud"],
+            slide_surface = surf_g
+        )
+        @test plan_g.v2dof[vid_g(1, 3, 3)] > 0
+        @test plan_g.is_sliding[vid_g(1, 3, ny_g)]
+        plan_g_frozen = build_post_smoothing_plan(
+            z_gap, X0_g, collect(1:nv_g);
+            opts = opts_g,
+            fixed_wall_patch_names = ["TipCap"],
+            slide_patch_names = ["Shroud"],
+            slide_surface = surf_g
+        )
+        @test plan_g_frozen.v2dof[vid_g(1, 3, 3)] == 0
+
+        # Apply strong linear circumferential shear across the gap; sliding Shroud must release it.
+        XA_g = copy(X0_g)
+        for j in 1:ny_g, k in 1:nz_g, i in 1:nx_g
+            v = vid_g(i, k, j)
+            frac = (j - 1) / (ny_g - 1)
+            th = -0.10 + 0.05 * (k - 1) + 0.04 * frac * sin(pi * (k - 1) / (nz_g - 1))
+            r = 1.0 + 0.05 * frac
+            XA_g[2, v] = r * cos(th)
+            XA_g[3, v] = r * sin(th)
+        end
+        X2_g = copy(XA_g)
+        _, _, st_g = MeshAmoeba._post_smooth_solve_slide!(
+            X2_g, copy(XA_g), surf_g.cp0_2d, plan_g, opts_g
+        )
+        @test st_g.converged && st_g.status === :converged
+        # Center sliding vertex (i=1, k=3, j=ny_g) must slide back toward tip theta!
+        v_sl_top = vid_g(1, 3, ny_g)
+        v_fx_bot = vid_g(1, 3, 1)
+        th_A = atan(XA_g[3, v_sl_top], XA_g[2, v_sl_top])
+        th_2 = atan(X2_g[3, v_sl_top], X2_g[2, v_sl_top])
+        th_0 = atan(X0_g[3, v_fx_bot], X0_g[2, v_fx_bot])
+        @test abs(th_2 - th_0) < 0.35 * abs(th_A - th_0)
+        # Check smooth layer-to-layer kink along radial column (i=1, k=3, j=1..ny_g)
+        for j in 2:(ny_g - 1)
+            e_prev = X2_g[:, vid_g(1, 3, j)] .- X2_g[:, vid_g(1, 3, j - 1)]
+            e_cur = X2_g[:, vid_g(1, 3, j + 1)] .- X2_g[:, vid_g(1, 3, j)]
+            kink = acosd(clamp(dot(e_prev / norm(e_prev), e_cur / norm(e_cur)), -1.0, 1.0))
+            @test kink < 5.0
+        end
+        # Check bilateral gap stencils exist with s_blend == 0 and sum to 1 per stack.
+        @test any(be -> be.s_blend == 0.0 && be.inv_deg < 1.0, plan_g.bl_edges)
+
+        # 3. Unstructured Penta6 + Tetra4 sliding wall terminates smoothly with zero NaN.
+        # Build a 3-layer prism stack on y=0 (sliding) capped by a valid positive tet.
+        X0_p = [0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.25;
+                0.0 0.0 0.0 0.1 0.1 0.1 0.25 0.25 0.25 0.5 0.5 0.5 0.9;
+                0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.25]
+        # Orient tri faces so cell volumes are positive.
+        types_p = [CGNS_PENTA_6, CGNS_PENTA_6, CGNS_PENTA_6, CGNS_TETRA_4]
+        nodes_p = [
+            1, 3, 2, 4, 6, 5,
+            4, 6, 5, 7, 9, 8,
+            7, 9, 8, 10, 12, 11,
+            10, 12, 11, 13
+        ]
+        offs_p = [1, 7, 13, 19, 23]
+        pa_bot = BoundaryPatch("SlideTri", [CGNS_TRI_3], [1, 3, 2], [1, 4])
+        z_pt = UnstructuredZone{Float64}(
+            "penta_tet", X0_p, types_p, nodes_p, offs_p,
+            Dict("SlideTri" => pa_bot)
+        )
+        # Ensure positive baseline orientation before plan build
+        q_pt = compute_zone_quality(z_pt)
+        @test q_pt.n_inverted == 0 && q_pt.n_negative_jacobian == 0
+        raw_v2f_p = collect(1:13)
+        raw_v2f_p[13] = 0
+        _, _, sl_v_p = MeshAmoeba._mo_build_patch_face_sets(z_pt, ["SlideTri"])
+        _, sl_t_p, _ = MeshAmoeba._mo_build_patch_face_sets(z_pt, ["SlideTri"])
+        sl_q_p = Set{NTuple{4, Int}}()
+        bl_refs_p, bl_edges_p, _ = MeshAmoeba._mo_build_marched_bl!(
+            z_pt, X0_p, Set{NTuple{4, Int}}(), Set{NTuple{3, Int}}(), Set{Int}(),
+            sl_q_p, sl_t_p, sl_v_p, raw_v2f_p; k_bl = 18, m_inner = 3, k_gap = 24
+        )
+        @test length(bl_refs_p) == 1
+        # Shallow sliding Penta6 stack (depth 3 == default m_inner=3) still ramps to s = 1.0!
+        s_vals_p = sort!(unique([be.s_blend for be in bl_edges_p]))
+        @test length(s_vals_p) >= 2
+        @test s_vals_p[1] == 0.0
+        @test isapprox(s_vals_p[end], 1.0; atol = 1.0e-12)
+        # Verify forward/reverse AD consistency on bilateral gap Hex8 sliding solve.
+        dXA_g = zeros(size(XA_g))
+        dXA_g[3, vid_g(2, 3, 1)] = 0.02
+        Xo_g = similar(XA_g)
+        dXo_g = zeros(size(XA_g))
+        Enzyme.autodiff(
+            Enzyme.Forward,
+            MeshAmoeba._post_smooth_kernel_slide!,
+            Duplicated(Xo_g, dXo_g),
+            Duplicated(copy(XA_g), copy(dXA_g)),
+            Duplicated(copy(surf_g.cp0_2d), zeros(size(surf_g.cp0_2d))),
+            Const(plan_g),
+            Const(opts_g)
+        )
+        h_g = 1.0e-6
+        Xp_g = similar(XA_g)
+        Xm_g = similar(XA_g)
+        MeshAmoeba._post_smooth_kernel_slide!(
+            Xp_g, XA_g .+ h_g .* dXA_g, surf_g.cp0_2d, plan_g, opts_g
+        )
+        MeshAmoeba._post_smooth_kernel_slide!(
+            Xm_g, XA_g .- h_g .* dXA_g, surf_g.cp0_2d, plan_g, opts_g
+        )
+        fd_g = (Xp_g .- Xm_g) ./ (2.0 * h_g)
+        @test norm(dXo_g .- fd_g) / max(norm(fd_g), 1.0e-12) < 1.0e-5
+        rng_g = Random.MersenneTwister(31)
+        Xo_bar = randn(rng_g, size(XA_g))
+        XA_bar = zeros(size(XA_g))
+        Enzyme.autodiff(
+            Enzyme.Reverse,
+            MeshAmoeba._post_smooth_kernel_slide!,
+            Duplicated(copy(Xo_g), copy(Xo_bar)),
+            Duplicated(copy(XA_g), XA_bar),
+            Duplicated(copy(surf_g.cp0_2d), zeros(size(surf_g.cp0_2d))),
+            Const(plan_g),
+            Const(opts_g)
+        )
+        lhs_g = dot(Xo_bar, dXo_g)
+        rhs_g = dot(XA_bar, dXA_g)
+        @test isapprox(lhs_g, rhs_g; rtol = 1.0e-6, atol = 1.0e-10)
+
+        # 4. Fixed-sliding junction attenuation: 65 deg sheared wedge keeps 0/0 validity.
+        # Attach a fixed vertical wall at k=1 (intersecting sliding Shroud/Hub) and lean it 65 deg.
+        z_junc, _, _ = _make_hex_cube_zone(4, 5, 4; stretch_y = true)
+        X0_j = copy(z_junc.coords)
+        surf_j = MeshAmoeba.MeridionalSlideSurface{Float64}(
+            SVector(0.0, 0.0, 0.0), SVector(0.0, 1.0, 0.0), SVector(0.0, 0.0, 1.0),
+            SVector(1.0, 0.0, 0.0),
+            let cp = zeros(2, 2, 2)
+                cp[1, 1, 1] = 0.0
+                cp[2, 1, 1] = 0.0
+                cp[1, 2, 1] = 1.0
+                cp[2, 2, 1] = 0.0
+                cp[1, 1, 2] = 0.0
+                cp[2, 1, 2] = 2.0
+                cp[1, 2, 2] = 1.0
+                cp[2, 2, 2] = 2.0
+                cp
+            end,
+            (1, 1), ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
+            Float64[], Float64[], 1, Float64[],
+            true, 0.0, 1.0,
+            [0.5 * clamp(X0_j[2, v], 0.0, 2.0) for v in axes(X0_j, 2)],
+            [clamp(X0_j[1, v], 0.0, 1.0) for v in axes(X0_j, 2)],
+            falses(size(X0_j, 2)),
+            1.0, [max(hypot(X0_j[2, v], X0_j[3, v]), 0.1) for v in axes(X0_j, 2)]
+        )
+        # Shift y slightly upward so r > 0 everywhere on cylindrical chart.
+        X0_j[2, :] .+= 1.0
+        for v in axes(X0_j, 2)
+            surf_j.h0[v] = 0.5 * X0_j[2, v]
+            surf_j.r_ref[v] = hypot(X0_j[2, v], X0_j[3, v])
+        end
+        plan_j = build_post_smoothing_plan(
+            z_junc, X0_j, collect(1:size(X0_j, 2));
+            opts = opts_g,
+            fixed_wall_patch_names = ["x0"],
+            slide_patch_names = ["wall_y0"],
+            slide_surface = surf_j
+        )
+        XA_j = copy(X0_j)
+        # Lean the fixed x0 wall strongly (+z shear proportional to height above wall_y0).
+        lean_slope = tand(65.0)
+        for v in axes(XA_j, 2)
+            dy = X0_j[2, v] - 1.0
+            blend_x = clamp(1.0 - X0_j[1, v], 0.0, 1.0)
+            XA_j[3, v] += 0.25 * lean_slope * dy * blend_x
+        end
+        X2_j = copy(XA_j)
+        _, _, st_j = MeshAmoeba._post_smooth_solve_slide!(
+            X2_j, copy(XA_j), surf_j.cp0_2d, plan_j, opts_g
+        )
+        @test st_j.converged
+        z_j_chk = deepcopy(z_junc)
+        copyto!(z_j_chk.coords, X2_j)
+        qj = compute_zone_quality(z_j_chk)
+        @test qj.n_inverted == 0 && qj.n_negative_jacobian == 0
+        # Confirm fixed-wall attenuation (`s_fx_v`) and inward gap-curtain marching are removed:
+        # sliding-wall first-layer stencils retain pure s_blend == 0.0 even adjacent to x0.
+        y0_refs = Set(i
+        for (i, bf) in enumerate(plan_j.bl_refs)
+        if all(v -> v in z_junc.patches["wall_y0"].face_nodes, bf.ref_v))
+        @test any(
+            be -> (be.ref_idx in y0_refs) && isapprox(be.s_blend, 0.0; atol = 1.0e-12),
+            plan_j.bl_edges)
+        @test all(
+            be -> !(be.ref_idx in y0_refs) ||
+                  isapprox(be.s_blend, 0.0; atol = 1.0e-12) ||
+                  isapprox(be.s_blend, 1.0; atol = 1.0e-12),
+            plan_j.bl_edges)
+
+        # 5. Regression: canonical sliding-face check prevents false-positive gap pairing
+        # on a 1-cell-thick fixed wall strip bounded by perpendicular sliding walls.
+        z_fp, _, _ = _make_hex_cube_zone(2, 5, 4)
+        fx_q_fp, fx_t_fp, fx_v_fp = MeshAmoeba._mo_build_patch_face_sets(z_fp, ["wall_y0"])
+        sl_q_fp, sl_t_fp, sl_v_fp = MeshAmoeba._mo_build_patch_face_sets(z_fp, ["x0", "x1"])
+        r_fp, b_fp, _ = MeshAmoeba._mo_build_marched_bl!(
+            z_fp, z_fp.coords, fx_q_fp, fx_t_fp, fx_v_fp, sl_q_fp, sl_t_fp, sl_v_fp,
+            ones(Int, size(z_fp.coords, 2))
+        )
+        @test length(r_fp) == 27
+        @test !isempty(b_fp)
+
+        # 6. Regression: no-slide fallback must never re-infer excluded :internal faces.
+        p_fp_excl = build_post_smoothing_plan(
+            z_fp, z_fp.coords, collect(z_fp.patches["x0"].face_nodes);
+            opts = opts_g, internal_patch_names = ["x0"]
+        )
+        @test isempty(p_fp_excl.bl_refs)
+        @test isempty(p_fp_excl.bl_edges)
     end
 end

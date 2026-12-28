@@ -77,6 +77,7 @@ include("idwarp/flowpath_eval.jl")
 # 7b. General 3D boundary-layer-aware variational post-smoothing
 include("mesh_optimization/slide.jl")
 include("mesh_optimization/types.jl")
+include("mesh_optimization/bl_stencils.jl")
 include("mesh_optimization/energy.jl")
 include("mesh_optimization/linear_solver.jl")
 include("mesh_optimization/solver.jl")
@@ -183,6 +184,8 @@ export CGNS_TRI_3,
        cell_min_angle_deg,
        compute_zone_quality,
        compute_mesh_quality,
+       BaselineRepairReport,
+       repair_baseline_mesh!,
        wall_boundary_layer_stats,
        wall_junction_compatibility,
        hex_bernstein_validity,

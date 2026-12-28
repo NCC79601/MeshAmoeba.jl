@@ -58,6 +58,24 @@ end
     return den_acc > zero(T) ? (x0 + num_acc / den_acc) : x0
 end
 
+# Squared-distance multiplier defining the C2 quintic blending shell [r_c^2, 1.5 * r_c^2].
+const _IDW_TREE_SHELL_MUL = 1.5
+
+@inline function _idw_smoothstep5(t::T)::T where {T <: AbstractFloat}
+    return t * t * t * (t * (T(6) * t - T(15)) + T(10))
+end
+
+@inline function _idw_tree_lump_weight(d_sq::T, rcut2::T)::T where {T <: AbstractFloat}
+    # Branch order avoids Inf - Inf (when rcut2 == Inf) and division by zero (when rcut2 == 0).
+    if d_sq <= floatmin(T) || d_sq <= rcut2
+        return zero(T)
+    elseif d_sq >= T(_IDW_TREE_SHELL_MUL) * rcut2
+        return one(T)
+    end
+    t = (d_sq - rcut2) / (T(_IDW_TREE_SHELL_MUL - 1.0) * rcut2)
+    return clamp(_idw_smoothstep5(t), zero(T), one(T))
+end
+
 @inline function _eval_node_tree(
         x0::SVector{Dim, T},
         M_surf::AbstractVector{SMatrix{Dim, Dim, T, D2}},
@@ -86,7 +104,8 @@ end
     sym = topo.symmetry
     n_grp = n_group_elements(sym)
 
-    stack = MVector{64, Int}(undef)
+    stack_nid = MVector{64, Int}(undef)
+    stack_w = MVector{64, T}(undef)
     num_acc = zero(SVector{Dim, T})
     den_acc = zero(T)
 
@@ -94,19 +113,32 @@ end
         xq = group_transform_query(sym, g, x0)
         num_g = zero(SVector{Dim, T})
         sp = 1
-        stack[1] = 1
+        stack_nid[1] = 1
+        stack_w[1] = one(T)
         while sp > 0
-            nid = stack[sp]
+            nid = stack_nid[sp]
+            w_cur = stack_w[sp]
             sp -= 1
             c = tree_centroid[nid]
             dc = xq - c
             d_sq = dot(dc, dc)
-            l = left[nid]
-            if l == 0
-                s_lo = sidx[nid]
-                s_hi = eidx[nid]
-                if d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid]
-                    for idx in s_lo:s_hi
+            s_lump = _idw_tree_lump_weight(d_sq, tree_rcut_sq[nid])
+            if s_lump > zero(T)
+                win = group_window_weight(sym, g, x0, c)
+                if win > zero(T)
+                    wt_area = weighted ? tree_area[nid] : T(tree_count[nid])
+                    w = (w_cur * s_lump) * wt_area * win *
+                        idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
+                    disp = M_tree[nid] * xq + b_tree[nid] - xq
+                    num_g += w * disp
+                    den_acc += w
+                end
+            end
+            w_rem = w_cur * (one(T) - s_lump)
+            if w_rem > zero(T)
+                l = left[nid]
+                if l == 0
+                    for idx in sidx[nid]:eidx[nid]
                         s = perm[idx]
                         xs0 = _load_col_sv(x_surf0, s, Val(Dim))
                         dx = xq - xs0
@@ -118,38 +150,20 @@ end
                         win = group_window_weight(sym, g, x0, xs0)
                         win <= zero(T) && continue
                         wt_area = weighted ? area0[s] : one(T)
-                        w = wt_area * win *
+                        w = w_rem * wt_area * win *
                             idw_distance_weight(dp_sq, L_def, alpha, a_exp, b_exp)
                         disp = M_surf[s] * xq + b_surf[s] - xq
                         num_g += w * disp
                         den_acc += w
                     end
                 else
-                    win = group_window_weight(sym, g, x0, c)
-                    win <= zero(T) && continue
-                    wt_area = weighted ? tree_area[nid] : T(tree_count[nid])
-                    w = wt_area * win *
-                        idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
-                    disp = M_tree[nid] * xq + b_tree[nid] - xq
-                    num_g += w * disp
-                    den_acc += w
-                end
-            else
-                if d_sq <= floatmin(T) || d_sq < tree_rcut_sq[nid]
                     r = right[nid]
                     sp += 1
-                    stack[sp] = r
+                    stack_nid[sp] = r
+                    stack_w[sp] = w_rem
                     sp += 1
-                    stack[sp] = l
-                else
-                    win = group_window_weight(sym, g, x0, c)
-                    win <= zero(T) && continue
-                    wt_area = weighted ? tree_area[nid] : T(tree_count[nid])
-                    w = wt_area * win *
-                        idw_distance_weight(d_sq, L_def, alpha, a_exp, b_exp)
-                    disp = M_tree[nid] * xq + b_tree[nid] - xq
-                    num_g += w * disp
-                    den_acc += w
+                    stack_nid[sp] = l
+                    stack_w[sp] = w_rem
                 end
             end
         end

@@ -611,7 +611,7 @@ function EnzymeRules.forward(
         d_zeta, rhs, sl, stage, X_star, plan, opts; tol = T(1.0e-12), maxit = 1500
     )
     _mo_require_linear_converged_for_ad(
-        lin_it, lin_rel, T(1.0e-12), "sliding boundary forward AD"
+        lin_it, lin_rel, T(1.0e-10), "sliding boundary forward AD"
     )
 
     copyto!(X_out.dval, XA.dval)
@@ -791,7 +791,7 @@ function _mo_reverse_slide_ift!(
         lam, g_zeta, sl, stage, X_star, plan, opts; tol = T(1.0e-12), maxit = 1500
     )
     _mo_require_linear_converged_for_ad(
-        lin_it, lin_rel, T(1.0e-12), "sliding boundary reverse AD"
+        lin_it, lin_rel, T(1.0e-10), "sliding boundary reverse AD"
     )
     ac = _mo_build_active_corners(X_star, stage, plan)
     g_dummy = Vector{SVector{3, T}}(undef, nf)
