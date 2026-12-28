@@ -104,7 +104,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Define 3D FFD",
     category: "Parameterization",
     phase: "3B",
-    description: "Build single-block or nested 3D B-spline FFD volumes and reshape baseline control points.",
+    description: "Build single-block or nested 3D B-spline FFD volumes (`mesh-in` required; `ffd-in` optional parent FFD).",
     keywords: ["3d ffd", "box", "nested", "control points", "bspline", "volume", "lattice"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },

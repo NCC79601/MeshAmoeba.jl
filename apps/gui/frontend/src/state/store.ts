@@ -887,9 +887,7 @@ function cloneWorkflow(wf: WorkflowGraph): WorkflowGraph {
             patches: [...g.patches]
           }))
         }
-      : {}),
-    ...(wf.flowpath_hub_patches ? { flowpath_hub_patches: [...wf.flowpath_hub_patches] } : {}),
-    ...(wf.flowpath_shroud_patches ? { flowpath_shroud_patches: [...wf.flowpath_shroud_patches] } : {})
+      : {})
   };
 }
 

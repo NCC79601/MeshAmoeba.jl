@@ -231,8 +231,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
-  const [newTargetPatches, setNewTargetPatches] = useState<string[]>([]);
-  const [newContainerOnly, setNewContainerOnly] = useState(false);
+  const [newBindPatches, setNewBindPatches] = useState<string[]>([]);
+  const [newBindContainer, setNewBindContainer] = useState(false);
 
   // Active block editor state
   const [editNcp, setEditNcp] = useState<[number, number, number]>([2, 2, 2]);
@@ -244,8 +244,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   ]);
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
-  const [editTargetPatches, setEditTargetPatches] = useState<string[]>([]);
-  const [editContainerOnly, setEditContainerOnly] = useState(false);
+  const [editBindPatches, setEditBindPatches] = useState<string[]>([]);
+  const [editBindContainer, setEditBindContainer] = useState(false);
 
   // Selected baseline CP readout
   const selectedCpIdx =
@@ -304,8 +304,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     setEditNesting(
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
-    setEditTargetPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
-    setEditContainerOnly(activeBlock.bind.kind === "container");
+    setEditBindPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
+    setEditBindContainer(activeBlock.bind.kind === "container");
   }, [activeBlock]);
 
   useEffect(() => {
@@ -344,9 +344,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const handleCreate3DBlock = () => {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
     const deformDefaults = targetPatchOptions.filter((o) => o.isDeform).map((o) => o.value);
-    const resolvedPatches = newTargetPatches.length > 0 ? newTargetPatches : deformDefaults;
+    const resolvedPatches = newBindPatches.length > 0 ? newBindPatches : deformDefaults;
     const bindPayload =
-      newContainerOnly || resolvedPatches.length === 0
+      newBindContainer || resolvedPatches.length === 0
         ? { kind: "container", targets: [] as string[] }
         : { kind: "patches", targets: [...resolvedPatches] };
     const payload = {
@@ -363,8 +363,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     confirmIfHighRes(newNcp, () => {
       props.onFfdAction(payload);
       setNewName("");
-      setNewContainerOnly(false);
-      setNewTargetPatches([]);
+      setNewBindContainer(false);
+      setNewBindPatches([]);
       setCreateOpen(false);
     });
   };
@@ -376,9 +376,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clampInt(parseInt(lo, 10), 0, 5),
       clampInt(parseInt(hi, 10), 0, 5)
     ]);
-    const bindPayload = editContainerOnly
+    const bindPayload = editBindContainer
       ? { kind: "container", targets: [] as string[] }
-      : { kind: "patches", targets: [...editTargetPatches] };
+      : { kind: "patches", targets: [...editBindPatches] };
     const payload = {
       action: "update_block",
       block_index: activeBlock.index,
@@ -502,7 +502,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         <SceneView
           tabKey={props.tabId}
           theme={theme}
-          surface={surface}
+          surface={hasZones ? surface : null}
           liveCoords={props.liveCoords}
           obstacles={{}}
           refGeom={app?.ref_geom ?? []}
@@ -592,7 +592,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
             }
           >
             {!hasZones ? (
-              <div className="hint-text">Import a mesh first to create 3D FFD boxes.</div>
+              <div className="hint-text">
+                Connect an upstream Mesh to <code>mesh-in</code> to preview geometry and bind 3D FFD
+                patches.
+              </div>
             ) : (
               <>
                 {createOpen && (
@@ -685,17 +688,17 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       <FluentDropdown
                         ariaLabel="New Block Bind Mode"
                         style={{ width: 176 }}
-                        value={newContainerOnly ? "container" : "patches"}
+                        value={newBindContainer ? "container" : "patches"}
                         options={BIND_MODE_OPTIONS}
-                        onChange={(v) => setNewContainerOnly(v === "container")}
+                        onChange={(v) => setNewBindContainer(v === "container")}
                       />
                     </div>
-                    {newContainerOnly && (
+                    {newBindContainer && (
                       <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
                         Drives child FFD blocks only; no direct mesh vertices bound.
                       </div>
                     )}
-                    {!newContainerOnly && targetPatchOptions.length > 0 && (
+                    {!newBindContainer && targetPatchOptions.length > 0 && (
                       <div className="field-stack">
                         <span className="field-label">Deforming Patches</span>
                         <div className="bounds-check-list" style={{ maxHeight: 112 }}>
@@ -713,9 +716,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 size="medium"
                                 label={opt.label}
                                 disabled={!opt.isDeform}
-                                checked={newTargetPatches.includes(opt.value)}
+                                checked={newBindPatches.includes(opt.value)}
                                 onChange={(_, d) =>
-                                  setNewTargetPatches((prev) =>
+                                  setNewBindPatches((prev) =>
                                     toggleItem(prev, opt.value, Boolean(d.checked))
                                   )
                                 }
@@ -930,18 +933,18 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           <FluentDropdown
                             ariaLabel="Edit Block Bind Mode"
                             style={{ width: 176 }}
-                            value={editContainerOnly ? "container" : "patches"}
+                            value={editBindContainer ? "container" : "patches"}
                             options={BIND_MODE_OPTIONS}
-                            onChange={(v) => setEditContainerOnly(v === "container")}
+                            onChange={(v) => setEditBindContainer(v === "container")}
                           />
                         </div>
-                        {editContainerOnly && (
+                        {editBindContainer && (
                           <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
                             Drives child FFD blocks only; no direct mesh vertices bound.
                           </div>
                         )}
 
-                        {!editContainerOnly && targetPatchOptions.length > 0 && (
+                        {!editBindContainer && targetPatchOptions.length > 0 && (
                           <div className="field-stack">
                             <span className="field-label">Deforming Patches</span>
                             <div className="bounds-check-list" style={{ maxHeight: 112 }}>
@@ -959,9 +962,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                     size="medium"
                                     label={opt.label}
                                     disabled={!opt.isDeform}
-                                    checked={editTargetPatches.includes(opt.value)}
+                                    checked={editBindPatches.includes(opt.value)}
                                     onChange={(_, d) =>
-                                      setEditTargetPatches((prev) =>
+                                      setEditBindPatches((prev) =>
                                         toggleItem(prev, opt.value, Boolean(d.checked))
                                       )
                                     }
@@ -1053,9 +1056,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   clamped_faces: parsedClamp,
                                   parent: editParent || "",
                                   nesting_mode: editParent ? editNesting : "root",
-                                  bind: editContainerOnly
+                                  bind: editBindContainer
                                     ? { kind: "container", targets: [] as string[] }
-                                    : { kind: "patches", targets: [...editTargetPatches] }
+                                    : { kind: "patches", targets: [...editBindPatches] }
                                 };
                                 confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
                               }}
@@ -1244,7 +1247,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           ? getPatchColorCss(flatIdx, theme)
                           : getPatchKindColor(p.kind, p.motion, theme);
                       const disp = formatPatchDisplayName(z.name, p.name, app.zones);
-                      const roleLabel = `${p.kind} / ${p.motion}`;
+                      const bcLabel = `${p.kind} / ${p.motion}`;
                       return (
                         <div key={visKey} className="role-assign-row">
                           <span className="tree-label">
@@ -1274,7 +1277,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             content="Edit patch kind, motion, periodicity, or clearances in Boundary Conditions"
                             relationship="label"
                           >
-                            <span className="role-pill">{roleLabel}</span>
+                            <span className="role-pill">{bcLabel}</span>
                           </Tooltip>
                         </div>
                       );

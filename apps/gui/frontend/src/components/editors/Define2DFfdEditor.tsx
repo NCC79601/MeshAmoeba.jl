@@ -67,13 +67,10 @@ export interface Define2DFfdEditorProps {
   meridionalSliceThetaDeg?: number;
   onMeridionalSliceThetaChange?: (thetaDeg: number) => void;
   activeFfdBlockIndex: number;
-  hubPatches: string[];
-  shroudPatches: string[];
   busy?: boolean;
   onSelectFfdBlock: (index: number) => void;
   onSelectCp?: (idx: number) => void;
   onSelectCpIndices?: (idxs: number[]) => void;
-  onFlowpathPatchesChange: (hubPatches: string[], shroudPatches: string[]) => void;
   onFfdAction: (body: Record<string, unknown>) => void;
   onToolMode?: (m: ToolMode) => void;
   onCameraChange?: (cam: TabCameraState) => void;
@@ -107,11 +104,8 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     showGrid,
     showAxes,
     activeFfdBlockIndex,
-    hubPatches,
-    shroudPatches,
     busy,
     onSelectFfdBlock,
-    onFlowpathPatchesChange,
     onFfdAction,
     onNotify
   } = props;
@@ -179,10 +173,24 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
 
   const hasZones = Boolean(app && app.zones.length > 0);
   const multiZone = (app?.zones.length ?? 0) > 1;
-  const allPatches = useMemo(
-    () => Array.from(new Set((app?.zones ?? []).flatMap((z) => z.patches.map((p) => p.name)))),
-    [app?.zones]
-  );
+  const hubPatches = useMemo(() => {
+    const out: string[] = [];
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        if (p.kind === "hub") out.push(multiZone ? `${z.name}:${p.name}` : p.name);
+      }
+    }
+    return out;
+  }, [app?.zones, multiZone]);
+  const shroudPatches = useMemo(() => {
+    const out: string[] = [];
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        if (p.kind === "shroud") out.push(multiZone ? `${z.name}:${p.name}` : p.name);
+      }
+    }
+    return out;
+  }, [app?.zones, multiZone]);
 
   const cylindricalFrame = useMemo(() => {
     const cs = app?.coordinate_system;
@@ -401,24 +409,6 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       bind: { kind: "zones", targets: [...editTargetZones] }
     };
     confirmIfHighRes(ncp, () => onFfdAction(payload));
-  };
-
-  const toggleHubPatch = (pn: string, checked: boolean) => {
-    const next = checked
-      ? hubPatches.includes(pn)
-        ? hubPatches
-        : [...hubPatches, pn]
-      : hubPatches.filter((x) => x !== pn);
-    onFlowpathPatchesChange(next, shroudPatches);
-  };
-
-  const toggleShroudPatch = (pn: string, checked: boolean) => {
-    const next = checked
-      ? shroudPatches.includes(pn)
-        ? shroudPatches
-        : [...shroudPatches, pn]
-      : shroudPatches.filter((x) => x !== pn);
-    onFlowpathPatchesChange(hubPatches, next);
   };
 
   const block2dOptions = useMemo(
@@ -1011,6 +1001,9 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
               </div>
             )}
 
+            <div className="hint-text" style={{ marginTop: 6 }}>
+              Derived from Boundary Conditions (<code>kind: hub</code> / <code>shroud</code>).
+            </div>
             <div className="bounds-grid-2x2" style={{ marginTop: 6 }}>
               <div>
                 <div
@@ -1020,41 +1013,10 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   <span className="legend-line" style={{ background: "#0d9488", width: 10 }} />
                   Hub Patches
                 </div>
-                <div className="bounds-check-list mica-scroll-fade">
-                  {multiZone
-                    ? (app?.zones ?? []).map((z) => (
-                        <div key={`hubg-${z.zone_index}`}>
-                          <div className="hint-text" style={{ fontWeight: 600, marginTop: 2 }}>
-                            {z.name}
-                          </div>
-                          {z.patches
-                            .filter((p) => p.kind !== "internal")
-                            .map((p) => {
-                              const qual = `${z.name}:${p.name}`;
-                              return (
-                                <Checkbox
-                                  key={`hub-${qual}`}
-                                  size="medium"
-                                  label={p.name}
-                                  checked={hubPatches.includes(qual) || hubPatches.includes(p.name)}
-                                  onChange={(_, d) => toggleHubPatch(qual, Boolean(d.checked))}
-                                />
-                              );
-                            })}
-                        </div>
-                      ))
-                    : allPatches.map((pn) => (
-                        <Checkbox
-                          key={`hub-${pn}`}
-                          size="medium"
-                          label={pn}
-                          checked={hubPatches.includes(pn)}
-                          onChange={(_, d) => toggleHubPatch(pn, Boolean(d.checked))}
-                        />
-                      ))}
+                <div className="hint-text">
+                  {hubPatches.length > 0 ? hubPatches.join(", ") : "None assigned"}
                 </div>
               </div>
-
               <div>
                 <div
                   className="insp-subtitle"
@@ -1063,40 +1025,8 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   <span className="legend-line" style={{ background: "#f59e0b", width: 10 }} />
                   Shroud Patches
                 </div>
-                <div className="bounds-check-list mica-scroll-fade">
-                  {multiZone
-                    ? (app?.zones ?? []).map((z) => (
-                        <div key={`shroudg-${z.zone_index}`}>
-                          <div className="hint-text" style={{ fontWeight: 600, marginTop: 2 }}>
-                            {z.name}
-                          </div>
-                          {z.patches
-                            .filter((p) => p.kind !== "internal")
-                            .map((p) => {
-                              const qual = `${z.name}:${p.name}`;
-                              return (
-                                <Checkbox
-                                  key={`shroud-${qual}`}
-                                  size="medium"
-                                  label={p.name}
-                                  checked={
-                                    shroudPatches.includes(qual) || shroudPatches.includes(p.name)
-                                  }
-                                  onChange={(_, d) => toggleShroudPatch(qual, Boolean(d.checked))}
-                                />
-                              );
-                            })}
-                        </div>
-                      ))
-                    : allPatches.map((pn) => (
-                        <Checkbox
-                          key={`shroud-${pn}`}
-                          size="medium"
-                          label={pn}
-                          checked={shroudPatches.includes(pn)}
-                          onChange={(_, d) => toggleShroudPatch(pn, Boolean(d.checked))}
-                        />
-                      ))}
+                <div className="hint-text">
+                  {shroudPatches.length > 0 ? shroudPatches.join(", ") : "None assigned"}
                 </div>
               </div>
             </div>

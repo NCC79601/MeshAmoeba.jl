@@ -61,6 +61,27 @@ export type PatchKind =
 
 export type PatchMotion = "deform" | "fixed" | "slide" | "free";
 
+export interface PatchKindMeta {
+  value: PatchKind;
+  label: string;
+  description: string;
+  cylindrical_only: boolean;
+}
+
+export interface PatchMotionMeta {
+  value: PatchMotion;
+  label: string;
+  description: string;
+}
+
+export interface PatchBcSchema {
+  coordinate_system: "cartesian" | "cylindrical";
+  kinds: PatchKindMeta[];
+  motions: PatchMotionMeta[];
+  allowed_motions: Record<string, PatchMotion[]>;
+  default_motion: Record<string, PatchMotion>;
+}
+
 export type FfdBlockBind = {
   kind: "zones" | "patches" | "container";
   targets: string[];
@@ -319,6 +340,7 @@ export interface AppStatePayload {
     description: string;
   };
   coordinate_system?: CoordinateSystemConfig;
+  bc_schema?: PatchBcSchema;
   zones: ZoneInfo[];
   ref_geom: RefGeomItem[];
   ffd: FFDInfo | null;
@@ -457,8 +479,6 @@ export interface WorkflowGraph {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   patch_groups?: PatchGroup[];
-  flowpath_hub_patches?: string[];
-  flowpath_shroud_patches?: string[];
 }
 
 export interface PeriodicGhostPreview {

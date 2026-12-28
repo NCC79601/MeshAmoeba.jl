@@ -464,21 +464,6 @@ export function App() {
     [currentWorkflow, state.app?.node_statuses, scheduleWorkflowPersist, recordStep]
   );
 
-  // Eager persistence for meridional flowpath hub/shroud patches in workflow state
-  const handleFlowpathPatchesChange = useCallback(
-    (hubPatches: string[], shroudPatches: string[]) => {
-      const next: WorkflowGraph = {
-        ...currentWorkflow,
-        flowpath_hub_patches: hubPatches,
-        flowpath_shroud_patches: shroudPatches
-      };
-      cancelPendingWorkflowSave();
-      dispatch({ type: "SET_WORKFLOW", workflow: next });
-      void api.saveWorkflowState(next).catch((err) => reportError(err));
-    },
-    [currentWorkflow, cancelPendingWorkflowSave, reportError]
-  );
-
   const handleNodeDeleted = useCallback(
     (node: WorkflowNode) => {
       dispatch({ type: "CLOSE_TAB", tabId: `node:${node.id}` });
@@ -2728,8 +2713,6 @@ export function App() {
             dispatch({ type: "SET_MERIDIONAL_SLICE_THETA", thetaDeg })
           }
           activeFfdBlockIndex={state.activeFfdBlockIndex}
-          hubPatches={currentWorkflow.flowpath_hub_patches ?? []}
-          shroudPatches={currentWorkflow.flowpath_shroud_patches ?? []}
           busy={busy}
           onSelectFfdBlock={(index) => dispatch({ type: "SET_ACTIVE_FFD_BLOCK", index })}
           onSelectCp={(idx) => dispatch({ type: "SET_SELECTION", selection: { kind: "cp", index: idx } })}
@@ -2738,7 +2721,6 @@ export function App() {
           onCameraChange={handleTabCameraChange}
           onFitView={handleFitView}
           onViewportContextMenu={handleViewportContextMenu}
-          onFlowpathPatchesChange={handleFlowpathPatchesChange}
           onFfdAction={(b) => void handleFfdAction(b)}
           onNotify={notify}
         />
