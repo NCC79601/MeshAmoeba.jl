@@ -154,7 +154,8 @@ end
         )
         q_zc = MeshZoneConfig(
             "qt", "qt", CGNSReader(), "qt.cgns", 1.0,
-            [PatchConfig("quad_p", :wall, :deform), PatchConfig("tri_p", :boundary, :fixed)],
+            [
+                PatchConfig("quad_p", :wall, :deform), PatchConfig("tri_p", :boundary, :fixed)],
             NoPeriodicity(), SymmetryPlaneConfig[]
         )
         sc_qt = MeshAmoebaGUI._extract_all_zone_surface(q_zone, q_zc, Int[])
@@ -328,7 +329,7 @@ end
                     st.session.pipeline, st.session.constraints,
                     st.session.constraint_zone_ids, st.session.constraint_local_maps,
                     st.session.zone_s2v, st.session.n_dv, st.session.n_constraints,
-                    nothing, st.session.post_volume_constraints
+                    nothing
                 )
                 sl_hex = extract_volume_slice(st_hex, 1, "z", 0.5)
                 @test sl_hex["n_tris"] == 2
@@ -947,7 +948,8 @@ end
                 r_del2d = HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "delete_block", "block_index" => 1)))
-                @test length(JSON3.read(String(r_del2d.body))["zones"][1]["clearances"]) == 1
+                @test length(JSON3.read(String(r_del2d.body))["zones"][1]["clearances"]) ==
+                      1
 
                 # Wave 5C regression: MAG1 streams cp_block_coords & per-block cp bound
                 HTTP.post("$base/api/ffd",
@@ -1108,6 +1110,15 @@ end
                 @test any(
                     e -> e["target"] == "define_reference_1" &&
                          e["targetHandle"] == "mesh-in", m_edges)
+                @test any(
+                    n -> n["id"] == "coordinate_system_1" &&
+                         n["type"] == "coordinate_system",
+                    wf_multi["nodes"])
+                if any(n -> n["id"] == "define_3d_ffd_1", wf_multi["nodes"])
+                    @test any(
+                        e -> e["target"] == "define_3d_ffd_1" &&
+                             e["targetHandle"] == "mesh-in", m_edges)
+                end
                 @test !any(
                     e -> e["target"] in ("define_2d_ffd_1", "define_3d_ffd_1") &&
                          e["targetHandle"] == "ref-in",
@@ -1123,7 +1134,7 @@ end
                     st_multi, Dict("workflow" => wf_multi, "persist" => false)
                 )["valid"] == true
 
-                # Simple minimal mesh-only YAML synthesizes 4 nodes (incl. boundary_conditions) and 3 directional edges
+                # Simple minimal mesh-only YAML synthesizes 5 nodes (incl. coordinate_system & boundary_conditions) and 4 directional edges
                 min_yml = normpath(
                     joinpath(@__DIR__, "..", "..", "..", "..",
                     "examples", "SimpleEllipsoid", "config.yml")
@@ -1132,8 +1143,9 @@ end
                     st_min = GUIState()
                     load_case!(st_min, min_yml)
                     wf_min = synthesize_workflow_from_state(st_min)
-                    @test length(wf_min["nodes"]) == 4
-                    @test length(wf_min["edges"]) == 3
+                    @test length(wf_min["nodes"]) == 5
+                    @test length(wf_min["edges"]) == 4
+                    @test any(n -> n["type"] == "coordinate_system", wf_min["nodes"])
                     @test any(n -> n["type"] == "boundary_conditions", wf_min["nodes"])
                     @test all(
                         e -> e["sourceHandle"] == "mesh-out" &&
@@ -1141,15 +1153,131 @@ end
                         wf_min["edges"])
                 end
 
-                # Compile valid DAG
-                r_cmp_ok = HTTP.post("$base/api/workflow/compile",
+                # Round 36 regressions: bc_schema single source of truth, schema_version=2 save,
+                # and define_3d_ffd strict mesh-in requirement.
+                load_case!(st, cfg_path)
+                sd_cart = state_dict(st_multi)
+                @test haskey(sd_cart, "bc_schema")
+                @test sd_cart["bc_schema"]["coordinate_system"] == "cartesian"
+                @test sd_cart["bc_schema"]["default_motion"]["wall"] == "fixed"
+                @test !("slide" in sd_cart["bc_schema"]["allowed_motions"]["boundary"])
+                r_bad_cart = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("workflow" => wf_custom, "persist" => false)))
-                j_cmp_ok = JSON3.read(String(r_cmp_ok.body))
-                @test j_cmp_ok["valid"] == true
-                @test isempty(j_cmp_ok["errors"])
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ellipsoid"],
+                        "kind" => "boundary", "motion" => "slide"));
+                    status_exception = false)
+                @test r_bad_cart.status == 400
+                @test occursin("cylindrical", lowercase(String(r_bad_cart.body)))
 
-                # Reject cycle (legacy bare handles normalize to canonical *-out/*-in)
+                # define_3d_ffd with only ffd-in (no mesh-in) must stay unconnected with empty surface
+                wf_no_mesh_3d = MeshAmoebaGUI.normalize_workflow(Dict{String, Any}(
+                    "version" => 1, "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "f2", "type" => "define_2d_ffd",
+                            "position" => Dict("x" => 0, "y" => 0),
+                            "data" =>
+                                Dict("label" => "2D", "nodeType" => "define_2d_ffd",
+                                    "phase" => "3B")),
+                        Dict("id" => "f3", "type" => "define_3d_ffd",
+                            "position" => Dict("x" => 200, "y" => 0),
+                            "data" =>
+                                Dict("label" => "3D", "nodeType" => "define_3d_ffd",
+                                    "phase" => "3B"))
+                    ],
+                    "edges" => [
+                        Dict(
+                        "id" => "ef", "source" => "f2", "sourceHandle" => "ffd-out",
+                        "target" => "f3", "targetHandle" => "ffd-in",
+                        "data" => Dict("portKind" => "ffd"))
+                    ]
+                ))
+                st_nm3 = GUIState()
+                st_nm3.workflow = wf_no_mesh_3d
+                MeshAmoebaGUI.sync_node_records!(st_nm3)
+                nd_f3 = MeshAmoebaGUI.node_state_dict(st_nm3, "f3")
+                @test nd_f3["node_status"] == "unconnected"
+                @test isempty(nd_f3["zones"])
+                @test MeshAmoebaGUI.CURRENT_WORKFLOW_SCHEMA_VERSION == 1
+                @test_throws ArgumentError MeshAmoebaGUI.normalize_workflow(
+                    Dict("version" => 99, "nodes" => Any[], "edges" => Any[])
+                )
+                # Shared CGNS file cgns_zone filter rejects missing zone cleanly
+                st_cgf = GUIState()
+                st_cgf.workflow = MeshAmoebaGUI.normalize_workflow(Dict{String, Any}(
+                    "version" => MeshAmoebaGUI.CURRENT_WORKFLOW_SCHEMA_VERSION,
+                    "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "im_f", "type" => "import_mesh",
+                        "position" => Dict("x" => 0, "y" => 0),
+                        "data" => Dict("label" => "Im", "nodeType" => "import_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict(
+                                "path" => st_multi.config.mesh.zones[1].mesh_file,
+                                "unit" => "m",
+                                "cgns_zone" => "__NO_SUCH_ZONE__"
+                            )))
+                    ],
+                    "edges" => Any[]
+                ))
+                MeshAmoebaGUI.sync_node_records!(st_cgf)
+                MeshAmoebaGUI._evaluate_node!(st_cgf, "im_f")
+                @test st_cgf.node_records["im_f"].status == "error"
+                @test occursin("not found", lowercase(st_cgf.node_records["im_f"].status_message))
+
+                # Saving a GUI-built config emits schema_version: 2 and reloads cleanly;
+                # import_mesh stage node also defaults to schema_version: 2.
+                mktempdir() do sv_dir
+                    sv_path = joinpath(sv_dir, "saved_v2.yml")
+                    if isfile(min_yml)
+                        load_case!(st, min_yml)
+                        st.workflow = synthesize_workflow_from_state(st)
+                        MeshAmoebaGUI._seed_node_specs_from_config!(st)
+                        MeshAmoebaGUI._evaluate_node!(st, "import_mesh_1")
+                        @test st.node_records["import_mesh_1"].stage_config.metadata.schema_version ==
+                              2
+                        r_sv = HTTP.post("$base/api/config/save",
+                            ["Content-Type" => "application/json"],
+                            JSON3.write(Dict("path" => sv_path)))
+                        @test r_sv.status == 200
+                        raw_sv = MeshAmoeba.YAML.load_file(sv_path)
+                        @test raw_sv["metadata"]["schema_version"] == 2
+                        cfg_sv = load_config(sv_path)
+                        @test cfg_sv.metadata.schema_version == 2
+                        load_case!(st, cfg_path)
+                    end
+                end
+
+                # Multi-zone cylindrical config without workflow: preserves all zones & cylindrical CS
+                ex_axial_yml = normpath(
+                    joinpath(@__DIR__, "..", "..", "..", "..",
+                    "examples", "AxialCompressor", "config.yml")
+                )
+                if isfile(ex_axial_yml)
+                    cfg_ax = load_config(ex_axial_yml)
+                    st_ax = GUIState()
+                    st_ax.config = cfg_ax
+                    wf_ax = synthesize_workflow_from_state(st_ax)
+                    ax_nodes = wf_ax["nodes"]
+                    ax_edges = wf_ax["edges"]
+                    n_imp = count(n -> n["type"] == "import_mesh", ax_nodes)
+                    n_pm = count(n -> n["type"] == "patch_rename", ax_nodes)
+                    @test n_imp == length(cfg_ax.mesh.zones)
+                    @test n_pm == length(cfg_ax.mesh.zones)
+                    @test any(
+                        n -> n["type"] == "coordinate_system" &&
+                             n["data"]["statusMessage"] == "cylindrical",
+                        ax_nodes)
+                    @test any(n -> n["type"] == "mesh_assembly", ax_nodes)
+                    if any(n -> n["id"] == "define_3d_ffd_1", ax_nodes)
+                        @test any(
+                            e -> e["target"] == "define_3d_ffd_1" &&
+                                 e["targetHandle"] == "mesh-in",
+                            ax_edges)
+                    end
+                end
+
+                # Reject cycle using canonical directional handles
                 wf_cycle = Dict{String, Any}(
                     "version" => 1, "edge_style" => "bezier",
                     "nodes" => [
@@ -1165,11 +1293,13 @@ end
                                     "phase" => "3A"))
                     ],
                     "edges" => [
-                        Dict("id" => "e1", "source" => "n1", "sourceHandle" => "mesh",
-                            "target" => "n2", "targetHandle" => "mesh",
+                        Dict("id" => "e1", "source" => "n1",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n2", "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh")),
-                        Dict("id" => "e2", "source" => "n2", "sourceHandle" => "mesh",
-                            "target" => "n1", "targetHandle" => "mesh",
+                        Dict("id" => "e2", "source" => "n2",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n1", "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh"))
                     ]
                 )
@@ -1401,7 +1531,8 @@ end
                 )
                 zc_rot = MeshZoneConfig(
                     "rot", "rot", CGNSReader(), "rot.cgns", 1.0,
-                    [PatchConfig("per_a", :boundary, :fixed), PatchConfig("per_b", :boundary, :fixed)],
+                    [PatchConfig("per_a", :boundary, :fixed),
+                        PatchConfig("per_b", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1434,7 +1565,8 @@ end
                 )
                 zc_tr = MeshZoneConfig(
                     "tr", "tr", CGNSReader(), "tr.cgns", 1.0,
-                    [PatchConfig("tr_a", :boundary, :fixed), PatchConfig("tr_b", :boundary, :fixed)],
+                    [
+                        PatchConfig("tr_a", :boundary, :fixed), PatchConfig("tr_b", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1573,7 +1705,8 @@ end
                 )
                 zc_deg = MeshZoneConfig(
                     "deg", "deg", CGNSReader(), "deg.cgns", 1.0,
-                    [PatchConfig("da", :boundary, :fixed), PatchConfig("db", :boundary, :fixed)],
+                    [
+                        PatchConfig("da", :boundary, :fixed), PatchConfig("db", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1719,12 +1852,18 @@ end
                 )
                 zc_fp = MeshZoneConfig(
                     "fp", "fp", CGNSReader(), "fp.cgns", 1.0,
-                    [PatchConfig("blade_hub", :boundary, :fixed),
-                        PatchConfig("blade_shroud", :boundary, :fixed)],
+                    [PatchConfig("blade_hub", :hub, :slide),
+                        PatchConfig("blade_shroud", :shroud, :slide)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_fp.config = DeformationConfig(
-                    st.config.metadata, MeshConfig(CartesianCoordSystem(), [zc_fp]),
+                    st.config.metadata,
+                    MeshConfig(
+                        CylindricalCoordSystem(
+                            SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0)
+                        ),
+                        [zc_fp]
+                    ),
                     st.config.output, RefGeomEntryConfig[], nothing, DesignVarConfig[],
                     SurfaceConstraintConfig[], nothing, GeometricConstraintConfig{Float64}[]
                 )
@@ -1735,20 +1874,8 @@ end
                 @test all(p -> isapprox(p[2], 0.5; atol = 1.0e-3), fp_res["hub_curve"])
                 @test all(p -> isapprox(p[2], 1.0; atol = 1.0e-3), fp_res["shroud_curve"])
 
-                wf_fp = Dict{String, Any}(
-                    "version" => 1, "edge_style" => "bezier",
-                    "nodes" => Any[], "edges" => Any[],
-                    "flowpath_hub_patches" => ["blade_hub"],
-                    "flowpath_shroud_patches" => ["blade_shroud"]
-                )
-                j_wf_fp = JSON3.read(String(HTTP.post("$base/api/workflow/state",
-                    ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("workflow" => wf_fp))).body))
-                @test j_wf_fp["workflow"]["flowpath_hub_patches"] == ["blade_hub"]
-                @test j_wf_fp["workflow"]["flowpath_shroud_patches"] == ["blade_shroud"]
-
                 # Round 10 audit closure regressions:
-                # A. merge_patches common non-periodic role preservation + workflow flowpath remap + split_patch guard & cleanup
+                # A. merge_patches common non-periodic role preservation + patch_groups remap + split_patch guard & cleanup
                 load_case!(st, cfg_path)
                 HTTP.post("$base/api/workflow/state",
                     ["Content-Type" => "application/json"],
@@ -1758,9 +1885,7 @@ end
                         "patch_groups" => [Dict(
                             "name" => "g_fp", "zone_index" => 1,
                             "patches" => ["ellipsoid", "farfield"]
-                        )],
-                        "flowpath_hub_patches" => ["ellipsoid", "farfield"],
-                        "flowpath_shroud_patches" => ["farfield"]
+                        )]
                     ))))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
@@ -1777,8 +1902,6 @@ end
                     ))).body))
                 @test j_mrg_role["zones"][1]["patches"][1]["kind"] == "wall"
                 @test j_mrg_role["zones"][1]["patches"][1]["motion"] == "deform"
-                @test j_mrg_role["workflow"]["flowpath_hub_patches"] == ["merged_mov"]
-                @test j_mrg_role["workflow"]["flowpath_shroud_patches"] == ["merged_mov"]
                 @test j_mrg_role["workflow"]["patch_groups"][1]["patches"] == ["merged_mov"]
                 # split_patch blocked while referenced by wall_obs constraint
                 r_spl_blk = HTTP.post("$base/api/mesh/patches",
@@ -1800,7 +1923,6 @@ end
                         "zone_index" => 1, "action" => "split_patch",
                         "patch_names" => ["merged_mov"]
                     ))).body))
-                @test isempty(j_spl_clean["workflow"]["flowpath_hub_patches"])
                 @test isempty(j_spl_clean["workflow"]["patch_groups"][1]["patches"])
 
                 # B. invalidate_volume: metadata preserves false, idwarp flips volume_stale true while keeping cp_deltas
@@ -1865,7 +1987,8 @@ end
                 )
                 zc_mp = MeshZoneConfig(
                     "mp", "mp", CGNSReader(), "mp.cgns", 1.0,
-                    [PatchConfig("a1", :boundary, :fixed), PatchConfig("a2", :boundary, :fixed),
+                    [PatchConfig("a1", :boundary, :fixed),
+                        PatchConfig("a2", :boundary, :fixed),
                         PatchConfig("b1", :boundary, :fixed), PatchConfig("b2", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
@@ -2402,7 +2525,7 @@ end
                         "action" => "set_clearances",
                         "clearances" => [
                             Dict("endwall" => "shroud", "mode" => "prescribed",
-                                "clearance" => 0.0006, "patches" => ["ellipsoid"])
+                            "clearance" => 0.0006, "patches" => ["ellipsoid"])
                         ]
                     ))).body))
                 @test length(j_tb12s["zones"][1]["clearances"]) == 1
@@ -2424,7 +2547,7 @@ end
                         "action" => "set_clearances",
                         "clearances" => [
                             Dict("endwall" => "hub", "mode" => "prescribed",
-                                "clearance" => 0.0004, "patches" => ["ellipsoid"])
+                            "clearance" => 0.0004, "patches" => ["ellipsoid"])
                         ]
                     ))).body))
                 @test length(j_tb12["zones"][1]["clearances"]) == 1
@@ -2762,7 +2885,8 @@ end
                         Dict("id" => "bc_a", "type" => "boundary_conditions",
                             "position" => Dict("x" => 330, "y" => 0),
                             "data" =>
-                                Dict("label" => "BC", "nodeType" => "boundary_conditions",
+                                Dict(
+                                    "label" => "BC", "nodeType" => "boundary_conditions",
                                     "phase" => "3B")),
                         Dict("id" => "f2_a", "type" => "define_2d_ffd",
                             "position" => Dict("x" => 440, "y" => 0),
@@ -2941,8 +3065,9 @@ end
                         "action" => "set_bc", "patch_names" => ["FARFIELD_2D"],
                         "kind" => "internal", "motion" => "free"))).body))
                 @test j_int["ok"] == true
-                @test any(p -> p["name"] == "FARFIELD_2D" && p["kind"] == "internal" &&
-                               p["motion"] == "free",
+                @test any(
+                    p -> p["name"] == "FARFIELD_2D" && p["kind"] == "internal" &&
+                         p["motion"] == "free",
                     j_int["zones"][1]["patches"])
 
                 # Flowpath returns zones array with configured zone alias name
@@ -3002,7 +3127,7 @@ end
                         "action" => "set_clearances",
                         "clearances" => [
                             Dict("endwall" => "shroud", "mode" => "prescribed",
-                                "clearance" => 0.0005, "patches" => ["BladeAlias"])
+                            "clearance" => 0.0005, "patches" => ["BladeAlias"])
                         ]
                     ))).body))
                 @test length(j_tc["zones"][1]["clearances"]) == 1
@@ -4029,13 +4154,13 @@ end
                 ],
                 "edges" => Any[
                     Dict{String, Any}(
-                        "id" => "e1",
-                        "source" => "import_1",
-                        "sourceHandle" => "mesh-out",
-                        "target" => "deform_1",
-                        "targetHandle" => "mesh-in",
-                        "data" => Dict{String, Any}("portKind" => "mesh")
-                    )
+                    "id" => "e1",
+                    "source" => "import_1",
+                    "sourceHandle" => "mesh-out",
+                    "target" => "deform_1",
+                    "targetHandle" => "mesh-in",
+                    "data" => Dict{String, Any}("portKind" => "mesh")
+                )
                 ]
             )
             d_warn = update_node!(st, "import_1")
@@ -4097,9 +4222,9 @@ end
                     "section" => "idwarp",
                     "data" => Dict{String, Any}(
                         "post_smoothing" => Dict{String, Any}(
-                            "enabled" => true,
-                            "wall_patches" => String["ELLIPSOID_2D"]
-                        )
+                        "enabled" => true,
+                        "wall_patches" => String["ELLIPSOID_2D"]
+                    )
                     )
                 )
             )

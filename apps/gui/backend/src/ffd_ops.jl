@@ -101,8 +101,8 @@ function _init_cylindrical_sector_cp(
         cfg::DeformationConfig,
         surfaces::Vector{SurfaceZoneCache},
         ncp::Vector{Int},
-        target_zones::Vector{String},
-        target_patches::Vector{String};
+        bind_zones::Vector{String},
+        bind_patches::Vector{String};
         bmin_fb::Vector{Float64} = zeros(3),
         bmax_fb::Vector{Float64} = ones(3)
 )
@@ -112,8 +112,8 @@ function _init_cylindrical_sector_cp(
                    (SVector{3, Float64}(cs.origin), SVector{3, Float64}(cs.axis)) :
                    (SVector{3, Float64}(0.0, 0.0, 0.0), SVector{3, Float64}(0.0, 0.0, 1.0))
     e1, e2, e3 = MeshAmoeba.orthonormal_frame(axis)
-    tz_set = Set{String}(target_zones)
-    tp_set = Set{String}(target_patches)
+    tz_set = Set{String}(bind_zones)
+    tp_set = Set{String}(bind_patches)
     zs = Float64[]
     rs = Float64[]
     ts = Float64[]
@@ -319,11 +319,11 @@ end
 function _compute_ffd_target_bounds_from_surfaces(
         cfg::DeformationConfig,
         surfaces::Vector{SurfaceZoneCache},
-        target_zones::Vector{String},
-        target_patches::Vector{String}
+        bind_zones::Vector{String},
+        bind_patches::Vector{String}
 )
-    tz_set = Set{String}(target_zones)
-    tp_set = Set{String}(target_patches)
+    tz_set = Set{String}(bind_zones)
+    tp_set = Set{String}(bind_patches)
     bmin = fill(Inf, 3)
     bmax = fill(-Inf, 3)
     for (iz, zc) in enumerate(cfg.mesh.zones)
@@ -373,6 +373,7 @@ function _default_ffd_bind(cfg::DeformationConfig, dim::Int)::FFDBlockBind
     multi = length(cfg.mesh.zones) > 1
     ps = String[]
     for z in cfg.mesh.zones, p in z.patches
+
         p.motion === :deform && push!(ps, multi ? "$(z.name):$(p.name)" : p.name)
     end
     return isempty(ps) ? FFDBlockBind(:container, String[]) : FFDBlockBind(:patches, ps)
@@ -390,12 +391,14 @@ function _parse_ffd_bind_payload(
             bk in (:zones, :patches, :container) ||
                 throw(ArgumentError("Invalid `bind.kind`: `:$bk`."))
             if bk === :container
-                dim == 3 || throw(ArgumentError("`bind.container` is only valid for 3D FFD blocks."))
+                dim == 3 ||
+                    throw(ArgumentError("`bind.container` is only valid for 3D FFD blocks."))
                 return FFDBlockBind(:container, String[])
             end
             raw_t = get(bd, "targets", Any[])
             ts = String[strip(String(x)) for x in raw_t if !isempty(strip(String(x)))]
-            isempty(ts) && throw(ArgumentError("`bind.targets` must not be empty for `:$bk`."))
+            isempty(ts) &&
+                throw(ArgumentError("`bind.targets` must not be empty for `:$bk`."))
             bk === :zones && dim != 2 &&
                 throw(ArgumentError("`bind.zones` is only valid for 2D FFD blocks."))
             bk === :patches && dim != 3 &&
@@ -720,7 +723,8 @@ function _mutate_ffd_config(
         cp_arr = if kind === :control_points
             tmp_blk = FFDBlockConfig(
                 bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
-                FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] : String[])
+                FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] :
+                                                             String[])
             )
             flat = _block_base_cp_flat(tmp_blk)
             reshape(copy(flat), dim, ncp_raw...)
@@ -1086,7 +1090,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             cp_arr = if kind === :control_points
                 tmp_blk = FFDBlockConfig(
                     bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
-                    FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] : String[])
+                    FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ?
+                                                                 String["__tmp__"] :
+                                                                 String[])
                 )
                 flat = _block_base_cp_flat(tmp_blk)
                 reshape(copy(flat), dim, ncp_raw...)
@@ -1387,7 +1393,7 @@ end
 function _parse_sc_entry(body, existing::Vector{String})::SurfaceConstraintConfig
     name = _opt_name(body, "sc", existing)
     kind = Symbol(lowercase(strip(String(body["kind"]))))
-    kind in (:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane) ||
+    kind in (:mirrored_cp, :plane_projection) ||
         throw(ArgumentError("Unsupported surface constraint kind `:$kind`."))
     patches = haskey(body, "patches") ? String[String(x) for x in body["patches"]] :
               String[]

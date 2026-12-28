@@ -329,21 +329,21 @@ function _propagate_patch_renames(
         )
     end
     new_ffd = if cfg.ffd !== nothing
-        new_blocks = FFDBlockConfig[
-            let nbind = if b.bind.kind === :patches
-                    FFDBlockBind(
-                        :patches,
-                        _remap_bind_targets(b.bind.targets, z.name, rename_map)
-                    )
-                else
-                    b.bind
-                end
-                FFDBlockConfig(
-                    b.name, b.kind, b.dim, b.bmin, b.bmax,
-                    b.n_cp, b.degrees, b.clamped_faces, b.control_points, nbind
-                )
-            end for b in cfg.ffd.blocks
-        ]
+        new_blocks = FFDBlockConfig[let nbind = if b.bind.kind === :patches
+                                            FFDBlockBind(
+                                                :patches,
+                                                _remap_bind_targets(b.bind.targets, z.name, rename_map)
+                                            )
+                                        else
+                                            b.bind
+                                        end
+                                        FFDBlockConfig(
+                                            b.name, b.kind, b.dim, b.bmin, b.bmax,
+                                            b.n_cp, b.degrees, b.clamped_faces,
+                                            b.control_points, nbind
+                                        )
+                                    end
+                                    for b in cfg.ffd.blocks]
         FFDConfig(new_blocks, copy(cfg.ffd.couplings))
     else
         nothing
@@ -387,13 +387,6 @@ function _propagate_patch_group_renames!(
             end
         end
     end
-    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-        if haskey(st.workflow, key) && st.workflow[key] isa AbstractVector
-            st.workflow[key] = _remap_dedup(
-                String[String(pn) for pn in st.workflow[key]], rename_map
-            )
-        end
-    end
     return nothing
 end
 
@@ -406,12 +399,6 @@ function _remove_patch_from_workflow!(st::GUIState, zone_index::Int, target::Str
                 g["patches"] = String[String(pn)
                                       for pn in g["patches"] if String(pn) != target]
             end
-        end
-    end
-    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-        if haskey(st.workflow, key) && st.workflow[key] isa AbstractVector
-            st.workflow[key] = String[String(pn)
-                                      for pn in st.workflow[key] if String(pn) != target]
         end
     end
     return nothing
@@ -436,6 +423,14 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
             kind = Symbol(lowercase(strip(String(body["kind"]))))
             kind in MeshAmoeba._VALID_PATCH_KINDS ||
                 throw(ArgumentError("Invalid patch kind `:$kind`."))
+            is_cyl = cfg.mesh.coordinate_system isa CylindricalCoordSystem
+            if !is_cyl && kind in MeshAmoeba._VALID_CYL_PATCH_KINDS
+                throw(
+                    ArgumentError(
+                    "Patch kind `:$kind` requires `coordinate_system: cylindrical`."
+                )
+                )
+            end
             motion = if haskey(body, "motion") && body["motion"] !== nothing &&
                         !isempty(strip(String(body["motion"])))
                 Symbol(lowercase(strip(String(body["motion"]))))
@@ -448,6 +443,13 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 "Incompatible (`kind: $kind`, `motion: $motion`). Allowed: $allowed_m."
             )
             )
+            if !is_cyl && kind === :boundary && motion === :slide
+                throw(
+                    ArgumentError(
+                    "(`kind: boundary`, `motion: slide`) requires `coordinate_system: cylindrical`."
+                )
+                )
+            end
             per = haskey(body, "periodicity") && body["periodicity"] !== nothing ?
                   _parse_periodicity_payload(body["periodicity"]) : z.periodicity
             if kind === :periodic && per isa NoPeriodicity

@@ -346,16 +346,6 @@ function _envelope_curve(
     return out
 end
 
-function _classify_flowpath_patch(pname::AbstractString)::Symbol
-    lp = lowercase(String(pname))
-    if occursin("shroud", lp) || occursin("casing", lp)
-        return :shroud
-    elseif occursin("hub", lp) || occursin("root", lp)
-        return :hub
-    end
-    return :other
-end
-
 """
     compute_flowpath(st::GUIState, body) -> Dict{String, Any}
 
@@ -457,7 +447,7 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
                 seen_segs = Set{NTuple{4, Int}}()
                 is_hub = matches_patch_spec(hub_set, iz, zname, pname)
                 is_shroud = matches_patch_spec(shroud_set, iz, zname, pname)
-                auto_cls = _classify_flowpath_patch(pname)
+                auto_cls = pkind == "hub" ? :hub : (pkind == "shroud" ? :shroud : :other)
                 if e_start >= 0 && e_count > 0 && e_start + e_count <= ne_tot
                     seen_v = (is_hub || is_shroud || auto_cls !== :other) ? Set{Int}() :
                              nothing

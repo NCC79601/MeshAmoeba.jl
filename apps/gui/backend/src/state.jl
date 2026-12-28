@@ -1067,6 +1067,7 @@ function _empty_state_dict()::Dict{String, Any}
         "ok" => true, "config_path" => "",
         "metadata" => Dict("name" => "empty", "description" => ""),
         "coordinate_system" => _coord_sys_dict(CartesianCoordSystem()),
+        "bc_schema" => MeshAmoeba.patch_bc_schema(CartesianCoordSystem()),
         "zones" => [], "ref_geom" => [], "ffd" => nothing, "ffd_blocks" => [],
         "design_variables" => [],
         "resolved_boundaries" => Dict{String, Any}(
@@ -1208,6 +1209,7 @@ function state_dict(st::GUIState)::Dict{String, Any}
                 "name" => cfg.metadata.name, "description" => cfg.metadata.description
             ),
             "coordinate_system" => _coord_sys_dict(cfg.mesh.coordinate_system),
+            "bc_schema" => MeshAmoeba.patch_bc_schema(cfg.mesh.coordinate_system),
             "zones" => zones, "ref_geom" => ref_geom, "ffd" => _ffd_state_dict(st),
             "ffd_blocks" => _ffd_blocks_dict(st),
             "resolved_boundaries" => _resolved_boundaries_dict(cfg),

@@ -59,9 +59,8 @@ function _has_required_inputs(st::GUIState, rec::NodeRecord)::Tuple{Bool, String
         path = strip(String(get(rec.spec, "path", "")))
         return (!isempty(path), "No CGNS file selected.")
     elseif k in ("define_2d_ffd", "define_3d_ffd", "surface_projection")
-        has_any = !isempty(_upstream_ids(st, rec.id; port_kind = "mesh")) ||
-                  !isempty(_upstream_ids(st, rec.id; port_kind = "ffd"))
-        return (has_any, "Connect an upstream Mesh or FFD.")
+        has_mesh = !isempty(_upstream_ids(st, rec.id; port_kind = "mesh"))
+        return (has_mesh, "Connect an upstream Mesh.")
     elseif k == "define_design_variables"
         has_ffd = !isempty(_upstream_ids(st, rec.id; port_kind = "ffd"))
         return (has_ffd, "Connect an upstream FFD.")
@@ -418,7 +417,8 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
     bind = if haskey(d, "bind") && d["bind"] isa AbstractDict
         bd = d["bind"]
         bk = Symbol(lowercase(String(get(bd, "kind", dim == 2 ? "zones" : "container"))))
-        ts = String[String(x) for x in get(bd, "targets", String[]) if !isempty(strip(String(x)))]
+        ts = String[String(x)
+                    for x in get(bd, "targets", String[]) if !isempty(strip(String(x)))]
         FFDBlockBind(bk, ts)
     else
         FFDBlockBind(dim == 2 ? :zones : :container, String[])
@@ -523,9 +523,11 @@ function _apply_patch_ops_to_zone!(
                 end
             end
             merged = if !isempty(merged_atoms)
-                PatchConfig(String(new_n), merged_atoms, kind_sym, motion_sym, merged_partner)
+                PatchConfig(
+                    String(new_n), merged_atoms, kind_sym, motion_sym, merged_partner)
             else
-                PatchConfig(String(new_n), merged_srcs, kind_sym, motion_sym, merged_partner)
+                PatchConfig(
+                    String(new_n), merged_srcs, kind_sym, motion_sym, merged_partner)
             end
             insert!(kept, insert_pos, merged)
             patches = kept
@@ -613,7 +615,16 @@ function _eval_import_node!(rec::NodeRecord)
     unit_s = lowercase(strip(String(get(rec.spec, "unit", "m"))))
     scale = get(_DAG_UNIT_SCALES, unit_s, 1.0)
     z_override = strip(String(get(rec.spec, "zone_name", "")))
+    cgns_z_filter = strip(String(get(rec.spec, "cgns_zone", "")))
     mesh = read_mesh(CGNSReader(), p_abs; unit_scale = scale, check_conformal = false)
+    src_zones = isempty(cgns_z_filter) ? mesh.zones :
+                [z for z in mesh.zones if z.name == cgns_z_filter]
+    if isempty(src_zones)
+        _clear_record_stage!(rec)
+        rec.status = "error"
+        rec.status_message = "CGNS zone `$cgns_z_filter` not found in `$p_abs`."
+        return nothing
+    end
     zones_cfg = MeshZoneConfig[]
     surfs = SurfaceZoneCache[]
     raws = Vector{Dict{String, Any}}[]
@@ -623,7 +634,7 @@ function _eval_import_node!(rec::NodeRecord)
     ztx = Bool[]
     taken = String[]
     do_repair = Bool(get(rec.spec, "repair_baseline", false))
-    for (zi, z) in enumerate(mesh.zones)
+    for (zi, z) in enumerate(src_zones)
         zname = (!isempty(z_override) && zi == 1) ? String(z_override) : z.name
         zname in taken && (zname = _next_unique_name(zname, taken))
         push!(taken, zname)
@@ -636,7 +647,8 @@ function _eval_import_node!(rec::NodeRecord)
             repaired_here = rep.n_moved_verts > 0
         end
         pnames = sort!(collect(keys(z.patches)))
-        patches = PatchConfig[PatchConfig(pn, String[pn], :boundary, :fixed) for pn in pnames]
+        patches = PatchConfig[PatchConfig(pn, String[pn], :boundary, :fixed)
+                              for pn in pnames]
         zc = MeshZoneConfig(
             zname, z.name, CGNSReader(), p_abs, scale,
             patches, NoPeriodicity(), SymmetryPlaneConfig[]
@@ -658,7 +670,7 @@ function _eval_import_node!(rec::NodeRecord)
         "$(stem)_deformed.cgns", false, true, false
     )
     rec.stage_config = DeformationConfig(
-        MetadataConfig(stem, "Node stage", 1),
+        MetadataConfig(stem, "Node stage", MeshAmoeba.CURRENT_CONFIG_SCHEMA_VERSION),
         MeshConfig(CartesianCoordSystem(), zones_cfg),
         out_cfg, RefGeomEntryConfig[], nothing, DesignVarConfig[],
         SurfaceConstraintConfig[], nothing, GeometricConstraintConfig{Float64}[]
@@ -893,7 +905,7 @@ function _eval_patch_rename_node!(st::GUIState, rec::NodeRecord)
     rec.stage_ffd_blocks = Dict{String, Any}[]
     rec.stage_cp_coords = Vector{Float64}[]
     rec.stage_ref_geom = Dict{String, Any}[]
-    _apply_patch_role_overrides!(rec)
+    _apply_patch_bc_overrides!(rec)
     rec.status = "ready"
     rec.status_message = "$(sum(length(z.patches) for z in new_zones)) patch(es)"
     return nothing
@@ -922,7 +934,8 @@ function _parse_loaded_patch_list(raw_list)::Vector{PatchConfig}
         d isa AbstractDict || continue
         nm = String(d["name"])
         kind = Symbol(lowercase(strip(String(get(d, "kind", "boundary")))))
-        motion = Symbol(lowercase(strip(String(get(d, "motion", string(MeshAmoeba._DEFAULT_MOTION_BY_KIND[kind]))))))
+        motion = Symbol(lowercase(strip(String(get(
+            d, "motion", string(MeshAmoeba._DEFAULT_MOTION_BY_KIND[kind]))))))
         partner = String(get(d, "partner", ""))
         if haskey(d, "cgns_atoms") && d["cgns_atoms"] isa AbstractVector &&
            !isempty(d["cgns_atoms"])
@@ -943,10 +956,10 @@ function _parse_loaded_patch_list(raw_list)::Vector{PatchConfig}
     return out
 end
 
-function _apply_patch_role_overrides!(rec::NodeRecord)
+function _apply_patch_bc_overrides!(rec::NodeRecord)
     cfg = rec.stage_config
     cfg === nothing && return nothing
-    pr_map = get(rec.spec, "patch_roles", nothing)
+    pr_map = get(rec.spec, "patch_bcs", nothing)
     (pr_map isa AbstractDict && !isempty(pr_map)) || return nothing
     zones = copy(cfg.mesh.zones)
     changed = false
@@ -962,7 +975,8 @@ function _apply_patch_role_overrides!(rec::NodeRecord)
             ov = zov[p.name]
             ov isa AbstractDict || continue
             kind = Symbol(lowercase(strip(String(get(ov, "kind", string(p.kind))))))
-            motion = Symbol(lowercase(strip(String(get(ov, "motion", string(get(MeshAmoeba._DEFAULT_MOTION_BY_KIND, kind, p.motion)))))))
+            motion = Symbol(lowercase(strip(String(get(ov, "motion",
+                string(get(MeshAmoeba._DEFAULT_MOTION_BY_KIND, kind, p.motion)))))))
             partner = String(get(ov, "partner", p.partner))
             kind !== :periodic && (partner = "")
             patches[pi] = PatchConfig(
@@ -996,7 +1010,10 @@ function _apply_patch_role_overrides!(rec::NodeRecord)
     return nothing
 end
 
-function _record_patch_role_override!(rec::NodeRecord, body)
+function _record_patch_bc_override!(
+        rec::NodeRecord, body;
+        coord_sys::AbstractCoordinateSystem = CartesianCoordSystem()
+)
     zkey = string(Int(get(body, "zone_index", 1)))
     pnames = if haskey(body, "patch_names") && body["patch_names"] isa AbstractVector
         String[String(x) for x in body["patch_names"]]
@@ -1009,6 +1026,14 @@ function _record_patch_role_override!(rec::NodeRecord, body)
     kind = Symbol(lowercase(strip(String(body["kind"]))))
     kind in MeshAmoeba._VALID_PATCH_KINDS ||
         throw(ArgumentError("Invalid patch kind `:$kind`."))
+    is_cyl = coord_sys isa CylindricalCoordSystem
+    if !is_cyl && kind in MeshAmoeba._VALID_CYL_PATCH_KINDS
+        throw(
+            ArgumentError(
+            "Patch kind `:$kind` requires `coordinate_system: cylindrical`."
+        )
+        )
+    end
     motion = if haskey(body, "motion") && body["motion"] !== nothing &&
                 !isempty(strip(String(body["motion"])))
         Symbol(lowercase(strip(String(body["motion"]))))
@@ -1018,9 +1043,16 @@ function _record_patch_role_override!(rec::NodeRecord, body)
     allowed_m = MeshAmoeba._ALLOWED_MOTIONS_BY_KIND[kind]
     motion in allowed_m ||
         throw(ArgumentError("Incompatible (`kind: $kind`, `motion: $motion`). Allowed: $allowed_m."))
+    if !is_cyl && kind === :boundary && motion === :slide
+        throw(
+            ArgumentError(
+            "(`kind: boundary`, `motion: slide`) requires `coordinate_system: cylindrical`."
+        )
+        )
+    end
     partner_in = String(get(body, "partner", ""))
     auto_pair = kind === :periodic && length(pnames) == 2 && isempty(partner_in)
-    pr_map = get!(rec.spec, "patch_roles", Dict{String, Any}())
+    pr_map = get!(rec.spec, "patch_bcs", Dict{String, Any}())
     zov = get!(pr_map, zkey, Dict{String, Any}())
     if auto_pair
         pset = Set{String}(pnames)
@@ -1041,7 +1073,8 @@ function _record_patch_role_override!(rec::NodeRecord, body)
         else
             partner_in
         end
-        zov[pn] = Dict{String, Any}("kind" => string(kind), "motion" => string(motion), "partner" => part)
+        zov[pn] = Dict{String, Any}("kind" => string(kind), "motion" => string(motion), "partner" =>
+            part)
     end
     if auto_pair
         zmap = get!(rec.spec, "zones", Dict{String, Any}())
@@ -1053,9 +1086,10 @@ function _record_patch_role_override!(rec::NodeRecord, body)
             zd = zmap[zkey]
             if haskey(zd, "partner_pairs") && zd["partner_pairs"] isa AbstractVector
                 pset = Set{String}(pnames)
-                kept = Any[pair for pair in zd["partner_pairs"]
+                kept = Any[pair
+                           for pair in zd["partner_pairs"]
                            if length(pair) == 2 &&
-                              !(String(pair[1]) in pset) && !(String(pair[2]) in pset)]
+                                  !(String(pair[1]) in pset) && !(String(pair[2]) in pset)]
                 if isempty(kept)
                     delete!(zd, "partner_pairs")
                 else
@@ -1264,23 +1298,6 @@ function _seed_node_specs_from_config!(st::GUIState)
         anc_imports = _collect_mesh_import_ancestors(st, rec.id)
         z_idxs = isempty(anc_imports) ? collect(1:length(cfg.mesh.zones)) :
                  Int[get(import_zone_map, aid, 1) for aid in anc_imports]
-        # Backfill loaded_patches_by_name for legacy pre-Round-30 patch_rename specs.
-        if k == "patch_rename" && !isempty(rec.spec) &&
-           haskey(rec.spec, "loaded_patches") &&
-           !haskey(rec.spec, "loaded_patches_by_name")
-            lp_fix = Dict{String, Any}()
-            lp_by_name_fix = Dict{String, Any}()
-            for (local_iz, global_iz) in enumerate(z_idxs)
-                z = cfg.mesh.zones[global_iz]
-                ser = Any[_serialize_loaded_patch(p) for p in z.patches]
-                lp_fix[string(local_iz)] = ser
-                lp_by_name_fix[z.name] = deepcopy(ser)
-            end
-            rec.spec["loaded_patches"] = lp_fix
-            rec.spec["loaded_patches_by_name"] = lp_by_name_fix
-            _sync_node_spec_to_workflow!(st, rec)
-            continue
-        end
         !isempty(rec.spec) && continue
         if k == "import_mesh" && !isempty(cfg.mesh.zones)
             zi = get(import_zone_map, rec.id, 1)
@@ -1290,6 +1307,7 @@ function _seed_node_specs_from_config!(st::GUIState)
                                (z.unit_scale ≈ 1.0e-2 ? "cm" :
                                 (z.unit_scale ≈ 0.0254 ? "in" : "m"))
             rec.spec["zone_name"] = z.name
+            !isempty(z.cgns_zone) && (rec.spec["cgns_zone"] = z.cgns_zone)
         elseif k == "patch_rename"
             lp = Dict{String, Any}()
             lp_by_name = Dict{String, Any}()
@@ -1352,7 +1370,7 @@ function _seed_node_specs_from_config!(st::GUIState)
                 end
                 pr_seed[string(local_iz)] = zov
             end
-            rec.spec["patch_roles"] = pr_seed
+            rec.spec["patch_bcs"] = pr_seed
         elseif k == "define_reference" && !isempty(cfg.ref_geom)
             rec.spec["ref_geom"] = _serialize_ref_geom_list(cfg.ref_geom)
         elseif k == "define_2d_ffd" && cfg.ffd !== nothing
@@ -1620,7 +1638,7 @@ function _evaluate_node!(st::GUIState, nid::String)
                 cfg.output, cfg.ref_geom, cfg.ffd, cfg.design_variables,
                 cfg.surface_constraints, cfg.idwarp, cfg.constraints
             )
-            _apply_patch_role_overrides!(rec)
+            _apply_patch_bc_overrides!(rec)
             rec.status = "ready"
             rec.status_message = "configured"
         elseif k == "define_reference"
@@ -1648,17 +1666,13 @@ function _evaluate_node!(st::GUIState, nid::String)
         elseif k in ("define_2d_ffd", "define_3d_ffd")
             m_ups = _upstream_ids(st, nid; port_kind = "mesh")
             f_ups = _upstream_ids(st, nid; port_kind = "ffd")
-            if isempty(m_ups) && isempty(f_ups)
+            if isempty(m_ups) || st.node_records[m_ups[1]].stage_config === nothing
                 _clear_record_stage!(rec)
                 rec.status = "unconnected"
-                rec.status_message = "Connect an upstream Mesh or FFD."
+                rec.status_message = "Connect an upstream Mesh."
                 return nothing
             end
-            base_rec = !isempty(m_ups) ? st.node_records[m_ups[1]] :
-                       st.node_records[f_ups[1]]
-            base_rec.stage_config === nothing &&
-                (rec.status = "unconnected"; return nothing)
-            _copy_upstream_mesh!(rec, base_rec)
+            _copy_upstream_mesh!(rec, st.node_records[m_ups[1]])
             blks = FFDBlockConfig[]
             cpls = NestedCouplingConfig[]
             deleted_set = Set{String}(
@@ -1700,7 +1714,7 @@ function _evaluate_node!(st::GUIState, nid::String)
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
             )
-            _apply_patch_role_overrides!(rec)
+            _apply_patch_bc_overrides!(rec)
             rec.stage_ffd_blocks = _serialize_node_ffd_blocks(ffd_next)
             rec.status = "ready"
             rec.status_message = "$(length(blks)) block(s)"
@@ -1708,17 +1722,13 @@ function _evaluate_node!(st::GUIState, nid::String)
             m_ups = _upstream_ids(st, nid; port_kind = "mesh")
             f_ups = _upstream_ids(st, nid; port_kind = "ffd")
             r_ups = _upstream_ids(st, nid; port_kind = "ref_geom")
-            if isempty(m_ups) && isempty(f_ups)
+            if isempty(m_ups) || st.node_records[m_ups[1]].stage_config === nothing
                 _clear_record_stage!(rec)
                 rec.status = "unconnected"
-                rec.status_message = "Connect an upstream Mesh or FFD."
+                rec.status_message = "Connect an upstream Mesh."
                 return nothing
             end
-            base_rec = !isempty(m_ups) ? st.node_records[m_ups[1]] :
-                       st.node_records[f_ups[1]]
-            base_rec.stage_config === nothing &&
-                (rec.status = "unconnected"; return nothing)
-            _copy_upstream_mesh!(rec, base_rec)
+            _copy_upstream_mesh!(rec, st.node_records[m_ups[1]])
             cfg = rec.stage_config
             blks = FFDBlockConfig[]
             cpls = NestedCouplingConfig[]
@@ -1750,7 +1760,7 @@ function _evaluate_node!(st::GUIState, nid::String)
                 cfg.metadata, cfg.mesh, cfg.output, refs, ffd_next,
                 cfg.design_variables, scs, cfg.idwarp, cfg.constraints
             )
-            _apply_patch_role_overrides!(rec)
+            _apply_patch_bc_overrides!(rec)
             rec.stage_ffd_blocks = _serialize_node_ffd_blocks(ffd_next)
             rec.stage_ref_geom = _serialize_ref_geom_list(refs)
             rec.status = "ready"
@@ -1880,7 +1890,7 @@ function _evaluate_node!(st::GUIState, nid::String)
             validate_config(full_cfg)
             _copy_upstream_mesh!(rec, mrec)
             rec.stage_config = full_cfg
-            _apply_patch_role_overrides!(rec)
+            _apply_patch_bc_overrides!(rec)
             full_cfg = rec.stage_config
             saved_cp3 = copy(st.cp_deltas)
             saved_cp2 = copy(st.cp_deltas_2d)
@@ -2107,6 +2117,7 @@ function node_state_dict(st::GUIState, nid::AbstractString)::Dict{String, Any}
             "name" => cfg.metadata.name, "description" => cfg.metadata.description
         )
         base["coordinate_system"] = _coord_sys_dict(cfg.mesh.coordinate_system)
+        base["bc_schema"] = MeshAmoeba.patch_bc_schema(cfg.mesh.coordinate_system)
         base["zones"] = zones_out
         base["ref_geom"] = rec.stage_ref_geom
         base["ffd_blocks"] = rec.stage_ffd_blocks
@@ -2328,8 +2339,8 @@ function handle_node_action!(
         pushed_patch_op = nothing
         had_pres = haskey(rec.spec, "preserved_raw")
         snap_pres = had_pres ? deepcopy(rec.spec["preserved_raw"]) : nothing
-        had_proles = haskey(rec.spec, "patch_roles")
-        snap_proles = had_proles ? deepcopy(rec.spec["patch_roles"]) : nothing
+        had_proles = haskey(rec.spec, "patch_bcs")
+        snap_proles = had_proles ? deepcopy(rec.spec["patch_bcs"]) : nothing
         touched_pres = false
         touched_proles = false
         pushed_undo = false
@@ -2405,14 +2416,17 @@ function handle_node_action!(
             end
         elseif rec.kind == "boundary_conditions"
             if act == "set_bc"
-                _record_patch_role_override!(rec, body)
+                cs_cur = rec.stage_config !== nothing ?
+                         rec.stage_config.mesh.coordinate_system : CartesianCoordSystem()
+                _record_patch_bc_override!(rec, body; coord_sys = cs_cur)
                 touched_proles = true
                 if haskey(body, "periodicity") && body["periodicity"] !== nothing
                     zkey = string(Int(get(body, "zone_index", 1)))
                     zmap = get!(rec.spec, "zones", Dict{String, Any}())
                     zd = get!(zmap, zkey, Dict{String, Any}())
                     zd["periodicity"] = _deep_str_keys(body["periodicity"])
-                    if lowercase(strip(String(get(body["periodicity"], "type", "")))) == "none"
+                    if lowercase(strip(String(get(body["periodicity"], "type", "")))) ==
+                       "none"
                         delete!(zd, "partner_pairs")
                     end
                 end
@@ -2423,7 +2437,8 @@ function handle_node_action!(
                 zmap = get!(rec.spec, "zones", Dict{String, Any}())
                 zd = get!(zmap, zkey, Dict{String, Any}())
                 zd["clearances"] = _deep_str_keys(raw_cls)
-            elseif act == "symmetry_planes" || (haskey(body, "section") && body["section"] == "symmetry_planes")
+            elseif act == "symmetry_planes" ||
+                   (haskey(body, "section") && body["section"] == "symmetry_planes")
                 zkey = string(Int(get(body, "zone_index", 1)))
                 raw_d = get(body, "data", body)
                 raw_planes = raw_d isa AbstractVector ? raw_d : get(raw_d, "planes", Any[])
@@ -2565,8 +2580,8 @@ function handle_node_action!(
                 delete!(rec.spec, "preserved_raw")
             end
             if touched_proles
-                had_proles ? (rec.spec["patch_roles"] = snap_proles) :
-                delete!(rec.spec, "patch_roles")
+                had_proles ? (rec.spec["patch_bcs"] = snap_proles) :
+                delete!(rec.spec, "patch_bcs")
             end
             if pushed_undo && !isempty(st.undo_stack) &&
                st.undo_stack[end].kind === :node_spec &&
