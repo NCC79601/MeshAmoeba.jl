@@ -1,37 +1,89 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
-import { Button, Checkbox, Input, Spinner, Switch, ToggleButton } from "@fluentui/react-components";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Input,
+  Spinner,
+  Switch,
+  ToggleButton,
+  Tooltip
+} from "@fluentui/react-components";
 import {
   Add16Regular,
   ArrowSync16Regular,
   Delete16Regular,
-  FullScreenMaximize16Regular
+  Dismiss16Regular,
+  FullScreenMaximize16Regular,
+  LayerDiagonalAddRegular
 } from "@fluentui/react-icons";
 import { api } from "../../api/client";
-import type { AppStatePayload, FFDBlockInfo, FlowpathResponse, ThemeMode } from "../../api/types";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
-import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import type {
+  AppStatePayload,
+  FFDBlockInfo,
+  Ffd2dPreviewData,
+  FlowpathResponse,
+  Mag2SurfaceBundle,
+  ProjectionMode,
+  SelectionItem,
+  SurfaceColorMode,
+  SurfaceRenderMode,
+  TabCameraState,
+  ThemeMode,
+  ToolMode,
+  Vec3,
+  ViewportContextTarget,
+  VisibilityMode
+} from "../../api/types";
+import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { SceneView } from "../../viewport/SceneView";
+import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { MeridionalPlaneBar } from "./MeridionalPlaneBar";
 
 export interface Define2DFfdEditorProps {
   tabId?: string;
   app: AppStatePayload | null;
+  surface?: Mag2SurfaceBundle | null;
   theme: ThemeMode;
+  renderMode?: SurfaceRenderMode;
+  projectionMode?: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
+  surfaceColorMode?: SurfaceColorMode;
+  toolMode?: ToolMode;
+  cameraFitKey?: number;
+  initialCamera?: TabCameraState;
+  globalSurfaceMode?: VisibilityMode;
+  surfaceModes?: Record<string, VisibilityMode>;
+  hiddenKeys?: Record<string, boolean>;
+  selection?: SelectionItem;
+  meridionalSliceThetaDeg?: number;
+  onMeridionalSliceThetaChange?: (thetaDeg: number) => void;
   activeFfdBlockIndex: number;
-  hubPatches: string[];
-  shroudPatches: string[];
   busy?: boolean;
   onSelectFfdBlock: (index: number) => void;
-  onFlowpathPatchesChange: (hubPatches: string[], shroudPatches: string[]) => void;
+  onSelectCp?: (idx: number) => void;
+  onSelectCpIndices?: (idxs: number[]) => void;
   onFfdAction: (body: Record<string, unknown>) => void;
+  onToolMode?: (m: ToolMode) => void;
+  onCameraChange?: (cam: TabCameraState) => void;
+  onFitView?: () => void;
+  onViewportContextMenu?: (target: ViewportContextTarget, x: number, y: number) => void;
   onNotify: (intent: "info" | "success" | "warning" | "error", title: string, body?: string) => void;
 }
 
-const COUPLING_OPTIONS = [
-  { value: "param_space", label: "Parametric Space" },
-  { value: "physical_additive", label: "Physical Additive" }
+const ZONE_FLOWPATH_PALETTE: ReadonlyArray<readonly [string, string]> = [
+  ["#0d9488", "#f59e0b"],
+  ["#2563eb", "#ec4899"],
+  ["#16a34a", "#ea580c"],
+  ["#7c3aed", "#ca8a04"]
 ];
 
 function intVal(raw: string, fallback: number, minVal = 0): number {
@@ -44,29 +96,16 @@ function numVal(raw: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function niceStep(span: number): number {
-  if (!Number.isFinite(span) || span <= 0) return 0.1;
-  const raw = span / 6;
-  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
-  const norm = raw / pow;
-  if (norm < 1.5) return 1 * pow;
-  if (norm < 3) return 2 * pow;
-  if (norm < 7) return 5 * pow;
-  return 10 * pow;
-}
-
 export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const {
     app,
+    surface = null,
     theme,
     showGrid,
     showAxes,
     activeFfdBlockIndex,
-    hubPatches,
-    shroudPatches,
     busy,
     onSelectFfdBlock,
-    onFlowpathPatchesChange,
     onFfdAction,
     onNotify
   } = props;
@@ -84,14 +123,40 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
   const [loadingFp, setLoadingFp] = useState(false);
   const [showFlowpath, setShowFlowpath] = useState(true);
   const [showAutoCurves, setShowAutoCurves] = useState(true);
+  const [show3dMesh, setShow3dMesh] = useState(false);
+  const [show3dFeatureEdges, setShow3dFeatureEdges] = useState(false);
+  const [alignTrigger, setAlignTrigger] = useState(0);
+  const [localToolMode, setLocalToolMode] = useState<ToolMode>("gizmo");
+  const [localSelectedCpIndices, setLocalSelectedCpIndices] = useState<number[]>([]);
+  const [layerEditMode, setLayerEditMode] = useState<"none" | "insert" | "delete">("none");
+  const [highResConfirm, setHighResConfirm] = useState<{
+    nCp: number[];
+    run: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    if (layerEditMode === "none") return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setLayerEditMode("none");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [layerEditMode]);
+
+  const confirmIfHighRes = (nCp: number[], run: () => void) => {
+    if (nCp.some((n) => n > 20)) {
+      setHighResConfirm({ nCp, run });
+    } else {
+      run();
+    }
+  };
 
   // Create form
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newNcp, setNewNcp] = useState<[string, string]>(["4", "3"]);
   const [newDeg, setNewDeg] = useState<[string, string]>(["3", "2"]);
-  const [newParent, setNewParent] = useState("");
-  const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newTargetZones, setNewTargetZones] = useState<string[]>([]);
 
   // Active block edits
   const [editNcp, setEditNcp] = useState<[string, string]>(["4", "3"]);
@@ -100,31 +165,77 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     ["0", "0"],
     ["0", "0"]
   ]);
-  const [editParent, setEditParent] = useState("");
-  const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editTargetZones, setEditTargetZones] = useState<string[]>([]);
 
-  // Canvas2D 60 FPS state (strict 1:1 equal aspect ratio!)
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [canvasSize, setCanvasSize] = useState({ w: 960, h: 640 });
-  const [hasMeasuredSize, setHasMeasuredSize] = useState(false);
-  const cameraRef = useRef({ centerZ: 0.5, centerR: 0.5, scale: 320, initialized: false });
-  const [renderTick, setRenderTick] = useState(0);
-
-  const [localPts, setLocalPts] = useState<[number, number][]>([]);
-  const localPtsRef = useRef<[number, number][]>([]);
   const [selectedCp, setSelectedCp] = useState(1);
   const [zDraft, setZDraft] = useState("0");
   const [rDraft, setRDraft] = useState("0");
-  const [draggingCp, setDraggingCp] = useState(false);
-
-  const dragModeRef = useRef<null | { type: "cp"; idx: number; startX: number; startY: number; moved: boolean; latest: [number, number] | null; orig: [number, number][] } | { type: "pan"; startX: number; startY: number; startCZ: number; startCR: number }>(null);
 
   const hasZones = Boolean(app && app.zones.length > 0);
-  const allPatches = useMemo(
-    () => Array.from(new Set((app?.zones ?? []).flatMap((z) => z.patches.map((p) => p.name)))),
-    [app?.zones]
+  const multiZone = (app?.zones.length ?? 0) > 1;
+  const hubPatches = useMemo(() => {
+    const out: string[] = [];
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        if (p.kind === "hub") out.push(multiZone ? `${z.name}:${p.name}` : p.name);
+      }
+    }
+    return out;
+  }, [app?.zones, multiZone]);
+  const shroudPatches = useMemo(() => {
+    const out: string[] = [];
+    for (const z of app?.zones ?? []) {
+      for (const p of z.patches) {
+        if (p.kind === "shroud") out.push(multiZone ? `${z.name}:${p.name}` : p.name);
+      }
+    }
+    return out;
+  }, [app?.zones, multiZone]);
+
+  const cylindricalFrame = useMemo(() => {
+    const cs = app?.coordinate_system;
+    if (!cs || cs.type !== "cylindrical") return null;
+    return { origin: cs.origin, axis: cs.axis };
+  }, [app?.coordinate_system]);
+
+  const thetaDeg = props.meridionalSliceThetaDeg ?? 90;
+  const midPitchDeg = useMemo(
+    () =>
+      computeMeshMidPitchDeg(
+        surface?.zones,
+        cylindricalFrame?.origin ?? [0, 0, 0],
+        cylindricalFrame?.axis ?? [0, 0, 1]
+      ),
+    [surface?.zones, cylindricalFrame]
   );
+
+  const ffd2dPreviews = useMemo<Ffd2dPreviewData[]>(() => {
+    const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
+    const axis: Vec3 = cylindricalFrame?.axis ?? [0, 0, 1];
+    return blocks2d.map((b) => {
+      const cpFlat = b.cp_coords0.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const nuBlock = b.n_cp[0] ?? 2;
+      const curves = sample2DBlockBoundaryCurves(
+        cpFlat,
+        [nuBlock, b.n_cp[1] ?? 2],
+        [b.degrees[0] ?? 1, b.degrees[1] ?? 2],
+        Math.max(64, (nuBlock - 1) * 16)
+      ).map((curve) => curve.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]));
+      return {
+        blockName: b.name,
+        nCp: [b.n_cp[0] ?? 2, b.n_cp[1] ?? 2],
+        cpFlat,
+        curves,
+        origin,
+        axis,
+        thetaMin: ((thetaDeg - 30) * Math.PI) / 180,
+        thetaMax: ((thetaDeg + 30) * Math.PI) / 180
+      };
+    });
+  }, [blocks2d, cylindricalFrame, thetaDeg]);
+
+  const toggleItem = (list: string[], item: string, checked: boolean) =>
+    checked ? (list.includes(item) ? list : [...list, item]) : list.filter((x) => x !== item);
 
   const nodeId = props.tabId?.startsWith("node:") ? props.tabId.slice(5) : undefined;
   const loadFlowpath = useCallback(
@@ -136,7 +247,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       setLoadingFp(true);
       try {
         const res = await api.fetchFlowpath({
-          zone_index: app?.zones[0]?.zone_index,
+          zone_index: 0,
           node_id: nodeId,
           hub_patches: hubList.length > 0 ? hubList : undefined,
           shroud_patches: shroudList.length > 0 ? shroudList : undefined
@@ -148,7 +259,7 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
         setLoadingFp(false);
       }
     },
-    [hasZones, app?.zones, nodeId, hubPatches, shroudPatches, onNotify]
+    [hasZones, nodeId, hubPatches, shroudPatches, onNotify]
   );
 
   useEffect(() => {
@@ -156,463 +267,53 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasZones, app?.zones.length, hubPatches.join("|"), shroudPatches.join("|")]);
 
-  // Sync block geometry & form fields only when activeBlock changes
+  // Auto-align orthogonally once when the editor opens with a flowpath ready.
   useEffect(() => {
-    if (!activeBlock) {
-      setLocalPts([]);
-      localPtsRef.current = [];
-      return;
+    if (flowpath && alignTrigger === 0) {
+      setAlignTrigger(1);
     }
-    const pts = activeBlock.cp_coords0.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
-    setLocalPts(pts);
-    localPtsRef.current = pts;
+  }, [flowpath, alignTrigger]);
+
+  useEffect(() => {
+    if (!activeBlock) return;
     setEditNcp([String(activeBlock.n_cp[0] ?? 2), String(activeBlock.n_cp[1] ?? 2)]);
     setEditDeg([String(activeBlock.degrees[0] ?? 1), String(activeBlock.degrees[1] ?? 1)]);
     setEditClamp([
       [String(activeBlock.clamped_faces[0]?.[0] ?? 0), String(activeBlock.clamped_faces[0]?.[1] ?? 0)],
       [String(activeBlock.clamped_faces[1]?.[0] ?? 0), String(activeBlock.clamped_faces[1]?.[1] ?? 0)]
     ]);
-    setEditParent(activeBlock.parent ?? "");
-    setEditNesting(
-      activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
-    );
-    setSelectedCp((prev) => Math.min(Math.max(1, prev), Math.max(1, pts.length)));
+    setEditTargetZones(activeBlock.bind.kind === "zones" ? [...activeBlock.bind.targets] : []);
+    const nPts = activeBlock.cp_coords0.length;
+    setSelectedCp((prev) => Math.min(Math.max(1, prev), Math.max(1, nPts)));
+    setLocalSelectedCpIndices((prev) => prev.filter((i) => i >= 1 && i <= nPts));
   }, [activeBlock]);
 
-  // Sync selected CP readout
   useEffect(() => {
-    if (!activeBlock || draggingCp) return;
-    const pt = localPts[selectedCp - 1] ?? activeBlock.cp_coords0[selectedCp - 1];
+    if (!activeBlock) return;
+    const pt = activeBlock.cp_coords0[selectedCp - 1];
     if (!pt) return;
     setZDraft(String(Number((pt[0] ?? 0).toFixed(5))));
     setRDraft(String(Number((pt[1] ?? 0).toFixed(5))));
-  }, [activeBlock, selectedCp, localPts, draggingCp]);
+  }, [activeBlock, selectedCp]);
 
-  // Track canvas viewport size via ResizeObserver
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(200, Math.round(entry.contentRect.width));
-        const h = Math.max(200, Math.round(entry.contentRect.height));
-        setCanvasSize({ w, h });
-        setHasMeasuredSize(true);
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Fit 1:1 equal-aspect camera to flowpath + 2D FFD bounds (accounting for left floating Mica rail!)
-  const fitCanvasView = useCallback(() => {
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    let minR = Infinity;
-    let maxR = -Infinity;
-    const include = (z: number, r: number) => {
-      if (!Number.isFinite(z) || !Number.isFinite(r)) return;
-      if (z < minZ) minZ = z;
-      if (z > maxZ) maxZ = z;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-    };
-    if (flowpath) {
-      include(flowpath.bounds.z_min, flowpath.bounds.r_min);
-      include(flowpath.bounds.z_max, flowpath.bounds.r_max);
-    }
-    for (const b of blocks2d) {
-      for (const p of b.cp_coords0) include(p[0], p[1]);
-    }
-    if (!Number.isFinite(minZ)) {
-      cameraRef.current = { centerZ: 0.5, centerR: 0.5, scale: 320, initialized: true };
-      setRenderTick((t) => t + 1);
-      return;
-    }
-    const leftReserve = Math.min(350, canvasSize.w * 0.4);
-    const usableW = Math.max(160, canvasSize.w - leftReserve - 64);
-    const usableH = Math.max(160, canvasSize.h - 96);
-    const spanZ = Math.max(1e-4, maxZ - minZ);
-    const spanR = Math.max(1e-4, maxR - minR);
-    const equalScale = Math.min(usableW / spanZ, usableH / spanR) * 0.84;
-    // Shift centerZ slightly left in world space so data centers in the open right canvas region
-    const shiftPx = leftReserve / 2;
-    const centerZ = 0.5 * (minZ + maxZ) - shiftPx / Math.max(1e-6, equalScale);
-    const centerR = 0.5 * (minR + maxR);
-    cameraRef.current = { centerZ, centerR, scale: equalScale, initialized: true };
-    setRenderTick((t) => t + 1);
-  }, [flowpath, blocks2d, canvasSize.w, canvasSize.h]);
-
-  useEffect(() => {
-    if (hasMeasuredSize && !cameraRef.current.initialized && (flowpath || blocks2d.length > 0)) {
-      fitCanvasView();
-    }
-  }, [hasMeasuredSize, flowpath, blocks2d.length, fitCanvasView]);
-
-  // 1:1 coordinate transforms
-  const worldToScreen = useCallback(
-    (z: number, r: number): [number, number] => {
-      const { centerZ, centerR, scale } = cameraRef.current;
-      return [
-        canvasSize.w / 2 + (z - centerZ) * scale,
-        canvasSize.h / 2 - (r - centerR) * scale
-      ];
-    },
-    [canvasSize.w, canvasSize.h]
-  );
-
-  const screenToWorld = useCallback(
-    (sx: number, sy: number): [number, number] => {
-      const { centerZ, centerR, scale } = cameraRef.current;
-      const inv = 1 / Math.max(1e-9, scale);
-      return [
-        centerZ + (sx - canvasSize.w / 2) * inv,
-        centerR - (sy - canvasSize.h / 2) * inv
-      ];
-    },
-    [canvasSize.w, canvasSize.h]
-  );
-
-  // Wheel zoom (non-passive so page never scrolls)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      if (!Number.isFinite(e.deltaY)) return;
-      const deltaPx = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-      const rect = canvas.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
-      const [wzBefore, wrBefore] = screenToWorld(sx, sy);
-      const factor = Math.exp(-Math.max(-180, Math.min(180, deltaPx)) * 0.0018);
-      const nextScale = Math.max(1e-2, Math.min(1e6, cameraRef.current.scale * factor));
-      cameraRef.current.scale = nextScale;
-      // Keep world point under cursor stationary
-      cameraRef.current.centerZ = wzBefore - (sx - canvasSize.w / 2) / nextScale;
-      cameraRef.current.centerR = wrBefore + (sy - canvasSize.h / 2) / nextScale;
-      setRenderTick((t) => t + 1);
-    };
-    canvas.addEventListener("wheel", onWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", onWheel);
-  }, [screenToWorld, canvasSize.w, canvasSize.h]);
-
-  // 60 FPS Canvas2D draw loop (triggered on state/camera/drag updates)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const pw = Math.round(canvasSize.w * dpr);
-    const ph = Math.round(canvasSize.h * dpr);
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const rafId = window.requestAnimationFrame(() => {
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      const isDark = theme === "dark";
-      ctx.fillStyle = isDark ? "#14171c" : "#eef1f6";
-      ctx.fillRect(0, 0, canvasSize.w, canvasSize.h);
-
-      const { centerZ, centerR, scale } = cameraRef.current;
-      const toX = (z: number) => canvasSize.w / 2 + (z - centerZ) * scale;
-      const toY = (r: number) => canvasSize.h / 2 - (r - centerR) * scale;
-
-      const minVisZ = centerZ - canvasSize.w / (2 * Math.max(1e-9, scale));
-      const maxVisZ = centerZ + canvasSize.w / (2 * Math.max(1e-9, scale));
-      const minVisR = centerR - canvasSize.h / (2 * Math.max(1e-9, scale));
-      const maxVisR = centerR + canvasSize.h / (2 * Math.max(1e-9, scale));
-      const step = niceStep(Math.max(maxVisZ - minVisZ, maxVisR - minVisR));
-
-      // 1. Equal-aspect Grid
-      if (showGrid) {
-        ctx.strokeStyle = isDark ? "rgba(70, 79, 94, 0.35)" : "rgba(180, 190, 206, 0.48)";
-        ctx.lineWidth = 1;
-        const zStart = Math.floor(minVisZ / step) * step;
-        for (let z = zStart; z <= maxVisZ + step; z += step) {
-          const x = Math.round(toX(z)) + 0.5;
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, canvasSize.h);
-          ctx.stroke();
-        }
-        const rStart = Math.floor(minVisR / step) * step;
-        for (let r = rStart; r <= maxVisR + step; r += step) {
-          const y = Math.round(toY(r)) + 0.5;
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(canvasSize.w, y);
-          ctx.stroke();
-        }
-      }
-
-      // 2. Reference Axes (z=0 and r=0) + crisp tick labels
-      if (showAxes) {
-        const x0 = toX(0);
-        const y0 = toY(0);
-        ctx.lineWidth = 1.4;
-        ctx.strokeStyle = isDark ? "rgba(96, 165, 250, 0.45)" : "rgba(26, 95, 180, 0.35)";
-        if (y0 >= 0 && y0 <= canvasSize.h) {
-          ctx.beginPath();
-          ctx.moveTo(0, y0);
-          ctx.lineTo(canvasSize.w, y0);
-          ctx.stroke();
-        }
-        if (x0 >= 0 && x0 <= canvasSize.w) {
-          ctx.beginPath();
-          ctx.moveTo(x0, 0);
-          ctx.lineTo(x0, canvasSize.h);
-          ctx.stroke();
-        }
-        ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
-        ctx.fillStyle = isDark ? "#8792a2" : "#6b7280";
-        ctx.textAlign = "center";
-        const zStart = Math.floor(minVisZ / step) * step;
-        for (let z = zStart; z <= maxVisZ; z += step) {
-          const x = toX(z);
-          if (x > 360 && x < canvasSize.w - 30) {
-            const lbl = Math.abs(z) < 1e-10 * step ? "0" : Number(z.toPrecision(4)).toString();
-            ctx.fillText(lbl, x, canvasSize.h - 10);
-          }
-        }
-        ctx.textAlign = "right";
-        const rStart = Math.floor(minVisR / step) * step;
-        for (let r = rStart; r <= maxVisR; r += step) {
-          const y = toY(r);
-          if (y > 24 && y < canvasSize.h - 32) {
-            const lbl = Math.abs(r) < 1e-10 * step ? "0" : Number(r.toPrecision(4)).toString();
-            ctx.fillText(lbl, canvasSize.w - 10, y + 3);
-          }
-        }
-      }
-
-      // 3. Projected (z, r) Flowpath Boundary Segments
-      if (showFlowpath && flowpath) {
-        ctx.lineWidth = 1.1;
-        ctx.globalAlpha = 0.42;
-        for (const patch of flowpath.patches) {
-          ctx.strokeStyle = getRoleSwatchColor(patch.role, theme);
-          ctx.beginPath();
-          for (const seg of patch.segments) {
-            ctx.moveTo(toX(seg[0]), toY(seg[1]));
-            ctx.lineTo(toX(seg[2]), toY(seg[3]));
-          }
-          ctx.stroke();
-        }
-        ctx.globalAlpha = 1;
-      }
-
-      // 4. Auto-computed Hub & Shroud curves (crisp solid lines only)
-      const drawPolyline = (pts: number[][], color: string, width: number) => {
-        if (pts.length < 2) return;
-        ctx.save();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        ctx.beginPath();
-        ctx.moveTo(toX(pts[0][0]), toY(pts[0][1]));
-        for (let i = 1; i < pts.length; i++) {
-          ctx.lineTo(toX(pts[i][0]), toY(pts[i][1]));
-        }
-        ctx.stroke();
-        ctx.restore();
-      };
-
-      if (showAutoCurves && flowpath) {
-        drawPolyline(flowpath.hub_curve, "#0d9488", 2.4);
-        drawPolyline(flowpath.shroud_curve, "#f59e0b", 2.4);
-      }
-
-      // 5. Secondary & Active 2D FFD blocks (Control Net + Live B-Spline Boundary Curves + CPs)
-      for (const b of blocks2d) {
-        const isActive = b.index === activeBlock?.index;
-        const pts = isActive ? localPtsRef.current : b.cp_coords0;
-
-        // Control polygon lattice (crisp solid lines)
-        ctx.save();
-        ctx.strokeStyle = isActive
-          ? isDark
-            ? "rgba(79, 141, 240, 0.55)"
-            : "rgba(26, 95, 180, 0.52)"
-          : "rgba(100, 116, 139, 0.35)";
-        ctx.lineWidth = isActive ? 1.2 : 1;
-        ctx.beginPath();
-        for (const [a, c] of b.edges) {
-          const pa = pts[a];
-          const pc = pts[c];
-          if (!pa || !pc) continue;
-          ctx.moveTo(toX(pa[0]), toY(pa[1]));
-          ctx.lineTo(toX(pc[0]), toY(pc[1]));
-        }
-        ctx.stroke();
-        ctx.restore();
-
-        // Exact curved B-spline boundary outlines (live evaluated for active block!)
-        const curves = isActive
-          ? sample2DBlockBoundaryCurves(pts, b.n_cp, b.degrees, 25)
-          : (b.boundary_curves ?? []);
-        const outlineColor = isActive ? "#0284c7" : "rgba(100, 116, 139, 0.55)";
-        for (const curve of curves) {
-          drawPolyline(curve, outlineColor, isActive ? 2.4 : 1.4);
-        }
-
-        // Control point handles on active block
-        if (isActive) {
-          for (let i = 0; i < pts.length; i++) {
-            const cpIdx = i + 1;
-            const isSel = cpIdx === selectedCp;
-            const x = toX(pts[i][0]);
-            const y = toY(pts[i][1]);
-            ctx.beginPath();
-            ctx.arc(x, y, isSel ? 6.5 : 5, 0, Math.PI * 2);
-            ctx.fillStyle = isSel ? "#f97316" : "#2563eb";
-            ctx.fill();
-            ctx.lineWidth = 1.6;
-            ctx.strokeStyle = isDark ? "#252930" : "#ffffff";
-            ctx.stroke();
-          }
-        }
-      }
-
-      ctx.restore();
-    });
-
-    return () => window.cancelAnimationFrame(rafId);
-  }, [
-    canvasSize,
-    theme,
-    showGrid,
-    showAxes,
-    showFlowpath,
-    showAutoCurves,
-    flowpath,
-    blocks2d,
-    activeBlock,
-    localPts,
-    selectedCp,
-    renderTick
-  ]);
-
-  const commitCp = (cpIdx: number, pt: [number, number]) => {
-    if (!activeBlock) return;
+  const commitCp = (blockIndex: number, cpIdx: number, pt: [number, number]) => {
     onFfdAction({
       action: "set_baseline_cp",
-      block_index: activeBlock.index,
+      block_index: blockIndex,
       cp_index: cpIdx,
       position: pt
     });
   };
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-
-    // Hit-test active block CPs first
-    if (activeBlock) {
-      let bestIdx = -1;
-      let bestDist = 11;
-      const pts = localPtsRef.current;
-      for (let i = 0; i < pts.length; i++) {
-        const [cx, cy] = worldToScreen(pts[i][0], pts[i][1]);
-        const d = Math.hypot(sx - cx, sy - cy);
-        if (d < bestDist) {
-          bestDist = d;
-          bestIdx = i + 1;
-        }
-      }
-      if (bestIdx > 0) {
-        canvas.setPointerCapture?.(e.pointerId);
-        setSelectedCp(bestIdx);
-        setDraggingCp(true);
-        dragModeRef.current = {
-          type: "cp",
-          idx: bestIdx,
-          startX: e.clientX,
-          startY: e.clientY,
-          moved: false,
-          latest: null,
-          orig: pts.map((p) => [p[0], p[1]])
-        };
-        return;
-      }
-    }
-
-    // Background drag pans the 2D canvas
-    canvas.setPointerCapture?.(e.pointerId);
-    dragModeRef.current = {
-      type: "pan",
-      startX: e.clientX,
-      startY: e.clientY,
-      startCZ: cameraRef.current.centerZ,
-      startCR: cameraRef.current.centerR
-    };
-  };
-
-  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    const mode = dragModeRef.current;
-    if (!mode) return;
-    if (mode.type === "pan") {
-      const dx = e.clientX - mode.startX;
-      const dy = e.clientY - mode.startY;
-      const inv = 1 / Math.max(1e-9, cameraRef.current.scale);
-      cameraRef.current.centerZ = mode.startCZ - dx * inv;
-      cameraRef.current.centerR = mode.startCR + dy * inv;
-      setRenderTick((t) => t + 1);
-      return;
-    }
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    if (!mode.moved && Math.hypot(e.clientX - mode.startX, e.clientY - mode.startY) <= 2) return;
-    mode.moved = true;
-    const rect = canvas.getBoundingClientRect();
-    const pt = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return;
-    mode.latest = pt;
-    const nextPts = localPtsRef.current.map((p, i) => (i === mode.idx - 1 ? pt : p));
-    localPtsRef.current = nextPts;
-    setLocalPts(nextPts);
-    setZDraft(String(Number(pt[0].toFixed(5))));
-    setRDraft(String(Number(pt[1].toFixed(5))));
-  };
-
-  const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    const mode = dragModeRef.current;
-    if (!mode) return;
-    try {
-      canvasRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // Ignore if pointer capture wasn't active.
-    }
-    dragModeRef.current = null;
-    if (mode.type === "cp") {
-      setDraggingCp(false);
-      if (mode.moved && mode.latest) {
-        commitCp(mode.idx, mode.latest);
-      }
-    }
-  };
-
-  const handlePointerCancel = (e: ReactPointerEvent<HTMLCanvasElement>) => {
-    const mode = dragModeRef.current;
-    if (!mode) return;
-    try {
-      canvasRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // Ignore.
-    }
-    dragModeRef.current = null;
-    if (mode.type === "cp") {
-      setDraggingCp(false);
-      localPtsRef.current = mode.orig;
-      setLocalPts(mode.orig);
-    }
+  const commitCpsBatch = (
+    blockIndex: number,
+    updates: Array<{ cp_index: number; position: [number, number] }>
+  ) => {
+    onFfdAction({
+      action: "set_baseline_cps",
+      block_index: blockIndex,
+      updates
+    });
   };
 
   const handleCreate2DBlock = () => {
@@ -621,6 +322,12 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       Math.min(intVal(newDeg[0], 3, 1), Math.min(ncp[0] - 1, 3)),
       Math.min(intVal(newDeg[1], 2, 1), Math.min(ncp[1] - 1, 3))
     ];
+    const resolvedZones =
+      newTargetZones.length > 0 ? newTargetZones : (app?.zones ?? []).map((z) => z.name);
+    if (resolvedZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
     const body: Record<string, unknown> = {
       action: "create_block",
       name: newName.trim(),
@@ -628,16 +335,20 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       dim: 2,
       n_cp: ncp,
       degrees: deg,
-      parent: newParent || "",
-      nesting_mode: newParent ? newNesting : "root"
+      parent: "",
+      nesting_mode: "root",
+      bind: { kind: "zones", targets: [...resolvedZones] }
     };
     if (flowpath) {
       body.bmin = [flowpath.bounds.z_min, flowpath.bounds.r_min];
       body.bmax = [flowpath.bounds.z_max, flowpath.bounds.r_max];
     }
-    onFfdAction(body);
-    setNewName("");
-    setCreateOpen(false);
+    confirmIfHighRes(ncp, () => {
+      onFfdAction(body);
+      setNewName("");
+      setNewTargetZones([]);
+      setCreateOpen(false);
+    });
   };
 
   const handleUpdateBlock = () => {
@@ -651,7 +362,11 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
       [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
     ];
-    onFfdAction({
+    if (editTargetZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
+    const payload = {
       action: "update_block",
       block_index: activeBlock.index,
       name: activeBlock.name,
@@ -661,27 +376,39 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
       n_cp: ncp,
       degrees: deg,
       clamped_faces: clamped,
-      parent: editParent || "",
-      nesting_mode: editParent ? editNesting : "root"
-    });
+      parent: "",
+      nesting_mode: "root",
+      bind: { kind: "zones", targets: [...editTargetZones] }
+    };
+    confirmIfHighRes(ncp, () => onFfdAction(payload));
   };
 
-  const toggleHubPatch = (pn: string, checked: boolean) => {
-    const next = checked
-      ? hubPatches.includes(pn)
-        ? hubPatches
-        : [...hubPatches, pn]
-      : hubPatches.filter((x) => x !== pn);
-    onFlowpathPatchesChange(next, shroudPatches);
-  };
-
-  const toggleShroudPatch = (pn: string, checked: boolean) => {
-    const next = checked
-      ? shroudPatches.includes(pn)
-        ? shroudPatches
-        : [...shroudPatches, pn]
-      : shroudPatches.filter((x) => x !== pn);
-    onFlowpathPatchesChange(hubPatches, next);
+  const handleReinitBlock = () => {
+    if (!activeBlock) return;
+    const ncp = [intVal(editNcp[0], 2, 2), intVal(editNcp[1], 2, 2)];
+    const deg = [
+      Math.min(intVal(editDeg[0], 1, 1), Math.min(ncp[0] - 1, 3)),
+      Math.min(intVal(editDeg[1], 1, 1), Math.min(ncp[1] - 1, 3))
+    ];
+    const clamped = [
+      [intVal(editClamp[0][0], 0, 0), intVal(editClamp[0][1], 0, 0)],
+      [intVal(editClamp[1][0], 0, 0), intVal(editClamp[1][1], 0, 0)]
+    ];
+    if (editTargetZones.length === 0) {
+      onNotify("warning", "Zones Required", "Select at least one zone to bind this 2D FFD block.");
+      return;
+    }
+    const payload = {
+      action: "reinit_block",
+      block_index: activeBlock.index,
+      n_cp: ncp,
+      degrees: deg,
+      clamped_faces: clamped,
+      parent: "",
+      nesting_mode: "root",
+      bind: { kind: "zones", targets: [...editTargetZones] }
+    };
+    confirmIfHighRes(ncp, () => onFfdAction(payload));
   };
 
   const block2dOptions = useMemo(
@@ -689,22 +416,9 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
     [blocks2d]
   );
 
-  const parentOptions = useMemo(
-    () => [
-      { value: "", label: "(Root)" },
-      ...blocks2d.map((b) => ({ value: b.name, label: b.name }))
-    ],
-    [blocks2d]
-  );
-
-  const editParentOptions = useMemo(
-    () => [
-      { value: "", label: "(Root)" },
-      ...blocks2d
-        .filter((b) => b.name !== activeBlock?.name)
-        .map((b) => ({ value: b.name, label: b.name }))
-    ],
-    [blocks2d, activeBlock?.name]
+  const liveBlockCpCoords = useMemo(
+    () => (app?.ffd_blocks ?? []).map((b) => b.cp_coords0),
+    [app?.ffd_blocks]
   );
 
   return (
@@ -727,6 +441,22 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
           >
             Auto Hub &amp; Shroud
           </ToggleButton>
+          <ToggleButton
+            size="small"
+            appearance="subtle"
+            checked={show3dMesh}
+            onClick={() => setShow3dMesh((v) => !v)}
+          >
+            Show 3D Mesh
+          </ToggleButton>
+          <ToggleButton
+            size="small"
+            appearance="subtle"
+            checked={show3dFeatureEdges}
+            onClick={() => setShow3dFeatureEdges((v) => !v)}
+          >
+            Feature Edges
+          </ToggleButton>
           <Button
             size="small"
             appearance="subtle"
@@ -740,13 +470,18 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
             size="small"
             appearance="subtle"
             icon={<FullScreenMaximize16Regular />}
-            onClick={fitCanvasView}
+            onClick={() => setAlignTrigger((n) => n + 1)}
           >
-            Fit View
+            Align &amp; Fit
           </Button>
         </div>
 
         <div className="editor-cmdbar-group">
+          <FfdHierarchyTree
+            blocks={app?.ffd_blocks ?? []}
+            activeBlockIndex={activeBlock?.index ?? activeFfdBlockIndex}
+            onSelectBlock={onSelectFfdBlock}
+          />
           {blocks2d.length > 0 && (
             <FluentDropdown
               ariaLabel="Active 2D Meridional Block"
@@ -759,15 +494,104 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
         </div>
       </div>
 
-      <div ref={stageRef} className="editor-viewport-stage meridional-stage">
-        <canvas
-          ref={canvasRef}
-          className="meridional-canvas"
-          style={{ cursor: draggingCp ? "grabbing" : "grab" }}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerCancel}
+      <div className="editor-viewport-stage">
+        <SceneView
+          tabKey={props.tabId ?? "define_2d_ffd"}
+          theme={theme}
+          surface={surface}
+          liveCoords={{}}
+          obstacles={{}}
+          refGeom={app?.ref_geom ?? []}
+          ffd={null}
+          ffdBlocks={app?.ffd_blocks}
+          activeFfdBlockIndex={activeBlock?.index ?? activeFfdBlockIndex}
+          cpCoords={[]}
+          liveBlockCpCoords={liveBlockCpCoords}
+          sliceData={null}
+          sliceEnabled={false}
+          renderMode={
+            show3dMesh && (props.renderMode ?? "surface") === "surface"
+              ? "surface_edges"
+              : (props.renderMode ?? "surface_edges")
+          }
+          projectionMode={props.projectionMode ?? "orthographic"}
+          showGrid={showGrid}
+          showAxes={showAxes}
+          showFeatureEdges={show3dFeatureEdges}
+          surfaceColorMode={props.surfaceColorMode ?? "role"}
+          cameraFitKey={props.cameraFitKey ?? 0}
+          ffdEditMode="baseline"
+          showFfd={true}
+          showObstacles={false}
+          globalSurfaceMode={show3dMesh ? (props.globalSurfaceMode ?? "ghost") : "hidden"}
+          surfaceModes={show3dMesh ? (props.surfaceModes ?? {}) : {}}
+          hiddenKeys={props.hiddenKeys ?? {}}
+          selectedPatches={[]}
+          selectedCpIndices={localSelectedCpIndices}
+          boxSelectTarget="cp"
+          toolMode={localToolMode}
+          selection={
+            props.selection ??
+            (localSelectedCpIndices.length > 0 ? { kind: "cp", index: selectedCp } : { kind: "none" })
+          }
+          constraints={[]}
+          anyViolated={false}
+          cylindricalFrame={cylindricalFrame}
+          meridionalSliceThetaDeg={thetaDeg}
+          meridionalFlowpath={flowpath}
+          showMeridionalHalfPlane={true}
+          showMeridionalFlowpath={showFlowpath}
+          showMeridionalAutoCurves={showAutoCurves}
+          alignMeridionalTrigger={alignTrigger}
+          ffd2dPreviews={ffd2dPreviews}
+          layerEditMode={layerEditMode}
+          onInsertLayer={(axis, spanIndex, t) => {
+            if (!activeBlock) return;
+            onFfdAction({
+              action: "insert_layer",
+              block_index: activeBlock.index,
+              axis,
+              span_index: spanIndex,
+              t
+            });
+          }}
+          onDeleteLayer={(axis, layerIndex) => {
+            if (!activeBlock) return;
+            onFfdAction({
+              action: "delete_layer",
+              block_index: activeBlock.index,
+              axis,
+              layer_index: layerIndex
+            });
+          }}
+          initialCamera={props.initialCamera}
+          onCameraChange={props.onCameraChange}
+          onToolMode={(m) => {
+            setLocalToolMode(m);
+          }}
+          onSelectCp={(idx) => {
+            setSelectedCp(idx);
+            setLocalSelectedCpIndices([idx]);
+            props.onSelectCp?.(idx);
+          }}
+          onSelectCpIndices={(idxs) => {
+            setLocalSelectedCpIndices(idxs);
+            if (idxs.length > 0) setSelectedCp(idxs[idxs.length - 1]);
+            props.onSelectCpIndices?.(idxs);
+          }}
+          onBaselineCp2dChange={commitCp}
+          onBaselineCp2dBatchChange={commitCpsBatch}
+          onViewportContextMenu={props.onViewportContextMenu}
+          lastPick={null}
+          evalMs={0}
+          toastInfo={null}
+        />
+
+        <MeridionalPlaneBar
+          thetaDeg={thetaDeg}
+          midPitchDeg={midPitchDeg}
+          onThetaChange={(deg) => props.onMeridionalSliceThetaChange?.(deg)}
+          onAlignView={() => setAlignTrigger((n) => n + 1)}
         />
 
         <FloatingMicaRail railLabel="2D FFD Panels" width={346}>
@@ -843,34 +667,24 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                         />
                       </div>
                     </div>
-                    {blocks2d.length > 0 && (
-                      <>
-                        <div className="field-row">
-                          <span className="field-label">Parent Block</span>
-                          <FluentDropdown
-                            ariaLabel="Parent Block"
-                            style={{ width: 152 }}
-                            value={newParent}
-                            options={parentOptions}
-                            onChange={setNewParent}
+                    <div className="field-stack">
+                      <span className="field-label">Bound Zones (required)</span>
+                      <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                        {(app?.zones ?? []).map((z) => (
+                          <Checkbox
+                            key={`n2tz-${z.zone_index}`}
+                            size="medium"
+                            label={z.name}
+                            checked={newTargetZones.includes(z.name)}
+                            onChange={(_, d) =>
+                              setNewTargetZones((prev) =>
+                                toggleItem(prev, z.name, Boolean(d.checked))
+                              )
+                            }
                           />
-                        </div>
-                        {newParent && (
-                          <div className="field-row">
-                            <span className="field-label">Coupling</span>
-                            <FluentDropdown
-                              ariaLabel="Coupling"
-                              style={{ width: 152 }}
-                              value={newNesting}
-                              options={COUPLING_OPTIONS}
-                              onChange={(v) =>
-                                setNewNesting(v as "param_space" | "physical_additive")
-                              }
-                            />
-                          </div>
-                        )}
-                      </>
-                    )}
+                        ))}
+                      </div>
+                    </div>
                     <div className="field-row" style={{ marginBottom: 0 }}>
                       <Button
                         size="small"
@@ -1022,43 +836,95 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                             />
                           </div>
                         </div>
-                        <div className="field-row">
-                          <span className="field-label">Parent Block</span>
-                          <FluentDropdown
-                            ariaLabel="Parent Block"
-                            style={{ width: 152 }}
-                            value={editParent}
-                            options={editParentOptions}
-                            onChange={setEditParent}
-                          />
+                        <div className="field-stack">
+                          <span className="field-label">Bound Zones (required)</span>
+                          <div className="bounds-check-list" style={{ maxHeight: 72 }}>
+                            {(app?.zones ?? []).map((z) => (
+                              <Checkbox
+                                key={`e2tz-${z.zone_index}`}
+                                size="medium"
+                                label={z.name}
+                                checked={editTargetZones.includes(z.name)}
+                                onChange={(_, d) =>
+                                  setEditTargetZones((prev) =>
+                                    toggleItem(prev, z.name, Boolean(d.checked))
+                                  )
+                                }
+                              />
+                            ))}
+                          </div>
                         </div>
-                        {editParent && (
-                          <div className="field-row">
-                            <span className="field-label">Coupling</span>
-                            <FluentDropdown
-                              ariaLabel="Coupling"
-                              style={{ width: 152 }}
-                              value={editNesting}
-                              options={COUPLING_OPTIONS}
-                              onChange={(v) =>
-                                setEditNesting(v as "param_space" | "physical_additive")
-                              }
-                            />
+                        <div className="field-row" style={{ gap: 4, marginBottom: 4 }}>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "insert" ? "primary" : "secondary"}
+                            icon={<LayerDiagonalAddRegular fontSize={16} />}
+                            style={{ flex: 1 }}
+                            disabled={busy}
+                            checked={layerEditMode === "insert"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "insert" ? "none" : "insert"))
+                            }
+                          >
+                            Insert Layer
+                          </ToggleButton>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "delete" ? "primary" : "secondary"}
+                            icon={<Delete16Regular />}
+                            style={{ flex: 1 }}
+                            disabled={
+                              busy ||
+                              ((activeBlock.n_cp[0] ?? 2) < 3 && (activeBlock.n_cp[1] ?? 2) < 3)
+                            }
+                            checked={layerEditMode === "delete"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "delete" ? "none" : "delete"))
+                            }
+                          >
+                            Delete Layer
+                          </ToggleButton>
+                          {layerEditMode !== "none" && (
+                            <Tooltip content="Exit layer edit mode (Esc)" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<Dismiss16Regular />}
+                                onClick={() => setLayerEditMode("none")}
+                              />
+                            </Tooltip>
+                          )}
+                        </div>
+                        {layerEditMode !== "none" && (
+                          <div className="hint-text" style={{ marginBottom: 6 }}>
+                            {layerEditMode === "insert"
+                              ? "Hover any lattice edge to preview a new row/column, then click to insert. Press Esc or × to exit."
+                              : "Hover a row/column or control point to highlight in red, then click to delete. Press Esc or × to exit."}
                           </div>
                         )}
-                        <Button
-                          size="small"
-                          appearance="primary"
-                          className="fluent-cta-btn"
-                          style={{ width: "100%", marginBottom: 8 }}
-                          icon={busy ? <Spinner size="tiny" /> : undefined}
-                          disabled={busy}
-                          onClick={handleUpdateBlock}
-                        >
-                          Update 2D Block
-                        </Button>
+                        <div className="field-row" style={{ gap: 4, marginBottom: 8 }}>
+                          <Button
+                            size="small"
+                            appearance="primary"
+                            className="fluent-cta-btn"
+                            style={{ flex: 1 }}
+                            icon={busy ? <Spinner size="tiny" /> : undefined}
+                            disabled={busy}
+                            onClick={handleUpdateBlock}
+                          >
+                            Update 2D Block
+                          </Button>
+                          <Button
+                            size="small"
+                            appearance="secondary"
+                            disabled={busy}
+                            onClick={handleReinitBlock}
+                          >
+                            Re-init
+                          </Button>
+                        </div>
 
-                        {localPts.length > 0 && (
+                        {activeBlock.cp_coords0.length > 0 && (
                           <div className="field-row" style={{ marginBottom: 0 }}>
                             <span className="field-label">CP #{selectedCp} (z, r)</span>
                             <div className="path-row" style={{ width: 184 }}>
@@ -1081,9 +947,9 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                                 appearance="secondary"
                                 disabled={busy}
                                 onClick={() =>
-                                  commitCp(selectedCp, [
-                                    numVal(zDraft, localPts[selectedCp - 1]?.[0] ?? 0),
-                                    numVal(rDraft, localPts[selectedCp - 1]?.[1] ?? 0)
+                                  commitCp(activeBlock.index, selectedCp, [
+                                    numVal(zDraft, activeBlock.cp_coords0[selectedCp - 1]?.[0] ?? 0),
+                                    numVal(rDraft, activeBlock.cp_coords0[selectedCp - 1]?.[1] ?? 0)
                                   ])
                                 }
                               >
@@ -1115,7 +981,29 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
               </span>
               <Switch checked={showAutoCurves} onChange={(_, d) => setShowAutoCurves(d.checked)} />
             </div>
+            {flowpath?.zones && flowpath.zones.length > 1 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 4 }}>
+                {flowpath.zones.map((zd, idx) => {
+                  const [hubColor, shroudColor] =
+                    ZONE_FLOWPATH_PALETTE[idx % ZONE_FLOWPATH_PALETTE.length];
+                  return (
+                    <span
+                      key={`zleg-${zd.zone_index}`}
+                      className="hint-text"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      <span className="legend-line" style={{ background: hubColor, width: 8 }} />
+                      <span className="legend-line" style={{ background: shroudColor, width: 8 }} />
+                      {zd.name}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
 
+            <div className="hint-text" style={{ marginTop: 6 }}>
+              Derived from Boundary Conditions (<code>kind: hub</code> / <code>shroud</code>).
+            </div>
             <div className="bounds-grid-2x2" style={{ marginTop: 6 }}>
               <div>
                 <div
@@ -1125,19 +1013,10 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   <span className="legend-line" style={{ background: "#0d9488", width: 10 }} />
                   Hub Patches
                 </div>
-                <div className="bounds-check-list mica-scroll-fade">
-                  {allPatches.map((pn) => (
-                    <Checkbox
-                      key={`hub-${pn}`}
-                      size="medium"
-                      label={pn}
-                      checked={hubPatches.includes(pn)}
-                      onChange={(_, d) => toggleHubPatch(pn, Boolean(d.checked))}
-                    />
-                  ))}
+                <div className="hint-text">
+                  {hubPatches.length > 0 ? hubPatches.join(", ") : "None assigned"}
                 </div>
               </div>
-
               <div>
                 <div
                   className="insp-subtitle"
@@ -1146,22 +1025,48 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                   <span className="legend-line" style={{ background: "#f59e0b", width: 10 }} />
                   Shroud Patches
                 </div>
-                <div className="bounds-check-list mica-scroll-fade">
-                  {allPatches.map((pn) => (
-                    <Checkbox
-                      key={`shroud-${pn}`}
-                      size="medium"
-                      label={pn}
-                      checked={shroudPatches.includes(pn)}
-                      onChange={(_, d) => toggleShroudPatch(pn, Boolean(d.checked))}
-                    />
-                  ))}
+                <div className="hint-text">
+                  {shroudPatches.length > 0 ? shroudPatches.join(", ") : "None assigned"}
                 </div>
               </div>
             </div>
           </FloatingMicaCard>
         </FloatingMicaRail>
       </div>
+
+      <Dialog
+        open={highResConfirm !== null}
+        onOpenChange={(_, data) => {
+          if (!data.open) setHighResConfirm(null);
+        }}
+      >
+        <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 420, width: "90vw" }}>
+          <DialogBody>
+            <DialogTitle>High Control-Point Resolution</DialogTitle>
+            <DialogContent>
+              {highResConfirm
+                ? `This 2D meridional FFD uses (${highResConfirm.nCp.join(" × ")}) = ${highResConfirm.nCp.reduce((a, b) => a * b, 1)} control points (exceeds 20 on at least one axis). Large lattices can slow down curve evaluation and optimization. Continue?`
+                : ""}
+            </DialogContent>
+            <DialogActions>
+              <Button size="small" appearance="secondary" onClick={() => setHighResConfirm(null)}>
+                Cancel
+              </Button>
+              <Button
+                size="small"
+                appearance="primary"
+                onClick={() => {
+                  const fn = highResConfirm?.run;
+                  setHighResConfirm(null);
+                  fn?.();
+                }}
+              >
+                Continue
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
     </div>
   );
 }

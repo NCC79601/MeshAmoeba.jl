@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Button,
+  Checkbox,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
   Input,
   SpinButton,
   Spinner,
@@ -9,13 +16,12 @@ import {
 } from "@fluentui/react-components";
 import {
   Add16Regular,
-  ArrowClockwise16Regular,
-  ArrowMoveRegular,
   ArrowResetRegular,
   Delete16Regular,
+  Dismiss16Regular,
   Eye16Regular,
   EyeOff16Regular,
-  ScaleFit16Regular
+  LayerDiagonalAddRegular
 } from "@fluentui/react-icons";
 import type {
   AppStatePayload,
@@ -35,9 +41,10 @@ import type {
   VisibilityMode
 } from "../../api/types";
 import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchKindColor } from "../../theme/cadTheme";
 import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
+import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
@@ -53,6 +60,7 @@ export interface Define3DFfdEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   activeFfdBlockIndex: number;
@@ -88,13 +96,6 @@ export interface Define3DFfdEditorProps {
   onFfdAction: (body: Record<string, unknown>) => void;
   onResetCps: () => void;
   onSetSurfaceMode: (key: string, mode: VisibilityMode) => void;
-  onPatchAction?: (body: {
-    zone_index: number;
-    action: "set_role" | "rename_alias" | "batch_alias_prefix" | "merge_patches" | "split_patch";
-    patch_names: string[];
-    role?: string;
-    partner?: string;
-  }) => Promise<boolean>;
   onViewportContextMenu: (target: ViewportContextTarget, x: number, y: number) => void;
 }
 
@@ -103,13 +104,10 @@ const COORD_DEF_OPTIONS = [
   { value: "physical_additive", label: "World Cartesian (Additive)" }
 ];
 
-const ROLE_BADGE_LABELS: Record<string, string> = {
-  moving: "Deforming",
-  fixed: "Fixed",
-  free: "Volume-Follow",
-  periodic: "Periodic",
-  symmetry: "Symmetry"
-};
+const BIND_MODE_OPTIONS = [
+  { value: "patches", label: "Bind Deforming Patches" },
+  { value: "container", label: "Container Only" }
+];
 
 function nextVis(m: VisibilityMode): VisibilityMode {
   return m === "solid" ? "ghost" : m === "ghost" ? "hidden" : "solid";
@@ -202,35 +200,30 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     return Boolean(parentBlk && parentBlk.dim === 2);
   }, [activeBlock, allBlocks]);
 
-  const handleExpandSelectionAlong = (axis: 0 | 1 | 2) => {
-    if (!activeBlock) return;
-    const ni = activeBlock.n_cp[0] ?? 1;
-    const nj = activeBlock.n_cp[1] ?? 1;
-    const nk = activeBlock.n_cp[2] ?? 1;
-    const seed = selectedCpIndices.length > 0 ? selectedCpIndices : [selectedCpIdx];
-    const expanded = new Set<number>();
-    for (const idx1 of seed) {
-      const idx0 = idx1 - 1;
-      if (idx0 < 0 || idx0 >= ni * nj * nk) continue;
-      const i0 = idx0 % ni;
-      const j0 = Math.floor(idx0 / ni) % nj;
-      const k0 = Math.floor(idx0 / (ni * nj));
-      if (axis === 0) {
-        for (let i = 0; i < ni; i += 1) expanded.add(i + ni * j0 + ni * nj * k0 + 1);
-      } else if (axis === 1) {
-        for (let j = 0; j < nj; j += 1) expanded.add(i0 + ni * j + ni * nj * k0 + 1);
-      } else {
-        for (let k = 0; k < nk; k += 1) expanded.add(i0 + ni * j0 + ni * nj * k + 1);
-      }
-    }
-    if (expanded.size > 0) {
-      props.onToolMode("gizmo");
-      props.onSelectCpIndices(Array.from(expanded).sort((a, b) => a - b));
-    }
-  };
-
   const hasZones = Boolean(app && app.zones.length > 0);
   const [createOpen, setCreateOpen] = useState(false);
+  const [layerEditMode, setLayerEditMode] = useState<"none" | "insert" | "delete">("none");
+  const [highResConfirm, setHighResConfirm] = useState<{
+    nCp: number[];
+    run: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    if (layerEditMode === "none") return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setLayerEditMode("none");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [layerEditMode]);
+
+  const confirmIfHighRes = (nCp: number[], run: () => void) => {
+    if (nCp.some((n) => n > 20)) {
+      setHighResConfirm({ nCp, run });
+    } else {
+      run();
+    }
+  };
 
   // Create form
   const [newName, setNewName] = useState("");
@@ -238,6 +231,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newBindPatches, setNewBindPatches] = useState<string[]>([]);
+  const [newBindContainer, setNewBindContainer] = useState(false);
 
   // Active block editor state
   const [editNcp, setEditNcp] = useState<[number, number, number]>([2, 2, 2]);
@@ -249,6 +244,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   ]);
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editBindPatches, setEditBindPatches] = useState<string[]>([]);
+  const [editBindContainer, setEditBindContainer] = useState(false);
 
   // Selected baseline CP readout
   const selectedCpIdx =
@@ -307,6 +304,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     setEditNesting(
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
+    setEditBindPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
+    setEditBindContainer(activeBlock.bind.kind === "container");
   }, [activeBlock]);
 
   useEffect(() => {
@@ -319,20 +318,55 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ]);
   }, [activeBlock, selectedCpIdx]);
 
+  const targetPatchOptions = useMemo(() => {
+    const zones = app?.zones ?? [];
+    const multiZone = zones.length > 1;
+    const opts: Array<{ value: string; label: string; isDeform: boolean; kind: string; motion: string }> = [];
+    for (const z of zones) {
+      for (const p of z.patches) {
+        if (p.kind === "internal") continue;
+        const val = multiZone ? `${z.name}:${p.name}` : p.name;
+        opts.push({
+          value: val,
+          label: val,
+          isDeform: p.motion === "deform",
+          kind: p.kind,
+          motion: p.motion
+        });
+      }
+    }
+    return opts;
+  }, [app?.zones]);
+
+  const toggleItem = (list: string[], item: string, checked: boolean) =>
+    checked ? (list.includes(item) ? list : [...list, item]) : list.filter((x) => x !== item);
+
   const handleCreate3DBlock = () => {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
-    props.onFfdAction({
+    const deformDefaults = targetPatchOptions.filter((o) => o.isDeform).map((o) => o.value);
+    const resolvedPatches = newBindPatches.length > 0 ? newBindPatches : deformDefaults;
+    const bindPayload =
+      newBindContainer || resolvedPatches.length === 0
+        ? { kind: "container", targets: [] as string[] }
+        : { kind: "patches", targets: [...resolvedPatches] };
+    const payload = {
       action: "create_block",
       name: newName.trim(),
       kind: "box",
       dim: 3,
-      n_cp: newNcp,
+      n_cp: [...newNcp],
       degrees: degs,
       parent: newParent || "",
-      nesting_mode: newParent ? newNesting : "root"
+      nesting_mode: newParent ? newNesting : "root",
+      bind: bindPayload
+    };
+    confirmIfHighRes(newNcp, () => {
+      props.onFfdAction(payload);
+      setNewName("");
+      setNewBindContainer(false);
+      setNewBindPatches([]);
+      setCreateOpen(false);
     });
-    setNewName("");
-    setCreateOpen(false);
   };
 
   const handleUpdateBlock = () => {
@@ -342,19 +376,24 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       clampInt(parseInt(lo, 10), 0, 5),
       clampInt(parseInt(hi, 10), 0, 5)
     ]);
-    props.onFfdAction({
+    const bindPayload = editBindContainer
+      ? { kind: "container", targets: [] as string[] }
+      : { kind: "patches", targets: [...editBindPatches] };
+    const payload = {
       action: "update_block",
       block_index: activeBlock.index,
       name: activeBlock.name,
       bmin: activeBlock.bmin,
       bmax: activeBlock.bmax,
       reset_box: false,
-      n_cp: editNcp,
+      n_cp: [...editNcp],
       degrees: degs,
       clamped_faces: parsedClamp,
       parent: editParent || "",
-      nesting_mode: editParent ? editNesting : "root"
-    });
+      nesting_mode: editParent ? editNesting : "root",
+      bind: bindPayload
+    };
+    confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
   };
 
   const block3dOptions = useMemo(
@@ -388,6 +427,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const rightSlot = (
     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+      <FfdHierarchyTree
+        blocks={allBlocks}
+        activeBlockIndex={activeBlock?.index ?? activeFfdBlockIndex}
+        soloActiveFfd={soloActiveFfd}
+        onSelectBlock={props.onSelectFfdBlock}
+        onToggleSolo={onToggleSoloActiveFfd}
+      />
       {blocks2d.length > 0 && (
         <Tooltip
           content="Toggle 2D Meridional FFD lattice preview in 3D viewport"
@@ -456,7 +502,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         <SceneView
           tabKey={props.tabId}
           theme={theme}
-          surface={surface}
+          surface={hasZones ? surface : null}
           liveCoords={props.liveCoords}
           obstacles={{}}
           refGeom={app?.ref_geom ?? []}
@@ -475,6 +521,26 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           ffd2dPreviews={ffd2dPreviews}
           cylindricalFrame={cylindricalFrame}
           isCurvilinearParamSpace={isCurvilinearParamSpace}
+          layerEditMode={layerEditMode}
+          onInsertLayer={(axis, spanIndex, t) => {
+            if (!activeBlock) return;
+            props.onFfdAction({
+              action: "insert_layer",
+              block_index: activeBlock.index,
+              axis,
+              span_index: spanIndex,
+              t
+            });
+          }}
+          onDeleteLayer={(axis, layerIndex) => {
+            if (!activeBlock) return;
+            props.onFfdAction({
+              action: "delete_layer",
+              block_index: activeBlock.index,
+              axis,
+              layer_index: layerIndex
+            });
+          }}
           onSelectCpIndices={props.onSelectCpIndices}
           onBaselineCpsBatchChange={props.onBaselineCpsBatchChange}
           sliceData={null}
@@ -483,6 +549,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="baseline"
@@ -525,7 +592,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
             }
           >
             {!hasZones ? (
-              <div className="hint-text">Import a mesh first to create 3D FFD boxes.</div>
+              <div className="hint-text">
+                Connect an upstream Mesh to <code>mesh-in</code> to preview geometry and bind 3D FFD
+                patches.
+              </div>
             ) : (
               <>
                 {createOpen && (
@@ -548,14 +618,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             key={`n-ncp-${ax}`}
                             size="small"
                             min={2}
-                            max={20}
                             value={newNcp[ax]}
                             onChange={(_, d) => {
                               const next: [number, number, number] = [...newNcp];
                               next[ax] = clampInt(
                                 d.value ?? parseInt(d.displayValue ?? "2", 10),
                                 2,
-                                20
+                                999
                               );
                               setNewNcp(next);
                             }}
@@ -586,7 +655,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         ))}
                       </div>
                     </div>
-                    {blocks3d.length > 0 && (
+                    {allBlocks.length > 0 && (
                       <>
                         <div className="field-row">
                           <span className="field-label">Parent Block</span>
@@ -613,6 +682,51 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           </div>
                         )}
                       </>
+                    )}
+                    <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
+                      <span className="field-label">Bind Mode</span>
+                      <FluentDropdown
+                        ariaLabel="New Block Bind Mode"
+                        style={{ width: 176 }}
+                        value={newBindContainer ? "container" : "patches"}
+                        options={BIND_MODE_OPTIONS}
+                        onChange={(v) => setNewBindContainer(v === "container")}
+                      />
+                    </div>
+                    {newBindContainer && (
+                      <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                        Drives child FFD blocks only; no direct mesh vertices bound.
+                      </div>
+                    )}
+                    {!newBindContainer && targetPatchOptions.length > 0 && (
+                      <div className="field-stack">
+                        <span className="field-label">Deforming Patches</span>
+                        <div className="bounds-check-list" style={{ maxHeight: 112 }}>
+                          {targetPatchOptions.map((opt) => (
+                            <Tooltip
+                              key={`ntp-${opt.value}`}
+                              content={
+                                opt.isDeform
+                                  ? `${opt.kind} / ${opt.motion}`
+                                  : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                              }
+                              relationship="label"
+                            >
+                              <Checkbox
+                                size="medium"
+                                label={opt.label}
+                                disabled={!opt.isDeform}
+                                checked={newBindPatches.includes(opt.value)}
+                                onChange={(_, d) =>
+                                  setNewBindPatches((prev) =>
+                                    toggleItem(prev, opt.value, Boolean(d.checked))
+                                  )
+                                }
+                              />
+                            </Tooltip>
+                          ))}
+                        </div>
+                      </div>
                     )}
                     <div className="field-row" style={{ marginBottom: 0 }}>
                       <Button
@@ -665,6 +779,11 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                               </span>
                             </span>
                             <span className="tree-actions">
+                              {b.bind.kind === "container" && (
+                                <span className="role-pill" style={{ color: "var(--accent)" }}>
+                                  Container
+                                </span>
+                              )}
                               <span className="role-pill">{nestLabel}</span>
                               <span className="hint-text tabular-num">{b.n_cp.join("×")}</span>
                               <button
@@ -694,14 +813,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 key={`e-ncp-${ax}`}
                                 size="small"
                                 min={2}
-                                max={20}
                                 value={editNcp[ax]}
                                 onChange={(_, d) => {
                                   const next: [number, number, number] = [...editNcp];
                                   next[ax] = clampInt(
                                     d.value ?? parseInt(d.displayValue ?? "2", 10),
                                     2,
-                                    20
+                                    999
                                   );
                                   setEditNcp(next);
                                 }}
@@ -789,21 +907,120 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         </div>
 
                         {editParent && (
-                          <div className="field-row">
-                            <span className="field-label">Coordinate Definition</span>
-                            <FluentDropdown
-                              ariaLabel="Coordinate Definition"
-                              style={{ width: 156 }}
-                              value={editNesting}
-                              options={COORD_DEF_OPTIONS}
-                              onChange={(v) =>
-                                setEditNesting(v as "param_space" | "physical_additive")
-                              }
-                            />
+                          <div className="field-stack" style={{ marginBottom: 4 }}>
+                            <div className="field-row" style={{ marginBottom: 2 }}>
+                              <span className="field-label">Coordinate Definition</span>
+                              <FluentDropdown
+                                ariaLabel="Coordinate Definition"
+                                style={{ width: 156 }}
+                                value={editNesting}
+                                options={COORD_DEF_OPTIONS}
+                                onChange={(v) =>
+                                  setEditNesting(v as "param_space" | "physical_additive")
+                                }
+                              />
+                            </div>
+                            {activeBlock.nesting_mode !== editNesting && (
+                              <span className="hint-text">
+                                Click Re-initialize to refit the lattice to the new coordinate frame.
+                              </span>
+                            )}
                           </div>
                         )}
 
-                        <div className="field-row" style={{ marginTop: 6, marginBottom: 0 }}>
+                        <div className="field-row" style={{ alignItems: "center", marginBottom: 2 }}>
+                          <span className="field-label">Bind Mode</span>
+                          <FluentDropdown
+                            ariaLabel="Edit Block Bind Mode"
+                            style={{ width: 176 }}
+                            value={editBindContainer ? "container" : "patches"}
+                            options={BIND_MODE_OPTIONS}
+                            onChange={(v) => setEditBindContainer(v === "container")}
+                          />
+                        </div>
+                        {editBindContainer && (
+                          <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                            Drives child FFD blocks only; no direct mesh vertices bound.
+                          </div>
+                        )}
+
+                        {!editBindContainer && targetPatchOptions.length > 0 && (
+                          <div className="field-stack">
+                            <span className="field-label">Deforming Patches</span>
+                            <div className="bounds-check-list" style={{ maxHeight: 112 }}>
+                              {targetPatchOptions.map((opt) => (
+                                <Tooltip
+                                  key={`etp-${opt.value}`}
+                                  content={
+                                    opt.isDeform
+                                      ? `${opt.kind} / ${opt.motion}`
+                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                                  }
+                                  relationship="label"
+                                >
+                                  <Checkbox
+                                    size="medium"
+                                    label={opt.label}
+                                    disabled={!opt.isDeform}
+                                    checked={editBindPatches.includes(opt.value)}
+                                    onChange={(_, d) =>
+                                      setEditBindPatches((prev) =>
+                                        toggleItem(prev, opt.value, Boolean(d.checked))
+                                      )
+                                    }
+                                  />
+                                </Tooltip>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="field-row" style={{ marginTop: 6, marginBottom: 4, gap: 4 }}>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "insert" ? "primary" : "secondary"}
+                            icon={<LayerDiagonalAddRegular fontSize={16} />}
+                            style={{ flex: 1 }}
+                            disabled={busy}
+                            checked={layerEditMode === "insert"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "insert" ? "none" : "insert"))
+                            }
+                          >
+                            Insert Layer
+                          </ToggleButton>
+                          <ToggleButton
+                            size="small"
+                            appearance={layerEditMode === "delete" ? "primary" : "secondary"}
+                            icon={<Delete16Regular />}
+                            style={{ flex: 1 }}
+                            disabled={busy || editNcp.every((n) => n < 3)}
+                            checked={layerEditMode === "delete"}
+                            onClick={() =>
+                              setLayerEditMode((m) => (m === "delete" ? "none" : "delete"))
+                            }
+                          >
+                            Delete Layer
+                          </ToggleButton>
+                          {layerEditMode !== "none" && (
+                            <Tooltip content="Exit layer edit mode (Esc)" relationship="label">
+                              <Button
+                                size="small"
+                                appearance="subtle"
+                                icon={<Dismiss16Regular />}
+                                onClick={() => setLayerEditMode("none")}
+                              />
+                            </Tooltip>
+                          )}
+                        </div>
+                        {layerEditMode !== "none" && (
+                          <div className="hint-text" style={{ marginBottom: 6 }}>
+                            {layerEditMode === "insert"
+                              ? "Hover any lattice edge to preview a new slice, then click to insert. Press Esc or × to exit."
+                              : "Hover a layer slice or control point to highlight in red, then click to delete. Press Esc or × to exit."}
+                          </div>
+                        )}
+                        <div className="field-row" style={{ marginTop: 4, marginBottom: 0, gap: 4 }}>
                           <Button
                             size="small"
                             appearance="primary"
@@ -815,15 +1032,49 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           >
                             Update Block
                           </Button>
-                          <Button
-                            size="small"
-                            appearance="secondary"
-                            icon={<ArrowResetRegular fontSize={16} />}
-                            disabled={busy}
-                            onClick={props.onResetCps}
+                          <Tooltip
+                            content="Re-initialize control lattice to fit current targets and coordinate definition"
+                            relationship="label"
                           >
-                            Reset
-                          </Button>
+                            <Button
+                              size="small"
+                              appearance="secondary"
+                              disabled={busy}
+                              onClick={() => {
+                                const degs = editDeg.map((d, i) =>
+                                  Math.min(d, Math.min(editNcp[i] - 1, 3))
+                                );
+                                const parsedClamp = editClamp.map(([lo, hi]) => [
+                                  clampInt(parseInt(lo, 10), 0, 5),
+                                  clampInt(parseInt(hi, 10), 0, 5)
+                                ]);
+                                const payload = {
+                                  action: "reinit_block",
+                                  block_index: activeBlock.index,
+                                  n_cp: [...editNcp],
+                                  degrees: degs,
+                                  clamped_faces: parsedClamp,
+                                  parent: editParent || "",
+                                  nesting_mode: editParent ? editNesting : "root",
+                                  bind: editBindContainer
+                                    ? { kind: "container", targets: [] as string[] }
+                                    : { kind: "patches", targets: [...editBindPatches] }
+                                };
+                                confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
+                              }}
+                            >
+                              Re-init
+                            </Button>
+                          </Tooltip>
+                          <Tooltip content="Reset all CP deformations" relationship="label">
+                            <Button
+                              size="small"
+                              appearance="subtle"
+                              icon={<ArrowResetRegular fontSize={16} />}
+                              disabled={busy}
+                              onClick={props.onResetCps}
+                            />
+                          </Tooltip>
                         </div>
                       </>
                     )}
@@ -835,13 +1086,38 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
           {activeBlock && (
             <FloatingMicaCard title="Control Point Transform" defaultOpen={true}>
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="field-label">
-                  {selectedCpIndices.length > 1
-                    ? `${selectedCpIndices.length} CPs selected`
-                    : `CP #${selectedCpIdx}`}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  marginBottom: 8
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background:
+                      selectedCpIndices.length === 0
+                        ? "rgba(100,116,139,0.14)"
+                        : "rgba(249,115,22,0.14)",
+                    color:
+                      selectedCpIndices.length === 0
+                        ? "var(--colorNeutralForeground2)"
+                        : "#ea580c"
+                  }}
+                >
+                  {selectedCpIndices.length === 0
+                    ? "No CP selected"
+                    : selectedCpIndices.length === 1
+                      ? `CP #${selectedCpIndices[0]}`
+                      : `${selectedCpIndices.length} CPs selected`}
                 </span>
-                <div style={{ display: "flex", gap: 4 }}>
+                <div style={{ display: "inline-flex", gap: 4 }}>
                   <Button
                     size="small"
                     appearance="subtle"
@@ -851,13 +1127,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       props.onSelectCpIndices(Array.from({ length: nTotalCps }, (_, i) => i + 1));
                     }}
                   >
-                    Select All
+                    All
                   </Button>
-                  {selectedCpIndices.length > 1 && (
+                  {selectedCpIndices.length > 0 && (
                     <Button
                       size="small"
                       appearance="subtle"
-                      onClick={() => props.onSelectCpIndices([selectedCpIdx])}
+                      onClick={() => props.onSelectCpIndices([])}
                     >
                       Clear
                     </Button>
@@ -865,42 +1141,29 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                 </div>
               </div>
 
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="field-label">Expand Selection Along</span>
-                <div style={{ display: "inline-flex", gap: 3 }}>
-                  {(["i", "j", "k"] as const).map((lbl, ax) => (
-                    <Tooltip
-                      key={lbl}
-                      content={`Select entire ${lbl}-line(s) containing selected CPs`}
-                      relationship="label"
-                    >
-                      <Button
-                        size="small"
-                        appearance="subtle"
-                        disabled={nTotalCps === 0}
-                        onClick={() => handleExpandSelectionAlong(ax as 0 | 1 | 2)}
-                      >
-                        {lbl}
-                      </Button>
-                    </Tooltip>
-                  ))}
-                </div>
-              </div>
-
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="field-label">Selection Box</span>
-                <div style={{ display: "inline-flex", gap: 3 }}>
+              <div className="field-row" style={{ marginBottom: 8 }}>
+                <span className="field-label">Scale Box Frame</span>
+                <div
+                  style={{
+                    display: "inline-flex",
+                    borderRadius: 6,
+                    border: "1px solid var(--colorNeutralStroke2)",
+                    overflow: "hidden"
+                  }}
+                >
                   <ToggleButton
                     size="small"
                     appearance="subtle"
+                    style={{ borderRadius: 0 }}
                     checked={props.selectionBoxMode === "aabb"}
                     onClick={() => props.onSelectionBoxModeChange("aabb")}
                   >
-                    Axis-Aligned
+                    World
                   </ToggleButton>
                   <ToggleButton
                     size="small"
                     appearance="subtle"
+                    style={{ borderRadius: 0 }}
                     checked={props.selectionBoxMode === "local"}
                     onClick={() => props.onSelectionBoxModeChange("local")}
                   >
@@ -909,62 +1172,12 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                 </div>
               </div>
 
-              <div className="field-row" style={{ marginBottom: 6 }}>
-                <span className="field-label">Group Gizmo</span>
-                <div style={{ display: "inline-flex", gap: 3 }}>
-                  <Tooltip content="Translate selected control points" relationship="label">
-                    <ToggleButton
-                      size="small"
-                      appearance="subtle"
-                      icon={<ArrowMoveRegular fontSize={14} />}
-                      checked={gizmoTransformMode === "translate" || selectedCpIndices.length < 2}
-                      onClick={() => props.onGizmoTransformModeChange("translate")}
-                    >
-                      Move
-                    </ToggleButton>
-                  </Tooltip>
-                  <Tooltip
-                    content={
-                      selectedCpIndices.length < 2
-                        ? "Select 2 or more control points to scale around centroid"
-                        : "Scale selected control points around centroid"
-                    }
-                    relationship="label"
-                  >
-                    <ToggleButton
-                      size="small"
-                      appearance="subtle"
-                      icon={<ScaleFit16Regular />}
-                      disabled={selectedCpIndices.length < 2}
-                      checked={selectedCpIndices.length >= 2 && gizmoTransformMode === "scale"}
-                      onClick={() => props.onGizmoTransformModeChange("scale")}
-                    >
-                      Scale
-                    </ToggleButton>
-                  </Tooltip>
-                  <Tooltip
-                    content={
-                      selectedCpIndices.length < 2
-                        ? "Select 2 or more control points to rotate around centroid"
-                        : "Rotate selected control points around centroid"
-                    }
-                    relationship="label"
-                  >
-                    <ToggleButton
-                      size="small"
-                      appearance="subtle"
-                      icon={<ArrowClockwise16Regular />}
-                      disabled={selectedCpIndices.length < 2}
-                      checked={selectedCpIndices.length >= 2 && gizmoTransformMode === "rotate"}
-                      onClick={() => props.onGizmoTransformModeChange("rotate")}
-                    >
-                      Rotate
-                    </ToggleButton>
-                  </Tooltip>
+              {selectedCpIndices.length === 0 ? (
+                <div className="hint-text">
+                  Click any control point sphere to move it, or Shift+Click / drag-box select
+                  multiple CPs to rotate and scale together.
                 </div>
-              </div>
-
-              {selectedCpIndices.length <= 1 ? (
+              ) : selectedCpIndices.length === 1 ? (
                 <>
                   <div className="vec3-grid" style={{ marginBottom: 6 }}>
                     {(["X", "Y", "Z"] as const).map((ax, i) => (
@@ -990,20 +1203,20 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                     style={{ width: "100%" }}
                     disabled={busy}
                     onClick={() =>
-                      props.onBaselineCpChange(selectedCpIdx, [
+                      props.onBaselineCpChange(selectedCpIndices[0], [
                         numVal(cpDraft[0], 0),
                         numVal(cpDraft[1], 0),
                         numVal(cpDraft[2], 0)
                       ])
                     }
                   >
-                    Update Baseline Position (P0)
+                    Apply Position (P0)
                   </Button>
                 </>
               ) : (
                 <div className="hint-text">
-                  Drag the centroid gizmo in 3D to transform all {selectedCpIndices.length} control
-                  points together. Shift+Click to add or remove CPs.
+                  Use the 3D move arrows, full-circle rotate rings, or cyan/orange scale-box
+                  handles directly in the viewport. Click empty space to deselect.
                 </div>
               )}
             </FloatingMicaCard>
@@ -1032,9 +1245,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       const swatchColor =
                         surfaceColorMode === "patch"
                           ? getPatchColorCss(flatIdx, theme)
-                          : getRoleSwatchColor(p.role, theme);
+                          : getPatchKindColor(p.kind, p.motion, theme);
                       const disp = formatPatchDisplayName(z.name, p.name, app.zones);
-                      const roleLabel = ROLE_BADGE_LABELS[p.role] ?? p.role;
+                      const bcLabel = `${p.kind} / ${p.motion}`;
                       return (
                         <div key={visKey} className="role-assign-row">
                           <span className="tree-label">
@@ -1061,14 +1274,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             </span>
                           </span>
                           <Tooltip
-                            content={
-                              p.role === "periodic"
-                                ? "Periodic pairs are configured in Periodic Interfaces"
-                                : "Assign deformation Boundary Roles in Deform Mesh"
-                            }
+                            content="Edit patch kind, motion, periodicity, or clearances in Boundary Conditions"
                             relationship="label"
                           >
-                            <span className="role-pill">{roleLabel}</span>
+                            <span className="role-pill">{bcLabel}</span>
                           </Tooltip>
                         </div>
                       );
@@ -1077,12 +1286,46 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                 ))}
               </div>
               <div className="hint-text" style={{ marginTop: 4 }}>
-                Assign deformation Boundary Roles in Deform Mesh (periodic pairs in Periodic Interfaces).
+                Edit patch kind, motion, periodicity, and clearances in Boundary Conditions.
               </div>
             </FloatingMicaCard>
           )}
         </FloatingMicaRail>
       </div>
+
+      <Dialog
+        open={highResConfirm !== null}
+        onOpenChange={(_, data) => {
+          if (!data.open) setHighResConfirm(null);
+        }}
+      >
+        <DialogSurface className="mica-dialog-surface" style={{ maxWidth: 420, width: "90vw" }}>
+          <DialogBody>
+            <DialogTitle>High Control-Point Resolution</DialogTitle>
+            <DialogContent>
+              {highResConfirm
+                ? `This FFD block uses (${highResConfirm.nCp.join(" × ")}) = ${highResConfirm.nCp.reduce((a, b) => a * b, 1)} control points (exceeds 20 on at least one axis). Large lattices can slow down embedding, rendering, and optimization. Continue?`
+                : ""}
+            </DialogContent>
+            <DialogActions>
+              <Button size="small" appearance="secondary" onClick={() => setHighResConfirm(null)}>
+                Cancel
+              </Button>
+              <Button
+                size="small"
+                appearance="primary"
+                onClick={() => {
+                  const fn = highResConfirm?.run;
+                  setHighResConfirm(null);
+                  fn?.();
+                }}
+              >
+                Continue
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
     </div>
   );
 }

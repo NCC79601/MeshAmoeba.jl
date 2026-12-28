@@ -21,6 +21,7 @@ function makeMockHost() {
     }),
     api: {
       openNode: noop("openNode"),
+      focusTab: noop("focusTab"),
       syncWorkflow: noop("syncWorkflow"),
       importMesh: noop("importMesh"),
       nodeAction: noop("nodeAction"),
@@ -37,6 +38,9 @@ function makeMockHost() {
       refGeomAction: noop("refGeomAction"),
       obstacleAction: noop("obstacleAction"),
       setAlpha: noop("setAlpha"),
+      setCpDelta: noop("setCpDelta"),
+      setCpsBatchDelta: noop("setCpsBatchDelta"),
+      setCp2dDelta: noop("setCp2dDelta"),
       setCpBaseline: noop("setCpBaseline"),
       setCpsBaselineBatch: noop("setCpsBaselineBatch"),
       runVolumeDeform: noop("runVolumeDeform")
@@ -124,10 +128,24 @@ describe("JS Journal Recorder & Step-by-Step Player", () => {
     expect(log[3]).toContain("importMesh:");
     expect(log).toHaveLength(4);
 
+    // Jump to end
+    expect(await player.stepTo(3)).toBe(true);
+    expect(latestState!.currentStep).toBe(3);
+    expect(latestState!.currentLabel).toContain("Completed");
+
+    // Jump backwards to step 1 (replays from reset)
+    expect(await player.stepTo(1)).toBe(true);
+    expect(latestState!.currentStep).toBe(1);
+    expect(log[log.length - 1]).toContain("importMesh");
+
+    // Jump to 0 resets cleanly
+    expect(await player.stepTo(0)).toBe(true);
+    expect(latestState!.currentStep).toBe(0);
+    expect(log[log.length - 1]).toBe("RESET");
+
     // Restart returns to step 0
     await player.restart();
     expect(latestState!.currentStep).toBe(0);
-    expect(log[4]).toBe("RESET");
 
     // Speed change & exit
     player.setSpeed(2);

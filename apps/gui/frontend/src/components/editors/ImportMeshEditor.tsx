@@ -32,7 +32,7 @@ import type {
   VisibilityMode
 } from "../../api/types";
 import { computeMeasureStats, formatPatchDisplayName, getPatchVisibility } from "../../state/store";
-import { getRoleSwatchColor } from "../../theme/cadTheme";
+import { getPatchKindColor } from "../../theme/cadTheme";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
 import { ViewportCommandBar } from "./ViewportCommandBar";
@@ -47,6 +47,7 @@ export interface ImportMeshEditorProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   toolMode: ToolMode;
   cameraFitKey: number;
@@ -71,6 +72,7 @@ export interface ImportMeshEditorProps {
     append: boolean;
     zone_name?: string;
   }) => void;
+  onRepairBaseline?: () => void;
   onClearMesh: () => void;
   onSetSurfaceMode: (key: string, mode: VisibilityMode) => void;
   onIsolatePatches: (patches: SelectedPatchRef[]) => void;
@@ -156,6 +158,10 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
   const totalNodes = app?.zones.reduce((acc, z) => acc + z.n_nodes, 0) ?? 0;
   const totalCells = app?.zones.reduce((acc, z) => acc + z.n_cells, 0) ?? 0;
   const totalPatches = app?.zones.reduce((acc, z) => acc + z.patches.length, 0) ?? 0;
+  const hasInvalidBaseline = Boolean(
+    app?.zones.some((z) => z.baseline_quality?.has_invalid_cells)
+  );
+  const hasAnyBaselineQuality = Boolean(app?.zones.some((z) => Boolean(z.baseline_quality)));
 
   const flatPatchIndexMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -245,6 +251,7 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
           projectionMode={props.projectionMode}
           showGrid={props.showGrid}
           showAxes={props.showAxes}
+          showFeatureEdges={props.showFeatureEdges}
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="deform"
@@ -457,6 +464,164 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
             </Table>
           </FloatingMicaCard>
 
+          {hasZones && hasAnyBaselineQuality && app && (
+            <FloatingMicaCard
+              title="Baseline Mesh Quality"
+              defaultOpen={true}
+              highlighted={hasInvalidBaseline}
+            >
+              {hasInvalidBaseline ? (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "6px 8px",
+                    marginBottom: 8,
+                    borderRadius: 4,
+                    border: "1px solid var(--cad-warn)",
+                    background: "rgba(217, 119, 6, 0.12)",
+                    color: "var(--cad-warn)",
+                    fontSize: 12,
+                    lineHeight: 1.4
+                  }}
+                >
+                  Invalid baseline cells detected. Stage-2 post-smoothing requires strictly positive
+                  volumes and corner Jacobians. Use Repair Baseline Mesh to nudge strictly interior
+                  vertices while keeping boundaries fixed.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    padding: "5px 8px",
+                    marginBottom: 6,
+                    borderRadius: 4,
+                    border: "1px solid var(--cad-ok, #107c10)",
+                    background: "rgba(16, 124, 16, 0.08)",
+                    color: "var(--cad-ok, #107c10)",
+                    fontSize: 12
+                  }}
+                >
+                  Baseline mesh valid (0 invalid cells)
+                </div>
+              )}
+
+              {app.zones.map((z) => {
+                const q = z.baseline_quality;
+                const rr = z.repair_report;
+                if (!q) return null;
+                return (
+                  <div
+                    key={`bq-${z.zone_index}`}
+                    style={{
+                      marginBottom: 8,
+                      paddingBottom: 6,
+                      borderBottom:
+                        app.zones.length > 1 ? "1px solid var(--cad-border)" : undefined
+                    }}
+                  >
+                    {app.zones.length > 1 && (
+                      <div className="insp-subtitle" style={{ marginTop: 0 }}>
+                        {z.name}
+                      </div>
+                    )}
+                    <Table
+                      size="extra-small"
+                      className="fluent-summary-table"
+                      aria-label={`Baseline quality ${z.name}`}
+                    >
+                      <TableBody>
+                        <TableRow>
+                          <TableCell className="summary-k">Min Scaled Jacobian</TableCell>
+                          <TableCell
+                            className="summary-v"
+                            style={{
+                              color: q.min_scaled_jacobian <= 0 ? "var(--cad-err, #c50f1f)" : undefined,
+                              fontWeight: q.min_scaled_jacobian <= 0 ? 600 : undefined
+                            }}
+                          >
+                            {q.min_scaled_jacobian.toFixed(5)}
+                          </TableCell>
+                        </TableRow>
+                        <TableRow>
+                          <TableCell className="summary-k">Min Volume</TableCell>
+                          <TableCell
+                            className="summary-v"
+                            style={{
+                              color: q.min_volume <= 0 ? "var(--cad-err, #c50f1f)" : undefined,
+                              fontWeight: q.min_volume <= 0 ? 600 : undefined
+                            }}
+                          >
+                            {q.min_volume.toExponential(3)}
+                          </TableCell>
+                        </TableRow>
+                        <TableRow>
+                          <TableCell className="summary-k">Negative Jacobian Corners</TableCell>
+                          <TableCell
+                            className="summary-v"
+                            style={{
+                              color: q.n_negative_jacobian > 0 ? "var(--cad-err, #c50f1f)" : undefined,
+                              fontWeight: q.n_negative_jacobian > 0 ? 600 : undefined
+                            }}
+                          >
+                            {q.n_negative_jacobian}
+                          </TableCell>
+                        </TableRow>
+                        <TableRow>
+                          <TableCell className="summary-k">Inverted Cells</TableCell>
+                          <TableCell
+                            className="summary-v"
+                            style={{
+                              color: q.n_inverted > 0 ? "var(--cad-err, #c50f1f)" : undefined,
+                              fontWeight: q.n_inverted > 0 ? 600 : undefined
+                            }}
+                          >
+                            {q.n_inverted}
+                          </TableCell>
+                        </TableRow>
+                        <TableRow>
+                          <TableCell className="summary-k">Min Angle</TableCell>
+                          <TableCell className="summary-v">{q.min_angle_deg.toFixed(2)}°</TableCell>
+                        </TableRow>
+                      </TableBody>
+                    </Table>
+                    {rr && (
+                      <div
+                        style={{
+                          marginTop: 5,
+                          padding: "4px 7px",
+                          borderRadius: 4,
+                          border: "1px solid var(--cad-ok, #107c10)",
+                          background: "rgba(16, 124, 16, 0.08)",
+                          color: "var(--cad-ok, #107c10)",
+                          fontSize: 11.5,
+                          lineHeight: 1.35
+                        }}
+                      >
+                        Repaired: moved {rr.n_moved} interior vertex
+                        {rr.n_moved === 1 ? "" : "es"} (max{" "}
+                        {(rr.max_disp * 1e6).toFixed(2)} μm), bad cells {rr.n_bad_before} →{" "}
+                        {rr.n_bad_after}.
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {hasInvalidBaseline && props.onRepairBaseline && (
+                <Button
+                  size="small"
+                  appearance="primary"
+                  className="fluent-cta-btn"
+                  style={{ width: "100%", marginTop: 2 }}
+                  disabled={busy}
+                  icon={busy ? <Spinner size="tiny" /> : undefined}
+                  onClick={props.onRepairBaseline}
+                >
+                  {busy ? "Repairing..." : "Repair Baseline Mesh"}
+                </Button>
+              )}
+            </FloatingMicaCard>
+          )}
+
           <FloatingMicaCard title="Raw Patches" defaultOpen={hasZones}>
             {!hasZones || !app ? (
               <div className="hint-text">No mesh loaded yet.</div>
@@ -520,7 +685,7 @@ export function ImportMeshEditor(props: ImportMeshEditorProps) {
                         const swatchColor =
                           surfaceColorMode === "patch"
                             ? getPatchColorCss(flatIdx, theme)
-                            : getRoleSwatchColor(p.role, theme);
+                            : getPatchKindColor(p.kind, p.motion, theme);
                         const disp = formatPatchDisplayName(z.name, p.name, app.zones);
                         return (
                           <div

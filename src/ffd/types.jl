@@ -90,7 +90,7 @@ end
     create_box_ffd(name, bmin, bmax, n_cp; degrees, clamped_faces) -> BSplineFFD{Dim, T}
 
 Construct a uniform axis-aligned tensor-product `BSplineFFD{Dim, T}` spanning `[bmin, bmax]`
-with `n_cp` control points per axis.
+with `n_cp` control points per axis using clamped uniform knot vectors.
 """
 function create_box_ffd(
         name::AbstractString,
@@ -106,7 +106,10 @@ function create_box_ffd(
         n_cp[d] >= 2 ||
             throw(ArgumentError("`n_cp[$d]` must be >= 2 in `create_box_ffd`."))
     end
-    knots = ntuple(d -> T.(clamped_uniform_knots(n_cp[d], degrees[d])), Val(Dim))
+    knots = ntuple(
+        d -> T.(clamped_uniform_knots(n_cp[d], degrees[d])),
+        Val(Dim)
+    )
     cps = Array{T}(undef, Dim, n_cp...)
     if Dim == 2
         @inbounds for j in 1:n_cp[2], i in 1:n_cp[1]

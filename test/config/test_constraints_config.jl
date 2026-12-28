@@ -306,7 +306,7 @@ using MeshAmoeba
                 """
                 metadata:
                   name: obs_path_test
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   name: m1
                   cgns_zone: Z1
@@ -316,7 +316,8 @@ using MeshAmoeba
                     unit: m
                   patches:
                     wing:
-                      role: moving
+                      kind: wall
+                      motion: deform
                 constraints:
                   - name: rel_obs
                     type: obstacle_containment

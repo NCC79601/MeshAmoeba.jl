@@ -8,6 +8,8 @@ import {
   PanOnScrollMode,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
+  reconnectEdge,
   useReactFlow,
   type Connection,
   type Edge,
@@ -45,6 +47,7 @@ import {
   FullScreenMaximize16Regular,
   Open16Regular,
   OrganizationHorizontal16Regular,
+  SelectObject16Regular,
   ZoomIn16Regular,
   ZoomOut16Regular
 } from "@fluentui/react-icons";
@@ -70,6 +73,8 @@ export interface WorkflowCanvasProps {
   theme: ThemeMode;
   openNodeIds: string[];
   updatingAll?: boolean;
+  savedViewport?: { x: number; y: number; zoom: number } | null;
+  onViewportChange?: (vp: { x: number; y: number; zoom: number }) => void;
   onGraphChange: (next: WorkflowGraph) => void;
   onOpenNode: (node: WorkflowNode) => void;
   onUpdateNode?: (node: WorkflowNode) => void;
@@ -87,7 +92,7 @@ const NODE_TYPES: NodeTypes = {
   coordinate_system: WorkflowNodeCard,
   mesh_transform: WorkflowNodeCard,
   coordinate_transform: WorkflowNodeCard,
-  periodic_interfaces: WorkflowNodeCard,
+  boundary_conditions: WorkflowNodeCard,
   define_2d_ffd: WorkflowNodeCard,
   define_3d_ffd: WorkflowNodeCard,
   surface_projection: WorkflowNodeCard,
@@ -118,10 +123,18 @@ function toRfNodes(nodes: WorkflowNode[], prevNodes?: Node[]): Node[] {
   });
 }
 
-function toRfEdges(edges: WorkflowEdge[], edgeStyle: WorkflowEdgeStyle): Edge[] {
+function toRfEdges(
+  edges: WorkflowEdge[],
+  edgeStyle: WorkflowEdgeStyle,
+  hoveredEdgeId: string | null = null,
+  selectedEdgeIds?: Set<string>
+): Edge[] {
   return edges.map((e) => {
     const portKind = e.data?.portKind ?? "mesh";
     const color = PORT_KIND_META[portKind]?.color ?? "#2563eb";
+    const isSelected = selectedEdgeIds?.has(e.id) ?? false;
+    const isHovered = hoveredEdgeId === e.id;
+    const strokeWidth = isSelected ? 3.5 : isHovered ? 3.2 : 2;
     return {
       id: e.id,
       source: e.source,
@@ -131,9 +144,12 @@ function toRfEdges(edges: WorkflowEdge[], edgeStyle: WorkflowEdgeStyle): Edge[] 
       type: edgeStyle === "smoothstep" ? "smoothstep" : "default",
       animated: false,
       selectable: true,
+      reconnectable: "target",
       interactionWidth: 20,
-      style: { stroke: color, strokeWidth: 2 },
-      markerEnd: { type: MarkerType.ArrowClosed, color, width: 16, height: 16 },
+      selected: isSelected,
+      className: isSelected ? "wf-edge-selected" : isHovered ? "wf-edge-hovered" : undefined,
+      style: { stroke: color, strokeWidth },
+      markerEnd: { type: MarkerType.ArrowClosed, color, width: isSelected || isHovered ? 18 : 16, height: isSelected || isHovered ? 18 : 16 },
       data: { portKind }
     };
   });
@@ -208,19 +224,39 @@ function makeVirtualRect(x: number, y: number) {
 }
 
 function WorkflowCanvasInner(props: WorkflowCanvasProps) {
-  const { graph, theme, openNodeIds, onGraphChange, onOpenNode, onNodeDeleted, onNotify } = props;
+  const {
+    graph,
+    theme,
+    openNodeIds,
+    savedViewport,
+    onViewportChange,
+    onGraphChange,
+    onOpenNode,
+    onNodeDeleted,
+    onNotify
+  } = props;
   const rf = useReactFlow();
   const canvasShellRef = useRef<HTMLDivElement | null>(null);
 
   const [rfNodes, setRfNodes] = useState<Node[]>(() => toRfNodes(graph.nodes));
   const [rfEdges, setRfEdges] = useState<Edge[]>(() => toRfEdges(graph.edges, graph.edge_style));
-  const [zoomPct, setZoomPct] = useState(100);
+  const [zoomPct, setZoomPct] = useState(() =>
+    savedViewport ? Math.round(savedViewport.zoom * 100) : 100
+  );
+  const [boxSelectMode, setBoxSelectMode] = useState(false);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [quickInsert, setQuickInsert] = useState<QuickInsertState | null>(null);
   const [nodeMenu, setNodeMenu] = useState<NodeMenuState | null>(null);
   const [edgeMenu, setEdgeMenu] = useState<EdgeMenuState | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string } | null>(null);
   const [confirmDeleteNodes, setConfirmDeleteNodes] = useState<WorkflowNode[] | null>(null);
   const internalSyncRef = useRef(false);
+  const edgeReconnectSuccessfulRef = useRef(true);
+
+  const selectedNodes = useMemo(
+    () => fromRfNodes(rfNodes.filter((n) => n.selected)),
+    [rfNodes]
+  );
 
   const fitViewPadding = useMemo(
     () => ({ top: "88px" as const, right: "8%" as const, bottom: "16%" as const, left: "8%" as const }),
@@ -238,8 +274,19 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
       return;
     }
     setRfNodes((prev) => toRfNodes(graph.nodes, prev));
-    setRfEdges(toRfEdges(graph.edges, graph.edge_style));
+    setRfEdges((prev) => {
+      const selIds = new Set(prev.filter((e) => e.selected).map((e) => e.id));
+      return toRfEdges(graph.edges, graph.edge_style, hoveredEdgeId, selIds);
+    });
   }, [graph]);
+
+  // Apply hover/selection emphasis to edges without resetting selection state.
+  useEffect(() => {
+    setRfEdges((prev) => {
+      const selIds = new Set(prev.filter((e) => e.selected).map((e) => e.id));
+      return toRfEdges(fromRfEdges(prev), graph.edge_style, hoveredEdgeId, selIds);
+    });
+  }, [hoveredEdgeId, graph.edge_style]);
 
   const commitGraph = useCallback(
     (nextNodes: WorkflowNode[], nextEdges: WorkflowEdge[], nextStyle = graph.edge_style) => {
@@ -523,6 +570,60 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
     [rfNodes, rfEdges, onNotify]
   );
 
+  const handleReconnectStart = useCallback(() => {
+    edgeReconnectSuccessfulRef.current = false;
+  }, []);
+
+  const handleReconnect = useCallback(
+    (oldEdge: Edge, newConnection: Connection) => {
+      const curNodes = fromRfNodes(rfNodes);
+      const otherEdges = fromRfEdges(rfEdges).filter((e) => e.id !== oldEdge.id);
+      const res = validateConnection(curNodes, otherEdges, {
+        source: newConnection.source ?? "",
+        sourceHandle: newConnection.sourceHandle,
+        target: newConnection.target ?? "",
+        targetHandle: newConnection.targetHandle
+      });
+      if (!res.valid || !res.portKind) {
+        onNotify("error", "Invalid Connection", res.reason ?? "Incompatible workflow ports.");
+        return;
+      }
+      edgeReconnectSuccessfulRef.current = true;
+      const rewired = reconnectEdge(oldEdge, newConnection, rfEdges).map((e) =>
+        e.id === oldEdge.id ? { ...e, data: { portKind: res.portKind! } } : e
+      );
+      const nextEdges = fromRfEdges(rewired);
+      let nextNodes = markAffectedStatuses(curNodes, nextEdges, oldEdge.target);
+      if (newConnection.target && newConnection.target !== oldEdge.target) {
+        nextNodes = markAffectedStatuses(nextNodes, nextEdges, newConnection.target);
+      }
+      commitGraph(nextNodes, nextEdges);
+    },
+    [rfNodes, rfEdges, markAffectedStatuses, commitGraph, onNotify]
+  );
+
+  const handleReconnectEnd = useCallback(
+    (_ev: MouseEvent | TouchEvent, edge: Edge) => {
+      if (!edgeReconnectSuccessfulRef.current) {
+        handleDeleteEdge(edge.id);
+      }
+      edgeReconnectSuccessfulRef.current = true;
+    },
+    [handleDeleteEdge]
+  );
+
+  const handleClearSelection = useCallback(() => {
+    setRfNodes((prev) => prev.map((n) => (n.selected ? { ...n, selected: false } : n)));
+    setRfEdges((prev) => prev.map((e) => (e.selected ? { ...e, selected: false } : e)));
+  }, []);
+
+  const handleUpdateSelected = useCallback(() => {
+    if (!props.onUpdateNode || selectedNodes.length === 0) return;
+    for (const node of selectedNodes) {
+      props.onUpdateNode(node);
+    }
+  }, [props.onUpdateNode, selectedNodes]);
+
   const handleAddNode = useCallback(
     (kind: WorkflowNodeKind) => {
       const spec = NODE_CATALOG_BY_KIND[kind];
@@ -660,6 +761,23 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           />
         </Tooltip>
 
+        <Tooltip
+          content={boxSelectMode ? "Exit Box Select (Pan Mode)" : "Box Select Multiple Nodes"}
+          relationship="label"
+          positioning="below"
+        >
+          <Button
+            size="small"
+            appearance={boxSelectMode ? "primary" : "subtle"}
+            aria-label="Box Select"
+            aria-pressed={boxSelectMode}
+            icon={<SelectObject16Regular />}
+            onClick={() => setBoxSelectMode((v) => !v)}
+          >
+            Box Select
+          </Button>
+        </Tooltip>
+
         {props.onUpdateAll && (
           <Tooltip content="Update Project" relationship="label" positioning="below">
             <Button
@@ -732,6 +850,16 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
         onEdgesChange={handleEdgesChange}
         onConnect={handleConnect}
         onConnectEnd={handleConnectEnd}
+        edgesReconnectable={true}
+        reconnectRadius={24}
+        onReconnectStart={handleReconnectStart}
+        onReconnect={handleReconnect}
+        onReconnectEnd={handleReconnectEnd}
+        onEdgeMouseEnter={(_, edge) => setHoveredEdgeId(edge.id)}
+        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
+        panOnDrag={!boxSelectMode}
+        selectionOnDrag={boxSelectMode}
+        selectionMode={SelectionMode.Partial}
         isValidConnection={handleIsValidConnection}
         onPaneClick={handlePaneClick}
         zoomOnDoubleClick={false}
@@ -754,8 +882,12 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           setNodeMenu(null);
           setEdgeMenu({ x: e.clientX, y: e.clientY, edgeId: edge.id });
         }}
-        onMoveEnd={(_, vp) => setZoomPct(Math.round(vp.zoom * 100))}
-        fitView
+        onMoveEnd={(_, vp) => {
+          setZoomPct(Math.round(vp.zoom * 100));
+          onViewportChange?.({ x: vp.x, y: vp.y, zoom: vp.zoom });
+        }}
+        defaultViewport={savedViewport ?? undefined}
+        fitView={!savedViewport}
         fitViewOptions={fitViewOptions}
         minZoom={0.25}
         maxZoom={2.0}
@@ -780,6 +912,35 @@ function WorkflowCanvasInner(props: WorkflowCanvasProps) {
           }}
         />
       </ReactFlow>
+
+      {/* Floating Multi-Node Selection Batch Action Bar */}
+      {selectedNodes.length >= 2 && (
+        <div className="wf-batch-bar mica-surface" role="toolbar" aria-label="Selected Nodes Actions">
+          <span className="wf-batch-count">{selectedNodes.length} selected</span>
+          <span className="menubar-divider" />
+          {props.onUpdateNode && (
+            <Button
+              size="small"
+              appearance="subtle"
+              icon={<ArrowClockwise16Regular />}
+              onClick={handleUpdateSelected}
+            >
+              Update Selected
+            </Button>
+          )}
+          <Button
+            size="small"
+            appearance="subtle"
+            icon={<Delete16Regular />}
+            onClick={() => requestDeleteNodes(selectedNodes)}
+          >
+            Delete Selected
+          </Button>
+          <Button size="small" appearance="subtle" onClick={handleClearSelection}>
+            Clear
+          </Button>
+        </div>
+      )}
 
       {/* Clean Minimal Empty Canvas Hint (Zero Box Card or Duplicate Buttons) */}
       {rfNodes.length === 0 && (

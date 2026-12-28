@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { Button, Checkbox, Switch } from "@fluentui/react-components";
+import { Button, Checkbox, Divider, Switch } from "@fluentui/react-components";
 import { Add16Regular, Delete16Regular, FolderOpen16Regular } from "@fluentui/react-icons";
 import { api } from "../api/client";
 import type {
   AppStatePayload,
   IDWarpInfo,
   PeriodicityInfo,
+  PostSmoothingInfo,
   SelectionItem,
   SymmetryPlaneInfo
 } from "../api/types";
@@ -50,12 +51,6 @@ const PUSHUP_MODE_OPTIONS = [
   { value: "unweighted", label: "Unweighted" }
 ];
 
-const ENDWALL_METRIC_OPTIONS = [
-  { value: "auto", label: "Auto" },
-  { value: "conformal", label: "Conformal" },
-  { value: "arc_length", label: "Arc-Length" }
-];
-
 function num(raw: string, fallback: number): number {
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : fallback;
@@ -64,6 +59,48 @@ function num(raw: string, fallback: number): number {
 function intNum(raw: string, fallback: number, minVal = 1): number {
   const n = parseInt(raw, 10);
   return Number.isNaN(n) ? fallback : Math.max(minVal, n);
+}
+
+export const DEFAULT_POST_SMOOTHING: PostSmoothingInfo = {
+  enabled: false,
+  target_scaled_jacobian: 0.1,
+  bl_weight: 1.0,
+  untangle_weight: 100.0,
+  grad_tol: 1e-8,
+  max_newton_iter: 50
+};
+
+export function normalizePostSmoothing(raw?: Partial<PostSmoothingInfo> | null): PostSmoothingInfo {
+  const base = { ...DEFAULT_POST_SMOOTHING };
+  if (!raw) return base;
+  const targetSj =
+    typeof raw.target_scaled_jacobian === "number" && Number.isFinite(raw.target_scaled_jacobian)
+      ? Math.max(1e-4, Math.min(0.99, raw.target_scaled_jacobian))
+      : base.target_scaled_jacobian;
+  const blWeight =
+    typeof raw.bl_weight === "number" && Number.isFinite(raw.bl_weight)
+      ? Math.max(0, raw.bl_weight)
+      : base.bl_weight;
+  const untangleWeight =
+    typeof raw.untangle_weight === "number" && Number.isFinite(raw.untangle_weight)
+      ? Math.max(0, raw.untangle_weight)
+      : base.untangle_weight;
+  const gradTol =
+    typeof raw.grad_tol === "number" && Number.isFinite(raw.grad_tol) && raw.grad_tol > 0
+      ? raw.grad_tol
+      : base.grad_tol;
+  const maxNewtonIter =
+    typeof raw.max_newton_iter === "number" && Number.isFinite(raw.max_newton_iter)
+      ? Math.max(1, Math.round(raw.max_newton_iter))
+      : base.max_newton_iter;
+  return {
+    enabled: Boolean(raw.enabled),
+    target_scaled_jacobian: targetSj,
+    bl_weight: blWeight,
+    untangle_weight: untangleWeight,
+    grad_tol: gradTol,
+    max_newton_iter: maxNewtonIter
+  };
 }
 
 const DEFAULT_IDWARP: IDWarpInfo = {
@@ -76,7 +113,7 @@ const DEFAULT_IDWARP: IDWarpInfo = {
   error_tol: 0.05,
   pushup_mode: "area_weighted",
   n_chunks: 1,
-  endwall_follow: null
+  post_smoothing: { ...DEFAULT_POST_SMOOTHING }
 };
 
 export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
@@ -104,6 +141,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
   const [newSymPatches, setNewSymPatches] = useState("");
 
   const [iw, setIw] = useState<IDWarpInfo>(DEFAULT_IDWARP);
+  const [gradTolDraft, setGradTolDraft] = useState(String(DEFAULT_POST_SMOOTHING.grad_tol));
 
   const [outDir, setOutDir] = useState("output");
   const [outCgns, setOutCgns] = useState(true);
@@ -121,7 +159,13 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
     setCsOrigin(cs ? [String(cs.origin[0]), String(cs.origin[1]), String(cs.origin[2])] : ["0", "0", "0"]);
     setCsAxis(cs ? [String(cs.axis[0]), String(cs.axis[1]), String(cs.axis[2])] : ["0", "0", "1"]);
 
-    setIw(app.idwarp ? { ...app.idwarp } : DEFAULT_IDWARP);
+    const nextPs = normalizePostSmoothing(app.idwarp?.post_smoothing);
+    setIw(
+      app.idwarp
+        ? { ...app.idwarp, post_smoothing: nextPs }
+        : { ...DEFAULT_IDWARP, post_smoothing: nextPs }
+    );
+    setGradTolDraft(String(nextPs.grad_tol));
 
     if (app.output) {
       setOutDir(app.output.directory);
@@ -544,7 +588,9 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
   }
 
   if (selection.kind === "idwarp") {
-    const ew = iw.endwall_follow;
+    const ps: PostSmoothingInfo = iw.post_smoothing ?? DEFAULT_POST_SMOOTHING;
+    const setPs = (patch: Partial<PostSmoothingInfo>) =>
+      setIw({ ...iw, post_smoothing: { ...ps, ...patch } });
     const idwarpBody = (
       <>
         {!embedded && (
@@ -644,64 +690,123 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
             onChange={(e) => setIw({ ...iw, error_tol: num(e.target.value, iw.error_tol) })}
           />
         </div>
-        <div className="field-row">
-          <span className="field-label">Endwall Follow (2D IDW)</span>
+        <Divider style={{ margin: "6px 0" }} />
+        <div
+          className="field-row"
+          style={{ marginBottom: ps.enabled ? 6 : 2, alignItems: "center" }}
+          title="Optional interior variational smoothing run on volume deformation and export."
+        >
+          <span className="field-label">Post-Smoothing</span>
           <Switch
-            checked={ew !== null && ew.mode === "idw_2d"}
-            onChange={(_, d) =>
-              setIw({
-                ...iw,
-                endwall_follow: d.checked
-                  ? {
-                      mode: "idw_2d",
-                      metric: "auto",
-                      local_rotation_2d: true,
-                      alpha_2d: 0.25,
-                      freeze_u_on_patches: [],
-                      freeze_theta_on_patches: []
-                    }
-                  : null
-              })
-            }
+            aria-label="Post-Smoothing"
+            aria-expanded={ps.enabled}
+            checked={ps.enabled}
+            disabled={busy}
+            onChange={(_, d) => setPs({ enabled: d.checked })}
           />
         </div>
-        {ew && ew.mode === "idw_2d" && (
-          <div style={{ paddingLeft: 8, borderLeft: "2px solid var(--cad-border)", marginBottom: 6 }}>
+        {!ps.enabled && (
+          <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+            Optional interior volume smoothing on run and export (zero cost when off).
+          </div>
+        )}
+        {ps.enabled && (
+          <div className="mica-subform" role="region" aria-label="Post-Smoothing Options">
             <div className="field-row">
-              <span className="field-label">Metric</span>
-              <FluentDropdown
-                ariaLabel="Endwall Metric"
-                style={{ width: 132 }}
-                value={ew.metric}
-                options={ENDWALL_METRIC_OPTIONS}
-                onChange={(v) =>
-                  setIw({
-                    ...iw,
-                    endwall_follow: { ...ew, metric: v as "auto" | "conformal" | "arc_length" }
+              <span className="field-label">Target Min SJ</span>
+              <input
+                className="cad-input"
+                style={{ width: 136 }}
+                type="number"
+                min={0.01}
+                max={0.99}
+                step="0.01"
+                aria-label="Target Min SJ"
+                value={ps.target_scaled_jacobian}
+                onChange={(e) => {
+                  const v = num(e.target.value, ps.target_scaled_jacobian);
+                  setPs({ target_scaled_jacobian: Math.max(1e-4, Math.min(0.99, v)) });
+                }}
+              />
+            </div>
+            <div className="field-row">
+              <span className="field-label">BL Weight</span>
+              <input
+                className="cad-input"
+                style={{ width: 136 }}
+                type="number"
+                min={0}
+                step="0.5"
+                aria-label="BL Weight"
+                value={ps.bl_weight}
+                onChange={(e) =>
+                  setPs({ bl_weight: Math.max(0, num(e.target.value, ps.bl_weight)) })
+                }
+              />
+            </div>
+            <div className="field-row">
+              <span className="field-label">Untangle Weight</span>
+              <input
+                className="cad-input"
+                style={{ width: 136 }}
+                type="number"
+                min={0}
+                step="10"
+                aria-label="Untangle Weight"
+                value={ps.untangle_weight}
+                onChange={(e) =>
+                  setPs({
+                    untangle_weight: Math.max(0, num(e.target.value, ps.untangle_weight))
                   })
                 }
               />
             </div>
             <div className="field-row">
-              <span className="field-label">2D Alpha</span>
+              <span className="field-label">Gradient Tol</span>
               <input
                 className="cad-input"
-                style={{ width: 132 }}
+                style={{ width: 136 }}
+                type="text"
+                inputMode="decimal"
+                aria-label="Gradient Tolerance"
+                value={gradTolDraft}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setGradTolDraft(raw);
+                  const parsed = parseFloat(raw);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    setPs({ grad_tol: parsed });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseFloat(gradTolDraft);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    setPs({ grad_tol: parsed });
+                    setGradTolDraft(String(parsed));
+                  } else {
+                    setGradTolDraft(String(ps.grad_tol));
+                  }
+                }}
+              />
+            </div>
+            <div className="field-row" style={{ marginBottom: 4 }}>
+              <span className="field-label">Max Newton Iters</span>
+              <input
+                className="cad-input"
+                style={{ width: 136 }}
                 type="number"
-                step="0.05"
-                value={ew.alpha_2d}
+                min={1}
+                step={10}
+                aria-label="Max Newton Iters"
+                value={ps.max_newton_iter}
                 onChange={(e) =>
-                  setIw({ ...iw, endwall_follow: { ...ew, alpha_2d: num(e.target.value, ew.alpha_2d) } })
+                  setPs({ max_newton_iter: intNum(e.target.value, ps.max_newton_iter, 1) })
                 }
               />
             </div>
-            <Checkbox
-              label="2D Local Rotation"
-              checked={ew.local_rotation_2d}
-              onChange={(_, d) =>
-                setIw({ ...iw, endwall_follow: { ...ew, local_rotation_2d: Boolean(d.checked) } })
-              }
-            />
+            <div className="hint-text" style={{ marginTop: 6 }}>
+              Wall and endwall patches are derived automatically from Boundary Conditions (<code>kind</code> / <code>motion</code>).
+            </div>
           </div>
         )}
         <Button
@@ -723,7 +828,14 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 error_tol: iw.error_tol,
                 pushup_mode: iw.pushup_mode,
                 n_chunks: iw.n_chunks,
-                ...(iw.endwall_follow ? { endwall_follow: iw.endwall_follow } : {})
+                post_smoothing: {
+                  enabled: ps.enabled,
+                  target_scaled_jacobian: ps.target_scaled_jacobian,
+                  bl_weight: ps.bl_weight,
+                  untangle_weight: ps.untangle_weight,
+                  grad_tol: ps.grad_tol,
+                  max_newton_iter: ps.max_newton_iter
+                }
               }
             })
           }

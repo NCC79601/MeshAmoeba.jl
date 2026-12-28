@@ -1,7 +1,7 @@
 metadata:
   name: Transporter
   description: Half-model transport aircraft (y <= 0) with TETRA_4/PYRA_5 cells and 32-char CGNS patch names.
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: Region
@@ -15,31 +15,40 @@ mesh:
   patches:
     farfield:
       cgns_patch: Fluid.Enclosure.Farfield
-      role: fixed
+      kind: boundary
+      motion: fixed
     symmetry:
       cgns_patch: Fluid.Enclosure.Symmetry
-      role: symmetry
+      kind: symmetry
+      motion: slide
     engine_inlet:
       cgns_patch: Fluid.generictransport.EngineInl
-      role: free
+      kind: boundary
+      motion: free
     engine_outlet:
       cgns_patch: Fluid.generictransport.EngineOut
-      role: free
+      kind: boundary
+      motion: free
     fuselage:
       cgns_patch: Fluid.generictransport.Fuselage
-      role: moving
+      kind: wall
+      motion: deform
     horizontal_tail:
       cgns_patch: Fluid.generictransport.Horizonta
-      role: moving
+      kind: wall
+      motion: deform
     nacelle:
       cgns_patch: Fluid.generictransport.Nacelle1
-      role: moving
+      kind: wall
+      motion: deform
     vertical_tail:
       cgns_patch: Fluid.generictransport.Vertical
-      role: moving
+      kind: wall
+      motion: deform
     wing:
       cgns_patch: Fluid.generictransport.Wing1
-      role: moving
+      kind: wall
+      motion: deform
   symmetry_planes:
     - name: y_symmetry
       origin: [0.0, 0.0, 0.0]

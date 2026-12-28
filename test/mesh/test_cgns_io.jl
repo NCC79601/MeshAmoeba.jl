@@ -55,11 +55,11 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
                     - name: "rotor_alias"
                       cgns_zone: "Rotor"
                       patches:
-                        blade: { role: "moving" }
+                        blade: { kind: "wall", motion: "deform" }
                     - name: "stator_alias"
                       cgns_zone: "Stator"
                       patches:
-                        blade: { role: "fixed" }
+                        blade: { kind: "boundary", motion: "fixed" }
                 output:
                   directory: "out"
                   cgns_export:
@@ -379,10 +379,12 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
                   patches:
                     main_blade:
                       cgns_patch: "blade"
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                     lower_wall:
                       cgns_patch: "hub"
-                      role: "fixed"
+                      kind: "boundary"
+                      motion: "fixed"
                 output:
                   directory: "out"
                   cgns_export:
@@ -424,7 +426,8 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
                   patches:
                     main_blade:
                       cgns_patch: "nonexistent_patch"
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                 """
             )
             @test_throws ErrorException read_mesh(load_config(yml_missing))
@@ -443,7 +446,8 @@ isdefined(@__MODULE__, :create_synthetic_single_zone_cgns) ||
                   patches:
                     shroud:
                       cgns_patch: "blade"
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                 """
             )
             @test_throws ErrorException read_mesh(load_config(yml_collide))

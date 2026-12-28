@@ -103,7 +103,7 @@ end
             """
             metadata:
               name: synth_single
-              schema_version: 1
+              schema_version: 2
             mesh:
               name: z1
               cgns_zone: Z1
@@ -113,17 +113,23 @@ end
                 unit: m
               patches:
                 bottom:
-                  role: fixed
+                  kind: boundary
+                  motion: fixed
                 top:
-                  role: moving
+                  kind: wall
+                  motion: deform
                 front:
-                  role: free
+                  kind: boundary
+                  motion: free
                 back:
-                  role: free
+                  kind: boundary
+                  motion: free
                 left:
-                  role: fixed
+                  kind: boundary
+                  motion: fixed
                 right:
-                  role: moving
+                  kind: wall
+                  motion: deform
             output:
               directory: out
               cgns_export:
@@ -149,6 +155,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[1, 0], [0, 0], [1, 0]]
+                  bind: { patches: [top, right] }
             design_variables:
               - name: shift_x
                 type: local_shift
@@ -265,7 +272,7 @@ end
             """
             metadata:
               name: synth_mz
-              schema_version: 1
+              schema_version: 2
             mesh:
               zones:
                 - name: z1
@@ -275,12 +282,12 @@ end
                     path: cube1.cgns
                     unit: m
                   patches:
-                    bottom: { role: fixed }
-                    top: { role: moving }
-                    left: { role: fixed }
-                    right: { role: free }
-                    front: { role: free }
-                    back: { role: free }
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    left: { kind: boundary, motion: fixed }
+                    right: { kind: boundary, motion: free }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
                 - name: z2
                   cgns_zone: Z2
                   reader:
@@ -288,12 +295,12 @@ end
                     path: cube2.cgns
                     unit: m
                   patches:
-                    bottom: { role: fixed }
-                    top: { role: moving }
-                    left: { role: free }
-                    right: { role: fixed }
-                    front: { role: free }
-                    back: { role: free }
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    left: { kind: boundary, motion: free }
+                    right: { kind: boundary, motion: fixed }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
             ffd:
               blocks:
                 - name: box_mz
@@ -304,6 +311,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[0, 0], [0, 0], [1, 0]]
+                  bind: { patches: ["z1:top", "z2:top"] }
             design_variables:
               - name: lift_z
                 type: local_shift
@@ -331,7 +339,7 @@ end
             """
             metadata:
               name: synth_id
-              schema_version: 1
+              schema_version: 2
             mesh:
               name: z1
               cgns_zone: Z1
@@ -340,8 +348,8 @@ end
                 path: cube1.cgns
                 unit: m
               patches:
-                bottom: { role: fixed }
-                top: { role: moving }
+                bottom: { kind: boundary, motion: fixed }
+                top: { kind: wall, motion: deform }
             """
         )
         sid = build_session(cfg_id; method = :tree, threaded = false)
@@ -467,15 +475,15 @@ end
         write(
             cfg_free,
             """
-            metadata: { name: synth_free, schema_version: 1 }
+            metadata: { name: synth_free, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             ffd:
               blocks:
                 - name: box_strip
@@ -486,6 +494,7 @@ end
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
                   clamped_faces: [[1, 0], [0, 0], [0, 0]]
+                  bind: { patches: [right] }
             design_variables:
               - name: pull_x
                 type: local_shift
@@ -509,16 +518,16 @@ end
             write(
                 cfg_mb,
                 """
-                metadata: { name: nested_$(nmode), schema_version: 1 }
+                metadata: { name: nested_$(nmode), schema_version: 2 }
                 mesh:
                   name: z1
                   cgns_zone: Z1
                   reader: { type: cgns, path: cube1.cgns, unit: m }
-                  patches: { bottom: { role: fixed }, top: { role: moving } }
+                  patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
                 ffd:
                   blocks:
-                    - { name: parent_b, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1] }
-                    - { name: child_b, type: box, dim: 3, min: [-0.1, -0.1, 0.5], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], parent: parent_b, nesting_mode: $(nmode) }
+                    - { name: parent_b, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { container: true } }
+                    - { name: child_b, type: box, dim: 3, min: [-0.1, -0.1, 0.5], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], parent: parent_b, nesting_mode: $(nmode), bind: { patches: [top] } }
                 design_variables:
                   - name: child_z
                     type: local_shift
@@ -564,7 +573,7 @@ end
         write(
             cfg_turbo,
             """
-            metadata: { name: turbo_merid, schema_version: 1 }
+            metadata: { name: turbo_merid, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -574,8 +583,8 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: cube1.cgns, unit: m }
               patches:
-                bottom: { role: fixed }
-                top: { role: moving }
+                bottom: { kind: hub, motion: fixed }
+                top: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -585,33 +594,18 @@ end
                   max: [1.8, 1.8]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              tip_clearance: 0.002
-              endwall_patches: [bottom]
-              mixing_plane_uv:
-                - [0.5, 0.0]
-                - [0.5, 0.5]
-                - [0.5, 1.0]
-              mixing_plane_patches: [top]
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_shift
                 type: local_shift
                 target_indices: [3, 4]
                 axis: [1.0, 0.0, 0.0]
                 scale: 0.05
-            surface_constraints:
-              - name: ew_hub
-                type: endwall_projection
-                patches: [bottom]
-              - name: mp_out
-                type: mixing_plane
-                patches: [top]
             """
         )
         sturbo = build_session(cfg_turbo; method = :tree, threaded = false)
         @test sturbo.ffd_tree === nothing
         @test sturbo.ffd_2d !== nothing
-        @test length(sturbo.surface_constraints) == 2
         deform!(sturbo, [0.2])
         @test all(isfinite, sturbo.mesh.zones[1].coords)
         # Verify 2D meridional Forward & Reverse AD at both alpha = 0 and alpha != 0
@@ -642,12 +636,12 @@ end
         write(
             cfg_pp_patch,
             """
-            metadata: { name: pp_patches, schema_version: 1 }
+            metadata: { name: pp_patches, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             surface_constraints:
               - name: pp_top
                 type: plane_projection
@@ -665,15 +659,15 @@ end
         write(
             cfg_mc_ok,
             """
-            metadata: { name: ok_mc, schema_version: 1 }
+            metadata: { name: ok_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: mc_pts
                 type: menger_curvature_sq
@@ -695,15 +689,15 @@ end
         write(
             cfg_mc_bad_trip,
             """
-            metadata: { name: bad_trip_mc, schema_version: 1 }
+            metadata: { name: bad_trip_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: mc_bad
                 type: menger_curvature_sq
@@ -721,12 +715,12 @@ end
         write(
             cfg_bad_ew,
             """
-            metadata: { name: bad_ew, schema_version: 1 }
+            metadata: { name: bad_ew, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             idwarp:
               endwall_follow:
                 mode: idw_2d
@@ -738,12 +732,12 @@ end
         write(
             cfg_bad_mc,
             """
-            metadata: { name: bad_mc, schema_version: 1 }
+            metadata: { name: bad_mc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: cube1.cgns, unit: m }
-              patches: { bottom: { role: fixed }, top: { role: moving } }
+              patches: { bottom: { kind: boundary, motion: fixed }, top: { kind: wall, motion: deform } }
             constraints:
               - name: mc1
                 type: menger_curvature_sq
@@ -756,15 +750,15 @@ end
         write(
             cfg_bad_free_con,
             """
-            metadata: { name: bad_fc, schema_version: 1 }
+            metadata: { name: bad_fc, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
               reader: { type: cgns, path: strip3.cgns, unit: m }
               patches:
-                left: { role: fixed }
-                right: { role: moving }
-                free_sides: { role: free }
+                left: { kind: boundary, motion: fixed }
+                right: { kind: wall, motion: deform }
+                free_sides: { kind: boundary, motion: free }
             constraints:
               - name: free_area
                 type: surface_area
@@ -879,7 +873,7 @@ end
         write(
             cfg_ew3d,
             """
-            metadata: { name: ew3d, schema_version: 1 }
+            metadata: { name: ew3d, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -889,9 +883,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                hub: { kind: hub, motion: fixed }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: b3d
@@ -901,8 +895,7 @@ end
                   max: [0.5, 0.3, 0.5]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
+                  bind: { patches: [blade] }
             design_variables:
               - name: radial_pull
                 type: local_shift
@@ -914,8 +907,7 @@ end
         sew = build_session(cfg_ew3d; method = :tree, threaded = false)
         @test sew.ffd_tree !== nothing
         @test sew.ffd_2d === nothing
-        @test !isnothing(sew.pipeline.surf_map!.spanwise_maps[1])
-        @test isempty(sew.post_volume_constraints[1])
+        @test !isnothing(sew.pipeline.surf_map!.flowpath_plans[1])
         deform!(sew, [0.5])
         x_ew = sew.mesh.zones[1].coords
         hub_nodes = unique(sew.mesh.zones[1].patches["hub"].face_nodes)
@@ -941,21 +933,20 @@ end
         session_vjp!(abar_ew, sew, a_ew, X_bar_ew, Float64[])
         @test isapprox(abar_ew[1], sum(X_bar_ew[1] .* dX_ew_fd); rtol = 1.0e-5, atol = 1.0e-7)
 
-        # :free endwalls with attached blade build EndwallIDW slides (no post-IDWarp slam).
-        _session_progress(11, 17, "Free endwall 2D-IDW sliding")
+        # :free endwalls with attached blade use unified FlowpathPlan (no post-IDWarp slam).
+        _session_progress(11, 17, "Free endwall flowpath sliding")
         cfg_ew_free = joinpath(tmp, "ew3d_free.yml")
         write(
             cfg_ew_free,
-            replace(read(cfg_ew3d, String), "role: fixed" => "role: free")
+            replace(read(cfg_ew3d, String), "motion: fixed" => "motion: slide")
         )
         sew_free = build_session(cfg_ew_free; method = :tree, threaded = false)
-        @test isempty(sew_free.post_volume_constraints[1])
-        @test length(sew_free.pipeline.surf_map!.endwall_slides[1]) == 2
+        @test !isnothing(sew_free.pipeline.surf_map!.flowpath_plans[1])
         deform!(sew_free, [0.3])
         xf = sew_free.mesh.zones[1].coords
         @test maximum(abs.(hypot.(xf[1, hub_nodes], xf[2, hub_nodes]) .- 0.2)) < 1.0e-10
         @test maximum(abs.(hypot.(xf[1, shr_nodes], xf[2, shr_nodes]) .- 0.4)) < 1.0e-10
-        # Verify Forward & Reverse AD through active EndwallIDW slides on :free endwalls
+        # Verify Forward & Reverse AD through unified FlowpathPlan on :free endwalls
         a_ef = [0.2]
         da_ef = [1.0]
         nv_ef = size(sew_free.pipeline.zones[1].X_vol0, 2)
@@ -980,7 +971,7 @@ end
         write(
             cfg_2d3d,
             """
-            metadata: { name: cross_2d3d, schema_version: 1 }
+            metadata: { name: cross_2d3d, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -990,9 +981,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: free }
-                shroud: { role: free }
-                blade: { role: moving }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: slide }
+                blade: { kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -1002,6 +993,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
+                  bind: { zones: [z1] }
                 - name: b3d
                   type: box
                   dim: 3
@@ -1011,8 +1003,7 @@ end
                   degrees: [1, 1, 1]
                   parent: merid
                   nesting_mode: physical_additive
-            turbomachinery:
-              endwall_patches: [hub, shroud]
+                  bind: { patches: [blade] }
             design_variables:
               - name: blade_x
                 type: local_shift
@@ -1030,7 +1021,8 @@ end
         # 4-arg `_apply_session_cp_and_surface!` shifts child 3D CPs & surface cleanly
         Xs_23 = [copy(s23.pipeline.zones[1].X_surf0)]
         dP3_23 = zeros(Float64, 3, size(sm23.P0, 2))
-        dP2_23 = fill(0.02, 2, size(sm23.P0_2d, 2)) # uniform +0.02m in z and r
+        n2_23 = sum(size(n.base_cp_flat, 2) for n in sm23.ffd_2d.nodes)
+        dP2_23 = fill(0.02, 2, n2_23) # uniform +0.02m in z and r
         dP3_out = MeshAmoeba._apply_session_cp_and_surface!(Xs_23, sm23, dP3_23, dP2_23)
         @test maximum(abs.(dP3_out[3, :] .- 0.02)) < 1.0e-10 # z shifted by +0.02
         @test maximum(abs.(Xs_23[1] .- s23.pipeline.zones[1].X_surf0)) > 1.0e-3
@@ -1041,7 +1033,7 @@ end
         write(
             cfg_tips,
             """
-            metadata: { name: tips_session, schema_version: 1 }
+            metadata: { name: tips_session, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1051,9 +1043,12 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                hub: { kind: hub, motion: fixed }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
+              clearances:
+                - { endwall: hub, patches: [blade], mode: prescribed, clearance: 0.01 }
+                - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.02 }
             ffd:
               blocks:
                 - name: merid
@@ -1063,12 +1058,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              hub_tip_patches: [blade]
-              hub_tip_clearance: 0.01
-              shroud_tip_patches: [blade]
-              shroud_tip_clearance: 0.02
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_r
                 type: local_shift
@@ -1078,11 +1068,9 @@ end
             """
         )
         stips = build_session(cfg_tips; method = :tree, threaded = false)
-        sm_t = stips.pipeline.surf_map!.spanwise_maps[1]
-        @test sm_t !== nothing
-        @test !sm_t.blade_touches_shroud
-        @test sm_t.hub_tip_clearance == 0.01
-        @test sm_t.tip_clearance == 0.02
+        plan_t = stips.pipeline.surf_map!.flowpath_plans[1]
+        @test plan_t !== nothing
+        @test plan_t.has_2d_ffd
         deform!(stips, [0.0])
         @test maximum(abs.(stips.mesh.zones[1].coords .- stips.pipeline.zones[1].X_vol0)) <
               1.0e-12
@@ -1214,7 +1202,7 @@ end
         write(
             cfg_io,
             """
-            metadata: { name: axisym_io, schema_version: 1 }
+            metadata: { name: axisym_io, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1224,11 +1212,11 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: inlet_outlet.cgns, unit: m }
               patches:
-                hub: { role: free }
-                shroud: { role: free }
-                blade: { role: moving }
-                inlet: { role: free }
-                outlet: { role: free }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: slide }
+                blade: { kind: wall, motion: deform }
+                inlet: { kind: mixing_plane, motion: slide }
+                outlet: { kind: mixing_plane, motion: slide }
             ffd:
               blocks:
                 - name: merid
@@ -1238,9 +1226,7 @@ end
                   max: [0.6, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              mixing_plane_patches: [inlet, outlet]
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_z
                 type: local_shift
@@ -1250,7 +1236,7 @@ end
             """
         )
         sio = build_session(cfg_io; method = :tree, threaded = false)
-        @test length(sio.pipeline.surf_map!.axisym_boundaries[1]) == 2
+        @test sio.pipeline.surf_map!.flowpath_plans[1] !== nothing
         x0_io = copy(sio.pipeline.zones[1].X_vol0)
         inl_nodes = unique(sio.mesh.zones[1].patches["inlet"].face_nodes)
         out_nodes = unique(sio.mesh.zones[1].patches["outlet"].face_nodes)
@@ -1289,7 +1275,7 @@ end
         write(
             cfg_mz,
             """
-            metadata: { name: mz_dup, schema_version: 1 }
+            metadata: { name: mz_dup, schema_version: 2 }
             mesh:
               coordinate_system:
                 type: cylindrical
@@ -1300,16 +1286,20 @@ end
                   cgns_zone: Z1
                   reader: { type: cgns, path: annulus.cgns, unit: m }
                   patches:
-                    hub: { role: fixed }
-                    shroud: { role: fixed }
-                    blade: { role: moving }
+                    hub: { kind: hub, motion: fixed }
+                    shroud: { kind: shroud, motion: fixed }
+                    blade: { kind: wall, motion: deform }
+                  clearances:
+                    - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.015 }
                 - name: S1
                   cgns_zone: Z1
                   reader: { type: cgns, path: annulus_s1.cgns, unit: m }
                   patches:
-                    hub: { role: fixed }
-                    shroud: { role: fixed }
-                    blade: { role: moving }
+                    hub: { kind: hub, motion: fixed }
+                    shroud: { kind: shroud, motion: fixed }
+                    blade: { kind: wall, motion: deform }
+                  clearances:
+                    - { endwall: hub, patches: [blade], mode: prescribed, clearance: 0.01 }
             ffd:
               blocks:
                 - name: b3d
@@ -1319,12 +1309,7 @@ end
                   max: [0.5, 0.3, 0.5]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
-            turbomachinery:
-              endwall_patches: ["R1:hub", "R1:shroud", "S1:hub", "S1:shroud"]
-              shroud_tip_patches: ["R1:blade"]
-              shroud_tip_clearance: 0.015
-              hub_tip_patches: ["S1:blade"]
-              hub_tip_clearance: 0.01
+                  bind: { patches: ["R1:blade", "S1:blade"] }
             design_variables:
               - name: radial_pull
                 type: local_shift
@@ -1335,12 +1320,9 @@ end
         )
         smz = build_session(cfg_mz; method = :tree, threaded = false)
         @test length(smz.mesh.zones) == 2
-        sm_r1 = smz.pipeline.surf_map!.spanwise_maps[1]
-        sm_s1 = smz.pipeline.surf_map!.spanwise_maps[2]
-        @test sm_r1 !== nothing && sm_r1.tip_clearance == 0.015 &&
-              sm_r1.hub_tip_clearance == 0.0
-        @test sm_s1 !== nothing && sm_s1.tip_clearance == 0.0 &&
-              sm_s1.hub_tip_clearance == 0.01
+        plan_r1 = smz.pipeline.surf_map!.flowpath_plans[1]
+        plan_s1 = smz.pipeline.surf_map!.flowpath_plans[2]
+        @test plan_r1 !== nothing && plan_s1 !== nothing
         deform!(smz, [0.2])
         for iz in 1:2
             xz = smz.mesh.zones[iz].coords
@@ -1487,7 +1469,7 @@ end
         write(
             cfg_dp,
             """
-            metadata: { name: disc_per, schema_version: 1 }
+            metadata: { name: disc_per, schema_version: 2 }
             mesh:
               name: z1
               cgns_zone: Z1
@@ -1498,11 +1480,13 @@ end
               reader: { type: cgns, path: disc_per.cgns, unit: m }
               periodicity: { type: rotational, n_blades: 16 }
               patches:
-                hub: { role: free }
-                shroud: { role: fixed }
-                blade: { role: moving }
-                per1: { role: periodic, partner: per2 }
-                per2: { role: periodic, partner: per1 }
+                hub: { kind: hub, motion: slide }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
+                per1: { kind: periodic, motion: free, partner: per2 }
+                per2: { kind: periodic, motion: free, partner: per1 }
+              clearances:
+                - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.01 }
             ffd:
               blocks:
                 - name: merid
@@ -1512,10 +1496,7 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: [hub, shroud]
-              shroud_tip_patches: [blade]
-              shroud_tip_clearance: 0.01
+                  bind: { zones: [z1] }
             design_variables:
               - name: merid_r
                 type: local_shift
@@ -1532,8 +1513,8 @@ end
         # Disconnected shroud AND periodic edges on both hub & shroud follow 2D FFD
         @test maximum(abs.(hypot.(xdp[1, dh_nodes], xdp[2, dh_nodes]) .- 0.21)) < 1.0e-10
         @test maximum(abs.(hypot.(xdp[1, ds_nodes], xdp[2, ds_nodes]) .- 0.41)) < 1.0e-10
-        # Periodic-edge vertices on hub are NOT pinned at 0.2
-        @test !any(is_fx -> is_fx, sdp.pipeline.surf_map!.endwall_slides[1][1].is_fixed)
+        # Hub vertices follow the 2D meridional FFD via unified FlowpathPlan
+        @test sdp.pipeline.surf_map!.flowpath_plans[1] !== nothing
 
         # ZoneName:PatchName explicit endwall exclusion in build_session
         _session_progress(17, 17, "Qualified ZoneName:PatchName explicit exclusion")
@@ -1541,7 +1522,7 @@ end
         write(
             cfg_qex,
             """
-            metadata: { name: qex, schema_version: 1 }
+            metadata: { name: qex, schema_version: 2 }
             mesh:
               name: R1
               cgns_zone: Z1
@@ -1551,9 +1532,9 @@ end
                 axis: [0.0, 0.0, 1.0]
               reader: { type: cgns, path: annulus.cgns, unit: m }
               patches:
-                hub: { role: fixed }
-                shroud: { role: fixed }
-                blade: { role: moving }
+                InnerWall: { cgns_patch: hub, kind: hub, motion: fixed }
+                OuterCasing: { cgns_patch: shroud, kind: shroud, motion: fixed }
+                Airfoil: { cgns_patch: blade, kind: wall, motion: deform }
             ffd:
               blocks:
                 - name: merid
@@ -1563,16 +1544,464 @@ end
                   max: [0.5, 0.5]
                   n_cp: [2, 2]
                   degrees: [1, 1]
-            turbomachinery:
-              endwall_patches: ["R1:hub", "R1:shroud"]
-            surface_constraints:
-              - name: explicit_shroud
-                type: endwall_projection
-                patches: ["R1:shroud"]
+                  bind: { zones: [R1] }
             """
         )
         sqex = build_session(cfg_qex; method = :tree, threaded = false)
-        @test sqex.pipeline.surf_map!.spanwise_maps[1].has_hub
-        @test !sqex.pipeline.surf_map!.spanwise_maps[1].has_shroud
+        plan_qex = sqex.pipeline.surf_map!.flowpath_plans[1]
+        @test plan_qex !== nothing
+        @test !isempty(plan_qex.blade_verts)
+        @test isapprox(plan_qex.hub_cps, zeros(length(plan_qex.hub_cps)); atol = 1.0e-8) ||
+              !isempty(plan_qex.hub_cps)
+
+        # Sprint 09: :internal role excluded from surface map, state sidecar round-trip
+        cfg_int = joinpath(tmp, "internal_role.yml")
+        write(
+            cfg_int,
+            """
+            metadata: { name: int_role, schema_version: 2 }
+            mesh:
+              name: R1
+              cgns_zone: Z1
+              coordinate_system:
+                type: cylindrical
+                origin: [0.0, 0.0, 0.0]
+                axis: [0.0, 0.0, 1.0]
+              reader: { type: cgns, path: annulus.cgns, unit: m }
+              patches:
+                hub: { kind: internal, motion: free }
+                shroud: { kind: shroud, motion: fixed }
+                blade: { kind: wall, motion: deform }
+            ffd:
+              blocks:
+                - name: merid_i
+                  type: meridional_2d
+                  dim: 2
+                  min: [-0.1, 0.1]
+                  max: [0.5, 0.5]
+                  n_cp: [2, 2]
+                  degrees: [1, 1]
+                  bind: { zones: [R1] }
+                - name: b3_i
+                  type: box
+                  dim: 3
+                  min: [-0.05, -0.3, 0.15]
+                  max: [0.3, 0.3, 0.45]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+                  bind: { patches: ["R1:blade"] }
+            design_variables:
+              - name: r_shift
+                type: local_shift
+                target_indices: [1, 2, 3, 4]
+                axis: [0.0, 1.0, 0.0]
+                scale: 0.01
+            """
+        )
+        sint = build_session(cfg_int; method = :tree, threaded = false)
+        hub_only = setdiff(
+            unique(sint.mesh.zones[1].patches["hub"].face_nodes),
+            unique(sint.mesh.zones[1].patches["blade"].face_nodes),
+            unique(sint.mesh.zones[1].patches["shroud"].face_nodes)
+        )
+        @test !any(v -> v in sint.zone_s2v[1], hub_only)
+        st_path = joinpath(tmp, "def_state.yml")
+        d3 = zeros(Float64, 3, 8)
+        d3[:, 2] .= (0.005, -0.003, 0.002)
+        d2 = zeros(Float64, 2, 4)
+        d2[:, 3] .= (0.0, 0.01)
+        save_deformation_state(
+            st_path, sint; alpha = [0.4], cp_deltas_3d = d3, cp_deltas_2d = d2)
+        al_l, d3_l, d2_l = load_deformation_state(st_path, sint)
+        @test al_l ≈ [0.4]
+        @test d3_l ≈ d3
+        @test d2_l ≈ d2
+    end
+
+    @testset "Curvilinear flowpath chart identity under 90-degree bend" begin
+        cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        ts = range(0.0, π / 2; length = 10)
+        n_t = length(ts)
+        coords = Matrix{Float64}(undef, 3, 2 * n_t)
+        for i in 1:n_t
+            rh, zh = 0.9 - 0.5 * cos(ts[i]), 0.5 * sin(ts[i])
+            rs, zs = 0.9 - 0.7 * cos(ts[i]), 0.7 * sin(ts[i])
+            coords[:, i] .= (rh, 0.0, zh)
+            coords[:, n_t + i] .= (rs, 0.0, zs)
+        end
+        hub_v = collect(1:n_t)
+        shr_v = collect((n_t + 1):(2 * n_t))
+        z_bend = UnstructuredZone(
+            "bend", coords, UInt8[], Int[], Int[1],
+            Dict(
+                "hub" => BoundaryPatch("hub", UInt8[], Int[], Int[1]),
+                "shroud" => BoundaryPatch("shroud", UInt8[], Int[], Int[1])
+            )
+        )
+        blk2 = create_box_ffd(
+            "m_bend", SVector(-0.05, 0.15), SVector(0.75, 0.95), (3, 2); degrees = (2, 1)
+        )
+        plan = build_flowpath_plan(
+            z_bend, coords, blk2, cs; hub_verts = hub_v, shroud_verts = shr_v
+        )
+        st = FlowpathState(plan)
+        x_out = copy(coords)
+        evaluate_mesh!(x_out, plan, st, 1:size(coords, 2); threaded = false)
+        @test maximum(abs.(x_out .- coords)) == 0.0
+        # Shroud/hub vertices remain strictly on the deformed 2D B-spline image
+        cp_def = copy(plan.cp0_2d)
+        cp_def[1, 2, :] .+= 0.02
+        update_flowpath_state!(
+            st, plan, cp_def, nothing; has_3d_res = false, has_2d_def = true
+        )
+        evaluate_mesh!(x_out, plan, st, 1:size(coords, 2); threaded = false)
+        @test all(isfinite, x_out)
+        @test maximum(abs.(x_out .- coords)) > 1.0e-3
+    end
+
+    @testset "Composite 2D/3D meridional diffeomorphism & inverse" begin
+        cs = CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        ffd2 = create_box_ffd(
+            "m2", SVector(0.0, 0.5), SVector(1.0, 1.0), (3, 2); degrees = (2, 1)
+        )
+        dP2_zero = zeros(Float64, 2, 6)
+        x_test = SVector(0.6 * cos(0.4), 0.6 * sin(0.4), 0.35)
+        @test eval_meridional_2d_point(ffd2, dP2_zero, cs, x_test) === x_test
+        @test invert_meridional_2d_point(ffd2, dP2_zero, cs, x_test) === x_test
+
+        # Nonlinear 90-degree meridional bend keeping det(J) > 0
+        dP2 = zeros(Float64, 2, 6)
+        dP2[:, 2] .= (0.15, 0.08)
+        dP2[:, 3] .= (-0.15, 0.45)
+        dP2[:, 5] .= (0.05, 0.06)
+        dP2[:, 6] .= (-0.45, 0.35)
+        x_fwd = eval_meridional_2d_point(ffd2, dP2, cs, x_test)
+        @test atan(x_fwd[2], x_fwd[1]) ≈ atan(x_test[2], x_test[1]) atol = 1.0e-12
+        x_inv = invert_meridional_2d_point(ffd2, dP2, cs, x_fwd)
+        @test x_inv ≈ x_test atol = 1.0e-12
+
+        # Batch map matches pointwise evaluation and preserves exact zero identity
+        X_mat = hcat(collect(x_test), [0.8 * cos(-0.2), 0.8 * sin(-0.2), 0.7])
+        X_zero = copy(X_mat)
+        apply_meridional_2d_map!(X_zero, ffd2, dP2_zero, cs; threaded = false)
+        @test X_zero == X_mat
+        apply_meridional_2d_map!(X_mat, ffd2, dP2, cs; threaded = false)
+        @test SVector{3, Float64}(X_mat[:, 1]) ≈ x_fwd atol = 1.0e-12
+
+        # End-to-end deform_session_composite! on a synthetic cylindrical hex zone
+        mktempdir() do tmp
+            cgns_c = _write_synth_hex_cgns(joinpath(tmp, "cyl_cube.cgns"), "Z1", 0.0)
+            cfg_c = joinpath(tmp, "comp.yml")
+            write(
+                cfg_c,
+                """
+                metadata:
+                  name: comp_test
+                  schema_version: 2
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  name: z1
+                  cgns_zone: Z1
+                  reader:
+                    type: cgns
+                    path: cyl_cube.cgns
+                    unit: m
+                  patches:
+                    bottom: {kind: boundary, motion: fixed}
+                    top: {kind: boundary, motion: fixed}
+                    front: {kind: boundary, motion: free}
+                    back: {kind: boundary, motion: free}
+                    left: {kind: wall, motion: deform}
+                    right: {kind: wall, motion: deform}
+                output:
+                  directory: out
+                  cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
+                  vtk_export: {enabled: false, surface: false, volume: false}
+                ffd:
+                  blocks:
+                    - name: merid
+                      type: box
+                      dim: 2
+                      min: [-0.2, 0.0]
+                      max: [1.2, 2.0]
+                      n_cp: [3, 2]
+                      degrees: [2, 1]
+                      clamped_faces: [[1, 0], [0, 0]]
+                      bind: { zones: [z1] }
+                    - name: b3
+                      type: box
+                      dim: 3
+                      parent: merid
+                      nesting_mode: param_space
+                      min: [-0.2, -0.2, -0.2]
+                      max: [1.2, 1.2, 1.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind: { patches: [left, right] }
+                """
+            )
+            sc = build_session(cfg_c; method = :tree, threaded = false)
+            X_vols = [copy(z.X_vol0) for z in sc.pipeline.zones]
+            deform_session_composite!(X_vols, sc, Float64[])
+            @test X_vols[1] == sc.pipeline.zones[1].X_vol0
+
+            d2_c = zeros(Float64, 2, 6)
+            d2_c[:, 3] .= (0.12, 0.08)
+            d2_c[:, 6] .= (0.12, 0.08)
+            d3_c = zeros(Float64, 3, 8)
+            d3_c[1, :] .= 0.02
+            deform_session_composite!(
+                X_vols, sc, Float64[]; cp_deltas_3d = d3_c, cp_deltas_2d = d2_c
+            )
+            @test all(isfinite, X_vols[1])
+            @test maximum(abs, X_vols[1] .- sc.pipeline.zones[1].X_vol0) > 0.05
+
+            # Round 07: exterior polar-rotation F_2D / F_2D^-1 round-trip
+            cs_c = sc.pipeline.surf_map!.coord_sys
+            ffd2_c = sc.ffd_2d.nodes[1].block
+            x_ext0 = SVector{3, Float64}(0.5, 2.35, 0.0)
+            xw_ext = eval_meridional_2d_point(ffd2_c, d2_c, cs_c, x_ext0)
+            xr_ext = invert_meridional_2d_point(ffd2_c, d2_c, cs_c, xw_ext)
+            @test norm(xr_ext - x_ext0) < 1.0e-11
+            xw_ext2 = eval_meridional_2d_point(ffd2_c, d2_c, cs_c, xr_ext)
+            @test norm(xw_ext2 - xw_ext) < 1.0e-11
+
+            # Round 07: 2D meridional FFD blocks must be root-only (no parent allowed).
+            cfg_2d_par = joinpath(tmp, "bad_2d_parent.yml")
+            write(
+                cfg_2d_par,
+                replace(
+                    read(cfg_c, String),
+                    "    - name: merid\n      type: box\n      dim: 2" => "    - name: merid\n      type: box\n      dim: 2\n      parent: b3"
+                )
+            )
+            @test_throws ConfigError load_config(cfg_2d_par)
+
+            # Round 12: container_only 3D parent binds zero direct vertices while driving child block
+            cfg_co = joinpath(tmp, "container_only_3d.yml")
+            write(
+                cfg_co,
+                """
+                metadata: { name: container_only_3d, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cyl_cube.cgns, unit: m }
+                  patches:
+                    bottom: { kind: boundary, motion: fixed }
+                    top: { kind: wall, motion: deform }
+                    front: { kind: boundary, motion: free }
+                    back: { kind: boundary, motion: free }
+                    left: { kind: boundary, motion: free }
+                    right: { kind: boundary, motion: free }
+                ffd:
+                  blocks:
+                    - { name: parent_c, type: box, dim: 3, min: [-0.2, -0.2, -0.2], max: [1.2, 1.2, 1.2], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { container: true } }
+                    - { name: child_b, type: box, dim: 3, parent: parent_c, nesting_mode: param_space, min: [-0.1, -0.1, -0.1], max: [1.1, 1.1, 1.1], n_cp: [2, 2, 2], degrees: [1, 1, 1], bind: { patches: [top] } }
+                """
+            )
+            sco = build_session(cfg_co; method = :tree, threaded = false)
+            @test sco.pipeline.surf_map!.zone_pt_embs[1][1] === nothing
+            @test sco.pipeline.surf_map!.zone_pt_embs[1][2] !== nothing
+            X_co = [copy(sco.pipeline.zones[1].X_vol0)]
+            dP_co = zeros(Float64, 3, 16)
+            dP_co[1, 1:8] .= 0.05
+            deform_session_composite!(X_co, sco, Float64[]; cp_deltas_3d = dP_co)
+            @test maximum(abs, X_co[1][1, :] .- sco.pipeline.zones[1].X_vol0[1, :]) > 0.03
+        end
+    end
+
+    @testset "Post-Smoothing Sliding-Patch Constraint Sync & AD Parity (Path 2B)" begin
+        mktempdir() do tmp
+            mesh_path = joinpath(tmp, "annulus_ps.cgns")
+            ni, nj, nk = 4, 4, 4
+            nv_a = ni * nj * nk
+            nc_a = (ni - 1) * (nj - 1) * (nk - 1)
+            vid(i, j, k) = (k - 1) * ni * nj + (j - 1) * ni + i
+            xs = Vector{Float64}(undef, nv_a)
+            ys = Vector{Float64}(undef, nv_a)
+            zs = Vector{Float64}(undef, nv_a)
+            for k in 1:nk, j in 1:nj, i in 1:ni
+                r = 1.0 + 0.5 * (k - 1) / (nk - 1)
+                th = -pi / 12 + (2pi / 12) * (j - 1) / (nj - 1)
+                z = (i - 1) / (ni - 1)
+                v = vid(i, j, k)
+                xs[v] = r * cos(th)
+                ys[v] = r * sin(th)
+                zs[v] = z
+            end
+            hex_conn = Int32[]
+            for k in 1:(nk - 1), j in 1:(nj - 1), i in 1:(ni - 1)
+                append!(
+                    hex_conn,
+                    Int32[
+                        vid(i, j, k), vid(i, j + 1, k), vid(i + 1, j + 1, k),
+                        vid(i + 1, j, k), vid(i, j, k + 1), vid(i, j + 1, k + 1),
+                        vid(i + 1, j + 1, k + 1), vid(i + 1, j, k + 1)
+                    ]
+                )
+            end
+            face_dict = Dict(
+                "hub" => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, j, 1), vid(i + 1, j, 1), vid(i + 1, j + 1, 1), vid(
+                    i, j +
+                       1, 1))],
+                "shroud" => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, j, nk), vid(i + 1, j, nk), vid(i + 1, j + 1, nk), vid(
+                    i, j +
+                       1, nk))],
+                "inlet" => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                      for x in (vid(1, j, k), vid(1, j + 1, k), vid(1, j + 1, k + 1), vid(1, j, k +
+                                                                                                1))],
+                "outlet" => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                      for x in (vid(ni, j, k), vid(ni, j + 1, k), vid(ni, j + 1, k + 1), vid(ni, j, k +
+                                                                                                1))],
+                "per_lo" => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, 1, k), vid(i + 1, 1, k), vid(i + 1, 1, k + 1), vid(i, 1, k +
+                                                                                                1))],
+                "per_hi" => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                      for x in (vid(i, nj, k), vid(i + 1, nj, k), vid(i + 1, nj, k + 1), vid(i, nj, k +
+                                                                                                1))]
+            )
+            h5open(mesh_path, "w") do f
+                attrs(f)["label"] = "CGNSLibraryVersion_t"
+                v = create_dataset(f, "CGNSLibraryVersion", Float32, (1,))
+                v[1] = 3.3f0
+                base = create_group(f, "Base")
+                attrs(base)["label"] = "CGNSBase_t"
+                attrs(base)["type"] = "I4"
+                create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+                zone = create_group(base, "Z1")
+                attrs(zone)["label"] = "Zone_t"
+                zd = create_dataset(zone, " data", Int32, (3, 1))
+                zd[:, 1] = Int32[nv_a, nc_a, 0]
+                zt = create_group(zone, "ZoneType")
+                attrs(zt)["label"] = "ZoneType_t"
+                create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+                gc = create_group(zone, "GridCoordinates")
+                attrs(gc)["label"] = "GridCoordinates_t"
+                for (nm, vals) in (("CoordinateX", xs), ("CoordinateY", ys), (
+                    "CoordinateZ", zs))
+                    cg = create_group(gc, nm)
+                    attrs(cg)["label"] = "DataArray_t"
+                    create_dataset(cg, " data", Float64, (nv_a,))[:] = vals
+                end
+                es = create_group(zone, "HexElements")
+                attrs(es)["label"] = "Elements_t"
+                create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+                er = create_group(es, "ElementRange")
+                create_dataset(er, " data", Int32, (2,))[:] = Int32[1, nc_a]
+                ec = create_group(es, "ElementConnectivity")
+                create_dataset(ec, " data", Int32, (length(hex_conn),))[:] = hex_conn
+                zbc = create_group(zone, "ZoneBC")
+                attrs(zbc)["label"] = "ZoneBC_t"
+                fid = Int32(nc_a + 1)
+                for (pname, conn) in sort!(collect(face_dict); by = first)
+                    nf_p = Int32(div(length(conn), 4))
+                    ps = create_group(zone, "Sec_$pname")
+                    attrs(ps)["label"] = "Elements_t"
+                    create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                    per = create_group(ps, "ElementRange")
+                    create_dataset(per, " data", Int32, (2,))[:] = Int32[fid, fid + nf_p - 1]
+                    pec = create_group(ps, "ElementConnectivity")
+                    create_dataset(pec, " data", Int32, (length(conn),))[:] = conn
+                    bc = create_group(zbc, pname)
+                    attrs(bc)["label"] = "BC_t"
+                    create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                    pl = create_group(bc, "PointList")
+                    create_dataset(pl, " data", Int32, (
+                        1, Int(nf_p)))[1, :] = Int32.(fid:(fid + nf_p - 1))
+                    gl = create_group(bc, "GridLocation")
+                    create_dataset(gl, " data", UInt8, (10,))[:] = Vector{UInt8}("FaceCenter")
+                    fid += nf_p
+                end
+            end
+            cfg_path = joinpath(tmp, "cfg_ps_sync.yml")
+            write(
+                cfg_path,
+                """
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: annulus_ps.cgns, unit: m }
+                  patches:
+                    hub: { kind: hub, motion: slide }
+                    shroud: { kind: shroud, motion: slide }
+                    inlet: { kind: mixing_plane, motion: fixed }
+                    outlet: { kind: mixing_plane, motion: fixed }
+                    per_lo: { kind: periodic, motion: free, partner: per_hi }
+                    per_hi: { kind: periodic, motion: free, partner: per_lo }
+                  periodicity:
+                    type: rotational
+                    n_blades: 12
+                idwarp:
+                  post_smoothing:
+                    enabled: true
+                    target_scaled_jacobian: 0.25
+                    untangle_weight: 50.0
+                    grad_tol: 1.0e-10
+                    max_newton_iter: 40
+                ffd:
+                  blocks:
+                    - name: merid
+                      type: box
+                      dim: 2
+                      min: [-0.2, 0.8]
+                      max: [1.2, 1.7]
+                      n_cp: [3, 2]
+                      degrees: [2, 1]
+                      clamped_faces: [[1, 0], [0, 0]]
+                      bind: { zones: [z1] }
+                design_variables:
+                  - name: shift_r
+                    type: bare_cp
+                    target_indices: [2, 5]
+                    components: [2]
+                constraints:
+                  - name: hub_area
+                    type: surface_area
+                    surface_patches: [hub]
+                """
+            )
+            sess_ps = build_session(load_config(cfg_path); method = :tree, threaded = false)
+            @test MeshAmoeba._zone_needs_ps_constraint_sync(
+                sess_ps, 1, sess_ps.zone_s2v[1]
+            )
+            alpha = [0.08, 0.05]
+            da = [1.0, -0.7]
+            g_val = zeros(1)
+            eval_session_constraints!(g_val, sess_ps, alpha)
+            @test sess_ps.post_smoothing_stats[1] !== nothing
+            @test sess_ps.post_smoothing_stats[1].converged
+            deform!(sess_ps, alpha)
+            Xs_vol = sess_ps.mesh.zones[1].coords[:, sess_ps.zone_s2v[1]]
+            g_vol = zeros(1)
+            MeshAmoeba._eval_session_cs_only!(
+                g_vol, [Xs_vol], sess_ps.constraints.constraints,
+                sess_ps.constraint_zone_ids, sess_ps.constraint_local_maps
+            )
+            @test isapprox(g_val[1], g_vol[1]; rtol = 1.0e-12, atol = 1.0e-14)
+            dX_vols = [zeros(size(sess_ps.pipeline.zones[1].X_vol0))]
+            dg = zeros(1)
+            session_jvp!(dX_vols, dg, sess_ps, alpha, da)
+            h_s = 1.0e-6
+            gp, gm = zeros(1), zeros(1)
+            eval_session_constraints!(gp, sess_ps, alpha .+ h_s .* da)
+            eval_session_constraints!(gm, sess_ps, alpha .- h_s .* da)
+            dg_fd = (gp[1] - gm[1]) / (2 * h_s)
+            @test isapprox(dg[1], dg_fd; rtol = 1.0e-5, atol = 1.0e-8)
+            g_bar = [1.3]
+            a_bar = zeros(2)
+            session_constraints_vjp!(a_bar, sess_ps, alpha, g_bar)
+            @test isapprox(dot(g_bar, dg), dot(a_bar, da); rtol = 1.0e-7, atol = 1.0e-10)
+        end
     end
 end

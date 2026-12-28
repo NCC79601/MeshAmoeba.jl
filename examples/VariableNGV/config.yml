@@ -1,7 +1,7 @@
 metadata:
   name: VariableNGV
   description: Variable nozzle guide vane with conformal hub/shroud hinge regions and rotational periodicity.
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: Region
@@ -20,32 +20,41 @@ mesh:
   patches:
     blade:
       cgns_patch: Passage.Blade
-      role: moving
+      kind: wall
+      motion: deform
     hub_hinge:
       cgns_patch: Passage.HubHinge
-      role: moving
+      kind: wall
+      motion: deform
     hub:
       cgns_patch: Passage.Hub
-      role: free
+      kind: hub
+      motion: slide
     shroud_hinge:
       cgns_patch: Passage.ShroudHinge
-      role: moving
+      kind: wall
+      motion: deform
     shroud:
       cgns_patch: Passage.Shroud
-      role: free
+      kind: shroud
+      motion: slide
     inlet:
       cgns_patch: Passage.Inlet
-      role: fixed
+      kind: mixing_plane
+      motion: slide
     outlet:
       cgns_patch: Passage.Outlet
-      role: fixed
+      kind: mixing_plane
+      motion: slide
     periodic_high:
       cgns_patch: Passage.PeriodicHigh
-      role: periodic
+      kind: periodic
+      motion: free
       partner: periodic_low
     periodic_low:
       cgns_patch: Passage.PeriodicLow
-      role: periodic
+      kind: periodic
+      motion: free
       partner: periodic_high
 
 output:

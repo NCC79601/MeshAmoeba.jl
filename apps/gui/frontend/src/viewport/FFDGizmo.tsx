@@ -9,7 +9,12 @@ import type {
   GizmoTransformMode,
   Vec3
 } from "../api/types";
-import { sample3DBlockBoundaryCurves } from "./bsplineEval";
+import {
+  meridionalFrameFromAxis,
+  sample2DBlockBoundaryCurves,
+  sample3DBlockBoundaryCurves,
+  type MeridionalFrame
+} from "./bsplineEval";
 
 export interface TrackballLikeControls {
   enabled: boolean;
@@ -35,6 +40,7 @@ export interface FFDGizmoProps {
   gizmoTransformMode?: GizmoTransformMode;
   selectionBoxMode?: "aabb" | "local";
   cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;
+  meridionalSliceThetaDeg?: number;
   isCurvilinearParamSpace?: boolean;
   cpStatusMap?: Record<number, CpDofStatus>;
   selectedCpIndex: number | null;
@@ -47,13 +53,68 @@ export interface FFDGizmoProps {
   onCpsBatchDragEnd?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
   onBaselineCpChange?: (idx1Based: number, pos: Vec3) => void;
   onBaselineCpsBatchChange?: (updates: { cp_index: number; position: Vec3 }[]) => void;
+  onCp2dDragEnd?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCps2dBatchDragEnd?: (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => void;
+  onBaselineCp2dChange?: (blockIndex: number, cpIndex: number, pos: [number, number]) => void;
+  onBaselineCp2dBatchChange?: (blockIndex: number, updates: Array<{ cp_index: number; position: [number, number] }>) => void;
+  preRenderCallbacks?: Set<() => void>;
+  layerEditMode?: "none" | "insert" | "delete";
+  onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
+  onDeleteLayer?: (axis: number, layerIndex: number) => void;
 }
 
 const CP_RADIUS_PX = 7.0;
 const CP_SELECTED_RADIUS_PX = 9.0;
 const HANDLE_RADIUS_PX = 5.5;
 const OUTLINE_SAMPLES_3D = 17;
-const ARC_SEGMENTS = 16;
+
+/**
+ * Pure control-point click selection helper:
+ * - Plain click selects only `clickedIdx` and sets it as the new anchor.
+ * - `Ctrl`/`Cmd` click toggles `clickedIdx` inside `prevSelected`.
+ * - `Shift` click selects the full index-space box/rectangle between `anchor` and
+ *   `clickedIdx` (unioned with `prevSelected` if `Ctrl`/`Cmd` is also held).
+ */
+export function computeCpClickSelection(
+  prevSelected: number[],
+  anchorIdx: number | null,
+  clickedIdx: number,
+  nCp: number[],
+  mods: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }
+): { selected: number[]; anchor: number } {
+  const nu = Math.max(1, nCp[0] ?? 1);
+  const nv = Math.max(1, nCp[1] ?? 1);
+  const nw = Math.max(1, nCp[2] ?? 1);
+  const toGrid = (idx1: number): [number, number, number] => {
+    const i0 = idx1 - 1;
+    const i = i0 % nu;
+    const j = Math.floor(i0 / nu) % nv;
+    const k = Math.floor(i0 / (nu * nv));
+    return [i, j, k];
+  };
+  const isToggle = Boolean(mods.ctrlKey || mods.metaKey);
+  if (mods.shiftKey) {
+    const anchor = anchorIdx ?? prevSelected[prevSelected.length - 1] ?? clickedIdx;
+    const [i0, j0, k0] = toGrid(anchor);
+    const [i1, j1, k1] = toGrid(clickedIdx);
+    const out = new Set<number>(isToggle ? prevSelected : []);
+    for (let k = Math.min(k0, k1); k <= Math.max(k0, k1) && k < nw; k += 1) {
+      for (let j = Math.min(j0, j1); j <= Math.max(j0, j1) && j < nv; j += 1) {
+        for (let i = Math.min(i0, i1); i <= Math.max(i0, i1) && i < nu; i += 1) {
+          out.add(k * nu * nv + j * nu + i + 1);
+        }
+      }
+    }
+    return { selected: Array.from(out).sort((a, b) => a - b), anchor };
+  }
+  if (isToggle) {
+    const next = prevSelected.includes(clickedIdx)
+      ? prevSelected.filter((x) => x !== clickedIdx)
+      : [...prevSelected, clickedIdx];
+    return { selected: next, anchor: clickedIdx };
+  }
+  return { selected: [clickedIdx], anchor: clickedIdx };
+}
 
 function writeCurveLines(lines: THREE.Line[], curves: number[][][]): void {
   for (let c = 0; c < lines.length; c += 1) {
@@ -75,6 +136,7 @@ function writeCurveLines(lines: THREE.Line[], curves: number[][][]): void {
     }
     line.geometry.setDrawRange(0, count);
     attr.needsUpdate = true;
+    line.geometry.computeBoundingSphere();
     line.visible = true;
   }
 }
@@ -125,11 +187,159 @@ export function applyGroupTransform(
 }
 
 /**
+ * Upgrade Three.js TransformControls rotate gizmo X/Y/Z half-torus arcs into full
+ * 2*PI rings while explicitly preserving the outer view-aligned `E` ring and guarding
+ * its orientation against top-down lookAt pole singularities.
+ */
+export function upgradeRotateRingsToFullCircles(helper: THREE.Object3D): number {
+  const rotateGroups: THREE.Object3D[] = [];
+  const collect = (obj: THREE.Object3D) => {
+    const rec = obj as unknown as { gizmo?: { rotate?: THREE.Object3D } };
+    if (rec.gizmo?.rotate) rotateGroups.push(rec.gizmo.rotate);
+  };
+  helper.traverse((obj) => {
+    if ((obj as unknown as { isTransformControlsGizmo?: boolean }).isTransformControlsGizmo === true) {
+      collect(obj);
+    }
+  });
+  if (rotateGroups.length === 0) collect(helper);
+
+  let upgraded = 0;
+  for (const rGroup of rotateGroups) {
+    for (const child of rGroup.children) {
+      if (child.name !== "X" && child.name !== "Y" && child.name !== "Z") continue;
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh) continue;
+      const fullGeo = new THREE.TorusGeometry(0.5, 0.009, 6, 64, Math.PI * 2);
+      fullGeo.rotateY(Math.PI / 2);
+      fullGeo.rotateX(Math.PI / 2);
+      // Match Three.js TransformControls setupGizmo baked per-axis plane orientations.
+      if (child.name === "Y") {
+        fullGeo.rotateZ(-Math.PI / 2);
+      } else if (child.name === "Z") {
+        fullGeo.rotateY(Math.PI / 2);
+      }
+      if (mesh.geometry) mesh.geometry.dispose();
+      mesh.geometry = fullGeo;
+      upgraded += 1;
+    }
+    // Wrap updateMatrixWorld on the rotate group to guard the E ring's lookAt pole at +/-Y.
+    const eMesh = rGroup.children.find((c) => c.name === "E");
+    const rec = rGroup as unknown as {
+      _ePoleGuarded?: boolean;
+      parent?: { eye?: THREE.Vector3 };
+    };
+    if (eMesh && !rec._ePoleGuarded) {
+      rec._ePoleGuarded = true;
+      const origUpdate = rGroup.updateMatrixWorld.bind(rGroup);
+      const safeLook = new THREE.Matrix4();
+      const zeroV = new THREE.Vector3(0, 0, 0);
+      const altUp = new THREE.Vector3(0, 0, 1);
+      rGroup.updateMatrixWorld = (force?: boolean) => {
+        origUpdate(force);
+        const eye = (rGroup.parent as unknown as { eye?: THREE.Vector3 } | null)?.eye;
+        if (eye && Math.abs(eye.y) > 0.992) {
+          eMesh.quaternion.setFromRotationMatrix(safeLook.lookAt(eye, zeroV, altUp));
+        }
+      };
+    }
+  }
+  return upgraded;
+}
+
+/**
+ * Wrap `updateMatrixWorld` on TransformControls translate gizmo & picker groups so the
+ * `XY` plane handle is dynamically shown when `shouldShow()` returns true (e.g. multi-CP
+ * 2D selection or any 3D selection) and collapsed/hidden otherwise (e.g. single 2D CP).
+ */
+export function installXYPlaneVisibilityGuard(
+  helper: THREE.Object3D,
+  shouldShow: () => boolean
+): number {
+  const roots: THREE.Object3D[] = [];
+  const collect = (obj: THREE.Object3D) => {
+    const rec = obj as unknown as {
+      gizmo?: { translate?: THREE.Object3D };
+      picker?: { translate?: THREE.Object3D };
+    };
+    if (rec.gizmo?.translate) roots.push(rec.gizmo.translate);
+    if (rec.picker?.translate) roots.push(rec.picker.translate);
+  };
+  helper.traverse((obj) => {
+    if ((obj as unknown as { isTransformControlsGizmo?: boolean }).isTransformControlsGizmo === true) {
+      collect(obj);
+    }
+  });
+  if (roots.length === 0) collect(helper);
+
+  let wrapped = 0;
+  for (const grp of roots) {
+    const rec = grp as unknown as { _xyVisGuarded?: boolean };
+    if (rec._xyVisGuarded) continue;
+    rec._xyVisGuarded = true;
+    const origUpdate = grp.updateMatrixWorld.bind(grp);
+    grp.updateMatrixWorld = (force?: boolean) => {
+      if (!shouldShow()) {
+        for (const child of grp.children) {
+          if (child.name === "XY") {
+            child.visible = false;
+            child.scale.set(1e-10, 1e-10, 1e-10);
+          }
+        }
+      }
+      origUpdate(force);
+    };
+    wrapped += 1;
+  }
+  return wrapped;
+}
+
+/**
+ * Exact 360-degree angular sweep helper for full-circle TransformControls rotate rings.
+ * Uses `atan2((v0 x v1) . axisWorld, v0 . v1)` when viewing the ring plane obliquely,
+ * and falls back to exact signed ring tangent `(p1 - p0) . (axisWorld x (pStart - center))`
+ * when nearly edge-on, guaranteeing consistent drag direction on every side of the ring.
+ */
+export function computeFullCircleRotateAngle(
+  axisWorld: THREE.Vector3,
+  center: THREE.Vector3,
+  camDir: THREE.Vector3,
+  rayStart: THREE.Ray,
+  rayCur: THREE.Ray,
+  startHitWorld: THREE.Vector3
+): number | null {
+  const ax = axisWorld.clone().normalize();
+  const cd = camDir.clone().normalize();
+  if (Math.abs(ax.dot(cd)) > 0.2) {
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(ax, center);
+    const p0 = new THREE.Vector3();
+    const p1 = new THREE.Vector3();
+    if (!rayStart.intersectPlane(plane, p0) || !rayCur.intersectPlane(plane, p1)) return null;
+    const v0 = p0.sub(center);
+    const v1 = p1.sub(center);
+    if (v0.lengthSq() < 1e-12 || v1.lengthSq() < 1e-12) return null;
+    const cross = v0.clone().cross(v1);
+    return Math.atan2(cross.dot(ax), v0.dot(v1));
+  }
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(cd, startHitWorld);
+  const p0 = new THREE.Vector3();
+  const p1 = new THREE.Vector3();
+  if (!rayStart.intersectPlane(plane, p0) || !rayCur.intersectPlane(plane, p1)) return null;
+  const rVec = startHitWorld.clone().sub(center);
+  const radius = rVec.length();
+  if (radius < 1e-6) return null;
+  const tang = ax.clone().cross(rVec);
+  if (tang.lengthSq() < 1e-12) return null;
+  tang.normalize();
+  return p1.sub(p0).dot(tang) / radius;
+}
+
+/**
  * Remove Three.js TransformControls reverse (-X, -Y, -Z) floating translate arrow
  * cones, picker cylinders, and the center `XYZ` octahedron while preserving positive
- * axis shafts/cones and XY/YZ/XZ plane handles.
+ * axis shafts/cones and (unless `removeXYPlane` is true) XY/YZ/XZ plane handles.
  */
-export function pruneReverseTranslateHandles(helper: THREE.Object3D): number {
+export function pruneReverseTranslateHandles(helper: THREE.Object3D, removeXYPlane = false): number {
   const roots: THREE.Object3D[] = [];
   const collectTranslateGroups = (obj: THREE.Object3D) => {
     const rec = obj as unknown as {
@@ -150,7 +360,7 @@ export function pruneReverseTranslateHandles(helper: THREE.Object3D): number {
   let removed = 0;
   for (const group of roots) {
     for (const child of [...group.children]) {
-      if (child.name === "XYZ") {
+      if (child.name === "XYZ" || (removeXYPlane && child.name === "XY")) {
         group.remove(child);
         const m = child as THREE.Mesh;
         if (m.isMesh && m.geometry) m.geometry.dispose();
@@ -238,30 +448,6 @@ function cylToWorld(
     .addScaledVector(basis.e2, rr * Math.sin(theta));
 }
 
-function makeTextSprite(text: string, colorHex: string): THREE.Sprite {
-  const canvas = document.createElement("canvas");
-  canvas.width = 64;
-  canvas.height = 64;
-  const ctx = canvas.getContext("2d");
-  if (ctx) {
-    ctx.clearRect(0, 0, 64, 64);
-    ctx.font = "700 40px system-ui, -apple-system, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.lineWidth = 6;
-    ctx.strokeStyle = "rgba(255,255,255,0.85)";
-    ctx.strokeText(text, 32, 34);
-    ctx.fillStyle = colorHex;
-    ctx.fillText(text, 32, 34);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
-  const sprite = new THREE.Sprite(mat);
-  sprite.renderOrder = 22;
-  sprite.userData = { disposeTexture: tex };
-  return sprite;
-}
-
 function disposeGroupDeep(group: THREE.Group): void {
   const disposedGeos = new Set<THREE.BufferGeometry>();
   const disposedMats = new Set<THREE.Material>();
@@ -291,20 +477,6 @@ function disposeGroupDeep(group: THREE.Group): void {
     }
   });
   group.clear();
-}
-
-function setArrowDepthOverlay(arrow: THREE.ArrowHelper): void {
-  arrow.renderOrder = 21;
-  arrow.traverse((child) => {
-    const m = (child as { material?: THREE.Material | THREE.Material[] }).material;
-    if (!m) return;
-    const mats = Array.isArray(m) ? m : [m];
-    for (const mat of mats) {
-      mat.depthTest = false;
-      mat.depthWrite = false;
-    }
-    child.renderOrder = 21;
-  });
 }
 
 interface BoxBasis {
@@ -417,6 +589,7 @@ export function FFDGizmo({
   ffdEditMode,
   selectionBoxMode = "local",
   cylindricalFrame = null,
+  meridionalSliceThetaDeg = 90,
   isCurvilinearParamSpace = false,
   cpStatusMap,
   selectedCpIndex,
@@ -426,27 +599,69 @@ export function FFDGizmo({
   onCpDragEnd,
   onCpsBatchDragEnd,
   onBaselineCpChange,
-  onBaselineCpsBatchChange
+  onBaselineCpsBatchChange,
+  onCp2dDragEnd,
+  onCps2dBatchDragEnd,
+  onBaselineCp2dChange,
+  onBaselineCp2dBatchChange,
+  preRenderCallbacks,
+  layerEditMode = "none",
+  onInsertLayer,
+  onDeleteLayer
 }: FFDGizmoProps) {
-  const { activeBlock, activeBlockIdx1, activeIsPrimary, secondaryBlocks } = useMemo(() => {
-    const blocks3d = (ffdBlocks ?? []).filter((b) => b.dim === 3);
-    if (blocks3d.length === 0) {
+  const meridionalFrame = useMemo<MeridionalFrame>(() => {
+    const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
+    const axis: Vec3 = cylindricalFrame?.axis ?? [0, 0, 1];
+    return meridionalFrameFromAxis(origin, axis, meridionalSliceThetaDeg);
+  }, [cylindricalFrame?.origin, cylindricalFrame?.axis, meridionalSliceThetaDeg]);
+
+  const { activeBlock, activeBlockIdx1, activeIsPrimary, activeIs2d, activeBase2d, secondaryBlocks } = useMemo(() => {
+    const allBlocks = ffdBlocks ?? [];
+    if (allBlocks.length === 0) {
       return {
         activeBlock: ffd,
         activeBlockIdx1: 1,
         activeIsPrimary: true,
+        activeIs2d: false,
+        activeBase2d: null as [number, number][] | null,
         secondaryBlocks: [] as FFDBlockInfo[]
       };
     }
-    const chosen = blocks3d.find((b) => b.index === activeFfdBlockIndex) ?? null;
+    const chosen = allBlocks.find((b) => b.index === activeFfdBlockIndex) ?? null;
     if (!chosen) {
       return {
         activeBlock: null,
         activeBlockIdx1: 0,
         activeIsPrimary: false,
-        secondaryBlocks: blocks3d
+        activeIs2d: false,
+        activeBase2d: null as [number, number][] | null,
+        secondaryBlocks: allBlocks.filter((b) => b.dim === 3)
       };
     }
+    if (chosen.dim === 2) {
+      const base2d = chosen.cp_coords0.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const cur2d = chosen.cp_coords.map((p) => [p[0] ?? 0, p[1] ?? 0] as [number, number]);
+      const activeInfo: FFDInfo = {
+        name: chosen.name,
+        kind: "box",
+        n_cp: [chosen.n_cp[0] ?? 2, chosen.n_cp[1] ?? 2, 1],
+        degrees: [chosen.degrees[0] ?? 1, chosen.degrees[1] ?? 1, 0],
+        bmin: meridionalFrame.to3d(chosen.bmin[0] ?? 0, chosen.bmin[1] ?? 0),
+        bmax: meridionalFrame.to3d(chosen.bmax[0] ?? 0, chosen.bmax[1] ?? 0),
+        cp_coords0: base2d.map(([z, r]) => meridionalFrame.to3d(z, r)),
+        cp_coords: cur2d.map(([z, r]) => meridionalFrame.to3d(z, r)),
+        edges: chosen.edges
+      };
+      return {
+        activeBlock: activeInfo,
+        activeBlockIdx1: chosen.index,
+        activeIsPrimary: false,
+        activeIs2d: true,
+        activeBase2d: base2d,
+        secondaryBlocks: ffdEditMode === "baseline" ? ([] as FFDBlockInfo[]) : allBlocks.filter((b) => b.dim === 3)
+      };
+    }
+    const blocks3d = allBlocks.filter((b) => b.dim === 3);
     const activeInfo: FFDInfo = {
       name: chosen.name,
       kind: chosen.kind === "control_points" ? "control_points" : "box",
@@ -461,24 +676,30 @@ export function FFDGizmo({
     return {
       activeBlock: activeInfo,
       activeBlockIdx1: chosen.index,
-      activeIsPrimary: chosen.index === blocks3d[0].index,
+      activeIsPrimary: blocks3d.length > 0 && chosen.index === blocks3d[0].index,
+      activeIs2d: false,
+      activeBase2d: null as [number, number][] | null,
       secondaryBlocks: blocks3d.filter((b) => b.index !== chosen.index)
     };
-  }, [ffd, ffdBlocks, activeFfdBlockIndex]);
+  }, [ffd, ffdBlocks, activeFfdBlockIndex, meridionalFrame, ffdEditMode]);
 
   const activeLiveCoords = useMemo((): Vec3[] => {
     if (!activeBlock) return [];
     const fromBlock = activeBlockIdx1 >= 1 ? liveBlockCpCoords?.[activeBlockIdx1 - 1] : undefined;
-    if (fromBlock && fromBlock.length === activeBlock.cp_coords0.length) return toVec3List(fromBlock);
+    if (fromBlock && fromBlock.length === activeBlock.cp_coords0.length) {
+      if (activeIs2d) {
+        return fromBlock.map((p) => meridionalFrame.to3d(p[0] ?? 0, p[1] ?? 0));
+      }
+      return toVec3List(fromBlock);
+    }
     if (activeIsPrimary && cpCoords.length === activeBlock.cp_coords0.length) return cpCoords;
     return activeBlock.cp_coords;
-  }, [activeBlock, activeBlockIdx1, activeIsPrimary, liveBlockCpCoords, cpCoords]);
+  }, [activeBlock, activeBlockIdx1, activeIsPrimary, activeIs2d, liveBlockCpCoords, cpCoords, meridionalFrame]);
 
   const groupRef = useRef<THREE.Group | null>(null);
   const linesRef = useRef<THREE.LineSegments | null>(null);
   const outlineLinesRef = useRef<THREE.Line[]>([]);
   const outlineMatRef = useRef<THREE.LineBasicMaterial | null>(null);
-  const triadGroupRef = useRef<THREE.Group | null>(null);
   const selBoxGroupRef = useRef<THREE.Group | null>(null);
   const scaleHandleMeshesRef = useRef<THREE.Mesh[]>([]);
   const dragCoordsScratchRef = useRef<Vec3[]>([]);
@@ -519,11 +740,68 @@ export function FFDGizmo({
   onBaselineRef.current = onBaselineCpChange;
   const onBaselineBatchRef = useRef(onBaselineCpsBatchChange);
   onBaselineBatchRef.current = onBaselineCpsBatchChange;
+  const activeIs2dRef = useRef(activeIs2d);
+  activeIs2dRef.current = activeIs2d;
+  const showXYPlaneRef = useRef(!activeIs2d);
+  const selectionAnchorRef = useRef<number | null>(null);
+  const rotDragCaptureRef = useRef<{
+    axisWorld: THREE.Vector3;
+    center: THREE.Vector3;
+    camDir: THREE.Vector3;
+    rayStart: THREE.Ray;
+    startHitWorld: THREE.Vector3;
+  } | null>(null);
+  const currentPointerRayRef = useRef<THREE.Ray | null>(null);
+  const hoveredCpRef = useRef<number | null>(null);
+  const hoveredHandleRef = useRef<number | null>(null);
+  const layerPreviewGroupRef = useRef<THREE.Group | null>(null);
+  const layerEditModeRef = useRef<"none" | "insert" | "delete">(layerEditMode);
+  layerEditModeRef.current = layerEditMode;
+  const onInsertLayerRef = useRef(onInsertLayer);
+  onInsertLayerRef.current = onInsertLayer;
+  const onDeleteLayerRef = useRef(onDeleteLayer);
+  onDeleteLayerRef.current = onDeleteLayer;
+  const preRenderCallbacksRef = useRef(preRenderCallbacks);
+  preRenderCallbacksRef.current = preRenderCallbacks;
+  const hoveredLayerRef = useRef<
+    | { kind: "insert"; axis: number; spanIndex: number; t: number }
+    | { kind: "delete"; axis: number; layerIndex: number }
+    | null
+  >(null);
+  const emptyClickRef = useRef<{ x: number; y: number; active: boolean }>({
+    x: 0,
+    y: 0,
+    active: false
+  });
+  const directDragPendingRef = useRef<{
+    cpIndex: number;
+    startClientX: number;
+    startClientY: number;
+    pointerId: number;
+    plane: THREE.Plane;
+    startWorld: THREE.Vector3;
+    promoted: boolean;
+  } | null>(null);
+  const activeBlockIdx1Ref = useRef(activeBlockIdx1);
+  activeBlockIdx1Ref.current = activeBlockIdx1;
+  const activeBase2dRef = useRef(activeBase2d);
+  activeBase2dRef.current = activeBase2d;
+  const meridionalFrameRef = useRef(meridionalFrame);
+  meridionalFrameRef.current = meridionalFrame;
+  const onCp2dDragEndRef = useRef(onCp2dDragEnd);
+  onCp2dDragEndRef.current = onCp2dDragEnd;
+  const onCps2dBatchDragEndRef = useRef(onCps2dBatchDragEnd);
+  onCps2dBatchDragEndRef.current = onCps2dBatchDragEnd;
+  const onBaselineCp2dRef = useRef(onBaselineCp2dChange);
+  onBaselineCp2dRef.current = onBaselineCp2dChange;
+  const onBaselineCp2dBatchRef = useRef(onBaselineCp2dBatchChange);
+  onBaselineCp2dBatchRef.current = onBaselineCp2dBatchChange;
+  onBaselineBatchRef.current = onBaselineCpsBatchChange;
   const ffdRef = useRef<FFDInfo | null>(activeBlock);
   ffdRef.current = activeBlock;
 
   const dragStateRef = useRef<{
-    kind: "single" | "group_move" | "group_rotate" | "scale_handle";
+    kind: "single" | "group_move" | "group_rotate" | "scale_handle" | "direct_cp";
     editMode: FfdEditMode;
     prevOrbitEnabled?: boolean;
     prevOrbitEnableRotate?: boolean;
@@ -543,6 +821,9 @@ export function FFDGizmo({
     scalePlane?: THREE.Plane;
     scaleStartWorld?: THREE.Vector3;
     scalePointerId?: number;
+    directPlane?: THREE.Plane;
+    directStartWorld?: THREE.Vector3;
+    directPointerId?: number;
   } | null>(null);
 
   // Render non-active sibling/parent/child 3D blocks unless soloActiveFfd is enabled.
@@ -581,20 +862,25 @@ export function FFDGizmo({
         ? sample3DBlockBoundaryCurves(coords, blk.n_cp, blk.degrees, OUTLINE_SAMPLES_3D)
         : [];
       const mat = new THREE.LineBasicMaterial({
-        color: ffdEditMode === "baseline" ? 0x0f766e : 0x64748b,
+        color: ffdEditMode === "baseline" ? 0x0f766e : 0x475569,
         transparent: true,
-        opacity: liveCurves.length > 0 ? 0.25 : 0.4,
+        opacity: liveCurves.length > 0 ? 0.45 : 0.65,
+        depthTest: true,
         depthWrite: false
       });
       createdGeos.push(geo);
       createdMats.push(mat);
-      refGroup.add(new THREE.LineSegments(geo, mat));
+      const refSegs = new THREE.LineSegments(geo, mat);
+      refSegs.frustumCulled = false;
+      refSegs.renderOrder = 12;
+      refGroup.add(refSegs);
 
       if (liveCurves.length > 0) {
         const outlineMat = new THREE.LineBasicMaterial({
-          color: ffdEditMode === "baseline" ? 0x0f766e : 0x64748b,
+          color: ffdEditMode === "baseline" ? 0x0f766e : 0x0284c7,
           transparent: true,
-          opacity: 0.45,
+          opacity: 0.72,
+          depthTest: true,
           depthWrite: false
         });
         createdMats.push(outlineMat);
@@ -603,7 +889,10 @@ export function FFDGizmo({
           const pts = curve.map((p) => new THREE.Vector3(p[0] ?? 0, p[1] ?? 0, p[2] ?? 0));
           const curveGeo = new THREE.BufferGeometry().setFromPoints(pts);
           createdGeos.push(curveGeo);
-          refGroup.add(new THREE.Line(curveGeo, outlineMat));
+          const refOutline = new THREE.Line(curveGeo, outlineMat);
+          refOutline.frustumCulled = false;
+          refOutline.renderOrder = 12;
+          refGroup.add(refOutline);
         }
       }
     }
@@ -628,25 +917,43 @@ export function FFDGizmo({
     const lineGeo = new THREE.BufferGeometry();
     const edgeVerts = new Float32Array(activeBlock.edges.length * 6);
     lineGeo.setAttribute("position", new THREE.BufferAttribute(edgeVerts, 3));
-    const lineMat = new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.58 });
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0x475569,
+      transparent: true,
+      opacity: 0.65,
+      depthTest: true,
+      depthWrite: false
+    });
     const lines = new THREE.LineSegments(lineGeo, lineMat);
+    lines.frustumCulled = false;
+    lines.renderOrder = 13;
     group.add(lines);
     linesRef.current = lines;
 
+    const nuBlock = activeBlock.n_cp[0] ?? 2;
+    const nvBlockInit = activeBlock.n_cp[1] ?? 1;
+    selectionAnchorRef.current = null;
+    const outlineSamples = activeIs2d
+      ? Math.max(64, (Math.max(nuBlock, nvBlockInit) - 1) * 16)
+      : OUTLINE_SAMPLES_3D;
     const outlineMat = new THREE.LineBasicMaterial({
       color: 0x0284c7,
       transparent: true,
       opacity: 0.92,
+      depthTest: true,
       depthWrite: false
     });
     const outlineLines: THREE.Line[] = [];
     const outlineGeos: THREE.BufferGeometry[] = [];
     for (let c = 0; c < 12; c += 1) {
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(OUTLINE_SAMPLES_3D * 3), 3));
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(outlineSamples * 3), 3));
       geo.setDrawRange(0, 0);
       const line = new THREE.Line(geo, outlineMat);
       line.visible = false;
+      line.frustumCulled = false;
+      line.renderOrder = 13;
+      line.userData = { outlineCurveIdx: c };
       line.raycast = () => undefined;
       group.add(line);
       outlineGeos.push(geo);
@@ -659,85 +966,28 @@ export function FFDGizmo({
     const spheres: THREE.Mesh[] = [];
     for (let i = 0; i < activeBlock.cp_coords0.length; i += 1) {
       const mat = new THREE.MeshStandardMaterial({
-        color: 0x2563eb,
-        emissive: 0x1e3a8a,
-        emissiveIntensity: 0.25,
-        roughness: 0.35,
-        metalness: 0.15
+        color: 0xfacc15,
+        emissive: 0x854d0e,
+        emissiveIntensity: 0.3,
+        roughness: 0.32,
+        metalness: 0.12
       });
       const mesh = new THREE.Mesh(sphereGeo, mat);
+      const p0 = activeBlock.cp_coords0[i];
+      if (p0) mesh.position.set(p0[0], p0[1], p0[2]);
+      mesh.scale.setScalar(1e-6);
+      mesh.visible = true;
+      mesh.renderOrder = 20;
       mesh.userData = { cpIndex1Based: i + 1 };
       group.add(mesh);
       spheres.push(mesh);
     }
     spheresRef.current = spheres;
 
-    const triadGroup = new THREE.Group();
-    triadGroup.name = "ffd_ijk_triad";
-    group.add(triadGroup);
-    triadGroupRef.current = triadGroup;
-
-    // Cache triad arrows and canvas-texture sprites once per active block.
-    const triadSpecs: Array<{ label: string; color: number; css: string }> = [
-      { label: "i", color: 0xdc2626, css: "#dc2626" },
-      { label: "j", color: 0x16a34a, css: "#16a34a" },
-      { label: "k", color: 0x2563eb, css: "#2563eb" }
-    ];
-    const triadEntries = triadSpecs.map((spec) => {
-      const arrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 0.1, spec.color, 0.028, 0.014);
-      setArrowDepthOverlay(arrow);
-      const sprite = makeTextSprite(spec.label, spec.css);
-      arrow.visible = false;
-      sprite.visible = false;
-      triadGroup.add(arrow, sprite);
-      return { arrow, sprite };
-    });
-
-    const updateTriadFromCoords = (coords: Vec3[], curFfd: FFDInfo, show: boolean) => {
-      const [nu, nv, nw] = curFfd.n_cp;
-      const p0 = coords[0];
-      if (!show || !p0) {
-        for (const t of triadEntries) {
-          t.arrow.visible = false;
-          t.sprite.visible = false;
-        }
-        return;
-      }
-      const origin = new THREE.Vector3(p0[0], p0[1], p0[2]);
-      const targets: Array<Vec3 | undefined> = [
-        nu >= 2 ? coords[1] : undefined,
-        nv >= 2 ? coords[nu] : undefined,
-        nw >= 2 ? coords[nu * nv] : undefined
-      ];
-      const validLens = targets
-        .map((tp) => (tp ? Math.hypot(tp[0] - p0[0], tp[1] - p0[1], tp[2] - p0[2]) : 0))
-        .filter((l) => l > 1e-6);
-      const arrowLen = validLens.length > 0 ? Math.min(...validLens) * 0.42 : 0.08;
-      for (let a = 0; a < 3; a += 1) {
-        const tp = targets[a];
-        const entry = triadEntries[a];
-        if (!tp) {
-          entry.arrow.visible = false;
-          entry.sprite.visible = false;
-          continue;
-        }
-        const dv = new THREE.Vector3(tp[0] - p0[0], tp[1] - p0[1], tp[2] - p0[2]);
-        if (dv.lengthSq() < 1e-12) {
-          entry.arrow.visible = false;
-          entry.sprite.visible = false;
-          continue;
-        }
-        dv.normalize();
-        entry.arrow.position.copy(origin);
-        entry.arrow.setDirection(dv);
-        entry.arrow.setLength(arrowLen, arrowLen * 0.28, arrowLen * 0.14);
-        entry.arrow.visible = true;
-        entry.sprite.position.copy(origin).addScaledVector(dv, arrowLen * 1.28);
-        entry.sprite.scale.setScalar(arrowLen * 0.38);
-        entry.sprite.visible = true;
-      }
-    };
-    triadGroup.userData = { updateTriad: updateTriadFromCoords };
+    const layerPreviewGroup = new THREE.Group();
+    layerPreviewGroup.name = "ffd_layer_preview_group";
+    group.add(layerPreviewGroup);
+    layerPreviewGroupRef.current = layerPreviewGroup;
 
     const selBoxGroup = new THREE.Group();
     selBoxGroup.name = "ffd_selection_box";
@@ -753,7 +1003,8 @@ export function FFDGizmo({
     tcMove.setMode("translate");
     tcMove.enabled = false;
     const moveHelper = tcMove.getHelper();
-    pruneReverseTranslateHandles(moveHelper);
+    pruneReverseTranslateHandles(moveHelper, false);
+    installXYPlaneVisibilityGuard(moveHelper, () => showXYPlaneRef.current);
     moveHelper.visible = false;
     scene.add(moveHelper);
     tcMoveRef.current = tcMove;
@@ -764,13 +1015,19 @@ export function FFDGizmo({
     tcRotate.setMode("rotate");
     tcRotate.enabled = false;
     const rotHelper = tcRotate.getHelper();
+    upgradeRotateRingsToFullCircles(rotHelper);
     rotHelper.visible = false;
     scene.add(rotHelper);
     tcRotateRef.current = tcRotate;
     rotHelperRef.current = rotHelper;
 
+    const getLiveScratch = (f: FFDInfo): Vec3[] =>
+      dragCoordsScratchRef.current.length === f.cp_coords0.length
+        ? dragCoordsScratchRef.current
+        : cpCoordsRef.current;
+
     const refreshVisualsFromScratch = (curFfd: FFDInfo) => {
-      const scratch = dragCoordsScratchRef.current;
+      const scratch = getLiveScratch(curFfd);
       for (let i = 0; i < spheres.length; i += 1) {
         const p = scratch[i];
         if (p) spheres[i].position.set(p[0], p[1], p[2]);
@@ -791,17 +1048,69 @@ export function FFDGizmo({
         arr[off + 5] = p1[2];
       }
       posAttr.needsUpdate = true;
+      lineGeo.computeBoundingSphere();
       if (outlineLines.length > 0 && outlineLines[0].visible) {
-        writeCurveLines(
-          outlineLines,
-          sample3DBlockBoundaryCurves(scratch, curFfd.n_cp, curFfd.degrees, OUTLINE_SAMPLES_3D)
-        );
+        if (activeIs2dRef.current) {
+          const mf = meridionalFrameRef.current;
+          const pts2d = scratch.map((p) => mf.project3d(p));
+          const curves2d = sample2DBlockBoundaryCurves(
+            pts2d,
+            [curFfd.n_cp[0], curFfd.n_cp[1]],
+            [curFfd.degrees[0], curFfd.degrees[1]],
+            outlineSamples
+          );
+          writeCurveLines(
+            outlineLines,
+            curves2d.map((c) => c.map(([z, r]) => mf.to3d(z, r)))
+          );
+        } else {
+          writeCurveLines(
+            outlineLines,
+            sample3DBlockBoundaryCurves(scratch, curFfd.n_cp, curFfd.degrees, OUTLINE_SAMPLES_3D)
+          );
+        }
       }
-      updateTriadFromCoords(scratch, curFfd, group.visible);
+    };
+    group.userData = {
+      ...group.userData,
+      refreshVisualsFromScratch
     };
 
     const commitUpdates = (editMode: FfdEditMode, curFfd: FFDInfo, updates: Array<{ cp_index: number; position: Vec3 }>) => {
       if (updates.length === 0) return;
+      if (activeIs2dRef.current) {
+        const mf = meridionalFrameRef.current;
+        const bIdx = activeBlockIdx1Ref.current;
+        const base2d = activeBase2dRef.current;
+        const mapped = updates.map((u) => {
+          const [z, r] = mf.project3d(u.position);
+          return { cp_index: u.cp_index, position: [z, Math.max(0, r)] as [number, number] };
+        });
+        if (editMode === "baseline") {
+          if (mapped.length === 1) {
+            onBaselineCp2dRef.current?.(bIdx, mapped[0].cp_index, mapped[0].position);
+          } else {
+            onBaselineCp2dBatchRef.current?.(bIdx, mapped);
+          }
+        } else if (base2d) {
+          const deltas = mapped
+            .map((u) => {
+              const b = base2d[u.cp_index - 1];
+              if (!b) return null;
+              return {
+                cp_index: u.cp_index,
+                delta: [u.position[0] - b[0], u.position[1] - b[1]] as [number, number]
+              };
+            })
+            .filter((x): x is { cp_index: number; delta: [number, number] } => x !== null);
+          if (deltas.length === 1) {
+            onCp2dDragEndRef.current?.(bIdx, deltas[0].cp_index, deltas[0].delta);
+          } else if (deltas.length > 0) {
+            onCps2dBatchDragEndRef.current?.(bIdx, deltas);
+          }
+        }
+        return;
+      }
       if (updates.length === 1) {
         const u = updates[0];
         if (editMode === "baseline") {
@@ -834,6 +1143,7 @@ export function FFDGizmo({
         if (deltaUpdates.length > 0) onBatchDragEndRef.current?.(deltaUpdates);
       }
     };
+    group.userData = { ...group.userData, commitUpdates };
 
     const beginTcDrag = (kind: "move" | "rotate") => {
       const curFfd = ffdRef.current;
@@ -855,7 +1165,7 @@ export function FFDGizmo({
           ? dragCoordsScratchRef.current
           : cpCoordsRef.current;
       const multi = selectedMultiRef.current.filter((idx1) => Boolean(scratch[idx1 - 1]));
-      const activeIndices =
+      let activeIndices =
         multi.length > 1
           ? multi
           : selectedRef.current !== null && scratch[selectedRef.current - 1]
@@ -875,7 +1185,7 @@ export function FFDGizmo({
       for (const item of positions) centroid.z += item.position[2];
       centroid.multiplyScalar(1 / positions.length);
 
-      const useCurv = Boolean(isCurvRef.current && cylFrameRef.current && kind === "move");
+      const useCurv = false;
       let curvOrigin: THREE.Vector3 | undefined;
       let curvBasis: { ez: THREE.Vector3; e1: THREE.Vector3; e2: THREE.Vector3 } | undefined;
       let curvStartCenter: { z: number; r: number; theta: number; er: THREE.Vector3; et: THREE.Vector3 } | undefined;
@@ -912,6 +1222,7 @@ export function FFDGizmo({
     const endTcDrag = () => {
       const ds = dragStateRef.current;
       dragStateRef.current = null;
+      rotDragCaptureRef.current = null;
       isDraggingRef.current = false;
       if (orbitControls && ds) {
         if (ds.prevOrbitEnabled !== undefined) orbitControls.enabled = ds.prevOrbitEnabled;
@@ -947,13 +1258,14 @@ export function FFDGizmo({
         if (n > 0) {
           c.multiplyScalar(1 / n);
           target.position.copy(c);
-          if (isCurvRef.current && cylFrameRef.current) {
-            const cf = cylindricalLocalFrame(
-              c,
-              new THREE.Vector3(...cylFrameRef.current.origin),
-              orthonormalBasisFromAxis(cylFrameRef.current.axis)
+          if (activeIs2dRef.current) {
+            const mf = meridionalFrameRef.current;
+            const mMat = new THREE.Matrix4().makeBasis(
+              new THREE.Vector3(...mf.ez),
+              new THREE.Vector3(...mf.er),
+              new THREE.Vector3(...mf.normal)
             );
-            target.quaternion.copy(cf.quat);
+            target.quaternion.setFromRotationMatrix(mMat);
           } else {
             target.rotation.set(0, 0, 0);
           }
@@ -963,7 +1275,20 @@ export function FFDGizmo({
       }
       if (gizmoActiveRef.current && group.visible && idxs.length > 0) {
         tcMove.enabled = true;
-        if (idxs.length > 1) tcRotate.enabled = true;
+        if (idxs.length > 1) {
+          if (activeIs2dRef.current) {
+            tcRotate.setSpace("local");
+            tcRotate.showX = false;
+            tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else {
+            tcRotate.setSpace("world");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
+            tcRotate.showZ = true;
+          }
+          tcRotate.enabled = true;
+        }
       }
     };
 
@@ -975,7 +1300,23 @@ export function FFDGizmo({
 
       let updates: Array<{ cp_index: number; position: Vec3 }>;
       if (ds.kind === "group_rotate") {
-        const dq = target.quaternion.clone().multiply(ds.startTargetQuat.clone().invert());
+        let dq = target.quaternion.clone().multiply(ds.startTargetQuat.clone().invert());
+        const rCap = rotDragCaptureRef.current;
+        const rCur = currentPointerRayRef.current;
+        if (rCap && rCur) {
+          const ang = computeFullCircleRotateAngle(
+            rCap.axisWorld,
+            rCap.center,
+            rCap.camDir,
+            rCap.rayStart,
+            rCur,
+            rCap.startHitWorld
+          );
+          if (ang !== null && Number.isFinite(ang)) {
+            dq = new THREE.Quaternion().setFromAxisAngle(rCap.axisWorld, ang);
+            target.quaternion.copy(dq).multiply(ds.startTargetQuat).normalize();
+          }
+        }
         updates = applyGroupTransform(
           ds.positions,
           [ds.centroid.x, ds.centroid.y, ds.centroid.z],
@@ -984,6 +1325,13 @@ export function FFDGizmo({
           [dq.x, dq.y, dq.z, dq.w],
           [1, 1, 1]
         );
+        if (activeIs2dRef.current) {
+          const mf = meridionalFrameRef.current;
+          updates = updates.map((u) => {
+            const [z, r] = mf.project3d(u.position);
+            return { cp_index: u.cp_index, position: mf.to3d(z, Math.max(0, r)) };
+          });
+        }
       } else if (ds.curvActive && ds.curvOrigin && ds.curvBasis && ds.curvStartCenter && ds.curvStartPts) {
         const disp = target.position.clone().sub(ds.startTargetPos);
         const dz = disp.dot(ds.curvBasis.ez);
@@ -1001,14 +1349,27 @@ export function FFDGizmo({
           target.position.y - ds.startTargetPos.y,
           target.position.z - ds.startTargetPos.z
         ];
-        updates = applyGroupTransform(
-          ds.positions,
-          [ds.centroid.x, ds.centroid.y, ds.centroid.z],
-          "translate",
-          deltaPos,
-          [0, 0, 0, 1],
-          [1, 1, 1]
-        );
+        if (activeIs2dRef.current) {
+          const mf = meridionalFrameRef.current;
+          const ezV = new THREE.Vector3(...mf.ez);
+          const erV = new THREE.Vector3(...mf.er);
+          const dV = new THREE.Vector3(deltaPos[0], deltaPos[1], deltaPos[2]);
+          const dz = dV.dot(ezV);
+          const dr = dV.dot(erV);
+          updates = ds.positions.map((item) => {
+            const [z0, r0] = mf.project3d(item.position);
+            return { cp_index: item.cp_index, position: mf.to3d(z0 + dz, Math.max(0, r0 + dr)) };
+          });
+        } else {
+          updates = applyGroupTransform(
+            ds.positions,
+            [ds.centroid.x, ds.centroid.y, ds.centroid.z],
+            "translate",
+            deltaPos,
+            [0, 0, 0, 1],
+            [1, 1, 1]
+          );
+        }
       }
       ds.latestUpdates = updates;
       const scratch = dragCoordsScratchRef.current;
@@ -1040,216 +1401,663 @@ export function FFDGizmo({
       raycaster.setFromCamera(pointer, camera);
     };
 
-    const onPointerDown = (ev: PointerEvent) => {
-      if (ev.button !== 0 || !group.visible || !gizmoActiveRef.current) return;
-      // 1. Direct scale handles take priority when multi-CP box is shown.
-      const handleMeshes = scaleHandleMeshesRef.current;
-      if (handleMeshes.length > 0 && selectedMultiRef.current.length > 1) {
-        toNdc(ev);
-        const hHits = raycaster.intersectObjects(handleMeshes, false);
+      const renderLayerPreview = (
+        info:
+          | { kind: "insert"; axis: number; spanIndex: number; t: number }
+          | { kind: "delete"; axis: number; layerIndex: number }
+          | null
+      ) => {
         const curFfd = ffdRef.current;
-        if (hHits.length > 0 && curFfd) {
-          ev.stopPropagation();
-          const dir = hHits[0].object.userData.scaleDir as Vec3;
-          const b = hHits[0].object.userData.scaleBox as BoxBasis;
-          const pivotLocal: Vec3 = [
-            dir[0] !== 0 ? (dir[0] > 0 ? b.min[0] : b.max[0]) : (b.min[0] + b.max[0]) * 0.5,
-            dir[1] !== 0 ? (dir[1] > 0 ? b.min[1] : b.max[1]) : (b.min[1] + b.max[1]) * 0.5,
-            dir[2] !== 0 ? (dir[2] > 0 ? b.min[2] : b.max[2]) : (b.min[2] + b.max[2]) * 0.5
+        disposeGroupDeep(layerPreviewGroup);
+        if (!info || !curFfd) return;
+        const scratch = getLiveScratch(curFfd);
+        const [nu, nv, nw] = curFfd.n_cp;
+        const nwEff = activeIs2dRef.current ? 1 : nw;
+        const idxOf = (i: number, j: number, k: number) => (k * nv + j) * nu + i;
+        const lerpPt = (i0: number, j0: number, k0: number, i1: number, j1: number, k1: number, t: number): Vec3 => {
+          const p0 = scratch[idxOf(i0, j0, k0)];
+          const p1 = scratch[idxOf(i1, j1, k1)];
+          if (!p0 || !p1) return [0, 0, 0];
+          return [
+            p0[0] + (p1[0] - p0[0]) * t,
+            p0[1] + (p1[1] - p0[1]) * t,
+            p0[2] + (p1[2] - p0[2]) * t
           ];
-          const hitPt = hHits[0].point.clone();
-          const camDir = new THREE.Vector3();
-          camera.getWorldDirection(camDir);
-          const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, hitPt);
-          const scratch = dragCoordsScratchRef.current;
-          const positions = selectedMultiRef.current
-            .filter((i1) => Boolean(scratch[i1 - 1]))
-            .map((i1) => ({ cp_index: i1, position: [scratch[i1 - 1][0], scratch[i1 - 1][1], scratch[i1 - 1][2]] as Vec3 }));
-          isDraggingRef.current = true;
-          dragChangedRef.current = false;
-          const prevOrbitEnabled = orbitControls?.enabled;
-          const prevOrbitEnableRotate = orbitControls?.enableRotate;
-          if (orbitControls) {
-            orbitControls.enabled = false;
-            orbitControls.enableRotate = false;
-          }
-          tcMove.enabled = false;
-          tcRotate.enabled = false;
-          dragStateRef.current = {
-            kind: "scale_handle",
-            editMode: editModeRef.current,
-            prevOrbitEnabled,
-            prevOrbitEnableRotate,
-            centroid: b.origin.clone(),
-            startTargetPos: target.position.clone(),
-            startTargetQuat: target.quaternion.clone(),
-            positions,
-            latestUpdates: positions,
-            curvActive: false,
-            scaleBox: b,
-            scaleDir: dir,
-            scalePivotLocal: pivotLocal,
-            scalePlane: plane,
-            scaleStartWorld: hitPt,
-            scalePointerId: ev.pointerId
+        };
+        const verts: number[] = [];
+        const addEdge = (a: Vec3, b: Vec3) => verts.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+        if (info.kind === "insert") {
+          const { axis, spanIndex, t } = info;
+          const s0 = spanIndex - 1;
+          const s1 = spanIndex;
+          const getPt = (a: number, b: number): Vec3 => {
+            if (axis === 1) return lerpPt(s0, a, b, s1, a, b, t);
+            if (axis === 2) return lerpPt(a, s0, b, a, s1, b, t);
+            return lerpPt(a, b, s0, a, b, s1, t);
           };
+          const na = axis === 1 ? nv : nu;
+          const nb = axis === 3 ? nv : nwEff;
+          for (let a = 0; a < na; a += 1) {
+            for (let b = 0; b < nb; b += 1) {
+              if (a + 1 < na) addEdge(getPt(a, b), getPt(a + 1, b));
+              if (b + 1 < nb) addEdge(getPt(a, b), getPt(a, b + 1));
+            }
+          }
+          const g = new THREE.BufferGeometry();
+          g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(verts), 3));
+          const m = new THREE.LineBasicMaterial({ color: 0x06b6d4, depthTest: false, transparent: true, opacity: 0.95 });
+          const segs = new THREE.LineSegments(g, m);
+          segs.renderOrder = 32;
+          segs.frustumCulled = false;
+          layerPreviewGroup.add(segs);
+        } else {
+          const { axis, layerIndex } = info;
+          const L = layerIndex - 1;
+          const getPt = (a: number, b: number): Vec3 => {
+            const p = axis === 1 ? scratch[idxOf(L, a, b)] : axis === 2 ? scratch[idxOf(a, L, b)] : scratch[idxOf(a, b, L)];
+            return p ?? [0, 0, 0];
+          };
+          const na = axis === 1 ? nv : nu;
+          const nb = axis === 3 ? nv : nwEff;
+          for (let a = 0; a < na; a += 1) {
+            for (let b = 0; b < nb; b += 1) {
+              if (a + 1 < na) addEdge(getPt(a, b), getPt(a + 1, b));
+              if (b + 1 < nb) addEdge(getPt(a, b), getPt(a, b + 1));
+            }
+          }
+          const g = new THREE.BufferGeometry();
+          g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(verts), 3));
+          const m = new THREE.LineBasicMaterial({ color: 0xef4444, depthTest: false, transparent: true, opacity: 0.95 });
+          const segs = new THREE.LineSegments(g, m);
+          segs.renderOrder = 32;
+          segs.frustumCulled = false;
+          layerPreviewGroup.add(segs);
+          const sGeo = new THREE.SphereGeometry(1, 10, 8);
+          const sMat = new THREE.MeshBasicMaterial({ color: 0xef4444, depthTest: false, transparent: true, opacity: 0.8 });
+          const hPx = domElement.clientHeight || 1;
+          for (let a = 0; a < na; a += 1) {
+            for (let b = 0; b < nb; b += 1) {
+              const p = getPt(a, b);
+              const sm = new THREE.Mesh(sGeo, sMat);
+              sm.position.set(p[0], p[1], p[2]);
+              sm.scale.setScalar(Math.max(1e-6, CP_SELECTED_RADIUS_PX * 1.15 * computeWorldPerPx(camera, sm.position, hPx)));
+              sm.renderOrder = 33;
+              sm.frustumCulled = false;
+              layerPreviewGroup.add(sm);
+            }
+          }
+        }
+      };
+
+      const pickNearestLatticeEdge = (clientX: number, clientY: number) => {
+        const curFfd = ffdRef.current;
+        if (!curFfd) return null;
+        const scratch = getLiveScratch(curFfd);
+        const rect = domElement.getBoundingClientRect();
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        const [nu, nv] = curFfd.n_cp;
+        const proj = new THREE.Vector3();
+        const projB = new THREE.Vector3();
+        let bestDist = 18;
+        let best: {
+          axis: number;
+          spanIndex: number;
+          t: number;
+          layerA: number;
+          layerB: number;
+          c0: [number, number, number];
+        } | null = null;
+        for (let e = 0; e < curFfd.edges.length; e += 1) {
+          const [i0, i1] = curFfd.edges[e];
+          const p0 = scratch[i0];
+          const p1 = scratch[i1];
+          if (!p0 || !p1) continue;
+          proj.set(p0[0], p0[1], p0[2]).project(camera);
+          projB.set(p1[0], p1[1], p1[2]).project(camera);
+          const ax = (proj.x * 0.5 + 0.5) * rect.width;
+          const ay = (-proj.y * 0.5 + 0.5) * rect.height;
+          const bx = (projB.x * 0.5 + 0.5) * rect.width;
+          const by = (-projB.y * 0.5 + 0.5) * rect.height;
+          const abx = bx - ax;
+          const aby = by - ay;
+          const ab2 = abx * abx + aby * aby;
+          if (ab2 < 1e-4) continue;
+          const c0: [number, number, number] = [
+            i0 % nu,
+            Math.floor(i0 / nu) % nv,
+            Math.floor(i0 / (nu * nv))
+          ];
+          const c1: [number, number, number] = [
+            i1 % nu,
+            Math.floor(i1 / nu) % nv,
+            Math.floor(i1 / (nu * nv))
+          ];
+          const axIdx = c0[0] !== c1[0] ? 0 : c0[1] !== c1[1] ? 1 : 2;
+          const rawT = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / ab2));
+          const dist = Math.hypot(px - (ax + abx * rawT), py - (ay + aby * rawT));
+          if (dist < bestDist) {
+            bestDist = dist;
+            const lo = Math.min(c0[axIdx], c1[axIdx]);
+            const hi = Math.max(c0[axIdx], c1[axIdx]);
+            const tDir = c0[axIdx] < c1[axIdx] ? rawT : 1 - rawT;
+            const spanIdx = lo + 1;
+            const tSpan = Math.max(0.1, Math.min(0.9, tDir));
+            best = { axis: axIdx + 1, spanIndex: spanIdx, t: tSpan, layerA: lo + 1, layerB: hi + 1, c0 };
+          }
+        }
+        return best;
+      };
+
+      const isAxisDeletable = (axis: number): boolean => {
+        const curFfd = ffdRef.current;
+        if (!curFfd) return false;
+        return (curFfd.n_cp[axis - 1] ?? 1) >= 3;
+      };
+
+      const getNearestOpaqueSurfaceDistance = (): number => {
+        const surfGrp = scene.getObjectByName("surface_group");
+        if (!surfGrp) return Infinity;
+        const opaqueMeshes: THREE.Mesh[] = [];
+        surfGrp.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (!m.isMesh || !m.visible) return;
+          const mat = m.material as THREE.Material & { opacity?: number };
+          if (mat && mat.transparent && (mat.opacity ?? 1) < 0.8) return;
+          opaqueMeshes.push(m);
+        });
+        if (opaqueMeshes.length === 0) return Infinity;
+        const sh = raycaster.intersectObjects(opaqueMeshes, false);
+        return sh.length > 0 ? sh[0].distance : Infinity;
+      };
+
+      const onPointerDown = (ev: PointerEvent) => {
+        const curFfd = ffdRef.current;
+        if (ev.button !== 0 || !group.visible) return;
+        const scratch = curFfd ? getLiveScratch(curFfd) : cpCoordsRef.current;
+        const lMode = layerEditModeRef.current;
+        if (lMode === "insert" || lMode === "delete") {
+          const hit = hoveredLayerRef.current;
+          if (hit) {
+            ev.stopImmediatePropagation();
+            ev.preventDefault();
+            if (hit.kind === "insert") onInsertLayerRef.current?.(hit.axis, hit.spanIndex, hit.t);
+            else onDeleteLayerRef.current?.(hit.axis, hit.layerIndex);
+          }
           return;
         }
-      }
-
-      if (tcMove.dragging || tcMove.axis !== null || tcRotate.dragging || tcRotate.axis !== null) return;
-      toNdc(ev);
-      const hits = raycaster.intersectObjects(spheres, false);
-      if (hits.length > 0) {
-        const idx = hits[0].object.userData.cpIndex1Based as number;
-        const isAdditive = ev.shiftKey || ev.metaKey || ev.ctrlKey;
-        if (isAdditive && onSelectMultiRef.current) {
-          const prev =
-            selectedMultiRef.current.length > 0
-              ? selectedMultiRef.current
-              : selectedRef.current !== null
-                ? [selectedRef.current]
-                : [];
-          const next = prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx];
-          onSelectMultiRef.current(next);
-        } else {
-          onSelectMultiRef.current?.([idx]);
-          onSelectRef.current?.(idx);
+        if (!gizmoActiveRef.current) return;
+        // Capture exact 360-degree rotation reference when clicking a TransformControls rotate ring.
+        if (tcRotate.enabled && tcRotate.axis !== null && !tcMove.dragging) {
+          const axName = tcRotate.axis;
+          if (axName === "X" || axName === "Y" || axName === "Z" || axName === "E") {
+            toNdc(ev);
+            currentPointerRayRef.current = raycaster.ray.clone();
+            const camDir = new THREE.Vector3();
+            camera.getWorldDirection(camDir);
+            const axisWorld = new THREE.Vector3();
+            if (axName === "E") {
+              axisWorld.copy(camDir).negate().normalize();
+            } else {
+              if (axName === "X") axisWorld.set(1, 0, 0);
+              else if (axName === "Y") axisWorld.set(0, 1, 0);
+              else axisWorld.set(0, 0, 1);
+              if (tcRotate.space === "local") axisWorld.applyQuaternion(target.quaternion);
+              axisWorld.normalize();
+            }
+            const center = target.position.clone();
+            const hitPlane =
+              Math.abs(axisWorld.dot(camDir)) > 0.2
+                ? new THREE.Plane().setFromNormalAndCoplanarPoint(axisWorld, center)
+                : new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, center);
+            const hitWorld = new THREE.Vector3();
+            if (raycaster.ray.intersectPlane(hitPlane, hitWorld)) {
+              rotDragCaptureRef.current = {
+                axisWorld,
+                center,
+                camDir,
+                rayStart: raycaster.ray.clone(),
+                startHitWorld: hitWorld
+              };
+            }
+          }
         }
-      }
-    };
-
-    const onWindowPointerMove = (ev: PointerEvent) => {
-      const ds = dragStateRef.current;
-      const curFfd = ffdRef.current;
-      if (!ds || ds.kind !== "scale_handle" || !curFfd || !ds.scaleBox || !ds.scaleDir || !ds.scalePivotLocal || !ds.scalePlane || !ds.scaleStartWorld) {
-        return;
-      }
-      if (ds.scalePointerId !== undefined && ev.pointerId !== ds.scalePointerId) return;
-      toNdc(ev);
-      const curHit = new THREE.Vector3();
-      if (!raycaster.ray.intersectPlane(ds.scalePlane, curHit)) return;
-      dragChangedRef.current = true;
-
-      const b = ds.scaleBox;
-      const piv = ds.scalePivotLocal;
-      const startRel = ds.scaleStartWorld.clone().sub(b.origin);
-      const curRel = curHit.clone().sub(b.origin);
-      const factors: Vec3 = [1, 1, 1];
-      for (let a = 0; a < 3; a += 1) {
-        if (ds.scaleDir[a] === 0) continue;
-        const s0 = startRel.dot(b.axes[a]) - piv[a];
-        const s1 = curRel.dot(b.axes[a]) - piv[a];
-        if (Math.abs(s0) > 1e-6) {
-          factors[a] = Math.max(0.05, Math.min(20, s1 / s0));
+        // 1. Direct scale handles take priority when multi-CP box is shown.
+        const handleMeshes = scaleHandleMeshesRef.current;
+        if (handleMeshes.length > 0 && selectedMultiRef.current.length > 1) {
+          toNdc(ev);
+          const hHits = raycaster.intersectObjects(handleMeshes, false);
+          if (hHits.length > 0 && curFfd) {
+            ev.stopImmediatePropagation();
+            ev.preventDefault();
+            emptyClickRef.current.active = false;
+            const dir = hHits[0].object.userData.scaleDir as Vec3;
+            const b = hHits[0].object.userData.scaleBox as BoxBasis;
+            const pivotLocal: Vec3 = [
+              dir[0] !== 0 ? (dir[0] > 0 ? b.min[0] : b.max[0]) : (b.min[0] + b.max[0]) * 0.5,
+              dir[1] !== 0 ? (dir[1] > 0 ? b.min[1] : b.max[1]) : (b.min[1] + b.max[1]) * 0.5,
+              dir[2] !== 0 ? (dir[2] > 0 ? b.min[2] : b.max[2]) : (b.min[2] + b.max[2]) * 0.5
+            ];
+            const hitPt = hHits[0].point.clone();
+            const camDir = new THREE.Vector3();
+            camera.getWorldDirection(camDir);
+            const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, hitPt);
+            let scaleIds = selectedMultiRef.current.filter((i1) => Boolean(scratch[i1 - 1]));
+            const positions = scaleIds.map((i1) => ({
+              cp_index: i1,
+              position: [scratch[i1 - 1][0], scratch[i1 - 1][1], scratch[i1 - 1][2]] as Vec3
+            }));
+            isDraggingRef.current = true;
+            dragChangedRef.current = false;
+            const prevOrbitEnabled = orbitControls?.enabled;
+            const prevOrbitEnableRotate = orbitControls?.enableRotate;
+            if (orbitControls) {
+              orbitControls.enabled = false;
+              orbitControls.enableRotate = false;
+            }
+            tcMove.enabled = false;
+            tcRotate.enabled = false;
+            dragStateRef.current = {
+              kind: "scale_handle",
+              editMode: editModeRef.current,
+              prevOrbitEnabled,
+              prevOrbitEnableRotate,
+              centroid: b.origin.clone(),
+              startTargetPos: target.position.clone(),
+              startTargetQuat: target.quaternion.clone(),
+              positions,
+              latestUpdates: positions,
+              curvActive: false,
+              scaleBox: b,
+              scaleDir: dir,
+              scalePivotLocal: pivotLocal,
+              scalePlane: plane,
+              scaleStartWorld: hitPt,
+              scalePointerId: ev.pointerId
+            };
+            return;
+          }
         }
-      }
-      const rel = new THREE.Vector3();
-      const updates: Array<{ cp_index: number; position: Vec3 }> = ds.positions.map((item) => {
-        rel.set(item.position[0], item.position[1], item.position[2]).sub(b.origin);
-        const nextPos = b.origin.clone();
+
+        if (tcMove.dragging || tcMove.axis !== null || tcRotate.dragging || tcRotate.axis !== null) return;
+        toNdc(ev);
+        const visibleSpheres = spheres.filter((s) => s.visible);
+        const rawHits = raycaster.intersectObjects(visibleSpheres, false);
+        const opaqueDist = rawHits.length > 0 ? getNearestOpaqueSurfaceDistance() : Infinity;
+        const hits = rawHits.filter((h) => h.distance <= opaqueDist + 1e-4);
+        if (hits.length > 0) {
+          emptyClickRef.current.active = false;
+          const idx = hits[0].object.userData.cpIndex1Based as number;
+          const hasMod = ev.shiftKey || ev.metaKey || ev.ctrlKey;
+          if (hasMod && onSelectMultiRef.current && curFfd) {
+            // Stop propagation so Shift+Click never triggers CadTrackballControls pan.
+            ev.stopImmediatePropagation();
+            const prev =
+              selectedMultiRef.current.length > 0
+                ? selectedMultiRef.current
+                : selectedRef.current !== null
+                  ? [selectedRef.current]
+                  : [];
+            const res = computeCpClickSelection(prev, selectionAnchorRef.current, idx, curFfd.n_cp, {
+              shiftKey: ev.shiftKey,
+              ctrlKey: ev.ctrlKey,
+              metaKey: ev.metaKey
+            });
+            selectionAnchorRef.current = res.anchor;
+            onSelectMultiRef.current(res.selected);
+          } else {
+            selectionAnchorRef.current = idx;
+            onSelectMultiRef.current?.([idx]);
+            onSelectRef.current?.(idx);
+            // Enable direct pointer free-drag on this CP sphere while keeping gizmo anchored.
+            ev.stopImmediatePropagation();
+            const hitPt = hits[0].point.clone();
+            const normal = activeIs2dRef.current
+              ? new THREE.Vector3(...meridionalFrameRef.current.normal)
+              : camera.getWorldDirection(new THREE.Vector3());
+            directDragPendingRef.current = {
+              cpIndex: idx,
+              startClientX: ev.clientX,
+              startClientY: ev.clientY,
+              pointerId: ev.pointerId,
+              plane: new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hitPt),
+              startWorld: hitPt,
+              promoted: false
+            };
+          }
+          return;
+        }
+        if (!ev.shiftKey && !ev.metaKey && !ev.ctrlKey) {
+          emptyClickRef.current = { x: ev.clientX, y: ev.clientY, active: true };
+        }
+      };
+
+      const onWindowPointerMove = (ev: PointerEvent) => {
+        if (rotDragCaptureRef.current) {
+          toNdc(ev);
+          currentPointerRayRef.current = raycaster.ray.clone();
+        }
+        const curFfd = ffdRef.current;
+        const scratch = curFfd ? getLiveScratch(curFfd) : cpCoordsRef.current;
+        const lMode = layerEditModeRef.current;
+        if (lMode === "insert" || lMode === "delete") {
+          if (!group.visible || !curFfd) return;
+          if (lMode === "insert") {
+            const hit = pickNearestLatticeEdge(ev.clientX, ev.clientY);
+            if (hit) {
+              hoveredLayerRef.current = { kind: "insert", axis: hit.axis, spanIndex: hit.spanIndex, t: hit.t };
+              renderLayerPreview(hoveredLayerRef.current);
+              domElement.style.cursor = "crosshair";
+              domElement.dataset.ffdHoverCursor = "1";
+            } else {
+              hoveredLayerRef.current = null;
+              renderLayerPreview(null);
+              if (domElement.dataset.ffdHoverCursor === "1") {
+                delete domElement.dataset.ffdHoverCursor;
+                domElement.style.cursor = "";
+              }
+            }
+          } else {
+            const hit = pickNearestLatticeEdge(ev.clientX, ev.clientY);
+            let delInfo: { kind: "delete"; axis: number; layerIndex: number } | null = null;
+            if (hit) {
+              // In 2D, hovering a horizontal u-edge (axis 1) deletes the horizontal row it belongs to (axis 2),
+              // and hovering a vertical v-edge (axis 2) deletes the vertical column it belongs to (axis 1).
+              const delAxis = activeIs2dRef.current ? (hit.axis === 1 ? 2 : 1) : hit.axis;
+              if (isAxisDeletable(delAxis)) {
+                const layerIndex = activeIs2dRef.current
+                  ? hit.c0[delAxis - 1] + 1
+                  : hit.t < 0.5
+                    ? hit.layerA
+                    : hit.layerB;
+                delInfo = { kind: "delete", axis: delAxis, layerIndex };
+              }
+            }
+            if (!delInfo) {
+              toNdc(ev);
+              const cpH = raycaster.intersectObjects(spheres.filter((s) => s.visible), false);
+              if (cpH.length > 0) {
+                const idx0 = (cpH[0].object.userData.cpIndex1Based as number) - 1;
+                const [nu, nv] = curFfd.n_cp;
+                const coordsIdx = [idx0 % nu, Math.floor(idx0 / nu) % nv, Math.floor(idx0 / (nu * nv))];
+                const delAxes = (activeIs2dRef.current ? [1, 2] : [1, 2, 3]).filter(isAxisDeletable);
+                if (delAxes.length > 0) {
+                  const ax = delAxes[0];
+                  delInfo = { kind: "delete", axis: ax, layerIndex: coordsIdx[ax - 1] + 1 };
+                }
+              }
+            }
+            hoveredLayerRef.current = delInfo;
+            renderLayerPreview(delInfo);
+            if (delInfo) {
+              domElement.style.cursor = "pointer";
+              domElement.dataset.ffdHoverCursor = "1";
+            } else if (domElement.dataset.ffdHoverCursor === "1") {
+              delete domElement.dataset.ffdHoverCursor;
+              domElement.style.cursor = "";
+            }
+          }
+          return;
+        }
+        // Check pending direct CP drag promotion.
+        const pend = directDragPendingRef.current;
+        if (pend && !pend.promoted && curFfd && ev.pointerId === pend.pointerId) {
+          if (Math.hypot(ev.clientX - pend.startClientX, ev.clientY - pend.startClientY) >= 4) {
+            pend.promoted = true;
+            const p0 = scratch[pend.cpIndex - 1];
+            if (p0) {
+              const positions = [{ cp_index: pend.cpIndex, position: [p0[0], p0[1], p0[2]] as Vec3 }];
+              isDraggingRef.current = true;
+              dragChangedRef.current = false;
+              const prevOrbitEnabled = orbitControls?.enabled;
+              const prevOrbitEnableRotate = orbitControls?.enableRotate;
+              if (orbitControls) {
+                orbitControls.enabled = false;
+                orbitControls.enableRotate = false;
+              }
+              tcMove.enabled = false;
+              tcRotate.enabled = false;
+              dragStateRef.current = {
+                kind: "direct_cp",
+                editMode: editModeRef.current,
+                prevOrbitEnabled,
+                prevOrbitEnableRotate,
+                centroid: new THREE.Vector3(p0[0], p0[1], p0[2]),
+                startTargetPos: target.position.clone(),
+                startTargetQuat: target.quaternion.clone(),
+                positions,
+                latestUpdates: positions,
+                curvActive: false,
+                directPlane: pend.plane,
+                directStartWorld: pend.startWorld,
+                directPointerId: pend.pointerId
+              };
+            }
+          }
+        }
+        const ds = dragStateRef.current;
+        if (!ds) {
+          if (group.visible && gizmoActiveRef.current && !isDraggingRef.current) {
+            toNdc(ev);
+            const hMeshes = scaleHandleMeshesRef.current;
+            if (hMeshes.length > 0 && selectedMultiRef.current.length > 1) {
+              const hh = raycaster.intersectObjects(hMeshes, false);
+              if (hh.length > 0) {
+                hoveredHandleRef.current = hMeshes.indexOf(hh[0].object as THREE.Mesh);
+                hoveredCpRef.current = null;
+                domElement.style.cursor = "nwse-resize";
+                domElement.dataset.ffdHoverCursor = "1";
+                return;
+              }
+            }
+            hoveredHandleRef.current = null;
+            if (tcMove.axis !== null || tcRotate.axis !== null) {
+              hoveredCpRef.current = null;
+              domElement.style.cursor = "grab";
+              domElement.dataset.ffdHoverCursor = "1";
+              return;
+            }
+            const rawCpH = raycaster.intersectObjects(spheres.filter((s) => s.visible), false);
+            const opaqueDistH = rawCpH.length > 0 ? getNearestOpaqueSurfaceDistance() : Infinity;
+            const cpH = rawCpH.filter((h) => h.distance <= opaqueDistH + 1e-4);
+            if (cpH.length > 0) {
+              hoveredCpRef.current = cpH[0].object.userData.cpIndex1Based as number;
+              domElement.style.cursor = "grab";
+              domElement.dataset.ffdHoverCursor = "1";
+              return;
+            }
+            if (hoveredCpRef.current !== null || domElement.dataset.ffdHoverCursor === "1") {
+              hoveredCpRef.current = null;
+              delete domElement.dataset.ffdHoverCursor;
+              domElement.style.cursor = "";
+            }
+          }
+          return;
+        }
+        if (ds.kind === "direct_cp" && curFfd && ds.directPlane && ds.directStartWorld) {
+          if (ds.directPointerId !== undefined && ev.pointerId !== ds.directPointerId) return;
+          toNdc(ev);
+          const curHit = new THREE.Vector3();
+          if (!raycaster.ray.intersectPlane(ds.directPlane, curHit)) return;
+          dragChangedRef.current = true;
+          const dV = curHit.clone().sub(ds.directStartWorld);
+          let updates: Array<{ cp_index: number; position: Vec3 }>;
+          if (activeIs2dRef.current) {
+            const mf = meridionalFrameRef.current;
+            const dz = dV.dot(new THREE.Vector3(...mf.ez));
+            const dr = dV.dot(new THREE.Vector3(...mf.er));
+            const [z0, r0] = mf.project3d(ds.positions[0].position);
+            updates = [{ cp_index: ds.positions[0].cp_index, position: mf.to3d(z0 + dz, Math.max(0, r0 + dr)) }];
+          } else {
+            const bp = ds.positions[0].position;
+            updates = [{ cp_index: ds.positions[0].cp_index, position: [bp[0] + dV.x, bp[1] + dV.y, bp[2] + dV.z] }];
+          }
+          ds.latestUpdates = updates;
+          for (const u of updates) {
+            const i0 = u.cp_index - 1;
+            if (scratch[i0]) {
+              scratch[i0][0] = u.position[0];
+              scratch[i0][1] = u.position[1];
+              scratch[i0][2] = u.position[2];
+            }
+          }
+          target.position.set(updates[0].position[0], updates[0].position[1], updates[0].position[2]);
+          refreshVisualsFromScratch(curFfd);
+          return;
+        }
+        if (ds.kind !== "scale_handle" || !curFfd || !ds.scaleBox || !ds.scaleDir || !ds.scalePivotLocal || !ds.scalePlane || !ds.scaleStartWorld) {
+          return;
+        }
+        if (ds.scalePointerId !== undefined && ev.pointerId !== ds.scalePointerId) return;
+        toNdc(ev);
+        const curHit = new THREE.Vector3();
+        if (!raycaster.ray.intersectPlane(ds.scalePlane, curHit)) return;
+        dragChangedRef.current = true;
+
+        const b = ds.scaleBox;
+        const piv = ds.scalePivotLocal;
+        const startRel = ds.scaleStartWorld.clone().sub(b.origin);
+        const curRel = curHit.clone().sub(b.origin);
+        const factors: Vec3 = [1, 1, 1];
         for (let a = 0; a < 3; a += 1) {
-          const coord = piv[a] + (rel.dot(b.axes[a]) - piv[a]) * factors[a];
-          nextPos.addScaledVector(b.axes[a], coord);
+          if (ds.scaleDir[a] === 0) continue;
+          const s0 = startRel.dot(b.axes[a]) - piv[a];
+          const s1 = curRel.dot(b.axes[a]) - piv[a];
+          if (Math.abs(s0) > 1e-6) {
+            factors[a] = Math.max(0.05, Math.min(20, s1 / s0));
+          }
         }
-        return { cp_index: item.cp_index, position: [nextPos.x, nextPos.y, nextPos.z] };
-      });
-      ds.latestUpdates = updates;
-      const scratch = dragCoordsScratchRef.current;
-      for (const u of updates) {
-        const i0 = u.cp_index - 1;
-        if (scratch[i0]) {
-          scratch[i0][0] = u.position[0];
-          scratch[i0][1] = u.position[1];
-          scratch[i0][2] = u.position[2];
+        const rel = new THREE.Vector3();
+        const updates: Array<{ cp_index: number; position: Vec3 }> = ds.positions.map((item) => {
+          rel.set(item.position[0], item.position[1], item.position[2]).sub(b.origin);
+          const nextPos = b.origin.clone();
+          for (let a = 0; a < 3; a += 1) {
+            const coord = piv[a] + (rel.dot(b.axes[a]) - piv[a]) * factors[a];
+            nextPos.addScaledVector(b.axes[a], coord);
+          }
+          return { cp_index: item.cp_index, position: [nextPos.x, nextPos.y, nextPos.z] };
+        });
+        ds.latestUpdates = updates;
+        for (const u of updates) {
+          const i0 = u.cp_index - 1;
+          if (scratch[i0]) {
+            scratch[i0][0] = u.position[0];
+            scratch[i0][1] = u.position[1];
+            scratch[i0][2] = u.position[2];
+          }
         }
-      }
-      refreshVisualsFromScratch(curFfd);
-    };
+        refreshVisualsFromScratch(curFfd);
+      };
 
-    const onWindowPointerUp = () => {
-      if (dragStateRef.current?.kind === "scale_handle") {
-        endTcDrag();
-      }
-    };
+      const onWindowPointerUp = (ev: PointerEvent) => {
+        directDragPendingRef.current = null;
+        if (dragStateRef.current?.kind === "scale_handle" || dragStateRef.current?.kind === "direct_cp") {
+          endTcDrag();
+          return;
+        }
+        if (emptyClickRef.current.active) {
+          const dx = ev.clientX - emptyClickRef.current.x;
+          const dy = ev.clientY - emptyClickRef.current.y;
+          emptyClickRef.current.active = false;
+          if (Math.hypot(dx, dy) < 4 && !tcMove.dragging && !tcRotate.dragging) {
+            selectionAnchorRef.current = null;
+            onSelectMultiRef.current?.([]);
+          }
+        }
+      };
 
-    // Capture phase ensures gizmo/handle hits block CadTrackballControls before rotate starts.
-    domElement.addEventListener("pointerdown", onPointerDown, { capture: true });
-    window.addEventListener("pointermove", onWindowPointerMove);
-    window.addEventListener("pointerup", onWindowPointerUp);
-    window.addEventListener("pointercancel", onWindowPointerUp);
+      domElement.addEventListener("pointerdown", onPointerDown, { capture: true });
+      window.addEventListener("pointermove", onWindowPointerMove, { capture: true });
+      window.addEventListener("pointerup", onWindowPointerUp, { capture: true });
+      window.addEventListener("pointercancel", onWindowPointerUp);
 
-    let rafId = 0;
-    const scaleLoop = () => {
-      if (group.visible) {
+      const updateScreenScales = () => {
+        if (!group.visible) return;
         const hPx = domElement.clientHeight || 1;
         const selIdx = selectedRef.current;
         const multiSet = selectedMultiRef.current;
+        const hovCp = hoveredCpRef.current;
+        const hovH = hoveredHandleRef.current;
         for (let i = 0; i < spheres.length; i += 1) {
           const s = spheres[i];
+          if (!s.visible) continue;
           const wpp = computeWorldPerPx(camera, s.position, hPx);
           const isPicked = selIdx === i + 1 || multiSet.includes(i + 1);
-          s.scale.setScalar(Math.max(1e-6, (isPicked ? CP_SELECTED_RADIUS_PX : CP_RADIUS_PX) * wpp));
+          const isHov = hovCp === i + 1;
+          const basePx = isPicked ? CP_SELECTED_RADIUS_PX : CP_RADIUS_PX;
+          s.scale.setScalar(Math.max(1e-6, basePx * (isHov ? 1.28 : 1.0) * wpp));
         }
         const hMeshes = scaleHandleMeshesRef.current;
         for (let i = 0; i < hMeshes.length; i += 1) {
           const hm = hMeshes[i];
           const wpp = computeWorldPerPx(camera, hm.position, hPx);
-          hm.scale.setScalar(Math.max(1e-6, HANDLE_RADIUS_PX * wpp));
+          hm.scale.setScalar(Math.max(1e-6, HANDLE_RADIUS_PX * (hovH === i ? 1.35 : 1.0) * wpp));
         }
+      };
+      updateScreenScales();
+      let rafId = 0;
+      const prSet = preRenderCallbacksRef.current;
+      if (prSet) {
+        prSet.add(updateScreenScales);
+      } else {
+        const scaleLoop = () => {
+          updateScreenScales();
+          rafId = window.requestAnimationFrame(scaleLoop);
+        };
+        rafId = window.requestAnimationFrame(scaleLoop);
       }
-      rafId = window.requestAnimationFrame(scaleLoop);
-    };
-    rafId = window.requestAnimationFrame(scaleLoop);
+      group.userData = { ...group.userData, updateScreenScales };
 
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      const activeDs = dragStateRef.current;
-      dragStateRef.current = null;
-      if (orbitControls && activeDs) {
-        if (activeDs.prevOrbitEnabled !== undefined) orbitControls.enabled = activeDs.prevOrbitEnabled;
-        if (activeDs.prevOrbitEnableRotate !== undefined) {
-          orbitControls.enableRotate = activeDs.prevOrbitEnableRotate;
+      return () => {
+        if (prSet) prSet.delete(updateScreenScales);
+        if (rafId) window.cancelAnimationFrame(rafId);
+        const activeDs = dragStateRef.current;
+        dragStateRef.current = null;
+        if (orbitControls && activeDs) {
+          if (activeDs.prevOrbitEnabled !== undefined) orbitControls.enabled = activeDs.prevOrbitEnabled;
+          if (activeDs.prevOrbitEnableRotate !== undefined) {
+            orbitControls.enableRotate = activeDs.prevOrbitEnableRotate;
+          }
         }
-      }
-      domElement.removeEventListener("pointerdown", onPointerDown, { capture: true });
-      window.removeEventListener("pointermove", onWindowPointerMove);
-      window.removeEventListener("pointerup", onWindowPointerUp);
-      window.removeEventListener("pointercancel", onWindowPointerUp);
-      tcMove.removeEventListener("dragging-changed", onMoveDrag);
-      tcRotate.removeEventListener("dragging-changed", onRotDrag);
-      tcMove.removeEventListener("objectChange", onObjectChange);
-      tcRotate.removeEventListener("objectChange", onObjectChange);
-      tcMove.detach();
-      tcRotate.detach();
-      tcMove.dispose();
-      tcRotate.dispose();
-      disposeGroupDeep(triadGroup);
-      disposeGroupDeep(selBoxGroup);
-      scene.remove(moveHelper);
-      scene.remove(rotHelper);
-      scene.remove(target);
-      scene.remove(group);
-      lineGeo.dispose();
-      lineMat.dispose();
-      for (const og of outlineGeos) og.dispose();
-      outlineMat.dispose();
-      sphereGeo.dispose();
-      for (const s of spheres) (s.material as THREE.Material).dispose();
-      groupRef.current = null;
-      linesRef.current = null;
-      outlineLinesRef.current = [];
-      outlineMatRef.current = null;
-      triadGroupRef.current = null;
-      selBoxGroupRef.current = null;
-      scaleHandleMeshesRef.current = [];
-      spheresRef.current = [];
-      tcMoveRef.current = null;
-      tcRotateRef.current = null;
-      moveHelperRef.current = null;
-      rotHelperRef.current = null;
-      targetRef.current = null;
-    };
+        domElement.removeEventListener("pointerdown", onPointerDown, { capture: true });
+        window.removeEventListener("pointermove", onWindowPointerMove, { capture: true });
+        window.removeEventListener("pointerup", onWindowPointerUp, { capture: true });
+        window.removeEventListener("pointercancel", onWindowPointerUp);
+        tcMove.removeEventListener("dragging-changed", onMoveDrag);
+        tcRotate.removeEventListener("dragging-changed", onRotDrag);
+        tcMove.removeEventListener("objectChange", onObjectChange);
+        tcRotate.removeEventListener("objectChange", onObjectChange);
+        tcMove.detach();
+        tcRotate.detach();
+        tcMove.dispose();
+        tcRotate.dispose();
+        disposeGroupDeep(selBoxGroup);
+        disposeGroupDeep(layerPreviewGroup);
+        scene.remove(moveHelper);
+        scene.remove(rotHelper);
+        scene.remove(target);
+        scene.remove(group);
+        lineGeo.dispose();
+        lineMat.dispose();
+        for (const og of outlineGeos) og.dispose();
+        outlineMat.dispose();
+        sphereGeo.dispose();
+        for (const s of spheres) (s.material as THREE.Material).dispose();
+        delete domElement.dataset.ffdHoverCursor;
+        layerPreviewGroupRef.current = null;
+        groupRef.current = null;
+        linesRef.current = null;
+        outlineLinesRef.current = [];
+        outlineMatRef.current = null;
+        selBoxGroupRef.current = null;
+        scaleHandleMeshesRef.current = [];
+        spheresRef.current = [];
+        tcMoveRef.current = null;
+        tcRotateRef.current = null;
+        moveHelperRef.current = null;
+        rotHelperRef.current = null;
+        targetRef.current = null;
+      };
   }, [
     scene,
     camera,
@@ -1258,15 +2066,15 @@ export function FFDGizmo({
     activeBlock?.name,
     activeBlock?.cp_coords0.length,
     activeBlock?.n_cp.join(","),
-    activeBlock?.edges.length
+    activeBlock?.edges.length,
+    activeIs2d
   ]);
 
-  // Update CP spheres, lattice, B-spline outlines, (i,j,k) triad, selection box, and gizmo attachments.
+  // Update CP spheres, lattice, B-spline outlines, selection box, and gizmo attachments.
   useEffect(() => {
     const group = groupRef.current;
     const lines = linesRef.current;
     const spheres = spheresRef.current;
-    const triadGroup = triadGroupRef.current;
     const selBoxGroup = selBoxGroupRef.current;
     if (!group || !lines || !activeBlock) return;
 
@@ -1279,11 +2087,21 @@ export function FFDGizmo({
     const outlineLines = outlineLinesRef.current;
     const outlineMat = outlineMatRef.current;
     if (outlineMat) outlineMat.color.setHex(isBaseline ? 0x0d9488 : 0x0284c7);
-    dragCoordsScratchRef.current = coords.map((p) => [p[0], p[1], p[2]]);
+    if (!isDraggingRef.current) {
+      dragCoordsScratchRef.current = coords.map((p) => [p[0], p[1], p[2]]);
+    }
 
+    const outlineSamples2d = activeIs2d ? Math.max(64, (activeBlock.n_cp[0] - 1) * 16) : OUTLINE_SAMPLES_3D;
     const liveCurves =
       showBsplineOutline && coords.length > 0
-        ? sample3DBlockBoundaryCurves(coords, activeBlock.n_cp, activeBlock.degrees, OUTLINE_SAMPLES_3D)
+        ? activeIs2d
+          ? sample2DBlockBoundaryCurves(
+              coords.map((p) => meridionalFrame.project3d(p)),
+              [activeBlock.n_cp[0], activeBlock.n_cp[1]],
+              [activeBlock.degrees[0], activeBlock.degrees[1]],
+              outlineSamples2d
+            ).map((c) => c.map(([z, r]) => meridionalFrame.to3d(z, r)))
+          : sample3DBlockBoundaryCurves(coords, activeBlock.n_cp, activeBlock.degrees, OUTLINE_SAMPLES_3D)
         : [];
     lineMat.opacity = liveCurves.length > 0 ? 0.58 : 0.78;
     if (liveCurves.length > 0) writeCurveLines(outlineLines, liveCurves);
@@ -1296,6 +2114,7 @@ export function FFDGizmo({
       spheres[i].position.set(p[0], p[1], p[2]);
       const mat = spheres[i].material as THREE.MeshStandardMaterial;
       const idx1 = i + 1;
+      spheres[i].visible = true;
       const isSelected = selectedCpIndex === idx1 || multiSet.has(idx1);
       const isMulti = multiSet.size > 1 && multiSet.has(idx1);
       const status = cpStatusMap?.[idx1];
@@ -1318,15 +2137,15 @@ export function FFDGizmo({
       } else if (selectedCpIndex === idx1) {
         mat.color.setHex(0xf97316);
         mat.emissive.setHex(0x9a3412);
-        mat.emissiveIntensity = 0.45;
+        mat.emissiveIntensity = 0.5;
       } else if (isMulti) {
-        mat.color.setHex(0x06b6d4);
-        mat.emissive.setHex(0x155e75);
-        mat.emissiveIntensity = 0.4;
+        mat.color.setHex(0xe879f9);
+        mat.emissive.setHex(0x86198f);
+        mat.emissiveIntensity = 0.45;
       } else {
-        mat.color.setHex(0x2563eb);
-        mat.emissive.setHex(0x1e3a8a);
-        mat.emissiveIntensity = 0.25;
+        mat.color.setHex(0xfacc15);
+        mat.emissive.setHex(0x854d0e);
+        mat.emissiveIntensity = 0.3;
       }
     }
 
@@ -1346,15 +2165,7 @@ export function FFDGizmo({
       arr[off + 5] = p1[2];
     }
     posAttr.needsUpdate = true;
-
-    // Update cached local (i, j, k) triad anchored at CP(0, 0, 0).
-    if (triadGroup && typeof triadGroup.userData.updateTriad === "function") {
-      (triadGroup.userData.updateTriad as (c: Vec3[], f: FFDInfo, s: boolean) => void)(
-        coords,
-        activeBlock,
-        visible
-      );
-    }
+    lines.geometry.computeBoundingSphere();
 
     // Rebuild multi-CP selection wireframe box + direct face/corner scale handles.
     const validMulti = (selectedCpIndices ?? []).filter((idx1) => Boolean(coords[idx1 - 1]));
@@ -1371,62 +2182,17 @@ export function FFDGizmo({
           depthWrite: false
         });
 
-        if (isCurvilinearParamSpace && selectionBoxMode === "local" && cylindricalFrame) {
-          const orig = new THREE.Vector3(...cylindricalFrame.origin);
-          const basis = orthonormalBasisFromAxis(cylindricalFrame.axis);
-          let zMin = Infinity, zMax = -Infinity, rMin = Infinity, rMax = -Infinity;
-          const thetas = selPts.map((p) => {
-            const cf = cylindricalLocalFrame(p, orig, basis);
-            if (cf.z < zMin) zMin = cf.z;
-            if (cf.z > zMax) zMax = cf.z;
-            if (cf.r < rMin) rMin = cf.r;
-            if (cf.r > rMax) rMax = cf.r;
-            return cf.theta;
-          });
-          // Unwrap angles around first angle to keep arc tight across +/-pi.
-          const tRef = thetas[0];
-          let tMin = 0, tMax = 0;
-          for (const th of thetas) {
-            let dt = th - tRef;
-            while (dt > Math.PI) dt -= 2 * Math.PI;
-            while (dt < -Math.PI) dt += 2 * Math.PI;
-            if (dt < tMin) tMin = dt;
-            if (dt > tMax) tMax = dt;
-          }
-          const addSeg = (pts: THREE.Vector3[]) => {
-            const g = new THREE.BufferGeometry().setFromPoints(pts);
-            selBoxGroup.add(new THREE.Line(g, boxMat));
-          };
-          for (const z of [zMin, zMax]) {
-            for (const r of [rMin, rMax]) {
-              const arc: THREE.Vector3[] = [];
-              for (let s = 0; s <= ARC_SEGMENTS; s += 1) {
-                const th = tRef + tMin + ((tMax - tMin) * s) / ARC_SEGMENTS;
-                arc.push(cylToWorld(orig, basis, z, r, th));
-              }
-              addSeg(arc);
-              if (r === rMin) {
-                addSeg([cylToWorld(orig, basis, z, rMin, tRef + tMin), cylToWorld(orig, basis, z, rMax, tRef + tMin)]);
-                addSeg([cylToWorld(orig, basis, z, rMin, tRef + tMax), cylToWorld(orig, basis, z, rMax, tRef + tMax)]);
-              }
-            }
-          }
-          for (const r of [rMin, rMax]) {
-            for (const dt of [tMin, tMax]) {
-              addSeg([cylToWorld(orig, basis, zMin, r, tRef + dt), cylToWorld(orig, basis, zMax, r, tRef + dt)]);
-            }
-          }
-        } else {
-          const edgeVerts: number[] = [];
-          for (const [a, b] of BOX_EDGES) {
-            const pa = boxCornerWorld(box, a[0], a[1], a[2]);
-            const pb = boxCornerWorld(box, b[0], b[1], b[2]);
-            edgeVerts.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
-          }
-          const eg = new THREE.BufferGeometry();
-          eg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(edgeVerts), 3));
-          selBoxGroup.add(new THREE.LineSegments(eg, boxMat));
+        const edgeVerts: number[] = [];
+        for (const [a, b] of BOX_EDGES) {
+          const pa = boxCornerWorld(box, a[0], a[1], a[2]);
+          const pb = boxCornerWorld(box, b[0], b[1], b[2]);
+          edgeVerts.push(pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
         }
+        const eg = new THREE.BufferGeometry();
+        eg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(edgeVerts), 3));
+        const boxSegs = new THREE.LineSegments(eg, boxMat);
+        boxSegs.frustumCulled = false;
+        selBoxGroup.add(boxSegs);
 
         if (gizmoActive) {
           const spans: Vec3 = [
@@ -1442,13 +2208,34 @@ export function FFDGizmo({
           );
           if (activeHandles.length > 0) {
             const hGeo = new THREE.BoxGeometry(1, 1, 1);
-            const hMatFace = new THREE.MeshBasicMaterial({ color: 0x06b6d4 });
-            const hMatCorner = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+            const hMatFace = new THREE.MeshBasicMaterial({
+              color: 0x06b6d4,
+              depthTest: false,
+              depthWrite: false,
+              transparent: true,
+              opacity: 0.96
+            });
+            const hMatCorner = new THREE.MeshBasicMaterial({
+              color: 0xf97316,
+              depthTest: false,
+              depthWrite: false,
+              transparent: true,
+              opacity: 0.96
+            });
             const created: THREE.Mesh[] = [];
+            const hPxInit = domElement?.clientHeight || 1;
             for (const dir of activeHandles) {
               const isFace = Math.abs(dir[0]) + Math.abs(dir[1]) + Math.abs(dir[2]) === 1;
               const hm = new THREE.Mesh(hGeo, isFace ? hMatFace : hMatCorner);
               hm.position.copy(boxCornerWorld(box, dir[0], dir[1], dir[2]));
+              // Immediately scale to screen-pixel size on creation (zero 1-frame 1m orange flash!).
+              if (camera) {
+                const wppInit = computeWorldPerPx(camera, hm.position, hPxInit);
+                hm.scale.setScalar(Math.max(1e-6, HANDLE_RADIUS_PX * wppInit));
+              } else {
+                hm.scale.setScalar(1e-4);
+              }
+              hm.renderOrder = 30;
               hm.userData = { scaleDir: dir, scaleBox: box };
               selBoxGroup.add(hm);
               created.push(hm);
@@ -1473,6 +2260,7 @@ export function FFDGizmo({
             ? [selectedCpIndex]
             : [];
       if (visible && gizmoActive && idxs.length > 0) {
+        showXYPlaneRef.current = !activeIs2d || idxs.length > 1;
         if (!isDraggingRef.current) {
           const c = new THREE.Vector3();
           for (const i1 of idxs) {
@@ -1483,17 +2271,19 @@ export function FFDGizmo({
           }
           c.multiplyScalar(1 / idxs.length);
           target.position.copy(c);
-          if (isCurvilinearParamSpace && cylindricalFrame) {
-            const cf = cylindricalLocalFrame(
-              c,
-              new THREE.Vector3(...cylindricalFrame.origin),
-              orthonormalBasisFromAxis(cylindricalFrame.axis)
+          if (activeIs2d) {
+            const mMat = new THREE.Matrix4().makeBasis(
+              new THREE.Vector3(...meridionalFrame.ez),
+              new THREE.Vector3(...meridionalFrame.er),
+              new THREE.Vector3(...meridionalFrame.normal)
             );
-            target.quaternion.copy(cf.quat);
+            target.quaternion.setFromRotationMatrix(mMat);
             tcMove.setSpace("local");
+            tcMove.showZ = false;
           } else {
             target.quaternion.identity();
             tcMove.setSpace("world");
+            tcMove.showZ = true;
           }
           target.scale.set(1, 1, 1);
         }
@@ -1501,6 +2291,17 @@ export function FFDGizmo({
         moveHelper.visible = true;
         tcMove.enabled = true;
         if (idxs.length > 1) {
+          if (activeIs2d) {
+            tcRotate.setSpace("local");
+            tcRotate.showX = false;
+            tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else {
+            tcRotate.setSpace("world");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
+            tcRotate.showZ = true;
+          }
           tcRotate.attach(target);
           rotHelper.visible = true;
           tcRotate.enabled = true;
@@ -1518,12 +2319,21 @@ export function FFDGizmo({
         tcRotate.enabled = false;
       }
     }
+    if (layerEditMode === "none" && layerPreviewGroupRef.current) {
+      disposeGroupDeep(layerPreviewGroupRef.current);
+      hoveredLayerRef.current = null;
+    }
+    if (typeof group.userData.updateScreenScales === "function") {
+      (group.userData.updateScreenScales as () => void)();
+    }
   }, [
     scene,
     camera,
     domElement,
     activeBlock,
     activeLiveCoords,
+    activeIs2d,
+    meridionalFrame,
     showBsplineOutline,
     selectionBoxMode,
     cylindricalFrame,
@@ -1533,7 +2343,8 @@ export function FFDGizmo({
     cpStatusMap,
     ffdEditMode,
     selectedCpIndex,
-    selectedCpIndices
+    selectedCpIndices,
+    layerEditMode
   ]);
 
   return null;

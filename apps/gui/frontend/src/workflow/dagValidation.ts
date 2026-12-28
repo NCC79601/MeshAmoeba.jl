@@ -105,6 +105,13 @@ export function validateConnection(
     };
   }
 
+  if (dstNode.type === "define_2d_ffd" && dstPort.kind === "ffd") {
+    return {
+      valid: false,
+      reason: "2D meridional FFD blocks must be root nodes and cannot accept a parent FFD input."
+    };
+  }
+
   const duplicate = edges.some(
     (e) =>
       e.source === candidate.source &&

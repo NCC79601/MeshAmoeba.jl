@@ -20,8 +20,8 @@ end
 """
     SurfaceConstraintConfig
 
-Immutable ordered specification for a boundary/surface constraint (`:mirrored_cp`,
-`:plane_projection`, `:endwall_projection`, or `:mixing_plane`).
+Immutable ordered specification for a post-FFD surface/control-point constraint
+(`:mirrored_cp` or `:plane_projection`).
 """
 struct SurfaceConstraintConfig
     name::String
@@ -43,9 +43,7 @@ const _VALID_DV_KEYS = Set([
     "name", "type", "target_indices", "components", "origin", "axis", "direction",
     "ref_axis", "scale", "scale_mask", "bounds"
 ])
-const _VALID_SC_KINDS = Set([
-    :mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane
-])
+const _VALID_SC_KINDS = Set([:mirrored_cp, :plane_projection])
 const _VALID_SC_KEYS = Set([
     "name", "type", "patches", "src_indices", "mirror_indices", "clamped_indices",
     "node_indices", "origin", "normal", "ref_plane"
@@ -261,9 +259,7 @@ end
     build_planar_constraint(cfg::SurfaceConstraintConfig; ref_registry = nothing) -> AbstractBoundaryConstraint
 
 Construct a planar runtime constraint (`MirroredCPConstraint` or
-`PlaneProjectionConstraint`) from `cfg`. Turbomachinery curve constraints
-(`:endwall_projection`, `:mixing_plane`) are constructed via their respective
-turbomachinery constructors.
+`PlaneProjectionConstraint`) from `cfg`.
 """
 function build_planar_constraint(
         cfg::SurfaceConstraintConfig;
@@ -287,7 +283,5 @@ function build_planar_constraint(
     elseif cfg.kind == :plane_projection
         return PlaneProjectionConstraint(cfg.name, cfg.node_indices, plane)
     end
-    throw(
-        ConfigError("Constraint kind `:$(cfg.kind)` requires a turbomachinery curve constructor.")
-    )
+    throw(ConfigError("Unsupported surface constraint kind `:$(cfg.kind)`."))
 end

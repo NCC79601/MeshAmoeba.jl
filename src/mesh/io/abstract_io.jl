@@ -441,9 +441,25 @@ function _apply_patch_aliases(
     # Then insert configured patches (zero-copy rename for 1 source, union for >1, Venn atoms).
     for (alias_name, srcs, atoms) in patch_specs
         if !isempty(atoms)
-            aliased[alias_name] = _build_atom_patch(
+            patch = _build_atom_patch(
                 alias_name, zone, atoms, raw_sets4, raw_setsp
             )
+            if n_faces(patch) == 0
+                atom_desc = join(
+                    ["include=[$(join(a.include_all, ", "))]" *
+                     (isempty(a.exclude_any) ? "" :
+                      " exclude=[$(join(a.exclude_any, ", "))]")
+                     for a in atoms],
+                    "; "
+                )
+                error(
+                    "Configured `cgns_atoms` patch \"$alias_name\" in zone \"$(zcfg.name)\" " *
+                    "matched 0 faces ($atom_desc). Note that multiple patches inside one " *
+                    "`include` list denote intersection (faces present in all listed patches); " *
+                    "to form a union, list separate items under `cgns_atoms`."
+                )
+            end
+            aliased[alias_name] = patch
         elseif length(srcs) == 1
             patch = zone.patches[srcs[1]]
             aliased[alias_name] = if patch.name == alias_name

@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+import { Line2 } from "three/examples/jsm/lines/Line2.js";
+import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
+import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { CadTrackballControls } from "./CadTrackballControls";
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-mesh-bvh";
 import type {
   Ffd2dPreviewData,
+  PeriodicGhostPreview,
   SceneViewProps,
   SelectedPatchRef,
   ThemeMode,
@@ -15,27 +19,22 @@ import type {
 import { getPatchVisibility, isItemHidden } from "../state/store";
 import { FFDGizmo } from "./FFDGizmo";
 import { ViewCube } from "./ViewCube";
+import { deform2DMeridionalCurve, meridionalFrameFromAxis } from "./bsplineEval";
 
 // Wire three-mesh-bvh acceleration once on module load.
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-const ROLE_COLORS_LIGHT: Record<string, number> = {
-  moving: 0xe8641b, // Vivid Deforming Orange
-  fixed: 0xcbd5e1, // Mist Grey
-  free: 0x60a5fa, // Sky Blue
-  periodic: 0x8b5cf6, // Violet
-  symmetry: 0xf59e0b // Amber
-};
+import { getPatchKindColor } from "../theme/cadTheme";
 
-const ROLE_COLORS_DARK: Record<string, number> = {
-  moving: 0xfb923c, // Vivid Deforming Amber-Orange
-  fixed: 0x475569,
-  free: 0x38bdf8,
-  periodic: 0xa78bfa,
-  symmetry: 0xfbbf24
-};
+function patchKindColorHex(kind: string, motion: string, theme: ThemeMode): number {
+  const css = getPatchKindColor(kind, motion, theme);
+  if (kind === "boundary" && motion === "fixed" && theme === "light") return 0xcbd5e1;
+  if (kind === "boundary" && motion === "fixed" && theme === "dark") return 0x475569;
+  if (kind === "boundary" && motion === "free" && theme === "light") return 0x60a5fa;
+  return parseInt(css.replace("#", ""), 16);
+}
 
 const PATCH_PALETTE_LIGHT: number[] = [
   0x3b82f6, // Blue
@@ -206,12 +205,26 @@ function computeWorldPerPx(camera: THREE.Camera, point: THREE.Vector3, heightPx:
   return (oCam.top - oCam.bottom) / (Math.max(1e-5, oCam.zoom) * h);
 }
 
+export function computeAdaptiveClipPlanes(
+  targetDist: number,
+  distToCenter: number,
+  radius: number
+): { near: number; far: number } {
+  const td = Math.max(1e-4, targetDist);
+  const r = Math.max(1e-3, radius);
+  const safeNearFromSphere = distToCenter - r * 2.5;
+  const near = Math.max(r * 1e-4, Math.min(td * 0.25, Math.max(td * 0.02, safeNearFromSphere)));
+  const far = Math.max(near * 20, distToCenter + r * 4.0, td * 10);
+  return { near, far };
+}
+
 function syncOrthoFrustum(
   ortho: THREE.OrthographicCamera,
   persp: THREE.PerspectiveCamera,
   target: THREE.Vector3,
   width: number,
-  height: number
+  height: number,
+  sceneRadius = 0
 ): void {
   const dist = Math.max(1e-4, persp.position.distanceTo(target));
   const halfH = dist * Math.tan(THREE.MathUtils.degToRad(persp.fov * 0.5));
@@ -221,8 +234,9 @@ function syncOrthoFrustum(
   ortho.top = halfH;
   ortho.bottom = -halfH;
   ortho.zoom = 1;
-  ortho.near = -Math.max(100, dist * 50);
-  ortho.far = Math.max(100, dist * 50);
+  const halfDepth = Math.max(1.0, sceneRadius * 6.0, dist * 4.0);
+  ortho.near = -halfDepth;
+  ortho.far = halfDepth;
   ortho.updateProjectionMatrix();
 }
 
@@ -237,10 +251,81 @@ function sjToRgb(sj: number): [number, number, number] {
   return [0.94 - 0.88 * u, 0.82 - 0.09 * u, 0.17 + 0.34 * u];
 }
 
+interface Mag2ZoneForEdges {
+  indices: Uint32Array;
+  edgeIndices: Uint32Array;
+  featureEdgeIndices?: Uint32Array;
+  meta: {
+    patches: Array<{
+      tri_start: number;
+      tri_count: number;
+      edge_start?: number;
+      edge_count?: number;
+    }>;
+  };
+}
+
+/**
+ * Extract feature edges: prefer backend-supplied raw CGNS patch boundaries union
+ * CGNS BAR_2 feature edges; otherwise fall back to inter-patch boundary edges only
+ * (no angle-based crease heuristic).
+ */
+function extractZoneFeatureEdgePairs(zone: Mag2ZoneForEdges): number[] {
+  if (zone.featureEdgeIndices && zone.featureEdgeIndices.length >= 2) {
+    return Array.from(zone.featureEdgeIndices);
+  }
+  const edgePatchMap = new Map<string, number>();
+  const sharedPairs: number[] = [];
+  const seenShared = new Set<string>();
+  const hasEdges = Boolean(zone.edgeIndices && zone.edgeIndices.length > 0);
+  for (let pi = 0; pi < zone.meta.patches.length; pi += 1) {
+    const patch = zone.meta.patches[pi];
+    const addEdge = (a: number, b: number) => {
+      const lo = a < b ? a : b;
+      const hi = a < b ? b : a;
+      const k = `${lo}:${hi}`;
+      const prev = edgePatchMap.get(k);
+      if (prev === undefined) {
+        edgePatchMap.set(k, pi);
+      } else if (prev !== pi && !seenShared.has(k)) {
+        seenShared.add(k);
+        sharedPairs.push(lo, hi);
+      }
+    };
+    if (
+      hasEdges &&
+      typeof patch.edge_start === "number" &&
+      typeof patch.edge_count === "number" &&
+      patch.edge_start >= 0 &&
+      patch.edge_count > 0 &&
+      (patch.edge_start + patch.edge_count) * 2 <= zone.edgeIndices.length
+    ) {
+      const start = patch.edge_start * 2;
+      const end = start + patch.edge_count * 2;
+      for (let i = start; i < end; i += 2) {
+        addEdge(zone.edgeIndices[i], zone.edgeIndices[i + 1]);
+      }
+    } else {
+      const start = patch.tri_start * 3;
+      const end = start + patch.tri_count * 3;
+      for (let i = start; i < end; i += 3) {
+        const a = zone.indices[i];
+        const b = zone.indices[i + 1];
+        const c = zone.indices[i + 2];
+        addEdge(a, b);
+        addEdge(b, c);
+        addEdge(c, a);
+      }
+    }
+  }
+  return sharedPairs;
+}
+
 interface PatchEntry {
   zoneIndex: number;
   patchName: string;
-  role: string;
+  kind: string;
+  motion: string;
   globalPatchIndex: number;
   key: string;
   pickable: boolean;
@@ -276,7 +361,7 @@ export function classifyWheelGesture(
 }
 
 function buildPitchMatrices(
-  preview: NonNullable<SceneViewProps["periodicGhostPreview"]>
+  preview: PeriodicGhostPreview
 ): [THREE.Matrix4, THREE.Matrix4] | null {
   if (preview.type === "rotational") {
     const nBlades = preview.n_blades ?? 0;
@@ -342,6 +427,13 @@ export function SceneView(props: SceneViewProps) {
     projectionMode = "perspective",
     showGrid = true,
     showAxes = true,
+    showFeatureEdges = true,
+    meridionalSliceThetaDeg = 90,
+    meridionalFlowpath = null,
+    showMeridionalHalfPlane = false,
+    showMeridionalFlowpath = true,
+    showMeridionalAutoCurves = true,
+    alignMeridionalTrigger = 0,
     surfaceColorMode = "role",
     xrayUnselectedOnSelect = false,
     boxSelectTarget = "patch",
@@ -357,12 +449,16 @@ export function SceneView(props: SceneViewProps) {
     show2dFfdIn3d = false,
     ffd2dPreviews,
     brushSelect = true,
+    layerEditMode = "none",
+    onInsertLayer,
+    onDeleteLayer,
     tabKey,
     initialCamera,
     onCameraChange,
     onSelectPatch,
     onSelectPatches,
     onTogglePatchSelection,
+    onEmptyViewportClick,
     onAddMeasurePoint,
     onToolMode,
     onPickHit,
@@ -375,6 +471,10 @@ export function SceneView(props: SceneViewProps) {
     onCpsBatchDragEnd,
     onBaselineCpChange,
     onBaselineCpsBatchChange,
+    onCp2dDragEnd,
+    onCps2dBatchDragEnd,
+    onBaselineCp2dChange,
+    onBaselineCp2dBatchChange,
     onViewportContextMenu,
     onFitCamera,
     lastPick,
@@ -396,7 +496,6 @@ export function SceneView(props: SceneViewProps) {
   const [marquee, setMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(
     null
   );
-  const [brushTrail, setBrushTrail] = useState<{ points: string; fading: boolean } | null>(null);
 
   const activeCameraRef = useRef<THREE.Camera | null>(null);
   const lastAppliedCamRef = useRef<typeof initialCamera>(undefined);
@@ -414,6 +513,7 @@ export function SceneView(props: SceneViewProps) {
   const refPointMeshesRef = useRef<THREE.Mesh[]>([]);
   const refAxisGroupRef = useRef<THREE.Group | null>(null);
   const ffd2dPreviewGroupRef = useRef<THREE.Group | null>(null);
+  const featureEdgesGroupRef = useRef<THREE.Group | null>(null);
   const measureGroupRef = useRef<THREE.Group | null>(null);
   const measureMeshesRef = useRef<THREE.Mesh[]>([]);
   const sliceGroupRef = useRef<THREE.Group | null>(null);
@@ -429,6 +529,7 @@ export function SceneView(props: SceneViewProps) {
   const restoredTabKeyRef = useRef<string | undefined>(undefined);
   const initialCameraRef = useRef(initialCamera);
   initialCameraRef.current = initialCamera;
+  const preRenderCallbacksRef = useRef<Set<() => void>>(new Set());
 
   const toolModeRef = useRef<ToolMode>(toolMode);
   toolModeRef.current = toolMode;
@@ -444,6 +545,8 @@ export function SceneView(props: SceneViewProps) {
   onSelectPatchesRef.current = onSelectPatches;
   const onTogglePatchRef = useRef(onTogglePatchSelection);
   onTogglePatchRef.current = onTogglePatchSelection;
+  const onEmptyViewportClickRef = useRef(onEmptyViewportClick);
+  onEmptyViewportClickRef.current = onEmptyViewportClick;
   const boxSelectTargetRef = useRef(boxSelectTarget);
   boxSelectTargetRef.current = boxSelectTarget;
   const brushSelectRef = useRef(brushSelect);
@@ -555,6 +658,8 @@ export function SceneView(props: SceneViewProps) {
     refAxisGroup.name = "reference_axis_group";
     const ffd2dPreviewGroup = new THREE.Group();
     ffd2dPreviewGroup.name = "ffd2d_preview_group";
+    const featureEdgesGroup = new THREE.Group();
+    featureEdgesGroup.name = "feature_edges_group";
     const measureGroup = new THREE.Group();
     const sliceGroup = new THREE.Group();
     const negativeCellsGroup = new THREE.Group();
@@ -567,6 +672,7 @@ export function SceneView(props: SceneViewProps) {
       refGeomGroup,
       refAxisGroup,
       ffd2dPreviewGroup,
+      featureEdgesGroup,
       measureGroup,
       sliceGroup,
       negativeCellsGroup,
@@ -577,6 +683,7 @@ export function SceneView(props: SceneViewProps) {
     refGeomGroupRef.current = refGeomGroup;
     refAxisGroupRef.current = refAxisGroup;
     ffd2dPreviewGroupRef.current = ffd2dPreviewGroup;
+    featureEdgesGroupRef.current = featureEdgesGroup;
     measureGroupRef.current = measureGroup;
     sliceGroupRef.current = sliceGroup;
     negativeCellsGroupRef.current = negativeCellsGroup;
@@ -611,6 +718,7 @@ export function SceneView(props: SceneViewProps) {
     const animQuatScratch = new THREE.Quaternion();
     const animDirScratch = new THREE.Vector3();
     const animUpScratch = new THREE.Vector3();
+    const clipSphereScratch = new THREE.Sphere();
     const renderLoop = (nowMs: number) => {
       const activeCam = activeCameraRef.current ?? initialCam;
       const anim = cameraAnimRef.current;
@@ -637,6 +745,19 @@ export function SceneView(props: SceneViewProps) {
         }
       }
       controls.update();
+      if (activeCam === perspCamera && !baseBoxRef.current.isEmpty()) {
+        baseBoxRef.current.getBoundingSphere(clipSphereScratch);
+        const td = perspCamera.position.distanceTo(controls.target);
+        const dc = perspCamera.position.distanceTo(clipSphereScratch.center);
+        const { near, far } = computeAdaptiveClipPlanes(td, dc, clipSphereScratch.radius);
+        const relNear = Math.abs(near - perspCamera.near) / Math.max(1e-12, perspCamera.near);
+        const relFar = Math.abs(far - perspCamera.far) / Math.max(1e-12, perspCamera.far);
+        if (relNear > 0.02 || relFar > 0.02) {
+          perspCamera.near = near;
+          perspCamera.far = far;
+          perspCamera.updateProjectionMatrix();
+        }
+      }
       const hPx = renderer.domElement.clientHeight || 1;
       if (marker.visible) {
         marker.scale.setScalar(
@@ -657,6 +778,7 @@ export function SceneView(props: SceneViewProps) {
           Math.max(1e-6, MEASURE_POINT_RADIUS_PX * computeWorldPerPx(activeCam, mp.position, hPx))
         );
       }
+      preRenderCallbacksRef.current.forEach((cb) => cb());
       renderer.render(scene, activeCam);
       raf = window.requestAnimationFrame(renderLoop);
     };
@@ -802,11 +924,9 @@ export function SceneView(props: SceneViewProps) {
       });
     };
 
-    let brushFadeTimer: number | null = null;
     let brushRafId = 0;
     let pendingBrushEv: PointerEvent | null = null;
     let brushActive = false;
-    let brushPts: Array<[number, number]> = [];
     let brushEntriesCache: PatchEntry[] = [];
     const brushPatchSet = new Map<string, SelectedPatchRef>();
     const brushCpSet = new Set<number>();
@@ -817,18 +937,6 @@ export function SceneView(props: SceneViewProps) {
         brushRafId = 0;
       }
       pendingBrushEv = null;
-      if (brushPts.length > 0) {
-        const ptsStr = brushPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-        setBrushTrail({ points: ptsStr, fading: true });
-        if (brushFadeTimer !== null) window.clearTimeout(brushFadeTimer);
-        brushFadeTimer = window.setTimeout(() => {
-          brushFadeTimer = null;
-          setBrushTrail(null);
-        }, 190);
-      } else {
-        setBrushTrail(null);
-      }
-      brushPts = [];
       brushActive = false;
       brushEntriesCache = [];
       brushPatchSet.clear();
@@ -870,14 +978,6 @@ export function SceneView(props: SceneViewProps) {
       const rect = renderer.domElement.getBoundingClientRect();
       const lx = ev.clientX - rect.left;
       const ly = ev.clientY - rect.top;
-      const last = brushPts[brushPts.length - 1];
-      if (!last || Math.hypot(lx - last[0], ly - last[1]) >= 2) {
-        brushPts.push([lx, ly]);
-      }
-      setBrushTrail({
-        points: brushPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "),
-        fading: false
-      });
 
       if (boxSelectTargetRef.current === "cp" && onSelectCpIndicesRef.current) {
         const hitCps = sampleCpIdsNearScreenPoint(lx, ly, 16);
@@ -916,17 +1016,49 @@ export function SceneView(props: SceneViewProps) {
       }
     };
 
+    let lastHoverPatch: PatchEntry | null = null;
     const onWindowPointerMove = (ev: PointerEvent) => {
-      if (!leftDownValid || toolModeRef.current !== "select") return;
+      if (!leftDownValid) {
+        const m = toolModeRef.current;
+        if (
+          renderer.domElement.dataset.ffdHoverCursor !== "1" &&
+          (m === "select" || m === "pick_point" || m === "pick_face")
+        ) {
+          const entries = patchEntriesRef.current.filter((e) => e.mesh.visible && e.pickable);
+          if (entries.length > 0) {
+            toPointerNdc(ev);
+            const hits = raycaster.intersectObjects(
+              entries.map((e) => e.mesh),
+              false
+            );
+            const hitEntry =
+              hits.length > 0 ? entries.find((e) => e.mesh === hits[0].object) ?? null : null;
+            if (hitEntry !== lastHoverPatch) {
+              if (lastHoverPatch) {
+                const mat = lastHoverPatch.mesh.material as THREE.MeshStandardMaterial;
+                mat.emissiveIntensity = Math.max(0, mat.emissiveIntensity - 0.14);
+              }
+              lastHoverPatch = hitEntry;
+              if (hitEntry) {
+                const mat = hitEntry.mesh.material as THREE.MeshStandardMaterial;
+                if (mat.emissive.getHex() === 0) mat.emissive.setHex(0xffffff);
+                mat.emissiveIntensity = Math.min(0.42, mat.emissiveIntensity + 0.14);
+              }
+            }
+            renderer.domElement.style.cursor = hitEntry
+              ? m === "pick_point" || m === "pick_face"
+                ? "crosshair"
+                : "pointer"
+              : "";
+          }
+        }
+        return;
+      }
+      if (toolModeRef.current !== "select") return;
       if (Math.hypot(ev.clientX - leftDownX, ev.clientY - leftDownY) < 5) return;
       if (brushSelectRef.current) {
         if (!brushActive) {
           brushActive = true;
-          if (brushFadeTimer !== null) {
-            window.clearTimeout(brushFadeTimer);
-            brushFadeTimer = null;
-          }
-          brushPts = [[leftDownLocalX, leftDownLocalY]];
           // Refit BVH trees once at stroke start rather than every rAF move event.
           brushEntriesCache = boxSelectTargetRef.current === "cp" ? [] : refitPickableSurfaces();
           const isAdditive = ev.shiftKey || ev.metaKey || ev.ctrlKey;
@@ -1127,6 +1259,7 @@ export function SceneView(props: SceneViewProps) {
           const entries = refitPickableSurfaces();
           if (entries.length === 0) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1139,6 +1272,7 @@ export function SceneView(props: SceneViewProps) {
           );
           if (hits.length === 0) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1147,6 +1281,7 @@ export function SceneView(props: SceneViewProps) {
           const entry = entries.find((e) => e.mesh === hits[0].object);
           if (!entry) {
             if (!isAdditive) {
+              onEmptyViewportClickRef.current?.();
               onSelectPatchRef.current?.(null);
               onSelectPatchesRef.current?.([], false);
             }
@@ -1202,7 +1337,6 @@ export function SceneView(props: SceneViewProps) {
     return () => {
       window.cancelAnimationFrame(raf);
       if (brushRafId) window.cancelAnimationFrame(brushRafId);
-      if (brushFadeTimer !== null) window.clearTimeout(brushFadeTimer);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
@@ -1365,8 +1499,9 @@ export function SceneView(props: SceneViewProps) {
     threeCtx.perspCamera.up.set(0, 1, 0);
     threeCtx.orthoCamera.up.set(0, 1, 0);
     threeCtx.perspCamera.position.set(center.x + dist * 0.75, center.y + dist * 0.6, center.z + dist * 0.85);
-    threeCtx.perspCamera.near = Math.max(1e-5, radius * 1e-3);
-    threeCtx.perspCamera.far = Math.max(10, radius * 60);
+    const { near, far } = computeAdaptiveClipPlanes(dist, dist, radius);
+    threeCtx.perspCamera.near = near;
+    threeCtx.perspCamera.far = far;
     threeCtx.perspCamera.updateProjectionMatrix();
     if (containerRef.current) {
       threeCtx.orthoCamera.position.copy(threeCtx.perspCamera.position);
@@ -1375,10 +1510,12 @@ export function SceneView(props: SceneViewProps) {
         threeCtx.perspCamera,
         center,
         Math.max(1, containerRef.current.clientWidth),
-        Math.max(1, containerRef.current.clientHeight)
+        Math.max(1, containerRef.current.clientHeight),
+        radius
       );
     }
     threeCtx.controls.update();
+    preRenderCallbacksRef.current.forEach((cb) => cb());
     onFitCamera?.();
   };
 
@@ -1391,9 +1528,8 @@ export function SceneView(props: SceneViewProps) {
     hasMovingRef.current = false;
 
     if (surface) {
-      const hasMoving = surface.zones.some((z) => z.meta.patches.some((p) => p.role === "moving"));
+      const hasMoving = surface.zones.some((z) => z.meta.patches.some((p) => p.motion === "deform"));
       hasMovingRef.current = hasMoving;
-      const palette = theme === "light" ? ROLE_COLORS_LIGHT : ROLE_COLORS_DARK;
       const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
       const nextEntries: PatchEntry[] = [];
       let globalPatchIdx = 0;
@@ -1413,7 +1549,7 @@ export function SceneView(props: SceneViewProps) {
           geo.computeBoundsTree?.();
           if (geo.boundingBox) baseBoxRef.current.union(geo.boundingBox);
 
-          const roleColor = palette[patch.role] ?? 0x64748b;
+          const roleColor = patchKindColorHex(patch.kind, patch.motion, theme);
           const mat = new THREE.MeshStandardMaterial({
             color: roleColor,
             roughness: 0.52,
@@ -1422,6 +1558,7 @@ export function SceneView(props: SceneViewProps) {
             wireframe: false
           });
           const mesh = new THREE.Mesh(geo, mat);
+          mesh.frustumCulled = false;
 
           let edgeObject: THREE.LineSegments | THREE.Mesh;
           let edgeGeometry: THREE.BufferGeometry | null = null;
@@ -1460,6 +1597,7 @@ export function SceneView(props: SceneViewProps) {
             edgeObject = new THREE.Mesh(geo, edgeMat);
           }
           edgeObject.visible = false;
+          edgeObject.frustumCulled = false;
           edgeObject.raycast = () => undefined;
 
           group.add(mesh);
@@ -1467,7 +1605,8 @@ export function SceneView(props: SceneViewProps) {
           nextEntries.push({
             zoneIndex: zone.meta.zone_index,
             patchName: patch.name,
-            role: patch.role,
+            kind: patch.kind,
+            motion: patch.motion,
             globalPatchIndex: patchIdx,
             key: `patch:${zone.meta.zone_index}:${patch.name}`,
             pickable: true,
@@ -1495,6 +1634,61 @@ export function SceneView(props: SceneViewProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
+
+  // Build Feature Edges from raw CGNS patch boundaries union CGNS BAR_2 feature edges.
+  useEffect(() => {
+    const group = featureEdgesGroupRef.current;
+    if (!group || !threeCtx) return;
+    disposeObjectGroup(group);
+    if (!surface || !showFeatureEdges) return;
+    const feMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0f172a : 0xf1f5f9,
+      transparent: true,
+      opacity: theme === "light" ? 0.78 : 0.84,
+      depthWrite: false
+    });
+    for (const zone of surface.zones) {
+      const nVerts = zone.meta.n_verts || zone.positions.length / 3;
+      const srcCoords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+      const posArr =
+        srcCoords.length === nVerts * 3 ? srcCoords.slice() : zone.positions.slice();
+      const sharedPairs = extractZoneFeatureEdgePairs(zone);
+      if (sharedPairs.length === 0) continue;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+      geo.setIndex(new THREE.BufferAttribute(new Uint32Array(sharedPairs), 1));
+      const lines = new THREE.LineSegments(geo, feMat);
+      lines.renderOrder = 10;
+      lines.frustumCulled = false;
+      lines.raycast = () => undefined;
+      lines.userData = { zoneIndex: zone.meta.zone_index };
+      group.add(lines);
+    }
+    return () => {
+      disposeObjectGroup(group);
+      feMat.dispose();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [surface, showFeatureEdges, theme, threeCtx]);
+
+  // Keep Feature Edges synced to live MAG1 deformation coordinates.
+  useEffect(() => {
+    const group = featureEdgesGroupRef.current;
+    if (!group || !showFeatureEdges) return;
+    for (const child of group.children) {
+      const zi = child.userData?.zoneIndex as number | undefined;
+      if (zi === undefined) continue;
+      const coords = liveCoords[zi];
+      if (!coords) continue;
+      const ls = child as THREE.LineSegments;
+      const attr = ls.geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+      if (attr && attr.array.length === coords.length) {
+        (attr.array as Float32Array).set(coords);
+        attr.needsUpdate = true;
+        ls.geometry.computeBoundingSphere();
+      }
+    }
+  }, [liveCoords, showFeatureEdges]);
 
   // Rebuild dynamic bbox-scaled gradient-fade axes flush on y = 0 after baseBoxRef is populated.
   useEffect(() => {
@@ -1639,7 +1833,6 @@ export function SceneView(props: SceneViewProps) {
 
   // Update 3-state visibility, Surface/Surface+Edges/Wireframe renderMode, theme color & selection.
   useEffect(() => {
-    const palette = theme === "light" ? ROLE_COLORS_LIGHT : ROLE_COLORS_DARK;
     const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
     const activeEdgeColor = theme === "light" ? 0x0284c7 : 0x38bdf8;
     const selectedKeySet = new Set(selectedPatches.map((p) => `patch:${p.zoneIndex}:${p.name}`));
@@ -1658,14 +1851,13 @@ export function SceneView(props: SceneViewProps) {
         entry.patchName,
         hiddenKeys
       );
-      const explicitOverride = surfaceModes[entry.key] !== undefined;
       const isSelected = selectedKeySet.has(entry.key);
       const mat = entry.mesh.material as THREE.MeshStandardMaterial;
       const edgeMat = entry.edgeObject.material as THREE.LineBasicMaterial | THREE.MeshBasicMaterial;
       const baseColor =
         surfaceColorMode === "patch"
           ? getPatchColorHex(entry.globalPatchIndex, theme)
-          : palette[entry.role] ?? 0x64748b;
+          : patchKindColorHex(entry.kind, entry.motion, theme);
       const prevVisible = entry.mesh.visible;
       const prevTransparent = mat.transparent;
       const prevPolygonOffset = mat.polygonOffset;
@@ -1680,8 +1872,8 @@ export function SceneView(props: SceneViewProps) {
       const wantEdges = renderMode === "surface_edges";
       const wantWire = renderMode === "wireframe";
       const xrayMode = xrayUnselectedOnSelect && selectedKeySet.size > 0;
-      mat.wireframe = wantWire;
-      mat.polygonOffset = wantEdges || (xrayMode && isSelected);
+      mat.wireframe = false;
+      mat.polygonOffset = wantEdges || showFeatureEdges || (xrayMode && isSelected);
       mat.polygonOffsetFactor = 1;
       mat.polygonOffsetUnits = 1;
 
@@ -1689,6 +1881,13 @@ export function SceneView(props: SceneViewProps) {
         entry.mesh.visible = false;
         entry.edgeObject.visible = false;
         entry.pickable = false;
+      } else if (wantWire) {
+        // Diagonal-free quad/tri wireframe: hide triangulated solid mesh, show true unsplit edges.
+        entry.mesh.visible = false;
+        entry.edgeObject.visible = true;
+        entry.pickable = mode !== "ghost";
+        edgeMat.color.setHex(isSelected ? activeEdgeColor : baseColor);
+        edgeMat.opacity = mode === "ghost" ? 0.2 : xrayMode && !isSelected ? 0.18 : 0.92;
       } else if (xrayMode && !isSelected) {
         // Solid X-ray on unselected patches (no mesh edges) when xrayUnselectedOnSelect is active.
         entry.mesh.visible = true;
@@ -1699,7 +1898,7 @@ export function SceneView(props: SceneViewProps) {
         mat.depthWrite = false;
       } else if (xrayMode && isSelected) {
         entry.mesh.visible = true;
-        entry.edgeObject.visible = true;
+        entry.edgeObject.visible = wantEdges;
         edgeMat.opacity = 0.65;
         entry.pickable = true;
         mat.transparent = false;
@@ -1707,8 +1906,8 @@ export function SceneView(props: SceneViewProps) {
         mat.depthWrite = true;
       } else if (mode === "ghost") {
         entry.mesh.visible = true;
-        entry.edgeObject.visible = wantEdges || isSelected;
-        edgeMat.opacity = isSelected ? 0.85 : 0.14;
+        entry.edgeObject.visible = wantEdges;
+        edgeMat.opacity = isSelected ? 0.85 : 0.28;
         // Exclude ghost surfaces from raycast picking so interior geometry is directly clickable.
         entry.pickable = false;
         mat.transparent = true;
@@ -1716,18 +1915,12 @@ export function SceneView(props: SceneViewProps) {
         mat.depthWrite = false;
       } else {
         entry.mesh.visible = true;
-        entry.edgeObject.visible = wantEdges || isSelected;
+        entry.edgeObject.visible = wantEdges;
         edgeMat.opacity = isSelected ? 0.85 : 0.36;
         entry.pickable = true;
-        // Soft-fade un-overridden fixed outer enclosures only in role-color mode.
-        const softFixed =
-          surfaceColorMode === "role" &&
-          !explicitOverride &&
-          hasMovingRef.current &&
-          entry.role === "fixed";
-        mat.transparent = softFixed;
-        mat.opacity = softFixed ? 0.3 : 1.0;
-        mat.depthWrite = !softFixed;
+        mat.transparent = false;
+        mat.opacity = 1.0;
+        mat.depthWrite = true;
       }
 
       mat.emissive.setHex(isSelected ? 0x1a5fb4 : 0x000000);
@@ -1756,6 +1949,7 @@ export function SceneView(props: SceneViewProps) {
     surfaceModes,
     hiddenKeys,
     renderMode,
+    showFeatureEdges,
     selection,
     selectedPatches,
     activePatchSelection
@@ -1879,7 +2073,7 @@ export function SceneView(props: SceneViewProps) {
     };
   }, [measurePoints, theme, threeCtx]);
 
-  // Render volume slice scaled-Jacobian heatmap (SJ <= 0 bright magenta).
+  // Render volume slice scaled-Jacobian heatmap (SJ <= 0 bright magenta) + cell-boundary wireframe.
   useEffect(() => {
     const group = sliceGroupRef.current;
     if (!group) return;
@@ -1900,17 +2094,34 @@ export function SceneView(props: SceneViewProps) {
       geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
       const mat = new THREE.MeshBasicMaterial({
         vertexColors: true,
-        side: THREE.DoubleSide
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
       });
-      group.add(new THREE.Mesh(geo, mat));
+      const sliceMesh = new THREE.Mesh(geo, mat);
+      sliceMesh.renderOrder = 1;
+      group.add(sliceMesh);
+
+      if (sliceData.edge_positions && sliceData.edge_positions.length >= 6) {
+        const edgeGeo = new THREE.BufferGeometry();
+        edgeGeo.setAttribute(
+          "position",
+          new THREE.BufferAttribute(new Float32Array(sliceData.edge_positions), 3)
+        );
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: 0x0f172a,
+          transparent: true,
+          opacity: 0.65
+        });
+        const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
+        edgeLines.renderOrder = 2;
+        edgeLines.raycast = () => undefined;
+        group.add(edgeLines);
+      }
     }
     return () => {
-      while (group.children.length > 0) {
-        const child = group.children[0] as THREE.Mesh;
-        child.geometry.dispose();
-        (child.material as THREE.Material).dispose();
-        group.remove(child);
-      }
+      disposeObjectGroup(group);
     };
   }, [sliceEnabled, sliceData, threeCtx]);
 
@@ -1962,66 +2173,360 @@ export function SceneView(props: SceneViewProps) {
     };
   }, [negativeCells, showNegativeCells, threeCtx]);
 
-  // Render 3D revolved sector wireframes for 2D meridional FFD blocks.
+  // Align camera orthogonally to the active meridional half-plane when triggered.
+  useEffect(() => {
+    if (!threeCtx || !alignMeridionalTrigger) return;
+    const frameOrigin: Vec3 = cylindricalFrame?.origin ?? referenceAxis?.origin ?? [0, 0, 0];
+    const frameAxis: Vec3 = cylindricalFrame?.axis ?? referenceAxis?.axis ?? [0, 0, 1];
+    const mf = meridionalFrameFromAxis(frameOrigin, frameAxis, meridionalSliceThetaDeg);
+    animateToView(mf.normal, mf.er);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alignMeridionalTrigger, threeCtx]);
+
+  // Render unified 3D meridional half-plane (live-warped flowpath, hub/shroud curves,
+  // rotation axis r=0, and 2D FFD blocks) or revolved sector previews.
   useEffect(() => {
     const group = ffd2dPreviewGroupRef.current;
     if (!group || !threeCtx) return;
-    if (show2dFfdIn3d && ffd2dPreviews && ffd2dPreviews.length > 0) {
-      const lineMat = new THREE.LineBasicMaterial({
-        color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
-        transparent: true,
-        opacity: 0.72,
-        depthWrite: false
-      });
-      const arcMat = new THREE.LineBasicMaterial({
-        color: theme === "light" ? 0x0284c7 : 0x7dd3fc,
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false
-      });
-      for (const p of ffd2dPreviews as Ffd2dPreviewData[]) {
-        const origin = new THREE.Vector3(...p.origin);
-        const ez = new THREE.Vector3(...p.axis);
-        if (ez.lengthSq() < 1e-12) ez.set(0, 0, 1);
-        else ez.normalize();
-        // Match core orthonormal_frame convention exactly.
-        const ref = Math.abs(ez.x) < 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
-        const e1 = new THREE.Vector3().crossVectors(ref, ez).normalize();
-        const e2 = new THREE.Vector3().crossVectors(ez, e1).normalize();
+    const previews = (ffd2dPreviews ?? []) as Ffd2dPreviewData[];
+    const wantHalfPlane = Boolean(showMeridionalHalfPlane);
+    const wantRevolved = !wantHalfPlane && show2dFfdIn3d && previews.length > 0;
+    if (!wantHalfPlane && !wantRevolved) {
+      return () => {
+        disposeObjectGroup(group);
+      };
+    }
 
-        // Auto-center symmetric default [thetaMin, thetaMax] on the actual mesh azimuth around ez.
-        let tMin = p.thetaMin;
-        let tMax = p.thetaMax;
-        if (Math.abs(tMin + tMax) < 1e-4 && patchEntriesRef.current.length > 0) {
-          const halfSpan = Math.max(0.08, (tMax - tMin) * 0.5);
-          const vTmp = new THREE.Vector3();
-          let sumC = 0;
-          let sumS = 0;
-          let nSamples = 0;
-          for (const entry of patchEntriesRef.current) {
-            if (!entry.mesh.visible) continue;
-            const posAttr = entry.geometry.getAttribute("position") as THREE.BufferAttribute;
-            const step = Math.max(1, Math.floor(posAttr.count / 120));
-            for (let i = 0; i < posAttr.count; i += step) {
-              vTmp.fromBufferAttribute(posAttr, i).sub(origin);
-              const c1 = vTmp.dot(e1);
-              const c2 = vTmp.dot(e2);
-              const r = Math.hypot(c1, c2);
-              if (r > 1e-6) {
-                sumC += c1 / r;
-                sumS += c2 / r;
-                nSamples += 1;
-              }
-            }
-          }
-          if (nSamples > 0 && Math.hypot(sumC, sumS) > 1e-6) {
-            const meanTheta = Math.atan2(sumS, sumC);
-            tMin = meanTheta - halfSpan;
-            tMax = meanTheta + halfSpan;
+    const frameOrigin: Vec3 =
+      previews[0]?.origin ?? cylindricalFrame?.origin ?? referenceAxis?.origin ?? [0, 0, 0];
+    const frameAxis: Vec3 =
+      previews[0]?.axis ?? cylindricalFrame?.axis ?? referenceAxis?.axis ?? [0, 0, 1];
+    const mf = meridionalFrameFromAxis(frameOrigin, frameAxis, meridionalSliceThetaDeg);
+    const toV3 = (z: number, r: number) => {
+      const p = mf.to3d(z, r);
+      return new THREE.Vector3(p[0], p[1], p[2]);
+    };
+
+    const lineMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false
+    });
+    const arcMat = new THREE.LineBasicMaterial({
+      color: theme === "light" ? 0x0284c7 : 0x7dd3fc,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false
+    });
+    const extraMats: THREE.Material[] = [lineMat, arcMat];
+    const noopRaycast = () => undefined;
+
+    if (wantHalfPlane) {
+      // Compute (z, r) bounds from flowpath, surface, and 2D previews.
+      let zMin = Infinity;
+      let zMax = -Infinity;
+      let rMax = 0;
+      const includeZR = (z: number, r: number) => {
+        if (!Number.isFinite(z) || !Number.isFinite(r)) return;
+        if (z < zMin) zMin = z;
+        if (z > zMax) zMax = z;
+        if (r > rMax) rMax = r;
+      };
+      if (meridionalFlowpath) {
+        includeZR(meridionalFlowpath.bounds.z_min, meridionalFlowpath.bounds.r_min);
+        includeZR(meridionalFlowpath.bounds.z_max, meridionalFlowpath.bounds.r_max);
+      }
+      for (const p of previews) {
+        for (const cp of p.cpFlat) includeZR(cp[0], cp[1]);
+      }
+      if (surface) {
+        const ezV = new THREE.Vector3(...mf.ez);
+        const e1V = new THREE.Vector3(...mf.e1);
+        const e2V = new THREE.Vector3(...mf.e2);
+        const orgV = new THREE.Vector3(...mf.origin);
+        const tmp = new THREE.Vector3();
+        for (const zone of surface.zones) {
+          const coords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+          const nV = Math.floor(coords.length / 3);
+          const step = Math.max(1, Math.floor(nV / 150));
+          for (let i = 0; i < nV; i += step) {
+            tmp.set(coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2]).sub(orgV);
+            includeZR(tmp.dot(ezV), Math.hypot(tmp.dot(e1V), tmp.dot(e2V)));
           }
         }
+      }
+      if (!Number.isFinite(zMin)) {
+        zMin = -0.2;
+        zMax = 0.2;
+        rMax = 0.2;
+      }
+      const zSpan = Math.max(1e-3, zMax - zMin);
+      const rSpan = Math.max(1e-3, rMax);
+      const padZ = zSpan * 0.12;
+      const padR = rSpan * 0.15;
 
-        const to3d = (z: number, r: number, th: number) =>
+      // Subtle translucent half-plane backing (r >= 0)
+      const p00 = toV3(zMin - padZ, 0);
+      const p10 = toV3(zMax + padZ, 0);
+      const p11 = toV3(zMax + padZ, rMax + padR);
+      const p01 = toV3(zMin - padZ, rMax + padR);
+      const planeGeo = new THREE.BufferGeometry();
+      planeGeo.setAttribute(
+        "position",
+        new THREE.BufferAttribute(
+          new Float32Array([
+            p00.x, p00.y, p00.z, p10.x, p10.y, p10.z, p11.x, p11.y, p11.z,
+            p00.x, p00.y, p00.z, p11.x, p11.y, p11.z, p01.x, p01.y, p01.z
+          ]),
+          3
+        )
+      );
+      const planeMat = new THREE.MeshBasicMaterial({
+        color: theme === "light" ? 0x0ea5e9 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.055,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      extraMats.push(planeMat);
+      const planeMesh = new THREE.Mesh(planeGeo, planeMat);
+      planeMesh.renderOrder = 2;
+      planeMesh.raycast = noopRaycast;
+      group.add(planeMesh);
+
+      // Highlighted rotation axis r = 0
+      const axisGeo = new THREE.BufferGeometry().setFromPoints([
+        toV3(zMin - padZ * 1.4, 0),
+        toV3(zMax + padZ * 1.4, 0)
+      ]);
+      const axisMat = new THREE.LineBasicMaterial({
+        color: theme === "light" ? 0x0369a1 : 0x7dd3fc,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false
+      });
+      extraMats.push(axisMat);
+      const axisLine = new THREE.Line(axisGeo, axisMat);
+      axisLine.renderOrder = 11;
+      axisLine.raycast = noopRaycast;
+      group.add(axisLine);
+
+      // Half-plane outer border
+      const borderGeo = new THREE.BufferGeometry().setFromPoints([p00, p10, p11, p01, p00]);
+      const borderMat = new THREE.LineBasicMaterial({
+        color: theme === "light" ? 0x0284c7 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false
+      });
+      extraMats.push(borderMat);
+      const borderLine = new THREE.Line(borderGeo, borderMat);
+      borderLine.renderOrder = 3;
+      borderLine.raycast = noopRaycast;
+      group.add(borderLine);
+
+      let syncLineRes: (() => void) | null = null;
+      const lineMatsToSync: LineMaterial[] = [];
+      if (showMeridionalFlowpath && surface) {
+        const ezV = new THREE.Vector3(...mf.ez);
+        const e1V = new THREE.Vector3(...mf.e1);
+        const e2V = new THREE.Vector3(...mf.e2);
+        const orgV = new THREE.Vector3(...mf.origin);
+        const erV = new THREE.Vector3(...mf.er);
+        const zonePalette = [0x0f766e, 0x2563eb, 0x16a34a, 0x7c3aed];
+        const MAX_PROJECTED_EDGES = 150000;
+        surface.zones.forEach((zone, zIdx) => {
+          const coords = liveCoords[zone.meta.zone_index] ?? zone.positions;
+          const pushPt = (out: number[], vi: number) => {
+            const dx = coords[vi * 3] - orgV.x;
+            const dy = coords[vi * 3 + 1] - orgV.y;
+            const dz = coords[vi * 3 + 2] - orgV.z;
+            const zc = dx * ezV.x + dy * ezV.y + dz * ezV.z;
+            const c1 = dx * e1V.x + dy * e1V.y + dz * e1V.z;
+            const c2 = dx * e2V.x + dy * e2V.y + dz * e2V.z;
+            const rc = Math.hypot(c1, c2);
+            out.push(
+              orgV.x + zc * ezV.x + rc * erV.x,
+              orgV.y + zc * ezV.y + rc * erV.y,
+              orgV.z + zc * ezV.z + rc * erV.z
+            );
+          };
+
+          // Layer 1: full projected mesh wireframe (unstrided up to MAX_PROJECTED_EDGES).
+          const wireVerts: number[] = [];
+          if (zone.edgeIndices && zone.edgeIndices.length >= 2) {
+            const totalEdges = Math.floor(zone.edgeIndices.length / 2);
+            const step = totalEdges > MAX_PROJECTED_EDGES ? Math.ceil(totalEdges / MAX_PROJECTED_EDGES) : 1;
+            for (let e = 0; e < totalEdges; e += step) {
+              pushPt(wireVerts, zone.edgeIndices[e * 2]);
+              pushPt(wireVerts, zone.edgeIndices[e * 2 + 1]);
+            }
+          } else {
+            const totalTris = Math.floor(zone.indices.length / 3);
+            const step = totalTris * 3 > MAX_PROJECTED_EDGES ? Math.ceil((totalTris * 3) / MAX_PROJECTED_EDGES) : 1;
+            for (let t = 0; t < totalTris; t += step) {
+              const a = zone.indices[t * 3];
+              const b = zone.indices[t * 3 + 1];
+              const c = zone.indices[t * 3 + 2];
+              pushPt(wireVerts, a);
+              pushPt(wireVerts, b);
+              pushPt(wireVerts, b);
+              pushPt(wireVerts, c);
+              pushPt(wireVerts, c);
+              pushPt(wireVerts, a);
+            }
+          }
+          if (wireVerts.length >= 6) {
+            const wg = new THREE.BufferGeometry();
+            wg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(wireVerts), 3));
+            const wm = new THREE.LineBasicMaterial({
+              color: zonePalette[zIdx % zonePalette.length],
+              transparent: true,
+              opacity: ffdEditMode === "baseline" ? 0.22 : 0.14,
+              depthWrite: false
+            });
+            extraMats.push(wm);
+            const wl = new THREE.LineSegments(wg, wm);
+            wl.renderOrder = 11;
+            wl.frustumCulled = false;
+            wl.raycast = noopRaycast;
+            group.add(wl);
+          }
+
+          // Layer 2: crisp projected feature-edge overlay (raw patch boundaries + CGNS BAR_2).
+          const edgePairs = extractZoneFeatureEdgePairs(zone);
+          const verts: number[] = [];
+          for (let i = 0; i < edgePairs.length; i += 2) {
+            pushPt(verts, edgePairs[i]);
+            pushPt(verts, edgePairs[i + 1]);
+          }
+          if (verts.length >= 6) {
+            const fg = new THREE.BufferGeometry();
+            fg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(verts), 3));
+            const fm = new THREE.LineBasicMaterial({
+              color: zonePalette[zIdx % zonePalette.length],
+              transparent: true,
+              opacity: ffdEditMode === "baseline" ? 0.72 : 0.45,
+              depthWrite: false
+            });
+            extraMats.push(fm);
+            const fl = new THREE.LineSegments(fg, fm);
+            fl.renderOrder = 12;
+            fl.frustumCulled = false;
+            fl.raycast = noopRaycast;
+            group.add(fl);
+          }
+        });
+      }
+
+      // Hub & shroud annotation curves rendered as solid thick 3.5 px Line2 segments (live-deformed in deform mode).
+      if (showMeridionalAutoCurves && meridionalFlowpath) {
+        const isDeform = ffdEditMode === "deform";
+        const active2dBlk =
+          isDeform && ffdBlocks
+            ? ffdBlocks.find((b) => b.index === activeFfdBlockIndex && b.dim === 2) ??
+              ffdBlocks.find((b) => b.dim === 2) ??
+              null
+            : null;
+        const active2dLive = active2dBlk
+          ? liveBlockCpCoords?.[active2dBlk.index - 1] ?? active2dBlk.cp_coords
+          : null;
+        const resW = Math.max(1, threeCtx.renderer.domElement.clientWidth || 1);
+        const resH = Math.max(1, threeCtx.renderer.domElement.clientHeight || 1);
+        const addCurve = (pts: [number, number][], color: number) => {
+          if (pts.length < 2) return;
+          const drawPts =
+            active2dBlk && active2dLive
+              ? deform2DMeridionalCurve(
+                  pts,
+                  active2dBlk.cp_coords0,
+                  active2dLive,
+                  [active2dBlk.n_cp[0] ?? 2, active2dBlk.n_cp[1] ?? 2],
+                  [active2dBlk.degrees[0] ?? 1, active2dBlk.degrees[1] ?? 1]
+                )
+              : pts;
+          const flat: number[] = new Array(drawPts.length * 3);
+          for (let i = 0; i < drawPts.length; i += 1) {
+            const p = toV3(drawPts[i][0], drawPts[i][1]);
+            flat[i * 3] = p.x;
+            flat[i * 3 + 1] = p.y;
+            flat[i * 3 + 2] = p.z;
+          }
+          const g = new LineGeometry();
+          g.setPositions(flat);
+          const m = new LineMaterial({
+            color,
+            linewidth: 3.5,
+            dashed: false,
+            transparent: true,
+            opacity: isDeform ? 0.92 : 0.98,
+            depthTest: false,
+            resolution: new THREE.Vector2(resW, resH)
+          });
+          extraMats.push(m);
+          lineMatsToSync.push(m);
+          const l = new Line2(g, m);
+          l.renderOrder = 14;
+          l.frustumCulled = false;
+          l.raycast = noopRaycast;
+          group.add(l);
+        };
+        if (meridionalFlowpath.zones && meridionalFlowpath.zones.length > 0) {
+          const zColors: Array<[number, number]> = [
+            [0x0d9488, 0xea580c],
+            [0x2563eb, 0xd946ef],
+            [0x16a34a, 0xd97706],
+            [0x7c3aed, 0xca8a04]
+          ];
+          meridionalFlowpath.zones.forEach((zd, idx) => {
+            const [hc, sc] = zColors[idx % zColors.length];
+            addCurve(zd.hub_curve, hc);
+            addCurve(zd.shroud_curve, sc);
+          });
+        } else {
+          addCurve(meridionalFlowpath.hub_curve, 0x0d9488);
+          addCurve(meridionalFlowpath.shroud_curve, 0xea580c);
+        }
+      }
+      syncLineRes = () => {
+        if (lineMatsToSync.length === 0) return;
+        const w = Math.max(1, threeCtx.renderer.domElement.clientWidth || 1);
+        const h = Math.max(1, threeCtx.renderer.domElement.clientHeight || 1);
+        for (const lm of lineMatsToSync) lm.resolution.set(w, h);
+      };
+      if (lineMatsToSync.length > 0) preRenderCallbacksRef.current.add(syncLineRes);
+
+      // Draw non-active 2D FFD preview outlines on the meridional half-plane.
+      const active2dName = ffdBlocks?.find((b) => b.index === activeFfdBlockIndex)?.name;
+      for (const p of previews) {
+        if (p.blockName === active2dName) continue;
+        for (const curve of p.curves) {
+          if (curve.length < 2) continue;
+          const g = new THREE.BufferGeometry().setFromPoints(curve.map(([z, r]) => toV3(z, r)));
+          const l = new THREE.Line(g, lineMat);
+          l.renderOrder = 15;
+          l.frustumCulled = false;
+          l.raycast = noopRaycast;
+          group.add(l);
+        }
+      }
+      return () => {
+        if (syncLineRes) preRenderCallbacksRef.current.delete(syncLineRes);
+        disposeObjectGroup(group);
+        for (const m of extraMats) m.dispose();
+      };
+    } else if (wantRevolved) {
+      for (const p of previews) {
+        const origin = new THREE.Vector3(...p.origin);
+        const ez = new THREE.Vector3(...mf.ez);
+        const e1 = new THREE.Vector3(...mf.e1);
+        const e2 = new THREE.Vector3(...mf.e2);
+        const thMid = (meridionalSliceThetaDeg * Math.PI) / 180;
+        const halfSpan = Math.max(0.08, (p.thetaMax - p.thetaMin) * 0.5);
+        const tMin = thMid - halfSpan;
+        const tMax = thMid + halfSpan;
+        const to3dRev = (z: number, r: number, th: number) =>
           origin
             .clone()
             .addScaledVector(ez, z)
@@ -2030,11 +2535,9 @@ export function SceneView(props: SceneViewProps) {
         for (const th of [tMin, tMax]) {
           for (const curve of p.curves) {
             if (curve.length < 2) continue;
-            const g = new THREE.BufferGeometry().setFromPoints(
-              curve.map(([z, r]) => to3d(z, r, th))
-            );
+            const g = new THREE.BufferGeometry().setFromPoints(curve.map(([z, r]) => to3dRev(z, r, th)));
             const l = new THREE.Line(g, lineMat);
-            l.raycast = () => undefined;
+            l.raycast = noopRaycast;
             group.add(l);
           }
         }
@@ -2048,36 +2551,49 @@ export function SceneView(props: SceneViewProps) {
           const pts: THREE.Vector3[] = [];
           for (let s = 0; s <= segs; s += 1) {
             const th = tMin + ((tMax - tMin) * s) / segs;
-            pts.push(to3d(z, r, th));
+            pts.push(to3dRev(z, r, th));
           }
           const g = new THREE.BufferGeometry().setFromPoints(pts);
           const l = new THREE.Line(g, arcMat);
-          l.raycast = () => undefined;
+          l.raycast = noopRaycast;
           group.add(l);
         }
       }
-      return () => {
-        while (group.children.length > 0) {
-          const c = group.children[0] as THREE.Line;
-          c.geometry?.dispose();
-          group.remove(c);
-        }
-        lineMat.dispose();
-        arcMat.dispose();
-      };
     }
+
     return () => {
       disposeObjectGroup(group);
+      for (const m of extraMats) m.dispose();
     };
-  }, [show2dFfdIn3d, ffd2dPreviews, theme, threeCtx]);
+  }, [
+    showMeridionalHalfPlane,
+    showMeridionalFlowpath,
+    showMeridionalAutoCurves,
+    show2dFfdIn3d,
+    ffd2dPreviews,
+    meridionalSliceThetaDeg,
+    meridionalFlowpath,
+    surface,
+    liveCoords,
+    ffdEditMode,
+    ffdBlocks,
+    liveBlockCpCoords,
+    activeFfdBlockIndex,
+    cylindricalFrame,
+    referenceAxis,
+    theme,
+    threeCtx
+  ]);
 
-  // Render +/-1 pitch translucent ghost copies for periodic interface preview.
+  // Render +/-1 pitch translucent ghost copies for periodic interface preview across all periodic zones.
   useEffect(() => {
     const group = periodicGhostGroupRef.current;
-    if (!group || !threeCtx || !periodicGhostPreview || !periodicGhostPreview.enabled) return;
-    const matrices = buildPitchMatrices(periodicGhostPreview);
-    if (!matrices) return;
-    const [matPlus, matMinus] = matrices;
+    const ghostSpecs = !periodicGhostPreview
+      ? []
+      : (Array.isArray(periodicGhostPreview) ? periodicGhostPreview : [periodicGhostPreview]).filter(
+          (g) => g && g.enabled
+        );
+    if (!group || !threeCtx || ghostSpecs.length === 0) return;
     const ghostMat = new THREE.MeshStandardMaterial({
       color: theme === "light" ? 0x7c3aed : 0x8b5cf6,
       transparent: true,
@@ -2088,21 +2604,37 @@ export function SceneView(props: SceneViewProps) {
       depthWrite: false
     });
     const noopRaycast = () => undefined;
-    const targetZone = periodicGhostPreview.zoneIndex;
-    for (const entry of patchEntriesRef.current) {
-      // Skip hidden and ghosted patches so passages remain crisp without stacked alpha bands.
-      if (!entry.mesh.visible || !entry.pickable) continue;
-      if (targetZone !== undefined && entry.zoneIndex !== targetZone) continue;
-      // Reuse entry.geometry so live deformation frames propagate without reallocating.
-      const mPlus = new THREE.Mesh(entry.geometry, ghostMat);
-      mPlus.matrixAutoUpdate = false;
-      mPlus.matrix.copy(matPlus);
-      mPlus.raycast = noopRaycast;
-      const mMinus = new THREE.Mesh(entry.geometry, ghostMat);
-      mMinus.matrixAutoUpdate = false;
-      mMinus.matrix.copy(matMinus);
-      mMinus.raycast = noopRaycast;
-      group.add(mPlus, mMinus);
+    for (const spec of ghostSpecs) {
+      const matrices = buildPitchMatrices(spec);
+      if (!matrices) continue;
+      const [matPlus, matMinus] = matrices;
+      const targetZone = spec.zoneIndex;
+      for (const entry of patchEntriesRef.current) {
+        // Respect explicit visibility while keeping wireframe/ghost surfaces eligible for ±1 pitch previews.
+        const vis = getPatchVisibility(
+          globalSurfaceMode,
+          surfaceModes,
+          entry.zoneIndex,
+          entry.patchName,
+          hiddenKeys
+        );
+        if (vis === "hidden") continue;
+        if (targetZone !== undefined && entry.zoneIndex !== targetZone) continue;
+        // Reuse entry.geometry so live deformation frames propagate without reallocating.
+        const mPlus = new THREE.Mesh(entry.geometry, ghostMat);
+        mPlus.matrixAutoUpdate = false;
+        mPlus.matrix.copy(matPlus);
+        mPlus.matrixWorldNeedsUpdate = true;
+        mPlus.frustumCulled = false;
+        mPlus.raycast = noopRaycast;
+        const mMinus = new THREE.Mesh(entry.geometry, ghostMat);
+        mMinus.matrixAutoUpdate = false;
+        mMinus.matrix.copy(matMinus);
+        mMinus.matrixWorldNeedsUpdate = true;
+        mMinus.frustumCulled = false;
+        mMinus.raycast = noopRaycast;
+        group.add(mPlus, mMinus);
+      }
     }
     return () => {
       while (group.children.length > 0) {
@@ -2110,7 +2642,16 @@ export function SceneView(props: SceneViewProps) {
       }
       ghostMat.dispose();
     };
-  }, [periodicGhostPreview, surface, theme, globalSurfaceMode, surfaceModes, hiddenKeys, threeCtx]);
+  }, [
+    periodicGhostPreview,
+    surface,
+    theme,
+    globalSurfaceMode,
+    surfaceModes,
+    hiddenKeys,
+    renderMode,
+    threeCtx
+  ]);
 
   // Pick marker sphere position (constant screen-pixel scaling happens in renderLoop).
   useEffect(() => {
@@ -2147,6 +2688,7 @@ export function SceneView(props: SceneViewProps) {
         gizmoTransformMode={gizmoTransformMode}
         selectionBoxMode={selectionBoxMode}
         cylindricalFrame={cylindricalFrame ?? referenceAxis ?? null}
+        meridionalSliceThetaDeg={meridionalSliceThetaDeg}
         isCurvilinearParamSpace={isCurvilinearParamSpace}
         cpStatusMap={cpStatusMap}
         ffdEditMode={ffdEditMode}
@@ -2160,31 +2702,15 @@ export function SceneView(props: SceneViewProps) {
         onCpsBatchDragEnd={onCpsBatchDragEnd}
         onBaselineCpChange={onBaselineCpChange}
         onBaselineCpsBatchChange={onBaselineCpsBatchChange}
+        onCp2dDragEnd={onCp2dDragEnd}
+        onCps2dBatchDragEnd={onCps2dBatchDragEnd}
+        onBaselineCp2dChange={onBaselineCp2dChange}
+        onBaselineCp2dBatchChange={onBaselineCp2dBatchChange}
+        preRenderCallbacks={preRenderCallbacksRef.current}
+        layerEditMode={layerEditMode}
+        onInsertLayer={onInsertLayer}
+        onDeleteLayer={onDeleteLayer}
       />
-
-      {brushTrail && (
-        <svg
-          width="100%"
-          height="100%"
-          style={{
-            position: "absolute",
-            inset: 0,
-            pointerEvents: "none",
-            zIndex: 15,
-            opacity: brushTrail.fading ? 0 : 1,
-            transition: brushTrail.fading ? "opacity 180ms ease-out" : "none"
-          }}
-        >
-          <polyline
-            points={brushTrail.points}
-            fill="none"
-            stroke="rgba(0, 120, 212, 0.55)"
-            strokeWidth={14}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )}
 
       {marquee && (
         <div

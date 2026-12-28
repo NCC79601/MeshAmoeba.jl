@@ -1,17 +1,15 @@
 """
-    sample_ffd_boundary_curves(b::FFDBlockConfig, cp_flat::Matrix{Float64}; n_samples::Int = (b.dim == 2 ? 25 : 17)) -> Vector{Vector{Vector{Float64}}}
+    sample_ffd_boundary_curves(b::FFDBlockConfig, cp_flat::Matrix{Float64}; n_samples = nothing) -> Vector{Vector{Vector{Float64}}}
 
 Evaluate true B-spline boundary edge curves for a 2D (4 curves) or 3D (12 curves)
 control-point block using `clamped_uniform_knots`, `eval_bspline_surface`, and
-`eval_bspline_volume`.
+`eval_bspline_volume`. Uses adaptive span-proportional sampling when `n_samples === nothing`.
 """
 function sample_ffd_boundary_curves(
         b::FFDBlockConfig,
         cp_flat::Matrix{Float64};
-        n_samples::Int = (b.dim == 2 ? 25 : 17)
+        n_samples::Union{Nothing, Int} = nothing
 )::Vector{Vector{Vector{Float64}}}
-    ns = max(2, n_samples)
-    ts = range(0.0, 1.0; length = ns)
     curves = Vector{Vector{Float64}}[]
     if b.dim == 2
         length(b.n_cp) >= 2 && length(b.degrees) >= 2 || return curves
@@ -19,26 +17,32 @@ function sample_ffd_boundary_curves(
         du, dv = b.degrees[1], b.degrees[2]
         (size(cp_flat, 1) == 2 && size(cp_flat, 2) == nu * nv &&
          nu >= 2 && nv >= 2 && 1 <= du < nu && 1 <= dv < nv) || return curves
+        ns_u = n_samples === nothing ? max(64, (nu - 1) * 16) : max(2, n_samples)
+        ns_v = n_samples === nothing ? max(32, (nv - 1) * 16) : max(2, n_samples)
+        ts_u = range(0.0, 1.0; length = ns_u)
+        ts_v = range(0.0, 1.0; length = ns_v)
         ku = clamped_uniform_knots(nu, du)
         kv = clamped_uniform_knots(nv, dv)
         cps = reshape(cp_flat, 2, nu, nv)
         for fixed_v in (0.0, 1.0)
-            curve = Vector{Vector{Float64}}(undef, ns)
-            for (k, u) in enumerate(ts)
+            curve = Vector{Vector{Float64}}(undef, ns_u)
+            for (k, u) in enumerate(ts_u)
                 p = eval_bspline_surface(cps, Float64(u), fixed_v, du, dv, ku, kv)
                 curve[k] = Float64[p[1], p[2]]
             end
             push!(curves, curve)
         end
         for fixed_u in (0.0, 1.0)
-            curve = Vector{Vector{Float64}}(undef, ns)
-            for (k, v) in enumerate(ts)
+            curve = Vector{Vector{Float64}}(undef, ns_v)
+            for (k, v) in enumerate(ts_v)
                 p = eval_bspline_surface(cps, fixed_u, Float64(v), du, dv, ku, kv)
                 curve[k] = Float64[p[1], p[2]]
             end
             push!(curves, curve)
         end
     elseif b.dim == 3
+        ns = n_samples === nothing ? 25 : max(2, n_samples)
+        ts = range(0.0, 1.0; length = ns)
         length(b.n_cp) >= 3 && length(b.degrees) >= 3 || return curves
         nu, nv, nw = b.n_cp[1], b.n_cp[2], b.n_cp[3]
         du, dv, dw = b.degrees[1], b.degrees[2], b.degrees[3]
@@ -342,16 +346,6 @@ function _envelope_curve(
     return out
 end
 
-function _classify_flowpath_patch(pname::AbstractString)::Symbol
-    lp = lowercase(String(pname))
-    if occursin("shroud", lp) || occursin("casing", lp)
-        return :shroud
-    elseif occursin("hub", lp) || occursin("root", lp)
-        return :hub
-    end
-    return :other
-end
-
 """
     compute_flowpath(st::GUIState, body) -> Dict{String, Any}
 
@@ -387,6 +381,7 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
         auto_hub_zr = Tuple{Float64, Float64}[]
         auto_shroud_zr = Tuple{Float64, Float64}[]
         patches_out = Dict{String, Any}[]
+        zones_out = Dict{String, Any}[]
 
         # Pre-compute global (z, r) span so edge deduplication quantization is scale-aware.
         zone_zs = Vector{Vector{Float64}}(undef, length(z_indices))
@@ -420,21 +415,39 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
         q_step = max(1.0e-4 * span_zr, 1.0e-12)
         inv_q = 1.0 / q_step
 
+        function matches_patch_spec(pset, iz, zname, pname)
+            (pname in pset) ||
+                ("$(zname):$(pname)" in pset) ||
+                ("$(iz):$(pname)" in pset)
+        end
+
         for (zi, iz) in enumerate(z_indices)
             sc = surfs[iz]
+            zname = iz <= length(cfg.mesh.zones) ? cfg.mesh.zones[iz].name : sc.name
             zs = zone_zs[zi]
             rs = zone_rs[zi]
             ne_tot = size(sc.edges, 2)
+            z_all_zr = Tuple{Float64, Float64}[(zs[i], rs[i]) for i in eachindex(zs)]
+            z_hub_zr = Tuple{Float64, Float64}[]
+            z_shroud_zr = Tuple{Float64, Float64}[]
+            z_auto_hub_zr = Tuple{Float64, Float64}[]
+            z_auto_shroud_zr = Tuple{Float64, Float64}[]
+            z_patches_out = Dict{String, Any}[]
+            zz_min = isempty(zs) ? 0.0 : minimum(zs)
+            zz_max = isempty(zs) ? 0.0 : maximum(zs)
+            zr_min = isempty(rs) ? 0.0 : minimum(rs)
+            zr_max = isempty(rs) ? 0.0 : maximum(rs)
             for pm in sc.patches
                 pname = String(pm["name"])
-                role = String(pm["role"])
+                pkind = String(pm["kind"])
+                pmotion = String(pm["motion"])
                 e_start = Int(get(pm, "edge_start", 0))
                 e_count = Int(get(pm, "edge_count", 0))
                 segs = Vector{Float64}[]
                 seen_segs = Set{NTuple{4, Int}}()
-                is_hub = pname in hub_set
-                is_shroud = pname in shroud_set
-                auto_cls = _classify_flowpath_patch(pname)
+                is_hub = matches_patch_spec(hub_set, iz, zname, pname)
+                is_shroud = matches_patch_spec(shroud_set, iz, zname, pname)
+                auto_cls = pkind == "hub" ? :hub : (pkind == "shroud" ? :shroud : :other)
                 if e_start >= 0 && e_count > 0 && e_start + e_count <= ne_tot
                     seen_v = (is_hub || is_shroud || auto_cls !== :other) ? Set{Int}() :
                              nothing
@@ -460,25 +473,63 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
                                 if !(vid in seen_v)
                                     push!(seen_v, vid)
                                     zr = (zs[vid], rs[vid])
-                                    is_hub && push!(hub_zr, zr)
-                                    is_shroud && push!(shroud_zr, zr)
-                                    auto_cls === :hub && push!(auto_hub_zr, zr)
-                                    auto_cls === :shroud && push!(auto_shroud_zr, zr)
+                                    if is_hub
+                                        push!(hub_zr, zr)
+                                        push!(z_hub_zr, zr)
+                                    end
+                                    if is_shroud
+                                        push!(shroud_zr, zr)
+                                        push!(z_shroud_zr, zr)
+                                    end
+                                    if auto_cls === :hub
+                                        push!(auto_hub_zr, zr)
+                                        push!(z_auto_hub_zr, zr)
+                                    end
+                                    if auto_cls === :shroud
+                                        push!(auto_shroud_zr, zr)
+                                        push!(z_auto_shroud_zr, zr)
+                                    end
                                 end
                             end
                         end
                     end
                 end
-                push!(
-                    patches_out,
-                    Dict{String, Any}(
-                        "zone_index" => iz,
-                        "name" => pname,
-                        "role" => role,
-                        "segments" => segs
+                pd = Dict{String, Any}(
+                    "zone_index" => iz,
+                    "name" => pname,
+                    "kind" => pkind,
+                    "motion" => pmotion,
+                    "segments" => segs
+                )
+                push!(patches_out, pd)
+                push!(z_patches_out, pd)
+            end
+            z_use_hub = !isempty(z_hub_zr) ? z_hub_zr :
+                        (!isempty(z_auto_hub_zr) ? z_auto_hub_zr : z_all_zr)
+            z_use_shroud = !isempty(z_shroud_zr) ? z_shroud_zr :
+                           (!isempty(z_auto_shroud_zr) ? z_auto_shroud_zr : z_all_zr)
+            z_hq = isempty(z_hub_zr) && isempty(z_auto_hub_zr)
+            z_sq = isempty(z_shroud_zr) && isempty(z_auto_shroud_zr)
+            push!(
+                zones_out,
+                Dict{String, Any}(
+                    "zone_index" => iz,
+                    "name" => zname,
+                    "bounds" => Dict{String, Any}(
+                        "z_min" => zz_min,
+                        "z_max" => zz_max,
+                        "r_min" => zr_min,
+                        "r_max" => zr_max
+                    ),
+                    "patches" => z_patches_out,
+                    "hub_curve" => _envelope_curve(
+                        z_use_hub, false; n_bins = 64, quantile_mode = z_hq
+                    ),
+                    "shroud_curve" => _envelope_curve(
+                        z_use_shroud, true; n_bins = 64, quantile_mode = z_sq
                     )
                 )
-            end
+            )
         end
 
         use_hub = !isempty(hub_zr) ? hub_zr :
@@ -503,7 +554,8 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
             ),
             "patches" => patches_out,
             "hub_curve" => hub_curve,
-            "shroud_curve" => shroud_curve
+            "shroud_curve" => shroud_curve,
+            "zones" => zones_out
         )
     end
 end

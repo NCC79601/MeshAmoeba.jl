@@ -49,13 +49,92 @@ export interface SymmetryPlaneInfo {
   patches: string[];
 }
 
-export interface EndwallFollowInfo {
-  mode: "idw_2d" | "none";
-  metric: "auto" | "conformal" | "arc_length";
-  local_rotation_2d: boolean;
-  alpha_2d: number;
-  freeze_u_on_patches: string[];
-  freeze_theta_on_patches: string[];
+export type PatchKind =
+  | "wall"
+  | "boundary"
+  | "symmetry"
+  | "periodic"
+  | "internal"
+  | "hub"
+  | "shroud"
+  | "mixing_plane";
+
+export type PatchMotion = "deform" | "fixed" | "slide" | "free";
+
+export interface PatchKindMeta {
+  value: PatchKind;
+  label: string;
+  description: string;
+  cylindrical_only: boolean;
+}
+
+export interface PatchMotionMeta {
+  value: PatchMotion;
+  label: string;
+  description: string;
+}
+
+export interface PatchBcSchema {
+  coordinate_system: "cartesian" | "cylindrical";
+  kinds: PatchKindMeta[];
+  motions: PatchMotionMeta[];
+  allowed_motions: Record<string, PatchMotion[]>;
+  default_motion: Record<string, PatchMotion>;
+}
+
+export type FfdBlockBind = {
+  kind: "zones" | "patches" | "container";
+  targets: string[];
+};
+
+export interface ZoneClearanceInfo {
+  endwall: "hub" | "shroud";
+  endwall_patch?: string;
+  patches: string[];
+  mode: "preserve_baseline" | "prescribed";
+  clearance?: number | null;
+}
+
+export interface ResolvedBoundariesInfo {
+  deforming: string[];
+  sliding: string[];
+  fixed: string[];
+  periodic: string[];
+  symmetry: string[];
+  mixing_plane: string[];
+  internal: string[];
+  walls: string[];
+}
+
+export interface PostSmoothingInfo {
+  enabled: boolean;
+  target_scaled_jacobian: number;
+  bl_weight: number;
+  untangle_weight: number;
+  grad_tol: number;
+  max_newton_iter: number;
+}
+
+export interface BaselineQualityInfo {
+  zone_index: number;
+  name: string;
+  min_scaled_jacobian: number;
+  min_volume: number;
+  min_angle_deg: number;
+  n_inverted: number;
+  n_negative_jacobian: number;
+  n_cells: number;
+  has_invalid_cells: boolean;
+}
+
+export interface BaselineRepairReportInfo {
+  n_bad_before: number;
+  n_bad_after: number;
+  n_moved: number;
+  max_disp: number;
+  min_sj_before: number;
+  min_sj_after: number;
+  all_repaired: boolean;
 }
 
 export interface IDWarpInfo {
@@ -68,7 +147,7 @@ export interface IDWarpInfo {
   error_tol: number;
   pushup_mode: "area_weighted" | "unweighted";
   n_chunks: number;
-  endwall_follow: EndwallFollowInfo | null;
+  post_smoothing?: PostSmoothingInfo;
 }
 
 export interface OutputInfo {
@@ -94,10 +173,12 @@ export interface RawPatchInfo {
 
 export interface PatchInfo {
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   n_faces?: number;
   cgns_patch?: string;
   cgns_patches?: string[];
+  cgns_atoms?: Array<{ include: string[]; exclude: string[] }>;
   partner?: string;
   locked?: boolean;
 }
@@ -111,9 +192,12 @@ export interface ZoneInfo {
   raw_patches?: RawPatchInfo[];
   source_path?: string;
   transformed?: boolean;
+  baseline_quality?: BaselineQualityInfo | null;
+  repair_report?: BaselineRepairReportInfo | null;
   periodicity?: PeriodicityInfo;
   periodicity_applied?: boolean;
   symmetry_planes?: SymmetryPlaneInfo[];
+  clearances?: ZoneClearanceInfo[];
 }
 
 export interface RefGeomItem {
@@ -154,18 +238,7 @@ export interface FFDBlockInfo {
   edges: [number, number][];
   boundary_curves?: number[][][];
   cp_offset: number;
-}
-
-export interface TurbomachineryInfo {
-  tip_clearance: number | null;
-  tip_clearance_profile: number[];
-  endwall_patches: string[];
-  mixing_plane_patches: string[];
-  mixing_plane_uv: [number, number][];
-  hub_tip_patches?: string[];
-  hub_tip_clearance?: number | null;
-  shroud_tip_patches?: string[];
-  shroud_tip_clearance?: number | null;
+  bind: FfdBlockBind;
 }
 
 export interface DesignVarItem {
@@ -243,7 +316,20 @@ export interface ZoneQualityItem {
   min_volume: number;
   min_angle_deg: number;
   n_inverted: number;
+  n_negative_jacobian?: number;
   eval_ms: number;
+}
+
+export interface PostSmoothingStats {
+  converged: boolean;
+  grel: number;
+  newton_iters: number;
+  cg_iters: number;
+  n_active_corners?: number;
+  ic0_shift?: number;
+  solve_time_s?: number;
+  adj_cg_iters?: number;
+  adj_rel_res?: number;
 }
 
 export interface AppStatePayload {
@@ -254,11 +340,12 @@ export interface AppStatePayload {
     description: string;
   };
   coordinate_system?: CoordinateSystemConfig;
+  bc_schema?: PatchBcSchema;
   zones: ZoneInfo[];
   ref_geom: RefGeomItem[];
   ffd: FFDInfo | null;
   ffd_blocks?: FFDBlockInfo[];
-  turbomachinery?: TurbomachineryInfo | null;
+  resolved_boundaries?: ResolvedBoundariesInfo;
   design_variables: DesignVarItem[];
   surface_constraints: SurfaceConstraintItem[];
   constraints: ConstraintItem[];
@@ -280,6 +367,7 @@ export interface AppStatePayload {
   can_undo?: boolean;
   can_redo?: boolean;
   alpha: number[];
+  n_threads?: number;
 }
 
 export interface ApiErrorPayload {
@@ -293,6 +381,7 @@ export interface SliceResponse {
   n_tris: number;
   positions: number[];
   sj_values: number[];
+  edge_positions?: number[];
   min_sj: number;
   max_sj: number;
   n_inverted: number;
@@ -339,7 +428,7 @@ export type WorkflowNodeKind =
   | "coordinate_system"
   | "mesh_transform"
   | "coordinate_transform"
-  | "periodic_interfaces"
+  | "boundary_conditions"
   | "define_2d_ffd"
   | "define_3d_ffd"
   | "surface_projection"
@@ -390,8 +479,6 @@ export interface WorkflowGraph {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   patch_groups?: PatchGroup[];
-  flowpath_hub_patches?: string[];
-  flowpath_shroud_patches?: string[];
 }
 
 export interface PeriodicGhostPreview {
@@ -421,8 +508,18 @@ export interface PeriodicInferResponse {
 export interface FlowpathPatch {
   zone_index: number;
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   segments: [number, number, number, number][];
+}
+
+export interface FlowpathZoneData {
+  zone_index: number;
+  name: string;
+  bounds: { z_min: number; z_max: number; r_min: number; r_max: number };
+  patches: FlowpathPatch[];
+  hub_curve: [number, number][];
+  shroud_curve: [number, number][];
 }
 
 export interface FlowpathResponse {
@@ -432,6 +529,7 @@ export interface FlowpathResponse {
   patches: FlowpathPatch[];
   hub_curve: [number, number][];
   shroud_curve: [number, number][];
+  zones?: FlowpathZoneData[];
 }
 
 export interface WorkflowCompileResult {
@@ -458,7 +556,8 @@ export interface EditorTab {
 
 export interface Mag2PatchRange {
   name: string;
-  role: string;
+  kind: PatchKind;
+  motion: PatchMotion;
   tri_start: number;
   tri_count: number;
   edge_start?: number;
@@ -471,9 +570,11 @@ export interface Mag2ZoneMeta {
   n_verts: number;
   n_tris: number;
   n_edges?: number;
+  n_feature_edges?: number;
   verts_byte_offset: number;
   tris_byte_offset: number;
   edges_byte_offset?: number;
+  feature_edges_byte_offset?: number;
   patches: Mag2PatchRange[];
 }
 
@@ -482,6 +583,7 @@ export interface Mag2ZoneMesh {
   positions: Float32Array;
   indices: Uint32Array;
   edgeIndices: Uint32Array;
+  featureEdgeIndices?: Uint32Array;
 }
 
 export interface Mag2SurfaceBundle {
@@ -524,7 +626,6 @@ export type SelectionItem =
   | { kind: "ref_geom"; name: string }
   | { kind: "ffd" }
   | { kind: "ffd_block"; index: number }
-  | { kind: "turbomachinery" }
   | { kind: "cp"; index: number }
   | { kind: "dv"; name: string }
   | { kind: "constraint"; name: string }
@@ -572,6 +673,8 @@ export type WsClientMessage =
       block_index?: number;
       eval_constraints?: boolean;
       run_preview?: boolean;
+      space?: "local" | "world";
+      commit?: boolean;
     }
   | {
       type: "set_cps";
@@ -580,9 +683,12 @@ export type WsClientMessage =
       updates: Array<{ cp_index: number; delta: number[] }>;
       eval_constraints?: boolean;
       run_preview?: boolean;
+      space?: "local" | "world";
+      commit?: boolean;
     }
   | { type: "eval_constraints"; seq: number }
   | { type: "eval_preview"; seq: number }
+  | { type: "preview_scale"; seq: number; scale: number; run_preview?: boolean }
   | { type: "reset"; seq: number };
 
 export interface SceneViewProps {
@@ -643,7 +749,7 @@ export interface SceneViewProps {
   measurePoints?: Vec3[];
   onAddMeasurePoint?: (pt: Vec3) => void;
   soloActiveFfd?: boolean;
-  periodicGhostPreview?: PeriodicGhostPreview | null;
+  periodicGhostPreview?: PeriodicGhostPreview | PeriodicGhostPreview[] | null;
   showBsplineOutline?: boolean;
   readOnly?: boolean;
   showFfdControls?: boolean;
@@ -659,8 +765,24 @@ export interface SceneViewProps {
   onCpsBatchDragEnd?: (updates: Array<{ cp_index: number; delta: Vec3 }>) => void;
   selectionBoxMode?: "aabb" | "local";
   show2dFfdIn3d?: boolean;
+  showFeatureEdges?: boolean;
+  meridionalSliceThetaDeg?: number;
+  meridionalFlowpath?: FlowpathResponse | null;
+  showMeridionalHalfPlane?: boolean;
+  showMeridionalFlowpath?: boolean;
+  showMeridionalAutoCurves?: boolean;
+  alignMeridionalTrigger?: number;
+  onCp2dDelta?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCp2dDragEnd?: (blockIndex: number, cpIndex: number, delta: [number, number]) => void;
+  onCps2dBatchDragEnd?: (blockIndex: number, updates: Array<{ cp_index: number; delta: [number, number] }>) => void;
+  onBaselineCp2dChange?: (blockIndex: number, cpIndex: number, pos: [number, number]) => void;
+  onBaselineCp2dBatchChange?: (blockIndex: number, updates: Array<{ cp_index: number; position: [number, number] }>) => void;
+  onEmptyViewportClick?: () => void;
   ffd2dPreviews?: Ffd2dPreviewData[];
   brushSelect?: boolean;
   cylindricalFrame?: { origin: Vec3; axis: Vec3 } | null;
   isCurvilinearParamSpace?: boolean;
+  layerEditMode?: "none" | "insert" | "delete";
+  onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
+  onDeleteLayer?: (axis: number, layerIndex: number) => void;
 }

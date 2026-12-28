@@ -223,6 +223,58 @@ end
     )
 end
 
+@inline function _volume_jvp_zones!(
+        dX_vols::AbstractVector{<:AbstractMatrix{T}},
+        X_vol_bufs::Vector{Matrix{T}},
+        X_surfs::Vector{Matrix{T}},
+        dX_surfs::Vector{Matrix{T}},
+        zones::Tuple,
+        method::Symbol,
+        threaded::Bool,
+        ::Val{I}
+) where {T, I}
+    I > length(zones) && return nothing
+    z = zones[I]
+    dxv = dX_vols[I] isa Matrix{T} ? dX_vols[I] : zeros(T, size(z.X_vol0))
+    fill!(dxv, zero(T))
+    d_state = zero_active_state(z.topo)
+    Enzyme.autodiff(
+        Enzyme.Forward,
+        _zone_vol_wrap!,
+        Duplicated(X_vol_bufs[I], dxv),
+        Duplicated(X_surfs[I], dX_surfs[I]),
+        Duplicated(z.state, d_state),
+        Const(z),
+        Const(method),
+        Const(threaded)
+    )
+    dX_vols[I] isa Matrix{T} || copyto!(dX_vols[I], dxv)
+    return _volume_jvp_zones!(
+        dX_vols, X_vol_bufs, X_surfs, dX_surfs, zones, method, threaded, Val(I + 1)
+    )
+end
+
+function _pipeline_surf_jvp!(
+        X_surfs::Vector{Matrix{T}},
+        dX_surfs::Vector{Matrix{T}},
+        pipeline::DeformationPipeline{T},
+        alpha::Vector{T},
+        dalpha::Vector{T}
+) where {T <: AbstractFloat}
+    for i in eachindex(dX_surfs)
+        fill!(dX_surfs[i], zero(T))
+    end
+    Enzyme.autodiff(
+        Enzyme.Forward,
+        _surf_wrap!,
+        Duplicated(X_surfs, dX_surfs),
+        Const(pipeline.surf_map!),
+        Const(pipeline.zones),
+        Duplicated(alpha, dalpha)
+    )
+    return nothing
+end
+
 @inline function _zero_states_tuple(zones::Tuple)
     return map(z -> zero_active_state(z.topo), zones)
 end
@@ -288,23 +340,13 @@ function deform_jvp!(
     X_vols = pipeline.X_vol_bufs
     X_surfs = pipeline.X_surf_bufs
     dX_surfs = [zeros(T, size(X_surfs[i])) for i in 1:nz]
-    states = map(z -> z.state, pipeline.zones)
-    d_states = _zero_states_tuple(pipeline.zones)
-    for i in 1:nz
-        fill!(dX_vols[i], zero(T))
-    end
+    a_vec = collect(T, alpha)
+    da_vec = collect(T, d_alpha)
 
-    Enzyme.autodiff(
-        Enzyme.Forward,
-        _pipeline_primal_states!,
-        Duplicated(X_vols, dX_vols),
-        Duplicated(X_surfs, dX_surfs),
-        Const(pipeline.surf_map!),
-        Const(pipeline.zones),
-        Duplicated(states, d_states),
-        Duplicated(alpha, d_alpha),
-        Const(pipeline.method),
-        Const(pipeline.threaded)
+    _pipeline_surf_jvp!(X_surfs, dX_surfs, pipeline, a_vec, da_vec)
+    _volume_jvp_zones!(
+        dX_vols, X_vols, X_surfs, dX_surfs,
+        pipeline.zones, pipeline.method, pipeline.threaded, Val(1)
     )
     return nothing
 end
@@ -324,26 +366,9 @@ function deform_vjp!(
 ) where {T <: AbstractFloat}
     _validate_vol_buffers(X_vol_bars, pipeline.zones, "X_vol_bars")
     nz = length(pipeline.zones)
-    fill!(d_alpha, zero(T))
-    X_vols = pipeline.X_vol_bufs
-    X_surfs = pipeline.X_surf_bufs
-    dX_surfs = [zeros(T, size(X_surfs[i])) for i in 1:nz]
-    dX_vols = [copy(X_vol_bars[i]) for i in 1:nz]
-    states = map(z -> z.state, pipeline.zones)
-    d_states = _zero_states_tuple(pipeline.zones)
-
-    Enzyme.autodiff(
-        Enzyme.Reverse,
-        _pipeline_primal_states!,
-        Duplicated(X_vols, dX_vols),
-        Duplicated(X_surfs, dX_surfs),
-        Const(pipeline.surf_map!),
-        Const(pipeline.zones),
-        Duplicated(states, d_states),
-        Duplicated(alpha, d_alpha),
-        Const(pipeline.method),
-        Const(pipeline.threaded)
-    )
+    X_surf_bars = [zeros(T, size(pipeline.zones[i].X_surf0)) for i in 1:nz]
+    volume_vjp!(X_surf_bars, pipeline, alpha, X_vol_bars)
+    surface_vjp!(d_alpha, pipeline, alpha, X_surf_bars)
     return nothing
 end
 
@@ -391,13 +416,16 @@ function surface_vjp!(
     fill!(d_alpha, zero(T))
     X_surfs = pipeline.X_surf_bufs
     dX_surfs = [copy(X_surf_bars[i]) for i in 1:nz]
+    a_vec = collect(T, alpha)
+    da_vec = zeros(T, length(a_vec))
     Enzyme.autodiff(
         Enzyme.Reverse,
         _surf_wrap!,
         Duplicated(X_surfs, dX_surfs),
         Const(pipeline.surf_map!),
         Const(pipeline.zones),
-        Duplicated(alpha, d_alpha)
+        Duplicated(a_vec, da_vec)
     )
+    copyto!(d_alpha, da_vec)
     return nothing
 end

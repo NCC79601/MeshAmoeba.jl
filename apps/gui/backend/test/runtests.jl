@@ -29,7 +29,7 @@ function _write_synth_cube_case(tmp::AbstractString)
         """
         metadata:
           name: gui_smoke
-          schema_version: 1
+          schema_version: 2
         mesh:
           name: SimpleEllipsoid_mesh
           cgns_zone: SimpleEllipsoid_mesh
@@ -40,10 +40,12 @@ function _write_synth_cube_case(tmp::AbstractString)
           patches:
             ellipsoid:
               cgns_patch: ELLIPSOID_2D
-              role: moving
+              kind: wall
+              motion: deform
             farfield:
               cgns_patch: FARFIELD_2D
-              role: fixed
+              kind: boundary
+              motion: fixed
         output:
           directory: out
           cgns_export: { enabled: true, mode: cgns_overwrite, filename: def.cgns }
@@ -62,6 +64,7 @@ function _write_synth_cube_case(tmp::AbstractString)
               max: [0.15, 0.08, 0.08]
               n_cp: [2, 2, 2]
               degrees: [1, 1, 1]
+              bind: { patches: [ellipsoid] }
         design_variables:
           - name: shift_x
             type: local_shift
@@ -120,8 +123,8 @@ end
 
         edges = reshape([1, 2, 2, 3, 3, 1], 2, 3)
         zc = (name = "z1", verts = verts, tris = tris, edges = edges,
-            patches = [Dict{String, Any}("name" => "wall", "role" => "moving",
-                "tri_start" => 0, "tri_count" => 1,
+            patches = [Dict{String, Any}("name" => "wall", "kind" => "wall",
+                "motion" => "deform", "tri_start" => 0, "tri_count" => 1,
                 "edge_start" => 0, "edge_count" => 3)])
         frame2 = pack_mag2_surface([zc])
         magic2, hdr2, off2 = unpack_mag_frame(frame2)
@@ -151,7 +154,8 @@ end
         )
         q_zc = MeshZoneConfig(
             "qt", "qt", CGNSReader(), "qt.cgns", 1.0,
-            [PatchConfig("quad_p", :moving, ""), PatchConfig("tri_p", :fixed, "")],
+            [
+                PatchConfig("quad_p", :wall, :deform), PatchConfig("tri_p", :boundary, :fixed)],
             NoPeriodicity(), SymmetryPlaneConfig[]
         )
         sc_qt = MeshAmoebaGUI._extract_all_zone_surface(q_zone, q_zc, Int[])
@@ -307,6 +311,29 @@ end
                 sl = JSON3.read(String(r_sl.body))
                 @test sl["ok"] == true
                 @test sl["n_tris"] > 0
+                @test haskey(sl, "edge_positions")
+                @test !isempty(sl["edge_positions"])
+                @test length(sl["edge_positions"]) % 6 == 0
+                # Exact single-hexahedron slice emits 4 boundary edges (zero diagonal).
+                hex_coords = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0;
+                              0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0;
+                              0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0]
+                z_hex = UnstructuredZone(
+                    "hex", hex_coords, [UInt8(17)], collect(1:8), [1, 9],
+                    Dict{String, BoundaryPatch}()
+                )
+                st_hex = GUIState()
+                st_hex.session = DeformationSession(
+                    st.config, DeformableMesh([z_hex]), st.session.ref_registry,
+                    nothing, st.session.design_vars, st.session.surface_constraints,
+                    st.session.pipeline, st.session.constraints,
+                    st.session.constraint_zone_ids, st.session.constraint_local_maps,
+                    st.session.zone_s2v, st.session.n_dv, st.session.n_constraints,
+                    nothing
+                )
+                sl_hex = extract_volume_slice(st_hex, 1, "z", 0.5)
+                @test sl_hex["n_tris"] == 2
+                @test length(sl_hex["edge_positions"]) == 24
 
                 coords_before = copy(st.session.mesh.zones[1].coords)
                 r_st = HTTP.post(
@@ -443,7 +470,8 @@ end
                 j_imp1 = JSON3.read(String(r_imp1.body))
                 @test j_imp1["ok"] == true
                 @test length(j_imp1["zones"]) == 1
-                @test all(p -> p["role"] == "free", j_imp1["zones"][1]["patches"])
+                @test all(p -> p["kind"] == "boundary" && p["motion"] == "fixed",
+                    j_imp1["zones"][1]["patches"])
                 _gui_test_progress(
                     3, 12, "Mesh import, transforms, patch roles & rename propagation"
                 )
@@ -492,13 +520,15 @@ end
                         false)))
                 r_role = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["ELLIPSOID_2D"], "role" => "moving")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ELLIPSOID_2D"], "kind" => "wall",
+                        "motion" => "deform")))
                 @test JSON3.read(String(r_role.body))["ok"] == true
                 r_sym_role = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["FARFIELD_2D"], "role" => "symmetry")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["FARFIELD_2D"], "kind" => "symmetry",
+                        "motion" => "slide")))
                 @test JSON3.read(String(r_sym_role.body))["ok"] == true
 
                 # Add a constraint & symmetry plane referencing patches before rename
@@ -622,8 +652,9 @@ end
                 x_after_tx = copy(st.session.pipeline.zones[1].X_vol0)
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["ELLIPSOID_2D"], "role" => "moving")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ELLIPSOID_2D"], "kind" => "wall",
+                        "motion" => "deform")))
                 @test st.zone_transformed[1] == true
                 @test st.session.pipeline.zones[1].X_vol0 ≈ x_after_tx atol = 1.0e-14
 
@@ -678,12 +709,14 @@ end
                         "append" => false)))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["ELLIPSOID_2D"], "role" => "moving")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ELLIPSOID_2D"], "kind" => "wall",
+                        "motion" => "deform")))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["FARFIELD_2D"], "role" => "fixed")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["FARFIELD_2D"], "kind" => "boundary",
+                        "motion" => "fixed")))
 
                 r_ffd_def = HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
@@ -703,9 +736,9 @@ end
 
                         vid = sc_el.tris[k, f]
                         disp = maximum(abs, sc_el.verts[:, vid] .- sc_el.verts0[:, vid])
-                        if pm["role"] == "moving"
+                        if pm["motion"] == "deform"
                             disp > 1.0e-3 && (mov_moved = true)
-                        elseif pm["role"] == "fixed"
+                        elseif pm["motion"] == "fixed"
                             fix_max = max(fix_max, disp)
                         end
                     end
@@ -877,20 +910,28 @@ end
                 j_b2d = JSON3.read(String(r_b2d.body))
                 @test j_b2d["ffd_blocks"][1]["kind"] == "control_points"
                 @test j_b2d["ffd_blocks"][1]["cp_coords0"][1] ≈ [-0.18, 0.01]
-                r_tb = HTTP.post("$base/api/ffd",
+                HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("action" => "set_turbomachinery", "enabled" => true,
-                        "tip_clearance" => 0.001, "endwall_patches" => ["FARFIELD_2D"],
-                        "mixing_plane_patches" => String[],
-                        "mixing_plane_uv" => Any[])))
-                @test JSON3.read(String(r_tb.body))["turbomachinery"]["tip_clearance"] ≈
-                      0.001
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["FARFIELD_2D"], "kind" => "shroud",
+                        "motion" => "slide")))
+                r_tb = HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_clearances",
+                        "clearances" => [Dict("endwall" => "shroud",
+                            "mode" => "prescribed", "clearance" => 0.001,
+                            "patches" => ["ELLIPSOID_2D"])])))
+                j_tb = JSON3.read(String(r_tb.body))
+                @test length(j_tb["zones"][1]["clearances"]) == 1
+                @test j_tb["zones"][1]["clearances"][1]["clearance"] ≈ 0.001
+                @test haskey(j_tb, "resolved_boundaries")
+                @test j_tb["resolved_boundaries"]["deforming"] == ["ELLIPSOID_2D"]
                 r_rn_tb = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("zone_index" => 1, "action" => "rename_alias",
-                        "patch_names" => ["FARFIELD_2D"], "new_name" => "shroud_ew")))
-                @test JSON3.read(String(r_rn_tb.body))["turbomachinery"]["endwall_patches"] ==
-                      ["shroud_ew"]
+                        "patch_names" => ["ELLIPSOID_2D"], "new_name" => "blade_ew")))
+                @test JSON3.read(String(r_rn_tb.body))["zones"][1]["clearances"][1]["patches"] ==
+                      ["blade_ew"]
 
                 # Wave 5C regression: update_block resizing :control_points & bounds
                 r_ub2d = HTTP.post("$base/api/ffd",
@@ -903,11 +944,12 @@ end
                 @test j_ub2d["ffd_blocks"][1]["kind"] == "meridional_2d"
                 @test j_ub2d["ffd_blocks"][1]["n_cp"] == [3, 2]
 
-                # Wave 5C regression: deleting last 2D block clears turbomachinery
+                # Wave 5C regression: deleting last 2D block leaves zone clearances intact
                 r_del2d = HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "delete_block", "block_index" => 1)))
-                @test JSON3.read(String(r_del2d.body))["turbomachinery"] === nothing
+                @test length(JSON3.read(String(r_del2d.body))["zones"][1]["clearances"]) ==
+                      1
 
                 # Wave 5C regression: MAG1 streams cp_block_coords & per-block cp bound
                 HTTP.post("$base/api/ffd",
@@ -1068,6 +1110,15 @@ end
                 @test any(
                     e -> e["target"] == "define_reference_1" &&
                          e["targetHandle"] == "mesh-in", m_edges)
+                @test any(
+                    n -> n["id"] == "coordinate_system_1" &&
+                         n["type"] == "coordinate_system",
+                    wf_multi["nodes"])
+                if any(n -> n["id"] == "define_3d_ffd_1", wf_multi["nodes"])
+                    @test any(
+                        e -> e["target"] == "define_3d_ffd_1" &&
+                             e["targetHandle"] == "mesh-in", m_edges)
+                end
                 @test !any(
                     e -> e["target"] in ("define_2d_ffd_1", "define_3d_ffd_1") &&
                          e["targetHandle"] == "ref-in",
@@ -1083,7 +1134,7 @@ end
                     st_multi, Dict("workflow" => wf_multi, "persist" => false)
                 )["valid"] == true
 
-                # Simple minimal mesh-only YAML synthesizes 3 nodes and 2 directional edges
+                # Simple minimal mesh-only YAML synthesizes 5 nodes (incl. coordinate_system & boundary_conditions) and 4 directional edges
                 min_yml = normpath(
                     joinpath(@__DIR__, "..", "..", "..", "..",
                     "examples", "SimpleEllipsoid", "config.yml")
@@ -1092,23 +1143,141 @@ end
                     st_min = GUIState()
                     load_case!(st_min, min_yml)
                     wf_min = synthesize_workflow_from_state(st_min)
-                    @test length(wf_min["nodes"]) == 3
-                    @test length(wf_min["edges"]) == 2
+                    @test length(wf_min["nodes"]) == 5
+                    @test length(wf_min["edges"]) == 4
+                    @test any(n -> n["type"] == "coordinate_system", wf_min["nodes"])
+                    @test any(n -> n["type"] == "boundary_conditions", wf_min["nodes"])
                     @test all(
                         e -> e["sourceHandle"] == "mesh-out" &&
                              e["targetHandle"] == "mesh-in",
                         wf_min["edges"])
                 end
 
-                # Compile valid DAG
-                r_cmp_ok = HTTP.post("$base/api/workflow/compile",
+                # Round 36 regressions: bc_schema single source of truth, schema_version=2 save,
+                # and define_3d_ffd strict mesh-in requirement.
+                load_case!(st, cfg_path)
+                sd_cart = state_dict(st_multi)
+                @test haskey(sd_cart, "bc_schema")
+                @test sd_cart["bc_schema"]["coordinate_system"] == "cartesian"
+                @test sd_cart["bc_schema"]["default_motion"]["wall"] == "fixed"
+                @test !("slide" in sd_cart["bc_schema"]["allowed_motions"]["boundary"])
+                r_bad_cart = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("workflow" => wf_custom, "persist" => false)))
-                j_cmp_ok = JSON3.read(String(r_cmp_ok.body))
-                @test j_cmp_ok["valid"] == true
-                @test isempty(j_cmp_ok["errors"])
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ellipsoid"],
+                        "kind" => "boundary", "motion" => "slide"));
+                    status_exception = false)
+                @test r_bad_cart.status == 400
+                @test occursin("cylindrical", lowercase(String(r_bad_cart.body)))
 
-                # Reject cycle (legacy bare handles normalize to canonical *-out/*-in)
+                # define_3d_ffd with only ffd-in (no mesh-in) must stay unconnected with empty surface
+                wf_no_mesh_3d = MeshAmoebaGUI.normalize_workflow(Dict{String, Any}(
+                    "version" => 1, "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "f2", "type" => "define_2d_ffd",
+                            "position" => Dict("x" => 0, "y" => 0),
+                            "data" =>
+                                Dict("label" => "2D", "nodeType" => "define_2d_ffd",
+                                    "phase" => "3B")),
+                        Dict("id" => "f3", "type" => "define_3d_ffd",
+                            "position" => Dict("x" => 200, "y" => 0),
+                            "data" =>
+                                Dict("label" => "3D", "nodeType" => "define_3d_ffd",
+                                    "phase" => "3B"))
+                    ],
+                    "edges" => [
+                        Dict(
+                        "id" => "ef", "source" => "f2", "sourceHandle" => "ffd-out",
+                        "target" => "f3", "targetHandle" => "ffd-in",
+                        "data" => Dict("portKind" => "ffd"))
+                    ]
+                ))
+                st_nm3 = GUIState()
+                st_nm3.workflow = wf_no_mesh_3d
+                MeshAmoebaGUI.sync_node_records!(st_nm3)
+                nd_f3 = MeshAmoebaGUI.node_state_dict(st_nm3, "f3")
+                @test nd_f3["node_status"] == "unconnected"
+                @test isempty(nd_f3["zones"])
+                @test MeshAmoebaGUI.CURRENT_WORKFLOW_SCHEMA_VERSION == 1
+                @test_throws ArgumentError MeshAmoebaGUI.normalize_workflow(
+                    Dict("version" => 99, "nodes" => Any[], "edges" => Any[])
+                )
+                # Shared CGNS file cgns_zone filter rejects missing zone cleanly
+                st_cgf = GUIState()
+                st_cgf.workflow = MeshAmoebaGUI.normalize_workflow(Dict{String, Any}(
+                    "version" => MeshAmoebaGUI.CURRENT_WORKFLOW_SCHEMA_VERSION,
+                    "edge_style" => "bezier",
+                    "nodes" => [
+                        Dict("id" => "im_f", "type" => "import_mesh",
+                        "position" => Dict("x" => 0, "y" => 0),
+                        "data" => Dict("label" => "Im", "nodeType" => "import_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict(
+                                "path" => st_multi.config.mesh.zones[1].mesh_file,
+                                "unit" => "m",
+                                "cgns_zone" => "__NO_SUCH_ZONE__"
+                            )))
+                    ],
+                    "edges" => Any[]
+                ))
+                MeshAmoebaGUI.sync_node_records!(st_cgf)
+                MeshAmoebaGUI._evaluate_node!(st_cgf, "im_f")
+                @test st_cgf.node_records["im_f"].status == "error"
+                @test occursin("not found", lowercase(st_cgf.node_records["im_f"].status_message))
+
+                # Saving a GUI-built config emits schema_version: 2 and reloads cleanly;
+                # import_mesh stage node also defaults to schema_version: 2.
+                mktempdir() do sv_dir
+                    sv_path = joinpath(sv_dir, "saved_v2.yml")
+                    if isfile(min_yml)
+                        load_case!(st, min_yml)
+                        st.workflow = synthesize_workflow_from_state(st)
+                        MeshAmoebaGUI._seed_node_specs_from_config!(st)
+                        MeshAmoebaGUI._evaluate_node!(st, "import_mesh_1")
+                        @test st.node_records["import_mesh_1"].stage_config.metadata.schema_version ==
+                              2
+                        r_sv = HTTP.post("$base/api/config/save",
+                            ["Content-Type" => "application/json"],
+                            JSON3.write(Dict("path" => sv_path)))
+                        @test r_sv.status == 200
+                        raw_sv = MeshAmoeba.YAML.load_file(sv_path)
+                        @test raw_sv["metadata"]["schema_version"] == 2
+                        cfg_sv = load_config(sv_path)
+                        @test cfg_sv.metadata.schema_version == 2
+                        load_case!(st, cfg_path)
+                    end
+                end
+
+                # Multi-zone cylindrical config without workflow: preserves all zones & cylindrical CS
+                ex_axial_yml = normpath(
+                    joinpath(@__DIR__, "..", "..", "..", "..",
+                    "examples", "AxialCompressor", "config.yml")
+                )
+                if isfile(ex_axial_yml)
+                    cfg_ax = load_config(ex_axial_yml)
+                    st_ax = GUIState()
+                    st_ax.config = cfg_ax
+                    wf_ax = synthesize_workflow_from_state(st_ax)
+                    ax_nodes = wf_ax["nodes"]
+                    ax_edges = wf_ax["edges"]
+                    n_imp = count(n -> n["type"] == "import_mesh", ax_nodes)
+                    n_pm = count(n -> n["type"] == "patch_rename", ax_nodes)
+                    @test n_imp == length(cfg_ax.mesh.zones)
+                    @test n_pm == length(cfg_ax.mesh.zones)
+                    @test any(
+                        n -> n["type"] == "coordinate_system" &&
+                             n["data"]["statusMessage"] == "cylindrical",
+                        ax_nodes)
+                    @test any(n -> n["type"] == "mesh_assembly", ax_nodes)
+                    if any(n -> n["id"] == "define_3d_ffd_1", ax_nodes)
+                        @test any(
+                            e -> e["target"] == "define_3d_ffd_1" &&
+                                 e["targetHandle"] == "mesh-in",
+                            ax_edges)
+                    end
+                end
+
+                # Reject cycle using canonical directional handles
                 wf_cycle = Dict{String, Any}(
                     "version" => 1, "edge_style" => "bezier",
                     "nodes" => [
@@ -1124,11 +1293,13 @@ end
                                     "phase" => "3A"))
                     ],
                     "edges" => [
-                        Dict("id" => "e1", "source" => "n1", "sourceHandle" => "mesh",
-                            "target" => "n2", "targetHandle" => "mesh",
+                        Dict("id" => "e1", "source" => "n1",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n2", "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh")),
-                        Dict("id" => "e2", "source" => "n2", "sourceHandle" => "mesh",
-                            "target" => "n1", "targetHandle" => "mesh",
+                        Dict("id" => "e2", "source" => "n2",
+                            "sourceHandle" => "mesh-out",
+                            "target" => "n1", "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh"))
                     ]
                 )
@@ -1306,31 +1477,36 @@ end
                 # 2. B-spline boundary_curves (12 curves for 3D, 4 curves for 2D, curved on bend)
                 b3 = FFDBlockConfig(
                     "b3_curve", :box, 3, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0],
-                    [3, 2, 2], [2, 1, 1], [(0, 0), (0, 0), (0, 0)], nothing
+                    [3, 2, 2], [2, 1, 1], [(0, 0), (0, 0), (0, 0)], nothing,
+                    FFDBlockBind(:container, String[])
                 )
                 cp3 = copy(MeshAmoebaGUI._block_base_cp_flat(b3))
                 curves3_flat = sample_ffd_boundary_curves(b3, cp3)
                 @test length(curves3_flat) == 12
-                @test length(curves3_flat[1]) == 17
+                @test length(curves3_flat[1]) == 25
                 # Move middle CP in u (i=2, j=1, k=1 -> linear idx 2) upward in y
                 cp3[2, 2] += 1.0
                 curves3_bent = sample_ffd_boundary_curves(b3, cp3)
-                # At u = 0.5 (sample index 9), quadratic B-spline with middle CP +1.0 bends to +0.5
-                @test curves3_bent[1][9][2] ≈ curves3_flat[1][9][2] + 0.5 atol = 1.0e-12
+                # At u = 0.5 (sample index 13 of 25), quadratic B-spline with middle CP +1.0 bends to +0.5
+                @test curves3_bent[1][13][2] ≈ curves3_flat[1][13][2] + 0.5 atol = 1.0e-12
                 # Verify curve stays smooth (strictly below the +1.0 linear control-polygon peak)
-                @test curves3_bent[1][9][2] < curves3_flat[1][9][2] + 0.9
+                @test curves3_bent[1][13][2] < curves3_flat[1][13][2] + 0.9
 
                 b2 = FFDBlockConfig(
                     "b2_curve", :meridional_2d, 2, [0.0, 0.0], [2.0, 1.0],
-                    [3, 2], [2, 1], [(0, 0), (0, 0)], nothing
+                    [3, 2], [2, 1], [(0, 0), (0, 0)], nothing,
+                    FFDBlockBind(:zones, ["Z1"])
                 )
                 cp2 = copy(MeshAmoebaGUI._block_base_cp_flat(b2))
                 curves2_flat = sample_ffd_boundary_curves(b2, cp2)
                 @test length(curves2_flat) == 4
-                @test length(curves2_flat[1]) == 25
+                @test length(curves2_flat[1]) == 64
                 cp2[2, 2] += 0.8
                 curves2_bent = sample_ffd_boundary_curves(b2, cp2)
-                @test curves2_bent[1][13][2] ≈ curves2_flat[1][13][2] + 0.4 atol = 1.0e-12
+                # Even sample count (64): peak at u=0.5 lies midway between samples 32 and 33.
+                mid_y = 0.5 * (curves2_bent[1][32][2] + curves2_bent[1][33][2])
+                mid_y0 = 0.5 * (curves2_flat[1][32][2] + curves2_flat[1][33][2])
+                @test mid_y ≈ mid_y0 + 0.4 atol = 1.0e-3
 
                 # Check state_dict ffd_blocks emits boundary_curves
                 @test haskey(j_add_blk["ffd_blocks"][end], "boundary_curves")
@@ -1355,7 +1531,8 @@ end
                 )
                 zc_rot = MeshZoneConfig(
                     "rot", "rot", CGNSReader(), "rot.cgns", 1.0,
-                    [PatchConfig("per_a", :free, ""), PatchConfig("per_b", :free, "")],
+                    [PatchConfig("per_a", :boundary, :fixed),
+                        PatchConfig("per_b", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1388,7 +1565,8 @@ end
                 )
                 zc_tr = MeshZoneConfig(
                     "tr", "tr", CGNSReader(), "tr.cgns", 1.0,
-                    [PatchConfig("tr_a", :free, ""), PatchConfig("tr_b", :free, "")],
+                    [
+                        PatchConfig("tr_a", :boundary, :fixed), PatchConfig("tr_b", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1462,8 +1640,9 @@ end
                 # Failed _commit_validated_config! leaves stacks untouched
                 r_bad_p = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["ellipsoid"], "role" => "periodic"));
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ellipsoid"], "kind" => "periodic",
+                        "motion" => "free"));
                     status_exception = false)
                 @test r_bad_p.status == 400
                 @test length(st.undo_stack) == u_len2
@@ -1471,13 +1650,17 @@ end
 
                 # B. Atomic periodic pair set and clear in single REST calls
                 load_case!(st, cfg_path)
+                HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("action" => "delete")))
                 r_per_set = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
                         "zone_index" => 1,
-                        "action" => "set_role",
+                        "action" => "set_bc",
                         "patch_names" => ["ellipsoid", "farfield"],
-                        "role" => "periodic",
+                        "kind" => "periodic",
+                        "motion" => "free",
                         "periodicity" => Dict(
                             "type" => "translational",
                             "pitch_vector" => [0.2, 0.0, 0.0],
@@ -1487,25 +1670,29 @@ end
                 @test r_per_set.status == 200
                 j_ps = JSON3.read(String(r_per_set.body))
                 @test j_ps["zones"][1]["periodicity"]["type"] == "translational"
-                @test all(p -> p["role"] == "periodic", j_ps["zones"][1]["patches"])
+                @test all(p -> p["kind"] == "periodic" && p["motion"] == "free",
+                    j_ps["zones"][1]["patches"])
                 r_per_clr = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
                         "zone_index" => 1,
-                        "action" => "set_role",
+                        "action" => "set_bc",
                         "patch_names" => ["ellipsoid", "farfield"],
-                        "role" => "free",
+                        "kind" => "boundary",
+                        "motion" => "free",
                         "periodicity" => Dict("type" => "none")
                     )))
                 @test r_per_clr.status == 200
                 j_pclr = JSON3.read(String(r_per_clr.body))
                 @test j_pclr["zones"][1]["periodicity"]["type"] == "none"
-                @test all(p -> p["role"] == "free", j_pclr["zones"][1]["patches"])
+                @test all(p -> p["kind"] == "boundary" && p["motion"] == "free",
+                    j_pclr["zones"][1]["patches"])
 
                 # C. Degenerate infer_periodicity & invalid sample_ffd_boundary_curves guards
                 b_bad = FFDBlockConfig(
                     "bad", :box, 3, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0],
-                    [2, 2, 2], [0, 1, 1], [(0, 0), (0, 0), (0, 0)], nothing
+                    [2, 2, 2], [0, 1, 1], [(0, 0), (0, 0), (0, 0)], nothing,
+                    FFDBlockBind(:container, String[])
                 )
                 @test isempty(sample_ffd_boundary_curves(b_bad, zeros(3, 8)))
                 v_deg = [0.0 0.0 0.0; 0.0 0.0 0.0; 0.0 0.1 0.2]
@@ -1518,7 +1705,8 @@ end
                 )
                 zc_deg = MeshZoneConfig(
                     "deg", "deg", CGNSReader(), "deg.cgns", 1.0,
-                    [PatchConfig("da", :free, ""), PatchConfig("db", :free, "")],
+                    [
+                        PatchConfig("da", :boundary, :fixed), PatchConfig("db", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_per.config = DeformationConfig(
@@ -1547,6 +1735,9 @@ end
                 )
                 # 1. Raw patches endpoint, merge_patches & split_patch with reference propagation
                 load_case!(st, cfg_path)
+                HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("action" => "delete")))
                 j_rp = JSON3.read(String(HTTP.get("$base/api/mesh/raw-patches").body))
                 @test j_rp["ok"] == true
                 @test length(j_rp["zones"]) == 1
@@ -1564,8 +1755,7 @@ end
                         "zone_index" => 1,
                         "action" => "merge_patches",
                         "cgns_patches" => ["ELLIPSOID_2D", "FARFIELD_2D"],
-                        "new_name" => "combined_wall",
-                        "role" => "moving"
+                        "new_name" => "combined_wall"
                     )))
                 @test r_mrg.status == 200
                 j_mrg = JSON3.read(String(r_mrg.body))
@@ -1592,7 +1782,8 @@ end
                 @test r_spl.status == 200
                 j_spl = JSON3.read(String(r_spl.body))
                 @test length(j_spl["zones"][1]["patches"]) == 2
-                @test all(p -> p["role"] == "free", j_spl["zones"][1]["patches"])
+                @test all(p -> p["kind"] == "boundary" && p["motion"] == "fixed",
+                    j_spl["zones"][1]["patches"])
 
                 # 2. preserve_cp_deltas across IDWarp section update & volume_stale lifecycle
                 load_case!(st, cfg_path)
@@ -1661,12 +1852,18 @@ end
                 )
                 zc_fp = MeshZoneConfig(
                     "fp", "fp", CGNSReader(), "fp.cgns", 1.0,
-                    [PatchConfig("blade_hub", :free, ""),
-                        PatchConfig("blade_shroud", :free, "")],
+                    [PatchConfig("blade_hub", :hub, :slide),
+                        PatchConfig("blade_shroud", :shroud, :slide)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_fp.config = DeformationConfig(
-                    st.config.metadata, MeshConfig(CartesianCoordSystem(), [zc_fp]),
+                    st.config.metadata,
+                    MeshConfig(
+                        CylindricalCoordSystem(
+                            SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0)
+                        ),
+                        [zc_fp]
+                    ),
                     st.config.output, RefGeomEntryConfig[], nothing, DesignVarConfig[],
                     SurfaceConstraintConfig[], nothing, GeometricConstraintConfig{Float64}[]
                 )
@@ -1677,20 +1874,8 @@ end
                 @test all(p -> isapprox(p[2], 0.5; atol = 1.0e-3), fp_res["hub_curve"])
                 @test all(p -> isapprox(p[2], 1.0; atol = 1.0e-3), fp_res["shroud_curve"])
 
-                wf_fp = Dict{String, Any}(
-                    "version" => 1, "edge_style" => "bezier",
-                    "nodes" => Any[], "edges" => Any[],
-                    "flowpath_hub_patches" => ["blade_hub"],
-                    "flowpath_shroud_patches" => ["blade_shroud"]
-                )
-                j_wf_fp = JSON3.read(String(HTTP.post("$base/api/workflow/state",
-                    ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("workflow" => wf_fp))).body))
-                @test j_wf_fp["workflow"]["flowpath_hub_patches"] == ["blade_hub"]
-                @test j_wf_fp["workflow"]["flowpath_shroud_patches"] == ["blade_shroud"]
-
                 # Round 10 audit closure regressions:
-                # A. merge_patches common non-periodic role preservation + workflow flowpath remap + split_patch guard & cleanup
+                # A. merge_patches common non-periodic role preservation + patch_groups remap + split_patch guard & cleanup
                 load_case!(st, cfg_path)
                 HTTP.post("$base/api/workflow/state",
                     ["Content-Type" => "application/json"],
@@ -1700,14 +1885,13 @@ end
                         "patch_groups" => [Dict(
                             "name" => "g_fp", "zone_index" => 1,
                             "patches" => ["ellipsoid", "farfield"]
-                        )],
-                        "flowpath_hub_patches" => ["ellipsoid", "farfield"],
-                        "flowpath_shroud_patches" => ["farfield"]
+                        )]
                     ))))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
-                        "patch_names" => ["ellipsoid", "farfield"], "role" => "moving")))
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["ellipsoid", "farfield"],
+                        "kind" => "wall", "motion" => "deform")))
                 j_mrg_role = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
@@ -1716,9 +1900,8 @@ end
                         "cgns_patches" => ["ELLIPSOID_2D", "FARFIELD_2D"],
                         "new_name" => "merged_mov"
                     ))).body))
-                @test j_mrg_role["zones"][1]["patches"][1]["role"] == "moving"
-                @test j_mrg_role["workflow"]["flowpath_hub_patches"] == ["merged_mov"]
-                @test j_mrg_role["workflow"]["flowpath_shroud_patches"] == ["merged_mov"]
+                @test j_mrg_role["zones"][1]["patches"][1]["kind"] == "wall"
+                @test j_mrg_role["zones"][1]["patches"][1]["motion"] == "deform"
                 @test j_mrg_role["workflow"]["patch_groups"][1]["patches"] == ["merged_mov"]
                 # split_patch blocked while referenced by wall_obs constraint
                 r_spl_blk = HTTP.post("$base/api/mesh/patches",
@@ -1731,13 +1914,15 @@ end
                 HTTP.post("$base/api/constraints",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "delete", "name" => "wall_obs")))
+                HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("action" => "delete")))
                 j_spl_clean = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
                         "zone_index" => 1, "action" => "split_patch",
                         "patch_names" => ["merged_mov"]
                     ))).body))
-                @test isempty(j_spl_clean["workflow"]["flowpath_hub_patches"])
                 @test isempty(j_spl_clean["workflow"]["patch_groups"][1]["patches"])
 
                 # B. invalidate_volume: metadata preserves false, idwarp flips volume_stale true while keeping cp_deltas
@@ -1772,7 +1957,7 @@ end
                 )
                 zc_far = MeshZoneConfig(
                     "far", "far", CGNSReader(), "far.cgns", 1.0,
-                    [PatchConfig("p_far", :free, "")], NoPeriodicity(),
+                    [PatchConfig("p_far", :boundary, :fixed)], NoPeriodicity(),
                     SymmetryPlaneConfig[]
                 )
                 st_fp.config = DeformationConfig(
@@ -1802,8 +1987,9 @@ end
                 )
                 zc_mp = MeshZoneConfig(
                     "mp", "mp", CGNSReader(), "mp.cgns", 1.0,
-                    [PatchConfig("a1", :free, ""), PatchConfig("a2", :free, ""),
-                        PatchConfig("b1", :free, ""), PatchConfig("b2", :free, "")],
+                    [PatchConfig("a1", :boundary, :fixed),
+                        PatchConfig("a2", :boundary, :fixed),
+                        PatchConfig("b1", :boundary, :fixed), PatchConfig("b2", :boundary, :fixed)],
                     NoPeriodicity(), SymmetryPlaneConfig[]
                 )
                 st_fp.config = DeformationConfig(
@@ -1846,18 +2032,51 @@ end
                 v_def = reinterpret(Float32, mag1_def[(o1_def + 1):(o1_def + nv_b * 12)])
                 @test maximum(abs.(v_def .- v_base)) > Float32(1.0e-4)
 
-                # 2. preview_idwarp toggle endpoint & POST /api/volume/run includes negative_cells
+                # 2. preview_idwarp toggle BEFORE first Run Volume must not revert to undeformed X_vol0
+                v0_snap = copy(st.surfaces[1].verts)
+                lock(st.lock) do
+                    st.preview_idwarp = false
+                    if size(st.cp_deltas, 2) > 0
+                        st.cp_deltas[1, 1] += 1.0e-3
+                    elseif size(st.alpha, 1) > 0
+                        st.alpha[1] += 1.0e-2
+                    end
+                    MeshAmoebaGUI.eval_surface_fast!(st; run_preview = false, mark_volume_stale = false)
+                end
+                j_pw_pre = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => true))).body))
+                @test j_pw_pre["preview_idwarp"] == true
+                if size(st.cp_deltas, 2) > 0 || size(st.alpha, 1) > 0
+                    @test maximum(abs.(st.surfaces[1].verts .- v0_snap)) > 0.0
+                end
+                # Restore CP/alpha before Run Volume check
+                lock(st.lock) do
+                    if size(st.cp_deltas, 2) > 0
+                        st.cp_deltas[1, 1] -= 1.0e-3
+                    elseif size(st.alpha, 1) > 0
+                        st.alpha[1] -= 1.0e-2
+                    end
+                    MeshAmoebaGUI.eval_surface_fast!(st; run_preview = true, mark_volume_stale = false)
+                end
+
+                # 2b. preview_idwarp toggle AFTER Run Volume preserves volume_stale & restores smoothed verts
+                j_vr0 = JSON3.read(String(HTTP.post("$base/api/volume/run",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("max_negative_cells" => 50))).body))
+                @test j_vr0["ok"] == true
+                @test st.volume_stale == false
                 j_pw_off = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("enabled" => false))).body))
                 @test j_pw_off["preview_idwarp"] == false
+                @test j_pw_off["volume_stale"] == false
                 j_pw_on = JSON3.read(String(HTTP.post("$base/api/idwarp/preview",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("enabled" => true))).body))
                 @test j_pw_on["preview_idwarp"] == true
-                j_vr = JSON3.read(String(HTTP.post("$base/api/volume/run",
-                    ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("max_negative_cells" => 50))).body))
+                @test j_pw_on["volume_stale"] == false
+                j_vr = j_vr0
                 @test j_vr["ok"] == true
                 @test haskey(j_vr, "negative_cells")
                 @test j_vr["negative_cells"]["total_negative"] == 0
@@ -2014,25 +2233,36 @@ end
                 )
                 @test st.cp_deltas_2d == cp_2d_snap
 
-                # C. delete_block preserves turbomachinery when a 3D block remains
+                # C. delete_block preserves zone clearances when a 3D block remains
                 HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "create_block", "name" => "b3_keep",
                         "kind" => "box", "dim" => 3,
                         "bmin" => [-0.2, -0.1, -0.1], "bmax" => [0.2, 0.1, 0.1],
                         "n_cp" => [2, 2, 2])))
-                HTTP.post("$base/api/ffd",
+                HTTP.post("$base/api/config/sections",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("action" => "set_turbomachinery", "enabled" => true,
-                        "tip_clearance" => 0.002, "endwall_patches" => ["farfield"],
-                        "mixing_plane_patches" => String[], "mixing_plane_uv" => Any[])))
+                    JSON3.write(Dict("section" => "coordinate_system",
+                        "data" => Dict("type" => "cylindrical",
+                            "origin" => [0.0, 0.0, 0.0], "axis" => [1.0, 0.0, 0.0]))))
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["farfield"], "kind" => "shroud",
+                        "motion" => "slide")))
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_clearances",
+                        "clearances" => [Dict("endwall" => "shroud",
+                            "mode" => "prescribed", "clearance" => 0.002,
+                            "patches" => ["ellipsoid"])])))
                 j_del_2d_keep = JSON3.read(String(HTTP.post("$base/api/ffd",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "delete_block", "block_index" => 1))).body))
                 @test length(j_del_2d_keep["ffd_blocks"]) == 1
                 @test j_del_2d_keep["ffd_blocks"][1]["dim"] == 3
-                @test j_del_2d_keep["turbomachinery"] !== nothing
-                @test j_del_2d_keep["turbomachinery"]["tip_clearance"] ≈ 0.002
+                @test length(j_del_2d_keep["zones"][1]["clearances"]) == 1
+                @test j_del_2d_keep["zones"][1]["clearances"][1]["clearance"] ≈ 0.002
 
                 # D. preview_idwarp toggle OFF resets :free vertices back to verts0
                 load_case!(st, cfg_path)
@@ -2283,26 +2513,49 @@ end
                     JSON3.write(Dict("section" => "coordinate_system",
                         "data" => Dict("type" => "cylindrical",
                             "origin" => [0.0, 0.0, 0.0], "axis" => [1.0, 0.0, 0.0]))))
-                j_tb12 = JSON3.read(String(HTTP.post("$base/api/ffd",
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["farfield"], "kind" => "shroud",
+                        "motion" => "slide")))
+                j_tb12s = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict(
-                        "action" => "set_turbomachinery", "enabled" => true,
-                        "tip_clearance" => 0.0005,
-                        "endwall_patches" => ["farfield"],
-                        "hub_tip_patches" => ["ellipsoid"],
-                        "hub_tip_clearance" => 0.0004,
-                        "shroud_tip_patches" => ["ellipsoid"],
-                        "shroud_tip_clearance" => 0.0006,
-                        "mixing_plane_patches" => String[],
-                        "mixing_plane_uv" => Any[]
+                        "zone_index" => 1,
+                        "action" => "set_clearances",
+                        "clearances" => [
+                            Dict("endwall" => "shroud", "mode" => "prescribed",
+                            "clearance" => 0.0006, "patches" => ["ellipsoid"])
+                        ]
                     ))).body))
-                @test j_tb12["turbomachinery"]["hub_tip_patches"] == ["ellipsoid"]
-                @test j_tb12["turbomachinery"]["hub_tip_clearance"] ≈ 0.0004
-                @test j_tb12["turbomachinery"]["shroud_tip_patches"] == ["ellipsoid"]
-                @test j_tb12["turbomachinery"]["shroud_tip_clearance"] ≈ 0.0006
+                @test length(j_tb12s["zones"][1]["clearances"]) == 1
+                @test j_tb12s["zones"][1]["clearances"][1]["endwall"] == "shroud"
+                @test j_tb12s["zones"][1]["clearances"][1]["clearance"] ≈ 0.0006
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_clearances",
+                        "clearances" => Any[])))
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["farfield"], "kind" => "hub",
+                        "motion" => "slide")))
+                j_tb12 = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "zone_index" => 1,
+                        "action" => "set_clearances",
+                        "clearances" => [
+                            Dict("endwall" => "hub", "mode" => "prescribed",
+                            "clearance" => 0.0004, "patches" => ["ellipsoid"])
+                        ]
+                    ))).body))
+                @test length(j_tb12["zones"][1]["clearances"]) == 1
+                @test j_tb12["zones"][1]["clearances"][1]["endwall"] == "hub"
+                @test j_tb12["zones"][1]["clearances"][1]["clearance"] ≈ 0.0004
                 @test haskey(j_tb12["zones"][1], "periodicity_applied")
                 @test j_tb12["zones"][1]["periodicity_applied"] == false
-                # merge_patches preserves :periodic role & partner when merging one side
+                # merge_patches preserves :periodic kind & partner when merging one side
                 HTTP.post("$base/api/mesh/import",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("paths" => [cgns_copy], "unit" => "m")))
@@ -2313,9 +2566,9 @@ end
                             "origin" => [0.0, 0.0, 0.0], "axis" => [1.0, 0.0, 0.0]))))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("zone_index" => 1, "action" => "set_role",
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
                         "patch_names" => ["ELLIPSOID_2D", "FARFIELD_2D"],
-                        "role" => "periodic",
+                        "kind" => "periodic", "motion" => "free",
                         "partner" => "",
                         "periodicity" => Dict("type" => "rotational", "n_blades" => 12))))
                 j_mper = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
@@ -2326,7 +2579,8 @@ end
                         "new_name" => "per_merged"))).body))
                 mp_hit = only(filter(p -> p["name"] == "per_merged",
                     j_mper["zones"][1]["patches"]))
-                @test mp_hit["role"] == "periodic"
+                @test mp_hit["kind"] == "periodic"
+                @test mp_hit["motion"] == "free"
                 @test mp_hit["partner"] == "FARFIELD_2D"
 
                 # Round 12 E2E integration regressions:
@@ -2436,16 +2690,14 @@ end
                         "block_index" => 1))).body))
                 @test isempty(j_db["ffd_blocks"])
 
-                # set_role on define_3d_ffd persists "moving"
-                j_sr = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
+                # Option A: set_bc is rejected on define_3d_ffd (only allowed in Boundary Conditions)
+                r_sr_bad = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("node_id" => "f3_f", "zone_index" => 1,
-                        "action" => "set_role", "patch_names" => ["ELLIPSOID_2D"],
-                        "role" => "moving"))).body))
-                sr_hit = only(filter(p -> p["name"] == "ELLIPSOID_2D",
-                    j_sr["zones"][1]["patches"]))
-                @test sr_hit["role"] == "moving"
-                @test sr_hit["n_faces"] > 0
+                        "action" => "set_bc", "patch_names" => ["ELLIPSOID_2D"],
+                        "kind" => "wall", "motion" => "deform"));
+                    status_exception = false)
+                @test r_sr_bad.status == 400
 
                 # Unknown node action returns HTTP 400 (never silent HTTP 200)
                 r_bad = HTTP.post("$base/api/node/f3_f/action",
@@ -2552,10 +2804,10 @@ end
                                     "phase" => "3A",
                                     "spec" => Dict("ops" => [Dict("op" => "translate",
                                         "vector" => [1.5, 0.0, 0.0])]))),
-                        Dict("id" => "per_t", "type" => "periodic_interfaces",
+                        Dict("id" => "per_t", "type" => "boundary_conditions",
                             "position" => Dict("x" => 440, "y" => 0),
-                            "data" => Dict("label" => "Per",
-                                "nodeType" => "periodic_interfaces", "phase" => "3A")),
+                            "data" => Dict("label" => "BC",
+                                "nodeType" => "boundary_conditions", "phase" => "3B")),
                         Dict("id" => "dm_t", "type" => "deform_mesh",
                             "position" => Dict("x" => 660, "y" => 0),
                             "data" =>
@@ -2586,14 +2838,15 @@ end
                                 size(st.session.pipeline.zones[1].X_vol0, 2)
                 @test vol_tx_mean_x ≈ vol0_mean_x + 1.5 atol = 1.0e-10
 
-                # 6. periodic_interfaces updates stage_surfaces role and clears old pair
+                # 6. boundary_conditions updates stage_surfaces kind/motion and clears old pair
                 j_per1 = JSON3.read(String(HTTP.post("$base/api/node/per_t/action",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("zone_index" => 1,
                         "periodicity" => Dict("type" => "rotational", "n_blades" => 8),
                         "patch_names" => ["ELLIPSOID_2D", "FARFIELD_2D"]))).body))
-                @test all(p -> p["role"] == "periodic", j_per1["zones"][1]["patches"])
-                @test all(pm -> pm["role"] == "periodic",
+                @test all(p -> p["kind"] == "periodic" && p["motion"] == "free",
+                    j_per1["zones"][1]["patches"])
+                @test all(pm -> pm["kind"] == "periodic" && pm["motion"] == "free",
                     st.node_records["per_t"].stage_surfaces[1].patches)
                 j_per2 = JSON3.read(String(HTTP.post("$base/api/node/per_t/action",
                     ["Content-Type" => "application/json"],
@@ -2602,10 +2855,12 @@ end
                         "patch_names" => ["ELLIPSOID_2D", "MISSING_PATCH"]))).body))
                 ff_after = only(filter(p -> p["name"] == "FARFIELD_2D",
                     j_per2["zones"][1]["patches"]))
-                @test ff_after["role"] == "free"
+                @test ff_after["kind"] == "boundary"
+                @test ff_after["motion"] == "fixed"
                 ff_surf = only(filter(pm -> pm["name"] == "FARFIELD_2D",
                     st.node_records["per_t"].stage_surfaces[1].patches))
-                @test ff_surf["role"] == "free"
+                @test ff_surf["kind"] == "boundary"
+                @test ff_surf["motion"] == "fixed"
 
                 # 7. Round 12 continuation regressions:
                 _gui_test_progress(
@@ -2627,6 +2882,12 @@ end
                             "data" =>
                                 Dict("label" => "PR", "nodeType" => "patch_rename",
                                     "phase" => "3A")),
+                        Dict("id" => "bc_a", "type" => "boundary_conditions",
+                            "position" => Dict("x" => 330, "y" => 0),
+                            "data" =>
+                                Dict(
+                                    "label" => "BC", "nodeType" => "boundary_conditions",
+                                    "phase" => "3B")),
                         Dict("id" => "f2_a", "type" => "define_2d_ffd",
                             "position" => Dict("x" => 440, "y" => 0),
                             "data" =>
@@ -2648,15 +2909,23 @@ end
                             "sourceHandle" => "mesh-out", "target" => "pr_a",
                             "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh")),
-                        Dict("id" => "ea2", "source" => "pr_a",
+                        Dict("id" => "ea1b", "source" => "pr_a",
+                            "sourceHandle" => "mesh-out", "target" => "bc_a",
+                            "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "ea2", "source" => "bc_a",
                             "sourceHandle" => "mesh-out", "target" => "f2_a",
+                            "targetHandle" => "mesh-in",
+                            "data" => Dict("portKind" => "mesh")),
+                        Dict("id" => "ea2b", "source" => "bc_a",
+                            "sourceHandle" => "mesh-out", "target" => "f3_a",
                             "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh")),
                         Dict("id" => "ea3", "source" => "f2_a",
                             "sourceHandle" => "ffd-out", "target" => "f3_a",
                             "targetHandle" => "ffd-in",
                             "data" => Dict("portKind" => "ffd")),
-                        Dict("id" => "ea4", "source" => "pr_a",
+                        Dict("id" => "ea4", "source" => "bc_a",
                             "sourceHandle" => "mesh-out", "target" => "dm_a",
                             "targetHandle" => "mesh-in",
                             "data" => Dict("portKind" => "mesh")),
@@ -2676,18 +2945,25 @@ end
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("zone_index" => 1, "action" => "rename_alias",
                         "patch_names" => ["ELLIPSOID_2D"], "new_name" => "BladeAlias")))
+                # Mark BladeAlias as wall/deform in boundary_conditions so downstream 3D FFD binds it.
+                HTTP.post("$base/api/node/bc_a/action",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["BladeAlias"], "kind" => "wall",
+                        "motion" => "deform")))
                 # Inject an atomic PatchAtomSpec on the upstream patch config to match multi-section meshes.
                 HTTP.post("$base/api/workflow/update-all", [], "{}")
                 z1_a = st.config.mesh.zones[1]
                 p_idx_a = findfirst(p -> p.name == "BladeAlias", z1_a.patches)
                 p_list_a = copy(z1_a.patches)
                 p_list_a[p_idx_a] = PatchConfig(
-                    "BladeAlias", [PatchAtomSpec(["ELLIPSOID_2D"], String[])], :free, ""
+                    "BladeAlias", [PatchAtomSpec(["ELLIPSOID_2D"], String[])], :boundary, :fixed, ""
                 )
                 z_list_a = copy(st.config.mesh.zones)
                 z_list_a[1] = MeshZoneConfig(
                     z1_a.name, z1_a.cgns_zone, z1_a.reader, z1_a.mesh_file,
-                    z1_a.unit_scale, p_list_a, z1_a.periodicity, z1_a.symmetry_planes
+                    z1_a.unit_scale, p_list_a, z1_a.periodicity, z1_a.symmetry_planes,
+                    z1_a.clearances
                 )
                 st.config = DeformationConfig(
                     st.config.metadata, MeshConfig(st.config.mesh.coordinate_system, z_list_a),
@@ -2695,35 +2971,45 @@ end
                     st.config.design_variables, st.config.surface_constraints,
                     st.config.idwarp, st.config.constraints
                 )
+                # Option A: set_bc is rejected on deform_mesh (read-only resolved boundaries)
+                r_dm_bc = HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "dm_a", "zone_index" => 1,
+                        "action" => "set_bc", "patch_names" => ["BladeAlias"],
+                        "kind" => "wall", "motion" => "deform"));
+                    status_exception = false)
+                @test r_dm_bc.status == 400
+                # Global set_bc + atomic merge_patches + split_patch preserve cgns_atoms
                 j_role_a = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("node_id" => "dm_a", "zone_index" => 1,
-                        "action" => "set_role", "patch_names" => ["BladeAlias"],
-                        "role" => "moving"))).body))
-                @test j_role_a["node_status"] == "ready"
+                    JSON3.write(Dict("zone_index" => 1,
+                        "action" => "set_bc", "patch_names" => ["BladeAlias"],
+                        "kind" => "wall", "motion" => "deform"))).body))
+                @test j_role_a["ok"] == true
                 p_after_a = only(filter(p -> p["name"] == "BladeAlias",
                     st.config.mesh.zones[1].patches |>
-                    ps -> [Dict("name" => p.name, "role" => string(p.role),
+                    ps -> [Dict("name" => p.name, "kind" => string(p.kind),
+                               "motion" => string(p.motion),
                                "n_atoms" => length(p.cgns_atoms)) for p in ps]))
-                @test p_after_a["role"] == "moving"
+                @test p_after_a["kind"] == "wall"
+                @test p_after_a["motion"] == "deform"
                 @test p_after_a["n_atoms"] == 1
-                # Also verify atomic merge_patches + split_patch in mesh_ops.jl
                 j_mg_a = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("node_id" => "dm_a", "zone_index" => 1,
+                    JSON3.write(Dict("zone_index" => 1,
                         "action" => "merge_patches",
                         "patch_names" => ["BladeAlias", "FARFIELD_2D"],
                         "new_name" => "MergedAtom"))).body))
-                @test j_mg_a["node_status"] == "ready"
+                @test j_mg_a["ok"] == true
                 p_mg_a = only(filter(p -> p.name == "MergedAtom",
                     st.config.mesh.zones[1].patches))
                 @test length(p_mg_a.cgns_atoms) == 2
                 j_sp_a = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("node_id" => "dm_a", "zone_index" => 1,
+                    JSON3.write(Dict("zone_index" => 1,
                         "action" => "split_patch",
                         "patch_names" => ["MergedAtom"]))).body))
-                @test j_sp_a["node_status"] == "ready"
+                @test j_sp_a["ok"] == true
                 @test length(st.config.mesh.zones[1].patches) == 2
 
                 # B. Zero-session fast create_block & set_baseline_cp(s) on 2D & 3D FFD nodes
@@ -2760,9 +3046,1188 @@ end
                 @test j_b3["node_status"] == "ready"
                 @test j_b3["ffd_blocks"][blk3_idx]["cp_coords0"][1][1] ≈ p0_3d[1] - 0.01 atol = 1.0e-12
                 @test st.session === sess_before
+
+                # C. Sprint 09: :internal kind, update_block CP preservation, state & script I/O
+                j_upd_p = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "f3_a", "action" => "update_block",
+                        "block_index" => blk3_idx, "name" => "box_fast",
+                        "n_cp" => [2, 2, 2], "degrees" => [1, 1, 1],
+                        "bind" => Dict("kind" => "patches", "targets" => ["BladeAlias"]),
+                        "reset_box" => false))).body))
+                @test j_upd_p["ffd_blocks"][blk3_idx]["cp_coords0"][1][1] ≈ p0_3d[1] - 0.01 atol = 1.0e-12
+                @test j_upd_p["ffd_blocks"][blk3_idx]["bind"]["kind"] == "patches"
+                @test j_upd_p["ffd_blocks"][blk3_idx]["bind"]["targets"] == ["BladeAlias"]
+
+                j_int = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1,
+                        "action" => "set_bc", "patch_names" => ["FARFIELD_2D"],
+                        "kind" => "internal", "motion" => "free"))).body))
+                @test j_int["ok"] == true
+                @test any(
+                    p -> p["name"] == "FARFIELD_2D" && p["kind"] == "internal" &&
+                         p["motion"] == "free",
+                    j_int["zones"][1]["patches"])
+
+                # Flowpath returns zones array with configured zone alias name
+                j_fp = JSON3.read(String(HTTP.post("$base/api/mesh/flowpath",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 0, "node_id" => "f2_a"))).body))
+                @test haskey(j_fp, "zones")
+                @test length(j_fp["zones"]) == 1
+                @test j_fp["zones"][1]["name"] == st.config.mesh.zones[1].name
+
+                # Script save/load endpoints
+                sc_path = joinpath(tmp, "test_replay.js")
+                r_ss = HTTP.post("$base/api/script/save",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => sc_path, "content" => "// replay test\n")))
+                @test r_ss.status == 200
+                r_sl = HTTP.post("$base/api/script/load",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => sc_path)))
+                @test r_sl.status == 200
+                @test JSON3.read(String(r_sl.body))["content"] == "// replay test\n"
+
+                # State save/load endpoints
+                HTTP.post("$base/api/workflow/update-all", [], "{}")
+                st_yml = joinpath(tmp, "gui_state_sidecar.yml")
+                r_sts = HTTP.post("$base/api/state/save",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => st_yml)))
+                @test r_sts.status == 200
+                @test isfile(st_yml)
+                r_stl = HTTP.post("$base/api/state/load",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("path" => st_yml)))
+                @test r_stl.status == 200
+
+                # D. Round 03: clearances round-trip, cylindrical-sector 3D init,
+                # and upstream mutation -> downstream outdated propagation
+                HTTP.post("$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("section" => "coordinate_system",
+                        "data" => Dict("type" => "cylindrical",
+                            "origin" => [0.0, 0.0, 0.0], "axis" => [0.0, 0.0, 1.0]))))
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["BladeAlias"], "kind" => "wall",
+                        "motion" => "deform")))
+                HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
+                        "patch_names" => ["FARFIELD_2D"], "kind" => "shroud",
+                        "motion" => "slide")))
+                j_tc = JSON3.read(String(HTTP.post("$base/api/mesh/patches",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "zone_index" => 1,
+                        "action" => "set_clearances",
+                        "clearances" => [
+                            Dict("endwall" => "shroud", "mode" => "prescribed",
+                            "clearance" => 0.0005, "patches" => ["BladeAlias"])
+                        ]
+                    ))).body))
+                @test length(j_tc["zones"][1]["clearances"]) == 1
+                @test j_tc["zones"][1]["clearances"][1]["endwall"] == "shroud"
+                @test j_tc["zones"][1]["clearances"][1]["clearance"] ≈ 0.0005
+
+                # Cylindrical-sector 3D FFD init when parented to a 2D meridional block
+                j_c3_cyl = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f3_a", "action" => "create_block",
+                        "name" => "cyl_child_3d", "dim" => 3,
+                        "n_cp" => [2, 2, 2], "degrees" => [1, 1, 1],
+                        "parent" => "m_fast", "nesting_mode" => "param_space"
+                    ))).body))
+                cyl_blk = only([b
+                                for b in j_c3_cyl["ffd_blocks"]
+                                if b["name"] == "cyl_child_3d"])
+                @test length(cyl_blk["cp_coords0"]) == 8
+
+                # Upstream update marks downstream deform node outdated
+                r_u2 = HTTP.post("$base/api/node/f3_a/update",
+                    ["Content-Type" => "application/json"], "{}")
+                j_u2 = JSON3.read(String(r_u2.body))
+                @test j_u2["node_status"] == "ready"
+                @test j_u2["node_statuses"]["dm_a"]["status"] == "outdated"
+
+                # Remove merid_fast so only one 2D block binds SimpleEllipsoid_mesh under Schema v2.
+                HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "f2_a", "action" => "delete_block",
+                        "block_index" => 1)))
+                # Round 05: set_baseline_cps preserves bind
+                j_b2_bz = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f2_a", "action" => "create_block",
+                        "name" => "merid_bs", "kind" => "meridional_2d", "dim" => 2,
+                        "n_cp" => [4, 2], "degrees" => [3, 1]
+                    ))).body))
+                bz_blk = only([b for b in j_b2_bz["ffd_blocks"] if b["name"] == "merid_bs"])
+                @test !haskey(bz_blk, "curve_type")
+                @test j_b2_bz["can_undo"] == true
+
+                # Multi-CP baseline edit via canonical set_baseline_cps action
+                p0_1 = Float64.(bz_blk["cp_coords0"][1])
+                p0_2 = Float64.(bz_blk["cp_coords0"][2])
+                j_b2_mv = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f2_a", "action" => "set_baseline_cps",
+                        "block_index" => bz_blk["index"],
+                        "updates" => [
+                            Dict("cp_index" => 1, "position" =>
+                                [p0_1[1] - 0.01, p0_1[2]]),
+                            Dict("cp_index" => 2, "position" =>
+                                [p0_2[1] - 0.01, p0_2[2]])
+                        ]
+                    ))).body))
+                bz_after = only([b
+                                 for b in j_b2_mv["ffd_blocks"] if b["name"] == "merid_bs"])
+                @test bz_after["cp_coords0"][1][1] ≈ p0_1[1] - 0.01 atol = 1.0e-12
+
+                # Node-scoped Undo reverts only the last CP move (keeps merid_bs block!)
+                j_undo = JSON3.read(String(HTTP.post("$base/api/history/undo",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("node_id" => "f2_a"))).body))
+                @test any(b -> b["name"] == "merid_bs", j_undo["ffd_blocks"])
+                bz_undone = only([b
+                                  for b in j_undo["ffd_blocks"] if b["name"] == "merid_bs"])
+                @test bz_undone["cp_coords0"][1][1] ≈ p0_1[1] atol = 1.0e-12
+                @test j_undo["can_redo"] == true
+
+                # reinit_block resets baseline cleanly
+                j_re = JSON3.read(String(HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "node_id" => "f3_a", "action" => "reinit_block",
+                        "block_index" => cyl_blk["index"],
+                        "nesting_mode" => "physical_additive"
+                    ))).body))
+                re_blk = only([b for b in j_re["ffd_blocks"] if b["name"] == "cyl_child_3d"])
+                @test re_blk["nesting_mode"] == "physical_additive"
+
+                # Multi-zone _seed_node_specs_from_config! maps each import_mesh to its zone.
+                src_el = joinpath(tmp, "ellipsoid.cgns")
+                cp(src_el, joinpath(tmp, "mz_a.cgns"); force = true)
+                cp(src_el, joinpath(tmp, "mz_b.cgns"); force = true)
+                mz_yml = joinpath(tmp, "mz_seed.yml")
+                write(
+                    mz_yml,
+                    """
+                    metadata:
+                      name: mz_seed
+                      schema_version: 2
+                    mesh:
+                      coordinate_system:
+                        type: cylindrical
+                        origin: [0.0, 0.0, 0.0]
+                        axis: [0.0, 0.0, 1.0]
+                      zones:
+                        - name: ZA
+                          cgns_zone: SimpleEllipsoid_mesh
+                          reader: {type: cgns, path: mz_a.cgns, unit: m}
+                          patches:
+                            ellipsoid: {cgns_patch: ELLIPSOID_2D, kind: wall, motion: deform}
+                            farfield: {cgns_patch: FARFIELD_2D, kind: boundary, motion: fixed}
+                        - name: ZB
+                          cgns_zone: SimpleEllipsoid_mesh
+                          reader: {type: cgns, path: mz_b.cgns, unit: m}
+                          patches:
+                            ellipsoid: {cgns_patch: ELLIPSOID_2D, kind: wall, motion: deform}
+                            farfield: {cgns_patch: FARFIELD_2D, kind: boundary, motion: fixed}
+                    output:
+                      directory: out
+                      cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
+                      vtk_export: {enabled: false, surface: false, volume: false}
+                    ffd:
+                      blocks:
+                        - name: m2_nl
+                          type: box
+                          dim: 2
+                          min: [-0.2, 0.0]
+                          max: [0.2, 0.25]
+                          n_cp: [3, 2]
+                          degrees: [2, 1]
+                          clamped_faces: [[1, 0], [0, 0]]
+                          bind: {zones: [ZA, ZB]}
+                        - name: b3_nl
+                          type: box
+                          dim: 3
+                          parent: m2_nl
+                          nesting_mode: param_space
+                          min: [-0.15, -0.08, -0.08]
+                          max: [0.15, 0.08, 0.08]
+                          n_cp: [2, 2, 2]
+                          degrees: [1, 1, 1]
+                          clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                          bind: {patches: ["ZA:ellipsoid", "ZB:ellipsoid"]}
+                    workflow:
+                      version: 1
+                      nodes:
+                        - id: imp_1
+                          type: import_mesh
+                          position: {x: 0, y: 0}
+                          data: {label: Import 1, nodeType: import_mesh}
+                        - id: imp_2
+                          type: import_mesh
+                          position: {x: 0, y: 120}
+                          data: {label: Import 2, nodeType: import_mesh}
+                        - id: asm_1
+                          type: mesh_assembly
+                          position: {x: 240, y: 60}
+                          data: {label: Assembly, nodeType: mesh_assembly}
+                        - id: pm_1
+                          type: patch_rename
+                          position: {x: 480, y: 60}
+                          data: {label: Patch Manager, nodeType: patch_rename}
+                      edges:
+                        - id: e1
+                          source: imp_1
+                          sourceHandle: mesh-out
+                          target: asm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                        - id: e2
+                          source: imp_2
+                          sourceHandle: mesh-out
+                          target: asm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                        - id: e3
+                          source: asm_1
+                          sourceHandle: mesh-out
+                          target: pm_1
+                          targetHandle: mesh-in
+                          data: {portKind: mesh}
+                    """
+                )
+                mz_st = MeshAmoebaGUI.GUIState()
+                MeshAmoebaGUI.load_case!(mz_st, mz_yml)
+                @test mz_st.node_records["imp_1"].spec["path"] !=
+                      mz_st.node_records["imp_2"].spec["path"]
+                @test basename(mz_st.node_records["imp_1"].spec["path"]) == "mz_a.cgns"
+                @test basename(mz_st.node_records["imp_2"].spec["path"]) == "mz_b.cgns"
+                @test mz_st.node_records["pm_1"].status == "ready"
+
+                # Nonlinear F_2D^-1 world_space 3D CP drag gives < 1e-12 post-release jump
+                mz_st.cp_deltas_2d[:, 3] .= (0.04, 0.05)
+                mz_st.cp_deltas_2d[:, 6] .= (0.01, 0.07)
+                MeshAmoebaGUI.eval_surface_and_constraints!(mz_st; run_preview = false)
+                p0_nl = mz_st.session.ffd_tree.nodes[1].base_cp_flat[:, 5]
+                d_world = [0.02, 0.03, -0.01]
+                target_world = p0_nl .+ d_world
+                MeshAmoebaGUI._apply_cp_delta_unlocked!(
+                    mz_st, 5, d_world;
+                    block_index = 2, eval_constraints = false,
+                    run_preview = false, world_space = true
+                )
+                disp_cp5 = mz_st.cp_block_coords[2][5]
+                @test sqrt(sum(abs2, disp_cp5 .- target_world)) < 1.0e-12
+
+                # Round 07: 2D root-only guard on create_block and update_block
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "create_block", "name" => "bad_m2",
+                        "kind" => "meridional_2d", "dim" => 2,
+                        "n_cp" => [3, 2], "degrees" => [2, 1],
+                        "parent" => "b3")
+                )
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "update_block", "block_index" => 1,
+                        "parent" => "b3")
+                )
+
+                # Round 07: insert_layer & delete_layer (B-spline 3D + Bezier 2D)
+                b3_ncp0 = copy(mz_st.config.ffd.blocks[2].n_cp)
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "insert_layer", "block_index" => 2,
+                        "axis" => 1, "span_index" => 1, "t" => 0.5)
+                )
+                @test mz_st.config.ffd.blocks[2].n_cp ==
+                      [b3_ncp0[1] + 1, b3_ncp0[2], b3_ncp0[3]]
+                MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_layer", "block_index" => 2,
+                        "axis" => 1, "layer_index" => 2)
+                )
+                @test mz_st.config.ffd.blocks[2].n_cp == b3_ncp0
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    mz_st,
+                    Dict("action" => "delete_layer", "block_index" => 2,
+                        "axis" => 1, "layer_index" => 1)
+                )
+
+                # Round 07: transient WS preview_scale restores full deformation state losslessly
+                mz_st.cp_deltas_2d[:, 3] .= (0.04, 0.05)
+                d2_saved = copy(mz_st.cp_deltas_2d)
+                d3_saved = copy(mz_st.cp_deltas)
+                port_ps = 18096
+                srv_ps = MeshAmoebaGUI.start_server(
+                    mz_st; host = "127.0.0.1", port = port_ps, dist_dir = dist_dir
+                )
+                try
+                    HTTP.WebSockets.open("ws://127.0.0.1:$port_ps/ws/deform") do ws
+                        HTTP.WebSockets.send(
+                            ws,
+                            JSON3.write(Dict(
+                                "type" => "preview_scale", "seq" => 99,
+                                "scale" => 0.5, "run_preview" => false
+                            ))
+                        )
+                        raw = HTTP.WebSockets.receive(ws)
+                        @test raw isa Vector{UInt8}
+                        m_ps, h_ps, _ = unpack_mag_frame(raw)
+                        @test m_ps == 0x4D414731
+                        @test h_ps["seq"] == 99
+                    end
+                    @test mz_st.cp_deltas_2d == d2_saved
+                    @test mz_st.cp_deltas == d3_saved
+                finally
+                    close(srv_ps)
+                end
+
+                # Round 12/13: 2D B-spline insert/delete, container 3D bind
+                _gui_test_progress(
+                    1, 1, "Round 12/13 2D B-spline, container bind"
+                )
+                r12_st = MeshAmoebaGUI.GUIState()
+                MeshAmoebaGUI.load_case!(r12_st, cfg_path)
+                # 1. 2D B-spline create, axis-2 insert (4 -> 5), delete (5 -> 4), 2D container reject
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "create_block",
+                        "name" => "bspline_2d",
+                        "kind" => "meridional_2d",
+                        "dim" => 2,
+                        "n_cp" => [5, 4],
+                        "degrees" => [3, 3]
+                    )
+                )
+                b_bc = r12_st.config.ffd.blocks[end]
+                @test b_bc.n_cp == [5, 4]
+                @test b_bc.degrees == [3, 3]
+                @test_throws ArgumentError MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "update_block",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "bind" => Dict("kind" => "container", "targets" => String[])
+                    )
+                )
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "insert_layer",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "axis" => 2,
+                        "span_index" => 1,
+                        "t" => 0.5
+                    )
+                )
+                @test r12_st.config.ffd.blocks[end].n_cp == [5, 5]
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "delete_layer",
+                        "block_index" => length(r12_st.config.ffd.blocks),
+                        "axis" => 2,
+                        "layer_index" => 3
+                    )
+                )
+                @test r12_st.config.ffd.blocks[end].n_cp == [5, 4]
+                # Verify boundary curves evaluate cleanly with 4 curves
+                sd_bc = MeshAmoebaGUI.state_dict(r12_st)
+                bc_entry = sd_bc["ffd_blocks"][end]
+                @test length(bc_entry["boundary_curves"]) == 4
+
+                # 2. Container-only 3D FFD create, serialize, and preserve across baseline CP move
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "create_block",
+                        "name" => "parent_container",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "bind" => Dict("kind" => "container", "targets" => String[])
+                    )
+                )
+                co_idx = length(r12_st.config.ffd.blocks)
+                @test r12_st.config.ffd.blocks[co_idx].bind.kind === :container
+                @test MeshAmoebaGUI.state_dict(r12_st)["ffd_blocks"][co_idx]["bind"]["kind"] ==
+                      "container"
+                MeshAmoebaGUI.handle_ffd!(
+                    r12_st,
+                    Dict(
+                        "action" => "set_baseline_cp",
+                        "block_index" => co_idx,
+                        "cp_index" => 1,
+                        "position" => [
+                            r12_st.config.ffd.blocks[co_idx].bmin[1] - 0.01,
+                            r12_st.config.ffd.blocks[co_idx].bmin[2],
+                            r12_st.config.ffd.blocks[co_idx].bmin[3]
+                        ]
+                    )
+                )
+                @test r12_st.config.ffd.blocks[co_idx].bind.kind === :container
+
+                # 3. IDWarp post_smoothing round-trip & cp_deltas preservation
+                r12_st.cp_deltas .= 0.0
+                r12_st.cp_deltas_2d .= 0.0
+                size(r12_st.cp_deltas, 2) >= 1 && (r12_st.cp_deltas[1, 1] = 0.002)
+                size(r12_st.cp_deltas_2d, 2) >= 1 && (r12_st.cp_deltas_2d[2, 1] = 0.003)
+                d3_r12 = copy(r12_st.cp_deltas)
+                d2_r12 = copy(r12_st.cp_deltas_2d)
+                r12_st.last_quality = [Dict{String, Any}("name" => "dummy")]
+                @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
+                      length(r12_st.config.mesh.zones)
+                @test r12_st.cp_deltas == d3_r12
+                @test r12_st.cp_deltas_2d == d2_r12
+
+                # 4. Update IDWarp post_smoothing via config section preserves cp_deltas
+                MeshAmoebaGUI.handle_config_sections!(
+                    r12_st,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "post_smoothing" => Dict(
+                            "enabled" => true,
+                            "target_scaled_jacobian" => 0.10,
+                            "bl_weight" => 1.0,
+                            "untangle_weight" => 100.0,
+                            "grad_tol" => 1.0e-8,
+                            "max_newton_iter" => 50
+                        )
+                        )
+                    )
+                )
+                @test r12_st.config.idwarp.post_smoothing.enabled == true
+                @test MeshAmoebaGUI.state_dict(r12_st)["idwarp"]["post_smoothing"]["enabled"] ==
+                      true
+                @test r12_st.session.post_smoothing_options.enabled == true
+                @test r12_st.cp_deltas == d3_r12
+                @test r12_st.cp_deltas_2d == d2_r12
+                MeshAmoebaGUI.handle_config_sections!(
+                    r12_st,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "post_smoothing" => Dict("enabled" => false)
+                        )
+                    )
+                )
+                @test r12_st.session.post_smoothing_options.enabled == false
+
+                # 5. Round 14: n_negative_jacobian serialized & set_role preserves deformed preview
+                q_r14 = MeshAmoebaGUI.run_volume_quality!(r12_st)
+                @test !isempty(q_r14)
+                for qz in q_r14
+                    @test haskey(qz, "n_negative_jacobian")
+                    @test qz["n_negative_jacobian"] isa Int
+                    @test qz["n_negative_jacobian"] >= 0
+                end
+                constrained_p = Set{String}(
+                    pn for cc in r12_st.config.constraints for pn in cc.surface_patches
+                )
+                r14_pidx = findfirst(
+                    p -> !(p.name in constrained_p), r12_st.config.mesh.zones[1].patches
+                )
+                r14_pidx = r14_pidx === nothing ? 1 : r14_pidx
+                r14_patch = r12_st.config.mesh.zones[1].patches[r14_pidx].name
+                r14_old_kind = r12_st.config.mesh.zones[1].patches[r14_pidx].kind
+                r14_old_motion = r12_st.config.mesh.zones[1].patches[r14_pidx].motion
+                r14_new_kind = !(r14_patch in constrained_p) ? "internal" : "boundary"
+                r14_new_motion = "free"
+                d3_r14 = copy(r12_st.cp_deltas)
+                d2_r14 = copy(r12_st.cp_deltas_2d)
+                verts_before_r14 = copy(r12_st.surfaces[1].verts)
+                MeshAmoebaGUI.handle_mesh_patches!(
+                    r12_st,
+                    Dict(
+                        "zone_index" => 1,
+                        "action" => "set_bc",
+                        "patch_names" => [r14_patch],
+                        "kind" => r14_new_kind,
+                        "motion" => r14_new_motion
+                    )
+                )
+                @test r12_st.config.mesh.zones[1].patches[r14_pidx].kind ===
+                      Symbol(r14_new_kind)
+                @test r12_st.config.mesh.zones[1].patches[r14_pidx].motion ===
+                      Symbol(r14_new_motion)
+                @test r12_st.cp_deltas == d3_r14
+                @test r12_st.cp_deltas_2d == d2_r14
+                @test length(r12_st.session.pipeline.surf_map!.flowpath_plans) ==
+                      length(r12_st.config.mesh.zones)
+                if any(!iszero, d3_r14) || any(!iszero, d2_r14)
+                    @test r12_st.surfaces[1].verts != r12_st.surfaces[1].verts0 ||
+                          verts_before_r14 == r12_st.surfaces[1].verts0
+                end
+                MeshAmoebaGUI.handle_mesh_patches!(
+                    r12_st,
+                    Dict(
+                        "zone_index" => 1,
+                        "action" => "set_bc",
+                        "patch_names" => [r14_patch],
+                        "kind" => string(r14_old_kind),
+                        "motion" => string(r14_old_motion)
+                    )
+                )
+
+                # 6. Round 15: IDWarp config section mutation inside deform_mesh node preserves CP deltas
+                if isempty(r12_st.node_records)
+                    st_wf = MeshAmoebaGUI.synthesize_workflow_from_state(r12_st)
+                    r12_st.workflow = deepcopy(st_wf)
+                    MeshAmoebaGUI._seed_node_specs_from_config!(r12_st)
+                end
+                dm_nid = first(
+                    k for (k, v) in r12_st.node_records if v.kind == "deform_mesh"
+                )
+                d3_r15 = copy(r12_st.cp_deltas)
+                d2_r15 = copy(r12_st.cp_deltas_2d)
+                r_iw_sec = MeshAmoebaGUI.handle_node_action!(
+                    r12_st,
+                    dm_nid,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "rodrigues",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 0
+                        )
+                    )
+                )
+                @test r_iw_sec["idwarp"]["rotation_extractor"] == "rodrigues"
+                @test r12_st.config.idwarp.rotation_extractor === :rodrigues
+                @test r12_st.cp_deltas == d3_r15
+                @test r12_st.cp_deltas_2d == d2_r15
+                MeshAmoebaGUI.handle_node_action!(
+                    r12_st,
+                    dm_nid,
+                    Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "procrustes",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 0
+                        )
+                    )
+                )
+                @test r12_st.config.idwarp.rotation_extractor === :procrustes
             finally
                 close(server)
             end
+        end
+    end
+
+    @testset "Round 30: Export Reuses Solved Volume & Preserves State Across Config Edits" begin
+        _gui_test_progress(
+            13, 14, "Export reuses solved volume & preserves state across config edits"
+        )
+        mktempdir() do tmp
+            cfg_path = _write_synth_cube_case(tmp)
+            st = GUIState()
+            load_case!(st, cfg_path)
+            sock = listen(IPv4("127.0.0.1"), 0)
+            _, port_u = getsockname(sock)
+            close(sock)
+            port = Int(port_u)
+            server = MeshAmoebaGUI.start_server(
+                st; host = "127.0.0.1", port = port, dist_dir = tmp
+            )
+            base = "http://127.0.0.1:$port"
+            try
+                # 1. Run Volume -> Export reuses solved coords bit-for-bit without re-solving
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "set_alpha", "seq" => 1, "alpha" => [0.4])
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                end
+                @test !st.volume_solved
+                r_vol = HTTP.post("$base/api/volume/run", [], "{}")
+                @test JSON3.read(String(r_vol.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                solved_coords = copy(st.session.mesh.zones[1].coords)
+                @test maximum(
+                    abs, solved_coords .- st.session.pipeline.zones[1].X_vol0
+                ) > 1.0e-4
+
+                # Inject a sentinel perturbation on one interior vertex to prove /api/export
+                # writes in-memory solved coordinates directly instead of re-solving.
+                orig_sent = solved_coords[1, 1]
+                st.session.mesh.zones[1].coords[1, 1] = orig_sent + 1.234e-6
+                sent_coords = copy(st.session.mesh.zones[1].coords)
+                out_dir_1 = joinpath(tmp, "exp_reused")
+                r_exp1 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_1))
+                )
+                e1 = JSON3.read(String(r_exp1.body))
+                @test e1["ok"] == true
+                @test e1["reused_volume"] == true
+                @test length(e1["files"]) == 1
+                m1 = read_mesh(CGNSReader(), e1["files"][1]; check_conformal = false)
+                @test maximum(abs, m1.zones[1].coords .- sent_coords) == 0.0
+                # Restore clean solved coordinate
+                st.session.mesh.zones[1].coords[1, 1] = orig_sent
+                MeshAmoebaGUI._sync_surfaces_from_volume!(st)
+
+                # 1b. WS preview_scale(0.5), preview_scale(1.0), and eval_preview must NEVER
+                #     corrupt st.surfaces, st.cp_coords, or st.volume_solved.
+                solved_surf_pre = copy(st.surfaces[1].verts)
+                solved_cps_pre = deepcopy(st.cp_coords)
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "preview_scale", "seq" => 10, "scale" => 0.5)
+                        )
+                    )
+                    raw_sc = HTTP.WebSockets.receive(ws)
+                    mg_sc, hd_sc, _ = unpack_mag_frame(Vector{UInt8}(raw_sc))
+                    @test mg_sc == 0x4D414731
+                    @test hd_sc["seq"] == 10
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                    @test st.cp_coords == solved_cps_pre
+
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "preview_scale", "seq" => 11, "scale" => 1.0)
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(Dict("type" => "eval_preview", "seq" => 12))
+                    )
+                    HTTP.WebSockets.receive(ws)
+                    @test st.volume_solved == true
+                    @test st.volume_stale == false
+                    @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                end
+
+                # 1c. Turning preview_idwarp OFF and then exporting must reuse solved volume
+                #     AND re-sync st.surfaces back to the exported Stage-2 mesh.
+                r_prev_off = HTTP.post(
+                    "$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => false))
+                )
+                @test JSON3.read(String(r_prev_off.body))["preview_idwarp"] == false
+                out_dir_1c = joinpath(tmp, "exp_prev_off")
+                r_exp1c = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_1c))
+                )
+                e1c = JSON3.read(String(r_exp1c.body))
+                @test e1c["reused_volume"] == true
+                @test maximum(abs, st.surfaces[1].verts .- solved_surf_pre) == 0.0
+                r_prev_on = HTTP.post(
+                    "$base/api/idwarp/preview",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("enabled" => true))
+                )
+                @test JSON3.read(String(r_prev_on.body))["preview_idwarp"] == true
+
+                # 2. Non-invalidating config edits (output & metadata) preserve solved volume
+                #    coordinates, surface cache, quality, and volume_solved flag.
+                solved_surf = copy(st.surfaces[1].verts)
+                r_out = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "output",
+                        "data" => Dict(
+                            "directory" => joinpath(tmp, "exp_cfg"),
+                            "cgns_export" => true,
+                            "cgns_filename" => "after_out.cgns",
+                            "vtk_export" => false,
+                            "vtk_surface" => true,
+                            "vtk_volume" => false
+                        )
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_out.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test maximum(abs, st.session.mesh.zones[1].coords .- solved_coords) == 0.0
+                @test maximum(abs, st.surfaces[1].verts .- solved_surf) == 0.0
+
+                r_meta = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "metadata",
+                        "data" => Dict("name" => "gui_smoke_v2", "description" => "ok")
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_meta.body))["ok"] == true
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test maximum(abs, st.session.mesh.zones[1].coords .- solved_coords) == 0.0
+
+                out_dir_2 = joinpath(tmp, "exp_after_cfg")
+                r_exp2 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_2))
+                )
+                e2 = JSON3.read(String(r_exp2.body))
+                @test e2["ok"] == true
+                @test e2["reused_volume"] == true
+                m2 = read_mesh(CGNSReader(), e2["files"][1]; check_conformal = false)
+                @test maximum(abs, m2.zones[1].coords .- solved_coords) == 0.0
+
+                # 3. Mutating alpha or idwarp invalidates volume_solved; /api/export then solves,
+                #    syncs surfaces & quality, and writes the updated deformed mesh.
+                HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/deform") do ws
+                    HTTP.WebSockets.send(
+                        ws,
+                        JSON3.write(
+                            Dict("type" => "set_alpha", "seq" => 2, "alpha" => [0.8])
+                        )
+                    )
+                    HTTP.WebSockets.receive(ws)
+                end
+                @test st.volume_solved == false
+                @test st.volume_stale == true
+                out_dir_3 = joinpath(tmp, "exp_stale_alpha")
+                r_exp3 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_3))
+                )
+                e3 = JSON3.read(String(r_exp3.body))
+                @test e3["ok"] == true
+                @test e3["reused_volume"] == false
+                @test st.volume_solved == true
+                @test st.volume_stale == false
+                @test length(e3["quality"]) == 1
+                new_coords = copy(st.session.mesh.zones[1].coords)
+                @test maximum(abs, new_coords .- solved_coords) > 1.0e-4
+                m3 = read_mesh(CGNSReader(), e3["files"][1]; check_conformal = false)
+                @test maximum(abs, m3.zones[1].coords .- new_coords) == 0.0
+                @test maximum(
+                    abs,
+                    st.surfaces[1].verts .- new_coords[:, st.surfaces[1].vol_indices]
+                ) == 0.0
+
+                # idwarp section edit also marks volume_solved = false, volume_stale = true
+                r_iw = HTTP.post(
+                    "$base/api/config/sections",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(
+                        Dict(
+                        "section" => "idwarp",
+                        "data" => Dict(
+                            "rotation_extractor" => "procrustes",
+                            "a_exp" => 3.0,
+                            "b_exp" => 5.0,
+                            "alpha" => 0.25,
+                            "l_def_factor" => 1.0,
+                            "leaf_size" => 16,
+                            "error_tol" => 0.05,
+                            "pushup_mode" => "area_weighted",
+                            "n_chunks" => 1,
+                            "post_smoothing" => Dict(
+                                "enabled" => true,
+                                "target_scaled_jacobian" => 0.1,
+                                "bl_weight" => 1.0,
+                                "untangle_weight" => 100.0,
+                                "grad_tol" => 1.0e-8,
+                                "max_newton_iter" => 50
+                            )
+                        )
+                    )
+                    )
+                )
+                @test JSON3.read(String(r_iw.body))["ok"] == true
+                @test st.volume_solved == false
+                @test st.volume_stale == true
+                @test st.session.post_smoothing_options.enabled == true
+
+                # 4. Transformed mesh: /api/export writes zero *_transformed.cgns files, and
+                #    _rebuild_session_with_coords! preserves post_smoothing_options & plans.
+                tx_coords = [copy(s.X_vol0) for s in st.session.pipeline.zones]
+                tx_coords[1][1, :] .+= 0.05
+                st.zone_transformed[1] = true
+                st.baseline_coords = [copy(tx_coords[1])]
+                MeshAmoebaGUI._rebuild_session_with_coords!(st, tx_coords)
+                @test st.session.post_smoothing_options.enabled == true
+                @test st.session.post_smoothing_plans[1] !== nothing
+                @test st.volume_solved == false
+
+                r_vol_tx = HTTP.post("$base/api/volume/run", [], "{}")
+                @test JSON3.read(String(r_vol_tx.body))["ok"] == true
+                @test st.volume_solved == true
+                tx_solved = copy(st.session.mesh.zones[1].coords)
+                out_dir_4 = joinpath(tmp, "exp_transformed")
+                r_exp4 = HTTP.post(
+                    "$base/api/export",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("output_dir" => out_dir_4))
+                )
+                e4 = JSON3.read(String(r_exp4.body))
+                @test e4["ok"] == true
+                @test e4["reused_volume"] == true
+                @test length(e4["files"]) == 1
+                @test !any(f -> occursin("_transformed", f), readdir(out_dir_4))
+                m4 = read_mesh(CGNSReader(), e4["files"][1]; check_conformal = false)
+                @test maximum(abs, m4.zones[1].coords .- tx_solved) == 0.0
+            finally
+                close(server)
+            end
+        end
+    end
+
+    @testset "Round 30b: Multi-Branch Patch Manager Seeding & Upstream Error Propagation" begin
+        _gui_test_progress(
+            14, 14, "Multi-branch Patch Manager seeding & upstream error propagation"
+        )
+        mktempdir() do tmp
+            src_cgns = normpath(
+                joinpath(
+                @__DIR__, "..", "..", "..", "..", "examples", "SimpleEllipsoid",
+                "meshes", "SimpleEllipsoid_mesh.cgns"
+            )
+            )
+            z1_cgns = joinpath(tmp, "zone1.cgns")
+            z2_cgns = joinpath(tmp, "zone2.cgns")
+            cp(src_cgns, z1_cgns; force = true)
+            cp(src_cgns, z2_cgns; force = true)
+            cfg_path = joinpath(tmp, "multi_branch.yml")
+            write(
+                cfg_path,
+                """
+                metadata:
+                  name: multi_branch_pm
+                  schema_version: 2
+                mesh:
+                  zones:
+                    - name: Z1
+                      cgns_zone: SimpleEllipsoid_mesh
+                      reader: { type: cgns, path: zone1.cgns, unit: m }
+                      patches:
+                        Z1_Body:
+                          cgns_atoms:
+                            - include: [ELLIPSOID_2D]
+                          kind: boundary
+                          motion: fixed
+                        Z1_Far:
+                          cgns_atoms:
+                            - include: [FARFIELD_2D]
+                          kind: boundary
+                          motion: fixed
+                    - name: Z2
+                      cgns_zone: SimpleEllipsoid_mesh
+                      reader: { type: cgns, path: zone2.cgns, unit: m }
+                      patches:
+                        Z2_All:
+                          cgns_atoms:
+                            - include: [ELLIPSOID_2D]
+                            - include: [FARFIELD_2D]
+                          kind: boundary
+                          motion: fixed
+                output:
+                  directory: out
+                  cgns_export: { enabled: false }
+                  vtk_export: { enabled: false }
+                workflow:
+                  version: 1
+                  edge_style: bezier
+                  nodes:
+                    - id: import_mesh_1
+                      type: import_mesh
+                      position: { x: 0, y: 0 }
+                      data: { label: Import Z1, nodeType: import_mesh, phase: 3A }
+                    - id: import_mesh_2
+                      type: import_mesh
+                      position: { x: 0, y: 120 }
+                      data: { label: Import Z2, nodeType: import_mesh, phase: 3A }
+                    - id: patch_rename_1
+                      type: patch_rename
+                      position: { x: 200, y: 0 }
+                      data: { label: Patch Manager 1, nodeType: patch_rename, phase: 3A }
+                    - id: patch_rename_2
+                      type: patch_rename
+                      position: { x: 200, y: 120 }
+                      data: { label: Patch Manager 2, nodeType: patch_rename, phase: 3A }
+                    - id: mesh_assembly_1
+                      type: mesh_assembly
+                      position: { x: 420, y: 60 }
+                      data: { label: Mesh Assembly, nodeType: mesh_assembly, phase: 3A }
+                  edges:
+                    - id: e1
+                      source: import_mesh_1
+                      sourceHandle: mesh-out
+                      target: patch_rename_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e2
+                      source: import_mesh_2
+                      sourceHandle: mesh-out
+                      target: patch_rename_2
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e3
+                      source: patch_rename_1
+                      sourceHandle: mesh-out
+                      target: mesh_assembly_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                    - id: e4
+                      source: patch_rename_2
+                      sourceHandle: mesh-out
+                      target: mesh_assembly_1
+                      targetHandle: mesh-in
+                      data: { portKind: mesh }
+                """
+            )
+            st = GUIState()
+            load_case!(st, cfg_path)
+            @test st.node_records["patch_rename_1"].status == "ready"
+            @test st.node_records["patch_rename_2"].status == "ready"
+            @test st.node_records["mesh_assembly_1"].status == "ready"
+            @test st.node_records["mesh_assembly_1"].status_message == "2 zone(s) assembled"
+            pm1_spec = st.node_records["patch_rename_1"].spec
+            pm2_spec = st.node_records["patch_rename_2"].spec
+            @test collect(keys(pm1_spec["loaded_patches"])) == ["1"]
+            @test collect(keys(pm2_spec["loaded_patches"])) == ["1"]
+            @test sort!(
+                String[p["name"] for p in pm1_spec["loaded_patches"]["1"]]
+            ) == ["Z1_Body", "Z1_Far"]
+            @test String[p["name"] for p in pm2_spec["loaded_patches"]["1"]] == ["Z2_All"]
+            @test haskey(pm2_spec["loaded_patches_by_name"], "Z2")
+
+            d2 = update_node!(st, "patch_rename_2")
+            @test d2["node_status"] == "ready"
+            @test d2["zones"][1]["name"] == "Z2"
+            @test String[p["name"] for p in d2["zones"][1]["patches"]] == ["Z2_All"]
+
+            # Intentional error on branch 2 must propagate to mesh_assembly_1
+            st.node_records["patch_rename_2"].spec["loaded_patches_by_name"]["Z2"] = Any[
+                Dict{String, Any}(
+                "name" => "Broken",
+                "kind" => "boundary",
+                "motion" => "fixed",
+                "partner" => "",
+                "cgns_atoms" => Dict{String, Any}[
+                    Dict{String, Any}(
+                    "include" => String["MISSING_RAW_PATCH"],
+                    "exclude" => String[]
+                )
+                ]
+            )
+            ]
+            d_bad = update_node!(st, "patch_rename_2")
+            @test d_bad["node_status"] == "error"
+            @test occursin("MISSING_RAW_PATCH", d_bad["status_message"])
+            d_asm = update_node!(st, "mesh_assembly_1")
+            @test d_asm["node_status"] == "error"
+            @test occursin("Patch Manager 2", d_asm["status_message"])
+            @test occursin("MISSING_RAW_PATCH", d_asm["status_message"])
+        end
+    end
+
+    @testset "Baseline Quality Warning, Explicit Repair & wall_patches" begin
+        mktempdir() do tmp
+            src_cgns = normpath(
+                joinpath(@__DIR__, "..", "..", "..", "..", "examples",
+                "SimpleEllipsoid", "meshes", "SimpleEllipsoid_mesh.cgns")
+            )
+            m = read_mesh(CGNSReader(), src_cgns)
+            z = m.zones[1]
+            nv = n_nodes(z)
+            is_bnd = falses(nv)
+            for (_, p) in z.patches
+                for v in p.face_nodes
+                    1 <= v <= nv && (is_bnd[v] = true)
+                end
+            end
+            # Pick one strictly interior vertex adjacent to a cell and invert it cleanly
+            # by moving it just past the centroid of its first incident cell's opposite face.
+            bad_v = 0
+            for c in 1:n_cells(z)
+                cv = cell_vertices(z, c)
+                int_vs = [v for v in cv if !is_bnd[v]]
+                if !isempty(int_vs) && length(cv) == 4
+                    v0 = int_vs[1]
+                    others = [v for v in cv if v != v0]
+                    fc = sum(z.coords[:, w] for w in others) / length(others)
+                    vec = fc - z.coords[:, v0]
+                    z.coords[:, v0] = fc + 0.05 .* vec
+                    bad_v = v0
+                    break
+                end
+            end
+            if bad_v == 0
+                for c in 1:n_cells(z)
+                    cv = cell_vertices(z, c)
+                    int_vs = [v for v in cv if !is_bnd[v]]
+                    if !isempty(int_vs)
+                        v0 = int_vs[1]
+                        others = [v for v in cv if v != v0]
+                        fc = sum(z.coords[:, w] for w in others) / length(others)
+                        z.coords[:, v0] = fc + 0.05 .* (fc - z.coords[:, v0])
+                        bad_v = v0
+                        break
+                    end
+                end
+            end
+            @test bad_v > 0
+            q_bad = compute_zone_quality(z)
+            @test q_bad.n_inverted > 0 || q_bad.n_negative_jacobian > 0
+
+            bad_cgns = joinpath(tmp, "bad_baseline.cgns")
+            write_mesh(CGNSOverwriteWriter(), bad_cgns, m; src_path = src_cgns)
+
+            st = GUIState()
+            st.workflow = Dict{String, Any}(
+                "version" => 1,
+                "edge_style" => "bezier",
+                "nodes" => Any[
+                    Dict{String, Any}(
+                        "id" => "import_1",
+                        "type" => "import_mesh",
+                        "position" => Dict("x" => 0, "y" => 0),
+                        "data" => Dict{String, Any}(
+                            "label" => "Import",
+                            "nodeType" => "import_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict{String, Any}(
+                                "path" => bad_cgns,
+                                "unit" => "m"
+                            )
+                        )
+                    ),
+                    Dict{String, Any}(
+                        "id" => "deform_1",
+                        "type" => "deform_mesh",
+                        "position" => Dict("x" => 300, "y" => 0),
+                        "data" => Dict{String, Any}(
+                            "label" => "Deform",
+                            "nodeType" => "deform_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict{String, Any}()
+                        )
+                    )
+                ],
+                "edges" => Any[
+                    Dict{String, Any}(
+                    "id" => "e1",
+                    "source" => "import_1",
+                    "sourceHandle" => "mesh-out",
+                    "target" => "deform_1",
+                    "targetHandle" => "mesh-in",
+                    "data" => Dict{String, Any}("portKind" => "mesh")
+                )
+                ]
+            )
+            d_warn = update_node!(st, "import_1")
+            @test d_warn["node_status"] == "warning"
+            bq0 = d_warn["zones"][1]["baseline_quality"]
+            @test bq0["has_invalid_cells"] == true
+            @test (bq0["n_inverted"] > 0 || bq0["n_negative_jacobian"] > 0)
+            @test d_warn["zones"][1]["n_cells"] == n_cells(z)
+            @test d_warn["zones"][1]["n_nodes"] == n_nodes(z)
+
+            # Capture original boundary coordinates before explicit repair.
+            orig_bnd = Dict{Int, Vector{Float64}}()
+            for v in 1:nv
+                is_bnd[v] && (orig_bnd[v] = copy(z.coords[:, v]))
+            end
+
+            d_rep = MeshAmoebaGUI.handle_node_action!(
+                st, "import_1", Dict{String, Any}("action" => "repair_baseline")
+            )
+            @test d_rep["node_status"] == "ready"
+            bq1 = d_rep["zones"][1]["baseline_quality"]
+            @test bq1["has_invalid_cells"] == false
+            @test bq1["n_inverted"] == 0
+            @test bq1["n_negative_jacobian"] == 0
+            rr = d_rep["zones"][1]["repair_report"]
+            @test rr !== nothing
+            @test rr["n_moved"] >= 1
+            @test rr["n_bad_after"] == 0
+
+            # Verify boundary vertices strictly unchanged after repair.
+            rep_coords = st.node_records["import_1"].stage_baseline_coords[1]
+            for (v, xyz) in orig_bnd
+                @test rep_coords[:, v] == xyz
+            end
+
+            # Verify repaired coords propagate cleanly into deform_mesh with post-smoothing enabled
+            # and legacy wall_patches is rejected by Schema v2.
+            d_def = update_node!(st, "deform_1")
+            @test d_def["node_status"] == "ready"
+            d_iw = MeshAmoebaGUI.handle_config_sections!(
+                st,
+                Dict{String, Any}(
+                    "section" => "idwarp",
+                    "data" => Dict{String, Any}(
+                        "rotation_extractor" => "procrustes",
+                        "post_smoothing" => Dict{String, Any}(
+                            "enabled" => true
+                        )
+                    )
+                )
+            )
+            @test d_iw["idwarp"]["post_smoothing"]["enabled"] == true
+            @test !haskey(d_iw["idwarp"]["post_smoothing"], "wall_patches")
+            @test st.session.post_smoothing_plans[1] !== nothing
+            @test st.baseline_quality[1]["has_invalid_cells"] == false
+            @test_throws ConfigError MeshAmoebaGUI.handle_config_sections!(
+                st,
+                Dict{String, Any}(
+                    "section" => "idwarp",
+                    "data" => Dict{String, Any}(
+                        "post_smoothing" => Dict{String, Any}(
+                        "enabled" => true,
+                        "wall_patches" => String["ELLIPSOID_2D"]
+                    )
+                    )
+                )
+            )
         end
     end
 end

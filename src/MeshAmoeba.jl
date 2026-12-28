@@ -10,7 +10,9 @@ using CGNS_jll: CGNS_jll
 using Enzyme: Enzyme, Active, Annotation, Const, Duplicated, EnzymeRules
 using HDF5: HDF5, attrs, h5open, read_attribute
 using InteractiveUtils: subtypes
-using LinearAlgebra: I, cross, det, dot, norm, svd, svdvals
+using Krylov: Krylov
+using LinearAlgebra: LinearAlgebra, I, Symmetric, axpby!, axpy!, cross, det, dot, eigen,
+                     ldiv!, mul!, norm, rmul!, svd, svdvals
 using SparseArrays: SparseMatrixCSC, sparse
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 using WriteVTK: MeshCell, VTKCellTypes, vtk_grid
@@ -29,6 +31,7 @@ include("config/idwarp.jl")
 include("config/constraints.jl")
 include("config/loader.jl")
 include("config/serializer.jl")
+include("config/state_io.jl")
 
 # 3. Spatial tree, B-spline kernel, and differentiable meridional curves
 include("geometry/spatial_tree.jl")
@@ -57,8 +60,9 @@ include("ffd/evaluate.jl")
 include("ffd/design_vars.jl")
 include("ffd/planar_constraints.jl")
 include("ffd/turbomachinery.jl")
+include("ffd/meridional_2d_ad.jl")
 
-# 7. Inverse-distance volume mesh deformation and 2D endwall surface following
+# 7. Inverse-distance volume mesh deformation and unified flowpath mapping
 include("idwarp/types.jl")
 include("idwarp/weights.jl")
 include("idwarp/symmetry.jl")
@@ -67,7 +71,18 @@ include("idwarp/condensed_tree.jl")
 include("idwarp/evaluate.jl")
 include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
-include("idwarp/endwall_idw.jl")
+include("idwarp/phase_transport.jl")
+include("idwarp/flowpath_plan.jl")
+include("idwarp/flowpath_eval.jl")
+
+# 7b. General 3D boundary-layer-aware variational post-smoothing
+include("mesh_optimization/slide.jl")
+include("mesh_optimization/types.jl")
+include("mesh_optimization/bl_stencils.jl")
+include("mesh_optimization/energy.jl")
+include("mesh_optimization/linear_solver.jl")
+include("mesh_optimization/solver.jl")
+include("mesh_optimization/adjoint.jl")
 
 # 8. Differentiable geometric constraints
 include("constraints/types.jl")
@@ -81,11 +96,15 @@ include("constraints/tri_primitives.jl")
 include("constraints/tri_distance.jl")
 include("constraints/tri_intersect.jl")
 include("constraints/containment.jl")
+include("mesh/quality_diagnostics.jl")
 
 # 9. Solver-agnostic single- and multi-zone deformation pipeline and session API
 include("pipeline.jl")
-include("session_builders.jl")
-include("session.jl")
+include("session/types.jl")
+include("session/constraints_builder.jl")
+include("session/builders.jl")
+include("session/evaluate.jl")
+include("session/adjoint.jl")
 
 # Abstract extension interfaces
 export AbstractMeshReader,
@@ -95,7 +114,10 @@ export AbstractMeshReader,
 
 # Configuration API and self-discovery traits
 export ConfigError,
+       CURRENT_CONFIG_SCHEMA_VERSION,
+       CURRENT_STATE_SCHEMA_VERSION,
        MetadataConfig,
+       patch_bc_schema,
        CGNSReader,
        CGNSOverwriteWriter,
        CartesianCoordSystem,
@@ -105,8 +127,11 @@ export ConfigError,
        TranslationalPeriodicityConfig,
        PatchAtomSpec,
        PatchConfig,
+       is_wall_patch,
+       is_endwall_patch,
        source_patch_name,
        source_patch_names,
+       ZoneClearanceConfig,
        SymmetryPlaneConfig,
        MeshZoneConfig,
        MeshConfig,
@@ -120,7 +145,9 @@ export ConfigError,
        load_config,
        validate_config,
        config_to_dict,
-       save_config
+       save_config,
+       save_deformation_state,
+       load_deformation_state
 
 # Mesh types, I/O, and quality diagnostics
 export CGNS_TRI_3,
@@ -163,7 +190,13 @@ export CGNS_TRI_3,
        cell_scaled_jacobian,
        cell_min_angle_deg,
        compute_zone_quality,
-       compute_mesh_quality
+       compute_mesh_quality,
+       BaselineRepairReport,
+       repair_baseline_mesh!,
+       wall_boundary_layer_stats,
+       wall_junction_compatibility,
+       hex_bernstein_validity,
+       surface_clearance_stats
 
 # Spatial tree, B-spline kernel, meridional curves, coordinates, and reference geometry
 export FlatAABBTree,
@@ -173,6 +206,7 @@ export FlatAABBTree,
        nearest_point,
        query_box!,
        clamped_uniform_knots,
+       piecewise_cubic_bezier_knots,
        find_span,
        basis_funs!,
        ders_basis_funs!,
@@ -188,6 +222,7 @@ export FlatAABBTree,
        eval_meridional_curve_ders,
        project_meridional_param,
        project_meridional_curve,
+       solve_meridional_param_at_z,
        orthonormal_frame,
        coord_forward,
        coord_inverse,
@@ -247,10 +282,13 @@ export AbstractDesignVariable,
        MixingPlaneConstraint,
        apply_mixing_plane_projection!,
        apply_variable_stagger!,
+       eval_meridional_2d_point,
+       invert_meridional_2d_point,
+       apply_meridional_2d_map!,
        RefGeomEntryConfig,
+       FFDBlockBind,
        FFDBlockConfig,
        NestedCouplingConfig,
-       TurbomachineryConfig,
        FFDConfig,
        parse_ref_geom_config,
        parse_ffd_config,
@@ -297,10 +335,18 @@ export AbstractRotationExtractor,
        deform_volume_idwarp!,
        group_rotate_numerator_adj,
        pushdown_condensed_tree!,
-       EndwallIDWState,
-       EndwallIDWWorkspace,
-       eval_endwall_idw!,
-       EndwallFollowConfig,
+       FlowpathPlan,
+       FlowpathState,
+       build_flowpath_plan,
+       update_flowpath_state!,
+       evaluate_mesh!,
+       PostSmoothingConfig,
+       PostSmoothingOptions,
+       PostSmoothingPlan,
+       PostSmoothingStats,
+       build_post_smoothing_plan,
+       build_post_smoothing_options,
+       post_smooth_mesh!,
        IDWarpConfig,
        parse_idwarp_config,
        build_idwarp_options,
@@ -374,7 +420,7 @@ export DeformationSession,
        session_jvp!,
        session_vjp!,
        session_constraints_vjp!,
-       apply_session_post_volume!,
+       deform_session_composite!,
        export_session
 
 end # module MeshAmoeba

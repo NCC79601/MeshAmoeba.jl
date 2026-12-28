@@ -45,127 +45,21 @@ function _apply_transform_matrix!(
 end
 
 function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{Float64}})
+    empty!(st.surf_2d_embs)
+    empty!(st.vol_2d_embs)
     cfg = st.config
-    sess = build_session(cfg; method = :tree, threaded = true)
-    for iz in eachindex(sess.mesh.zones)
-        copyto!(sess.mesh.zones[iz].coords, new_coords[iz])
-    end
-    iw_opts = cfg.idwarp === nothing ? IDWarpOptions() : build_idwarp_options(cfg.idwarp)
-    extractor = cfg.idwarp === nothing ? ProcrustesRotationExtractor() :
-                build_rotation_extractor(cfg.idwarp)
-    n_z = n_zones(sess.mesh)
-    stages = Vector{Any}(undef, n_z)
-    zone_s2v = Vector{Vector{Int}}(undef, n_z)
-    zone_v2s = Vector{Dict{Int, Int}}(undef, n_z)
-    zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
-    zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
-    zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(undef, n_z)
-    mov_locals = Vector{Vector{Int}}(undef, n_z)
-    explicit_ew = Set{String}()
-    explicit_mp = Set{String}()
-    for sc in cfg.surface_constraints
-        if sc.kind === :endwall_projection
-            for pn in sc.patch_names
-                push!(explicit_ew, pn)
-            end
-        elseif sc.kind === :mixing_plane
-            for pn in sc.patch_names
-                push!(explicit_mp, pn)
-            end
-        end
-    end
-    ew_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                 String[p
-                        for p in cfg.ffd.turbomachinery.endwall_patches
-                        if !(p in explicit_ew)] : String[]
-    mp_patches = (cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing) ?
-                 String[p
-                        for p in cfg.ffd.turbomachinery.mixing_plane_patches
-                        if !(p in explicit_mp)] : String[]
-    for iz in 1:n_z
-        zc = cfg.mesh.zones[iz]
-        zone = sess.mesh.zones[iz]
-        stage, s2v, v2s, mov_local = MeshAmoeba._build_zone_stage(
-            cfg.mesh, zc, zone, iw_opts, extractor, ew_patches, mp_patches
-        )
-        stages[iz] = stage
-        zone_s2v[iz] = s2v
-        zone_v2s[iz] = v2s
-        mov_locals[iz] = mov_local
-        if sess.ffd_tree !== nothing
-            pt_e, par_e = MeshAmoeba._build_zone_3d_embeddings(
-                sess.ffd_tree, stage.X_surf0, mov_local
-            )
-            zone_pt_embs[iz] = pt_e
-            zone_par_embs[iz] = par_e
-        else
-            zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
-            zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
-        end
-        if sess.ffd_2d !== nothing && !isempty(mov_local)
-            pts2 = MeshAmoeba._coords_to_2d(
-                cfg.mesh.coordinate_system, stage.X_surf0, mov_local
-            )
-            zone_embs_2d[iz] = embed_points(
-                sess.ffd_2d.nodes[1].block, pts2;
-                point_indices = mov_local, check_residual = false
-            )
-        else
-            zone_embs_2d[iz] = nothing
-        end
-    end
-    old_sm = sess.pipeline.surf_map!
-    spanwise_maps = Vector{Union{Nothing, MeshAmoeba._SpanwiseEndwallMap{Float64}}}(
-        undef, n_z
-    )
-    endwall_slides = Vector{Vector{MeshAmoeba._AutoEndwallSlide{Float64}}}(undef, n_z)
-    axisym_boundaries = Vector{Vector{MeshAmoeba._AutoAxisymmetricBoundary{Float64}}}(
-        undef, n_z
-    )
-    for iz in 1:n_z
-        sm_iz, sl_iz = MeshAmoeba._build_zone_endwall_maps(
-            cfg, cfg.mesh.zones[iz], sess.mesh.zones[iz], stages[iz].X_surf0,
-            zone_s2v[iz], zone_v2s[iz], mov_locals[iz], old_sm.ffd_2d
-        )
-        spanwise_maps[iz] = sm_iz
-        endwall_slides[iz] = sl_iz
-        axisym_boundaries[iz] = MeshAmoeba._build_zone_axisym_boundaries(
-            cfg, sess.mesh.zones[iz], stages[iz].X_surf0, zone_v2s[iz],
-            old_sm.ffd_2d, mp_patches
-        )
-    end
-    has_auto_ew = any(!isnothing, spanwise_maps) || any(!isempty, endwall_slides)
-    _, post_vol_ew = has_auto_ew ?
-                     (MeshAmoeba.AbstractBoundaryConstraint[],
-        [MeshAmoeba.EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]) :
-                     MeshAmoeba._build_auto_endwall_constraints(cfg, sess.mesh, zone_v2s)
-    new_sm = MeshAmoeba._SessionSurfMap(
-        old_sm.has_ffd, old_sm.P0, old_sm.cp_offsets, old_sm.n_cps,
-        old_sm.clamped_faces, old_sm.dvs, old_sm.surf_constraints, old_sm.ffd_tree,
-        zone_pt_embs, zone_par_embs, old_sm.ffd_2d, zone_embs_2d,
-        old_sm.coord_sys, mov_locals,
-        old_sm.P0_2d, old_sm.n_cp_2d, old_sm.clamped_2d, old_sm.meridional_parents_3d,
-        old_sm.child3d_par_embs_2d, old_sm.has_2d_parent, spanwise_maps,
-        endwall_slides, axisym_boundaries
-    )
-    pipe = DeformationPipeline(
-        new_sm, Tuple(stages);
-        method = sess.pipeline.method, threaded = sess.pipeline.threaded
-    )
-    cset, c_zids, c_lmaps = MeshAmoeba._build_session_constraints(
-        cfg, sess.mesh, zone_v2s, sess.ref_geom, sess.pipeline.threaded
-    )
-    st.session = DeformationSession(
-        cfg, sess.mesh, sess.ref_geom, sess.ffd_tree, sess.design_vars,
-        sess.surface_constraints, pipe, cset, c_zids, c_lmaps, zone_s2v,
-        sess.n_dv, n_total_outputs(cset), sess.ffd_2d, post_vol_ew
-    )
+    st.session = build_session(cfg; method = :tree, threaded = true, zone_coords = new_coords)
+    n_z = n_zones(st.session.mesh)
     st.surfaces = [_extract_all_zone_surface(
-                       st.session.mesh.zones[iz], cfg.mesh.zones[iz], zone_s2v[iz]
+                       st.session.mesh.zones[iz], cfg.mesh.zones[iz], st.session.zone_s2v[iz]
                    )
                    for iz in 1:n_z]
+    st.baseline_quality = [_zone_baseline_quality_dict(z, iz)
+                           for (iz, z) in enumerate(st.session.mesh.zones)]
     st.obstacles = _collect_obstacles(st.session)
     st.last_quality = nothing
+    st.volume_stale = false
+    st.volume_solved = false
     eval_surface_and_constraints!(st)
     return nothing
 end
@@ -199,12 +93,13 @@ function handle_mesh_import!(st::GUIState, body)::Dict{String, Any}
                         req_zname
                 push!(taken, zname)
                 pnames = sort!(collect(keys(z.patches)))
-                patches = PatchConfig[PatchConfig(pn, "", :free, "") for pn in pnames]
+                patches = PatchConfig[PatchConfig(pn, :boundary, :fixed) for pn in pnames]
                 push!(
                     new_zones,
                     MeshZoneConfig(
                         zname, z.name, CGNSReader(), p_abs, scale,
-                        patches, NoPeriodicity(), SymmetryPlaneConfig[]
+                        patches, NoPeriodicity(), SymmetryPlaneConfig[],
+                        ZoneClearanceConfig[]
                     )
                 )
             end
@@ -219,7 +114,7 @@ function handle_mesh_import!(st::GUIState, body)::Dict{String, Any}
             )
         else
             stem = splitext(basename(paths[1]))[1]
-            meta = MetadataConfig(stem, "Imported CGNS mesh", 1)
+            meta = MetadataConfig(stem, "Imported CGNS mesh", 2)
             out_dir = joinpath(dirname(abspath(paths[1])), "output")
             out = OutputConfig(
                 out_dir, true, CGNSOverwriteWriter(), "$(stem)_deformed.cgns",
@@ -241,6 +136,48 @@ function handle_mesh_import!(st::GUIState, body)::Dict{String, Any}
         else
             empty!(st.node_records)
             _clear_history!(st)
+        end
+        state_dict(st)
+    end
+end
+
+function handle_mesh_repair_baseline!(st::GUIState)::Dict{String, Any}
+    return lock(st.lock) do
+        (st.config === nothing || st.session === nothing) &&
+            throw(ArgumentError("No active case loaded."))
+        snap = _capture_history_snapshot(st)
+        n_z = length(st.session.mesh.zones)
+        new_coords = [copy(s.X_vol0) for s in st.session.pipeline.zones]
+        next_transformed = copy(st.zone_transformed)
+        next_reports = length(st.repair_reports) == n_z ?
+                       deepcopy(st.repair_reports) :
+                       Dict{String, Any}[Dict{String, Any}() for _ in 1:n_z]
+        any_moved = false
+        for iz in 1:n_z
+            z_src = st.session.mesh.zones[iz]
+            z_tmp = UnstructuredZone{Float64}(
+                z_src.name, copy(new_coords[iz]), z_src.cell_types,
+                z_src.cell_nodes, z_src.cell_offsets, z_src.patches
+            )
+            q0 = compute_zone_quality(z_tmp)
+            if q0.n_inverted > 0 || q0.n_negative_jacobian > 0
+                rep = repair_baseline_mesh!(z_tmp)
+                copyto!(new_coords[iz], z_tmp.coords)
+                next_reports[iz] = _repair_report_dict(rep)
+                if rep.n_moved_verts > 0
+                    next_transformed[iz] = true
+                    any_moved = true
+                end
+            end
+        end
+        if any_moved
+            st.baseline_coords = [copy(m) for m in new_coords]
+            st.zone_transformed = next_transformed
+            st.repair_reports = next_reports
+            _rebuild_session_with_coords!(st, new_coords)
+            _commit_undo_snapshot!(st, snap)
+        else
+            st.repair_reports = next_reports
         end
         state_dict(st)
     end
@@ -294,15 +231,42 @@ function _remap_dedup(names::Vector{String}, rmap::Dict{String, String})::Vector
     return out
 end
 
-function _with_patch_role(
-        p::PatchConfig, role::Symbol, partner::String; name::String = p.name
+function _with_patch_bc(
+        p::PatchConfig, kind::Symbol, motion::Symbol, partner::String;
+        name::String = p.name
 )::PatchConfig
     if !isempty(p.cgns_atoms)
         return PatchConfig(
-            name, p.cgns_patch, role, partner, copy(p.cgns_patches), copy(p.cgns_atoms)
+            name, p.cgns_patch, kind, motion, partner,
+            copy(p.cgns_patches), copy(p.cgns_atoms)
         )
     end
-    return PatchConfig(name, source_patch_names(p), role, partner)
+    return PatchConfig(name, source_patch_names(p), kind, motion, partner)
+end
+
+function _remap_bind_targets(
+        targets::Vector{String}, zname::String, rmap::Dict{String, String}
+)::Vector{String}
+    out = String[]
+    seen = Set{String}()
+    pref = "$(zname):"
+    for spec in targets
+        mapped = if occursin(":", spec)
+            if startswith(spec, pref)
+                pn = spec[(length(pref) + 1):end]
+                "$(pref)$(get(rmap, pn, pn))"
+            else
+                spec
+            end
+        else
+            get(rmap, spec, spec)
+        end
+        if !(mapped in seen)
+            push!(seen, mapped)
+            push!(out, mapped)
+        end
+    end
+    return out
 end
 
 function _propagate_patch_renames(
@@ -316,8 +280,8 @@ function _propagate_patch_renames(
     zones = copy(cfg.mesh.zones)
     z = zones[zone_index]
     new_patches = if remap_zone_patches
-        PatchConfig[_with_patch_role(
-                        p, p.role, get(rename_map, p.partner, p.partner);
+        PatchConfig[_with_patch_bc(
+                        p, p.kind, p.motion, get(rename_map, p.partner, p.partner);
                         name = get(rename_map, p.name, p.name)
                     )
                     for p in z.patches]
@@ -329,9 +293,18 @@ function _propagate_patch_renames(
                                        _remap_dedup(sp.patches, rename_map)
                                    )
                                    for sp in z.symmetry_planes]
+    new_cls = ZoneClearanceConfig[ZoneClearanceConfig(
+                                      cl.endwall,
+                                      isempty(cl.endwall_patch) ? "" :
+                                      get(rename_map, cl.endwall_patch, cl.endwall_patch),
+                                      _remap_dedup(cl.patches, rename_map),
+                                      cl.mode,
+                                      cl.clearance
+                                  )
+                                  for cl in z.clearances]
     zones[zone_index] = MeshZoneConfig(
         z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
-        new_patches, z.periodicity, new_syms
+        new_patches, z.periodicity, new_syms, new_cls
     )
     new_scs = SurfaceConstraintConfig[SurfaceConstraintConfig(
                                           sc.name, sc.kind,
@@ -341,21 +314,7 @@ function _propagate_patch_renames(
                                           sc.origin, sc.normal, sc.ref_plane
                                       )
                                       for sc in cfg.surface_constraints]
-    new_iw = if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
-        iw = cfg.idwarp
-        ew = iw.endwall_follow
-        new_ew = EndwallFollowConfig{Float64}(
-            ew.mode, ew.metric, ew.local_rotation_2d, ew.alpha_2d,
-            _remap_dedup(ew.freeze_u_on_patches, rename_map),
-            _remap_dedup(ew.freeze_theta_on_patches, rename_map)
-        )
-        IDWarpConfig{Float64}(
-            iw.rotation_extractor, iw.a_exp, iw.b_exp, iw.alpha, iw.l_def_factor,
-            iw.leaf_size, iw.error_tol, iw.pushup_mode, iw.n_chunks, new_ew
-        )
-    else
-        cfg.idwarp
-    end
+    new_iw = cfg.idwarp
     new_cons = Vector{GeometricConstraintConfig{Float64}}(undef, length(cfg.constraints))
     for (i, c) in enumerate(cfg.constraints)
         owns = i <= length(constraint_zone_ids) ? (constraint_zone_ids[i] == zone_index) :
@@ -369,17 +328,25 @@ function _propagate_patch_renames(
             c.normalize_ks
         )
     end
-    new_ffd = if cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing
-        tc = cfg.ffd.turbomachinery
-        new_tc = TurbomachineryConfig(
-            tc.tip_clearance, tc.tip_clearance_profile,
-            _remap_dedup(tc.endwall_patches, rename_map),
-            tc.mixing_plane_uv,
-            _remap_dedup(tc.mixing_plane_patches, rename_map)
-        )
-        FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), new_tc)
+    new_ffd = if cfg.ffd !== nothing
+        new_blocks = FFDBlockConfig[let nbind = if b.bind.kind === :patches
+                                            FFDBlockBind(
+                                                :patches,
+                                                _remap_bind_targets(b.bind.targets, z.name, rename_map)
+                                            )
+                                        else
+                                            b.bind
+                                        end
+                                        FFDBlockConfig(
+                                            b.name, b.kind, b.dim, b.bmin, b.bmax,
+                                            b.n_cp, b.degrees, b.clamped_faces,
+                                            b.control_points, nbind
+                                        )
+                                    end
+                                    for b in cfg.ffd.blocks]
+        FFDConfig(new_blocks, copy(cfg.ffd.couplings))
     else
-        cfg.ffd
+        nothing
     end
     return DeformationConfig(
         cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
@@ -420,13 +387,6 @@ function _propagate_patch_group_renames!(
             end
         end
     end
-    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-        if haskey(st.workflow, key) && st.workflow[key] isa AbstractVector
-            st.workflow[key] = _remap_dedup(
-                String[String(pn) for pn in st.workflow[key]], rename_map
-            )
-        end
-    end
     return nothing
 end
 
@@ -441,12 +401,6 @@ function _remove_patch_from_workflow!(st::GUIState, zone_index::Int, target::Str
             end
         end
     end
-    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-        if haskey(st.workflow, key) && st.workflow[key] isa AbstractVector
-            st.workflow[key] = String[String(pn)
-                                      for pn in st.workflow[key] if String(pn) != target]
-        end
-    end
     return nothing
 end
 
@@ -459,45 +413,89 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
             throw(ArgumentError("`zone_index` ($zidx) out of range."))
         action = lowercase(strip(String(get(body, "action", ""))))
         pnames = String[String(x) for x in get(body, "patch_names", String[])]
-        if action != "merge_patches"
+        if action != "merge_patches" && action != "set_clearances"
             isempty(pnames) && throw(ArgumentError("`patch_names` must be non-empty."))
         end
         zones = copy(cfg.mesh.zones)
         z = zones[zidx]
 
-        if action == "set_role"
-            role = Symbol(lowercase(strip(String(body["role"]))))
-            role in (:moving, :fixed, :free, :periodic, :symmetry) ||
-                throw(ArgumentError("Invalid patch role `:$role`."))
+        if action == "set_bc"
+            kind = Symbol(lowercase(strip(String(body["kind"]))))
+            kind in MeshAmoeba._VALID_PATCH_KINDS ||
+                throw(ArgumentError("Invalid patch kind `:$kind`."))
+            is_cyl = cfg.mesh.coordinate_system isa CylindricalCoordSystem
+            if !is_cyl && kind in MeshAmoeba._VALID_CYL_PATCH_KINDS
+                throw(
+                    ArgumentError(
+                    "Patch kind `:$kind` requires `coordinate_system: cylindrical`."
+                )
+                )
+            end
+            motion = if haskey(body, "motion") && body["motion"] !== nothing &&
+                        !isempty(strip(String(body["motion"])))
+                Symbol(lowercase(strip(String(body["motion"]))))
+            else
+                MeshAmoeba._DEFAULT_MOTION_BY_KIND[kind]
+            end
+            allowed_m = MeshAmoeba._ALLOWED_MOTIONS_BY_KIND[kind]
+            motion in allowed_m || throw(
+                ArgumentError(
+                "Incompatible (`kind: $kind`, `motion: $motion`). Allowed: $allowed_m."
+            )
+            )
+            if !is_cyl && kind === :boundary && motion === :slide
+                throw(
+                    ArgumentError(
+                    "(`kind: boundary`, `motion: slide`) requires `coordinate_system: cylindrical`."
+                )
+                )
+            end
             per = haskey(body, "periodicity") && body["periodicity"] !== nothing ?
                   _parse_periodicity_payload(body["periodicity"]) : z.periodicity
-            if role === :periodic && per isa NoPeriodicity
+            if kind === :periodic && per isa NoPeriodicity
                 throw(ArgumentError("Set zone periodicity (rotational or translational) before assigning periodic patches."))
             end
             partner_in = String(get(body, "partner", ""))
-            auto_pair = role === :periodic && length(pnames) == 2 && isempty(partner_in)
+            auto_pair = kind === :periodic && length(pnames) == 2 && isempty(partner_in)
             pset = Set{String}(pnames)
             new_patches = PatchConfig[]
             for p in z.patches
                 if p.name in pset
-                    part = if role !== :periodic
+                    part = if kind !== :periodic
                         ""
                     elseif auto_pair
                         p.name == pnames[1] ? pnames[2] : pnames[1]
                     else
                         partner_in
                     end
-                    push!(new_patches, _with_patch_role(p, role, part))
-                elseif auto_pair && p.role === :periodic
-                    # Atomically clear previously paired periodic patches when replacing a pair.
-                    push!(new_patches, _with_patch_role(p, :free, ""))
+                    push!(new_patches, _with_patch_bc(p, kind, motion, part))
+                elseif auto_pair && p.kind === :periodic
+                    push!(new_patches, _with_patch_bc(p, :boundary, :fixed, ""))
                 else
                     push!(new_patches, p)
                 end
             end
             zones[zidx] = MeshZoneConfig(
                 z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
-                new_patches, per, z.symmetry_planes
+                new_patches, per, z.symmetry_planes, z.clearances
+            )
+            new_cfg = DeformationConfig(
+                cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
+                cfg.ref_geom, cfg.ffd, cfg.design_variables, cfg.surface_constraints,
+                cfg.idwarp, cfg.constraints
+            )
+            return _commit_validated_config!(
+                st, new_cfg;
+                preserve_alpha = true,
+                preserve_cp_deltas = true,
+                invalidate_volume = true
+            )
+        elseif action == "set_clearances"
+            raw_cls = get(body, "clearances", Any[])
+            new_cls = MeshAmoeba._parse_zone_clearances(raw_cls, "mesh.zones[$zidx]")
+            zones[zidx] = MeshZoneConfig(
+                z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
+                z.patches, z.periodicity, z.symmetry_planes, new_cls
             )
             new_cfg = DeformationConfig(
                 cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
@@ -560,15 +558,8 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
         elseif action == "merge_patches"
             new_n = String(strip(String(get(body, "new_name", ""))))
             isempty(new_n) && throw(ArgumentError("`new_name` must be non-empty."))
-            has_explicit_role = haskey(body, "role") && body["role"] !== nothing &&
-                                !isempty(strip(String(body["role"])))
-            if has_explicit_role
-                role_sym = Symbol(lowercase(strip(String(body["role"]))))
-                role_sym in (:moving, :fixed, :free, :periodic, :symmetry) ||
-                    throw(ArgumentError("Invalid patch role `:$role_sym`."))
-            else
-                role_sym = :free
-            end
+            kind_sym = :boundary
+            motion_sym = :fixed
             has_atomic_merge = false
             replaced = PatchConfig[]
             kept = PatchConfig[]
@@ -606,23 +597,24 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 end
                 any(p -> p.name == new_n, kept) &&
                     throw(ArgumentError("Duplicate patch alias `$new_n`."))
-                if !has_explicit_role && !isempty(replaced)
-                    common_roles = Set{Symbol}(p.role for p in replaced)
-                    if length(common_roles) == 1
-                        role_sym = first(common_roles)
+                if !isempty(replaced)
+                    cks = Set{Tuple{Symbol, Symbol}}((p.kind, p.motion) for p in replaced)
+                    if length(cks) == 1
+                        kind_sym, motion_sym = first(cks)
                     end
                 end
                 merged_partner = ""
-                if role_sym === :periodic && !isempty(replaced)
+                if kind_sym === :periodic && !isempty(replaced)
                     partners = unique(String[p.partner
                                              for p in replaced if !isempty(p.partner)])
                     if length(partners) == 1 && !(partners[1] in (p.name for p in replaced))
                         merged_partner = partners[1]
                     else
-                        role_sym = :free
+                        kind_sym = :boundary
+                        motion_sym = :fixed
                     end
                 end
-                PatchConfig(new_n, merged_atoms, role_sym, merged_partner)
+                PatchConfig(new_n, merged_atoms, kind_sym, motion_sym, merged_partner)
             else
                 req_raw = String[]
                 if haskey(body, "cgns_patches") && !isempty(body["cgns_patches"])
@@ -670,24 +662,24 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 end
                 any(p -> p.name == new_n, kept) &&
                     throw(ArgumentError("Duplicate patch alias `$new_n`."))
-                if !has_explicit_role && !isempty(replaced)
-                    common_roles = Set{Symbol}(p.role for p in replaced)
-                    if length(common_roles) == 1
-                        role_sym = first(common_roles)
+                if !isempty(replaced)
+                    cks = Set{Tuple{Symbol, Symbol}}((p.kind, p.motion) for p in replaced)
+                    if length(cks) == 1
+                        kind_sym, motion_sym = first(cks)
                     end
                 end
-                # Preserve `:periodic` partner when merging patches on ONE periodic side.
                 merged_partner = ""
-                if role_sym === :periodic && !isempty(replaced)
+                if kind_sym === :periodic && !isempty(replaced)
                     partners = unique(String[p.partner
                                              for p in replaced if !isempty(p.partner)])
                     if length(partners) == 1 && !(partners[1] in (p.name for p in replaced))
                         merged_partner = partners[1]
                     else
-                        role_sym = :free
+                        kind_sym = :boundary
+                        motion_sym = :fixed
                     end
                 end
-                PatchConfig(new_n, req_raw, role_sym, merged_partner)
+                PatchConfig(new_n, req_raw, kind_sym, motion_sym, merged_partner)
             end
             rmap = Dict{String, String}(p.name => new_n
             for p in replaced if p.name != new_n)
@@ -696,7 +688,7 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
             for p in kept
                 new_part = get(rmap, p.partner, p.partner)
                 new_part == p.name && (new_part = "")
-                push!(kept_remapped, _with_patch_role(p, p.role, new_part))
+                push!(kept_remapped, _with_patch_bc(p, p.kind, p.motion, new_part))
             end
             if insert_pos == 0
                 push!(kept_remapped, merged)
@@ -705,7 +697,7 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
             end
             zones[zidx] = MeshZoneConfig(
                 z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
-                kept_remapped, z.periodicity, z.symmetry_planes
+                kept_remapped, z.periodicity, z.symmetry_planes, z.clearances
             )
             base_cfg = DeformationConfig(
                 cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
@@ -753,18 +745,18 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                     throw(ArgumentError("Cannot split patch `$target_n`: referenced by symmetry plane `$(sp.name)`."))
                 end
             end
-            if cfg.ffd !== nothing && cfg.ffd.turbomachinery !== nothing
-                tc = cfg.ffd.turbomachinery
-                if (target_n in tc.endwall_patches) ||
-                   (target_n in tc.mixing_plane_patches)
-                    throw(ArgumentError("Cannot split patch `$target_n`: referenced by turbomachinery settings."))
+            for cl in z.clearances
+                if target_n == cl.endwall_patch || (target_n in cl.patches)
+                    throw(ArgumentError("Cannot split patch `$target_n`: referenced by zone clearance settings."))
                 end
             end
-            if cfg.idwarp !== nothing && cfg.idwarp.endwall_follow !== nothing
-                ew = cfg.idwarp.endwall_follow
-                if (target_n in ew.freeze_u_on_patches) ||
-                   (target_n in ew.freeze_theta_on_patches)
-                    throw(ArgumentError("Cannot split patch `$target_n`: referenced by IDWarp endwall_follow settings."))
+            if cfg.ffd !== nothing
+                for b in cfg.ffd.blocks
+                    if b.bind.kind === :patches &&
+                       ((target_n in b.bind.targets) ||
+                        ("$(z.name):$(target_n)" in b.bind.targets))
+                        throw(ArgumentError("Cannot split patch `$target_n`: bound to FFD block `$(b.name)`."))
+                    end
                 end
             end
             taken = String[p.name for (i, p) in enumerate(z.patches) if i != pidx]
@@ -775,13 +767,13 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                               a.include_all[1] : join(a.include_all, " & ")
                     alias = base_nm in taken ? _next_unique_name(base_nm, taken) : base_nm
                     push!(taken, alias)
-                    push!(expanded, PatchConfig(alias, PatchAtomSpec[a], :free, ""))
+                    push!(expanded, PatchConfig(alias, PatchAtomSpec[a], :boundary, :fixed))
                 end
             else
                 for rn in srcs
                     alias = rn in taken ? _next_unique_name(rn, taken) : rn
                     push!(taken, alias)
-                    push!(expanded, PatchConfig(alias, String[rn], :free, ""))
+                    push!(expanded, PatchConfig(alias, String[rn], :boundary, :fixed))
                 end
             end
             new_patches = PatchConfig[]
@@ -789,16 +781,16 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 if i == pidx
                     append!(new_patches, expanded)
                 elseif p.partner == target_n
-                    push!(new_patches, _with_patch_role(p, :free, ""))
+                    push!(new_patches, _with_patch_bc(p, :boundary, :fixed, ""))
                 else
                     push!(new_patches, p)
                 end
             end
-            next_per = any(p -> p.role === :periodic, new_patches) ? z.periodicity :
+            next_per = any(p -> p.kind === :periodic, new_patches) ? z.periodicity :
                        NoPeriodicity()
             zones[zidx] = MeshZoneConfig(
                 z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
-                new_patches, next_per, z.symmetry_planes
+                new_patches, next_per, z.symmetry_planes, z.clearances
             )
             new_cfg = DeformationConfig(
                 cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
@@ -853,7 +845,7 @@ function handle_config_sections!(st::GUIState, body)::Dict{String, Any}
             z = zones[zidx]
             per = _parse_periodicity_payload(data)
             zones[zidx] = MeshZoneConfig(z.name, z.cgns_zone, z.reader, z.mesh_file,
-                z.unit_scale, z.patches, per, z.symmetry_planes)
+                z.unit_scale, z.patches, per, z.symmetry_planes, z.clearances)
             DeformationConfig(cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones),
                 cfg.output, cfg.ref_geom, cfg.ffd, cfg.design_variables,
                 cfg.surface_constraints, cfg.idwarp, cfg.constraints)
@@ -879,7 +871,7 @@ function handle_config_sections!(st::GUIState, body)::Dict{String, Any}
                 )
             end
             zones[zidx] = MeshZoneConfig(z.name, z.cgns_zone, z.reader, z.mesh_file,
-                z.unit_scale, z.patches, z.periodicity, planes)
+                z.unit_scale, z.patches, z.periodicity, planes, z.clearances)
             DeformationConfig(cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones),
                 cfg.output, cfg.ref_geom, cfg.ffd, cfg.design_variables,
                 cfg.surface_constraints, cfg.idwarp, cfg.constraints)
@@ -968,7 +960,7 @@ function _write_transformed_cgns_and_repoint(
         mf = haskey(repoint, src) ? repoint[src] : zc.mesh_file
         new_zones[iz] = MeshZoneConfig(
             zc.name, zc.cgns_zone, zc.reader, mf, zc.unit_scale,
-            zc.patches, zc.periodicity, zc.symmetry_planes
+            zc.patches, zc.periodicity, zc.symmetry_planes, zc.clearances
         )
     end
     new_cfg = DeformationConfig(

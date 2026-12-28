@@ -83,7 +83,8 @@ const ROLES: Array<{ id: string; label: string }> = [
   { id: "fixed", label: "Fixed" },
   { id: "free", label: "Volume-Follow" },
   { id: "periodic", label: "Periodic" },
-  { id: "symmetry", label: "Symmetry" }
+  { id: "symmetry", label: "Symmetry" },
+  { id: "internal", label: "Internal (Ignored)" }
 ];
 
 export function ContextMenu(props: ContextMenuProps) {

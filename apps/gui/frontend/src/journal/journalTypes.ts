@@ -14,6 +14,7 @@ export interface JournalStepMeta {
 
 export type JournalMethodName =
   | "openNode"
+  | "focusTab"
   | "syncWorkflow"
   | "importMesh"
   | "nodeAction"
@@ -30,6 +31,9 @@ export type JournalMethodName =
   | "refGeomAction"
   | "obstacleAction"
   | "setAlpha"
+  | "setCpDelta"
+  | "setCpsBatchDelta"
+  | "setCp2dDelta"
   | "setCpBaseline"
   | "setCpsBaselineBatch"
   | "runVolumeDeform";
@@ -44,6 +48,7 @@ export interface JournalStepRecord {
 export interface JournalRuntimeApi {
   step: (meta: JournalStepMeta, fn: () => Promise<void> | void) => Promise<void>;
   openNode: (nodeId: string) => Promise<void>;
+  focusTab: (tabId: string) => Promise<void>;
   syncWorkflow: (nodes: WorkflowNode[], edges: WorkflowEdge[]) => Promise<void>;
   importMesh: (body: Record<string, unknown>) => Promise<void>;
   nodeAction: (nodeId: string, body: Record<string, unknown>) => Promise<void>;
@@ -60,6 +65,12 @@ export interface JournalRuntimeApi {
   refGeomAction: (body: Record<string, unknown>) => Promise<void>;
   obstacleAction: (body: Record<string, unknown>) => Promise<void>;
   setAlpha: (dvIndex: number, value: number) => Promise<void>;
+  setCpDelta: (blockIndex: number, cpIndex: number, delta: Vec3) => Promise<void>;
+  setCpsBatchDelta: (
+    blockIndex: number,
+    updates: Array<{ cp_index: number; delta: Vec3 | [number, number] }>
+  ) => Promise<void>;
+  setCp2dDelta: (blockIndex: number, cpIndex: number, delta: [number, number]) => Promise<void>;
   setCpBaseline: (blockIndex: number, cpIndex: number, position: Vec3) => Promise<void>;
   setCpsBaselineBatch: (
     blockIndex: number,

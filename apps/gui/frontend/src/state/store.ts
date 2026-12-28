@@ -10,6 +10,7 @@ import type {
   NegativeCellsPayload,
   PeriodicGhostPreview,
   PickedSurfaceHit,
+  PostSmoothingStats,
   ProjectionMode,
   SelectedPatchRef,
   SelectionItem,
@@ -89,6 +90,34 @@ export interface GuiStoreState {
   stageSurfaceByTab: Record<string, Mag2SurfaceBundle>;
   selectionBoxMode: "aabb" | "local";
   show2dFfdIn3d: boolean;
+  showFeatureEdges: boolean;
+  meridionalSliceThetaDeg: number;
+  deformRevision: number;
+  solvedVolumeRevision: number | null;
+  lastVolumeStats: PostSmoothingStats | null;
+}
+
+export type PreviewSyncStatus = "solved" | "draft" | "explicit";
+
+export function derivePreviewSyncStatus(params: {
+  postSmoothingEnabled: boolean;
+  volumeStale: boolean;
+  hasSolvedQuality: boolean;
+  deformRevision: number;
+  solvedVolumeRevision: number | null;
+  previewIdwarp?: boolean;
+}): PreviewSyncStatus {
+  if (!params.postSmoothingEnabled) return "explicit";
+  if (params.previewIdwarp === false) return "draft";
+  if (
+    params.hasSolvedQuality &&
+    !params.volumeStale &&
+    params.solvedVolumeRevision !== null &&
+    params.solvedVolumeRevision === params.deformRevision
+  ) {
+    return "solved";
+  }
+  return "draft";
 }
 
 const MAX_WORKFLOW_HISTORY = 40;
@@ -165,7 +194,12 @@ export const initialStoreState: GuiStoreState = {
   stageStateByTab: {},
   stageSurfaceByTab: {},
   selectionBoxMode: "local",
-  show2dFfdIn3d: true
+  show2dFfdIn3d: true,
+  showFeatureEdges: true,
+  meridionalSliceThetaDeg: 90,
+  deformRevision: 0,
+  solvedVolumeRevision: null,
+  lastVolumeStats: null
 };
 
 export type GuiAction =
@@ -212,7 +246,13 @@ export type GuiAction =
   | { type: "SET_UNIT_MODE"; mode: "dimensionless" | "dimensional" }
   | { type: "SET_SLICE"; patch: Partial<SliceSettings> }
   | { type: "SET_SLICE_DATA"; data: SliceResponse | null }
-  | { type: "SET_QUALITY"; quality: ZoneQualityItem[] }
+  | {
+      type: "SET_QUALITY";
+      quality: ZoneQualityItem[];
+      revision?: number;
+      stats?: PostSmoothingStats | null;
+    }
+  | { type: "BUMP_DEFORM_REVISION" }
   | { type: "SET_STRESS_OPEN"; open: boolean }
   | { type: "SET_STRESS_SAMPLES"; samples: StressSample[] }
   | { type: "SET_ERROR"; error: string | null }
@@ -250,7 +290,9 @@ export type GuiAction =
   | { type: "SET_TAB_STAGE_SURFACE"; tabId: string; surface: Mag2SurfaceBundle | null; fitCamera?: boolean }
   | { type: "CLEAR_ALL_TAB_STAGES" }
   | { type: "SET_SELECTION_BOX_MODE"; mode: "aabb" | "local" }
-  | { type: "SET_SHOW_2D_FFD_IN_3D"; show: boolean };
+  | { type: "SET_SHOW_2D_FFD_IN_3D"; show: boolean }
+  | { type: "SET_SHOW_FEATURE_EDGES"; show: boolean }
+  | { type: "SET_MERIDIONAL_SLICE_THETA"; thetaDeg: number };
 
 function applyNodeStatusesToWorkflow(
   wf: WorkflowGraph | null,
@@ -294,9 +336,29 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       } else {
         nextBlockIdx = 1;
       }
+      let nextStageStateByTab = state.stageStateByTab;
+      let stageChanged = false;
+      const stageCopy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+      for (const [tid, st] of Object.entries(stageCopy)) {
+        if (st && st.node_kind === "deform_mesh") {
+          stageCopy[tid] = {
+            ...st,
+            ...(p.preview_idwarp !== undefined ? { preview_idwarp: p.preview_idwarp } : {}),
+            ...(p.volume_stale !== undefined ? { volume_stale: p.volume_stale } : {}),
+            last_quality: p.last_quality,
+            constraints_stale: p.constraints_stale ?? false,
+            any_violated: p.any_violated
+          };
+          stageChanged = true;
+        }
+      }
+      if (stageChanged) nextStageStateByTab = stageCopy;
+      const nextSolvedRev =
+        p.last_quality === null || p.volume_stale === true ? null : state.solvedVolumeRevision;
       return {
         ...state,
         app: p,
+        stageStateByTab: nextStageStateByTab,
         alpha: [...p.alpha],
         activeFfdBlockIndex: nextBlockIdx,
         liveCpCoords: p.ffd ? p.ffd.cp_coords.map((c) => [...c] as Vec3) : [],
@@ -314,6 +376,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         anyViolated: p.any_violated,
         constraintsStale: p.constraints_stale ?? false,
         negativeCells: p.last_quality ? state.negativeCells : null,
+        solvedVolumeRevision: nextSolvedRev,
+        lastVolumeStats: nextSolvedRev === null ? null : state.lastVolumeStats,
         workflow: applyNodeStatusesToWorkflow(
           p.workflow !== null && p.workflow !== undefined ? p.workflow : state.workflow,
           p.node_statuses
@@ -369,6 +433,9 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         periodicGhostPreview: null,
         negativeCells: null,
         showNegativeCells: true,
+        deformRevision: 0,
+        solvedVolumeRevision: null,
+        lastVolumeStats: null,
         stageStateByTab: {},
         stageSurfaceByTab: {}
       };
@@ -394,9 +461,22 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         state.app && header.volume_stale !== undefined
           ? { ...state.app, volume_stale: header.volume_stale }
           : state.app;
+      let nextStageStateByTab = state.stageStateByTab;
+      if (header.volume_stale !== undefined) {
+        let changed = false;
+        const copy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+        for (const [tid, st] of Object.entries(copy)) {
+          if (st && st.node_kind === "deform_mesh") {
+            copy[tid] = { ...st, volume_stale: header.volume_stale };
+            changed = true;
+          }
+        }
+        if (changed) nextStageStateByTab = copy;
+      }
       return {
         ...state,
         app: nextApp,
+        stageStateByTab: nextStageStateByTab,
         liveCoords: nextCoords,
         liveCpCoords: header.cp_coords.length > 0 ? header.cp_coords : state.liveCpCoords,
         liveBlockCpCoords:
@@ -407,6 +487,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
         anyViolated: keepExistingConstraints ? state.anyViolated : header.any_violated,
         constraintsStale: isStale,
         negativeCells: header.volume_stale ? null : state.negativeCells,
+        solvedVolumeRevision: header.volume_stale ? null : state.solvedVolumeRevision,
+        lastVolumeStats: header.volume_stale ? null : state.lastVolumeStats,
         alpha: [...header.alpha],
         evalMs: header.eval_ms,
         lastSeq: header.seq > 0 ? header.seq : state.lastSeq
@@ -416,7 +498,12 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       const alphaHistory = action.pushHistory
         ? [...state.alphaHistory.slice(-24), [...state.alpha]]
         : state.alphaHistory;
-      return { ...state, alpha: [...action.alpha], alphaHistory };
+      return {
+        ...state,
+        alpha: [...action.alpha],
+        alphaHistory,
+        deformRevision: state.deformRevision + 1
+      };
     }
     case "UNDO_ALPHA": {
       if (state.alphaHistory.length === 0) return state;
@@ -424,9 +511,12 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return {
         ...state,
         alpha: [...prev],
-        alphaHistory: state.alphaHistory.slice(0, -1)
+        alphaHistory: state.alphaHistory.slice(0, -1),
+        deformRevision: state.deformRevision + 1
       };
     }
+    case "BUMP_DEFORM_REVISION":
+      return { ...state, deformRevision: state.deformRevision + 1 };
     case "SET_WS_STATUS":
       return { ...state, wsStatus: action.status };
     case "SET_TOOL_MODE":
@@ -569,9 +659,31 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, slice: { ...state.slice, ...action.patch } };
     case "SET_SLICE_DATA":
       return { ...state, slice: { ...state.slice, data: action.data } };
-    case "SET_QUALITY":
+    case "SET_QUALITY": {
       if (!state.app) return state;
-      return { ...state, app: { ...state.app, last_quality: action.quality } };
+      // Ignore stale in-flight volume results if newer deformation edits occurred.
+      if (action.revision !== undefined && action.revision !== state.deformRevision) {
+        return state;
+      }
+      const nextSolvedRev = action.revision ?? state.deformRevision;
+      let nextStageStateByTab = state.stageStateByTab;
+      let changed = false;
+      const copy: typeof state.stageStateByTab = { ...state.stageStateByTab };
+      for (const [tid, st] of Object.entries(copy)) {
+        if (st && st.node_kind === "deform_mesh") {
+          copy[tid] = { ...st, last_quality: action.quality, volume_stale: false };
+          changed = true;
+        }
+      }
+      if (changed) nextStageStateByTab = copy;
+      return {
+        ...state,
+        app: { ...state.app, last_quality: action.quality, volume_stale: false },
+        stageStateByTab: nextStageStateByTab,
+        solvedVolumeRevision: nextSolvedRev,
+        lastVolumeStats: action.stats !== undefined ? action.stats : state.lastVolumeStats
+      };
+    }
     case "SET_STRESS_OPEN":
       return { ...state, stressOpen: action.open };
     case "SET_STRESS_SAMPLES":
@@ -713,7 +825,8 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return {
         ...state,
         liveBlockCpCoords: nextBlockCoords,
-        liveCpCoords: nextLiveCpCoords
+        liveCpCoords: nextLiveCpCoords,
+        deformRevision: state.deformRevision + 1
       };
     }
     case "SET_TAB_STAGE_STATE":
@@ -745,6 +858,10 @@ export function guiReducer(state: GuiStoreState, action: GuiAction): GuiStoreSta
       return { ...state, selectionBoxMode: action.mode };
     case "SET_SHOW_2D_FFD_IN_3D":
       return { ...state, show2dFfdIn3d: action.show };
+    case "SET_SHOW_FEATURE_EDGES":
+      return { ...state, showFeatureEdges: action.show };
+    case "SET_MERIDIONAL_SLICE_THETA":
+      return { ...state, meridionalSliceThetaDeg: action.thetaDeg };
     default:
       return state;
   }
@@ -770,9 +887,7 @@ function cloneWorkflow(wf: WorkflowGraph): WorkflowGraph {
             patches: [...g.patches]
           }))
         }
-      : {}),
-    ...(wf.flowpath_hub_patches ? { flowpath_hub_patches: [...wf.flowpath_hub_patches] } : {}),
-    ...(wf.flowpath_shroud_patches ? { flowpath_shroud_patches: [...wf.flowpath_shroud_patches] } : {})
+      : {})
   };
 }
 

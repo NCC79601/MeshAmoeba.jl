@@ -36,7 +36,7 @@ export function renderNodeIcon(kind: WorkflowNodeKind) {
     case "mesh_transform":
     case "coordinate_transform":
       return <ArrowMove20Regular />;
-    case "periodic_interfaces":
+    case "boundary_conditions":
       return <ArrowSync20Regular />;
     case "define_2d_ffd":
       return <Grid20Regular />;
@@ -163,6 +163,16 @@ export function WorkflowNodeCard(props: NodeProps) {
           })}
         </div>
       </div>
+      {status === "error" && (
+        <Tooltip
+          content={data.statusMessage || defaultStatusLabel(status)}
+          relationship="description"
+        >
+          <div className="wf-node-error-snippet" role="note">
+            {data.statusMessage || defaultStatusLabel(status)}
+          </div>
+        </Tooltip>
+      )}
     </div>
   );
 }

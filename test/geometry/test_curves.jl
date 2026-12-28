@@ -294,4 +294,44 @@ using MeshAmoeba
         rev_tiny = dot(gcpt, dcpt) + gr_tiny[4] * dqt[1] + gr_tiny[5] * dqt[2]
         @test abs(fwd_tiny - rev_tiny) < 1e-13
     end
+
+    @testset "solve_meridional_param_at_z Accuracy & IFT Enzyme AD" begin
+        pts_sloped = [0.0 0.25 0.5 0.75 1.0;
+                      0.12 0.16 0.23 0.30 0.34]
+        c_sl = MeridionalCurve(pts_sloped)
+        z_tgt = 0.43
+        s_sol = solve_meridional_param_at_z(c_sl.cps, c_sl.degree, c_sl.knots, z_tgt, 0.20)
+        p_sol = eval_meridional_curve(c_sl, s_sol)
+        @test abs(p_sol[1] - z_tgt) < 1e-11
+        @test 0.0 < s_sol < 1.0
+
+        # Enzyme forward & reverse AD w.r.t. BOTH control points and z_target
+        function z_solve_obj(cps, deg, knots, zt, rh)
+            s = solve_meridional_param_at_z(cps, deg, knots, zt, rh)
+            return 1.3 * s + 0.4 * s * s
+        end
+        dcps = reshape([0.05 * sin(1.1 * i) for i in eachindex(c_sl.cps)], size(c_sl.cps))
+        dzt = 0.15
+        fwd = Enzyme.autodiff(
+            Forward, z_solve_obj,
+            Duplicated(c_sl.cps, dcps), Const(c_sl.degree), Const(c_sl.knots),
+            Duplicated(z_tgt, dzt), Const(0.20)
+        )[1]
+        gcps = zeros(size(c_sl.cps))
+        grads = Enzyme.autodiff(
+            Reverse, z_solve_obj, Active,
+            Duplicated(c_sl.cps, gcps), Const(c_sl.degree), Const(c_sl.knots),
+            Active(z_tgt), Const(0.20)
+        )[1]
+        rev = dot(gcps, dcps) + grads[4] * dzt
+        h = 1e-6
+        fd = (
+            z_solve_obj(
+            c_sl.cps .+ h .* dcps, c_sl.degree, c_sl.knots, z_tgt + h * dzt, 0.20) -
+            z_solve_obj(
+            c_sl.cps .- h .* dcps, c_sl.degree, c_sl.knots, z_tgt - h * dzt, 0.20)
+        ) / (2h)
+        @test abs(fwd - rev) < 1e-12
+        @test abs(fwd - fd) < 1e-8
+    end
 end

@@ -32,6 +32,7 @@ export interface MenuBarProps {
   projectionMode: ProjectionMode;
   showGrid: boolean;
   showAxes: boolean;
+  showFeatureEdges?: boolean;
   surfaceColorMode: SurfaceColorMode;
   isRecording?: boolean;
   recordedStepsCount?: number;
@@ -39,12 +40,15 @@ export interface MenuBarProps {
   onOpenConfig: () => void;
   onSaveConfig: () => void;
   onSaveConfigAs: () => void;
+  onSaveState?: () => void;
+  onLoadState?: () => void;
   onExport: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSetProjectionMode: (mode: ProjectionMode) => void;
   onToggleShowGrid: () => void;
   onToggleShowAxes: () => void;
+  onToggleShowFeatureEdges?: () => void;
   onSetSurfaceColorMode: (mode: SurfaceColorMode) => void;
   onStartRecording?: () => void;
   onStopAndSaveScript?: () => void;
@@ -92,6 +96,21 @@ export function MenuBar(props: MenuBarProps) {
                 onClick={props.onSaveConfigAs}
               >
                 Save YAML As...
+              </MenuItem>
+              <MenuDivider />
+              <MenuItem
+                icon={<Save16Regular />}
+                disabled={!props.hasConfig}
+                onClick={() => props.onSaveState?.()}
+              >
+                Save State...
+              </MenuItem>
+              <MenuItem
+                icon={<FolderOpen16Regular />}
+                disabled={!props.hasConfig}
+                onClick={() => props.onLoadState?.()}
+              >
+                Load State...
               </MenuItem>
               <MenuDivider />
               <MenuItem
@@ -171,6 +190,12 @@ export function MenuBar(props: MenuBarProps) {
                 onClick={props.onToggleShowAxes}
               >
                 Show Coordinate Axes
+              </MenuItem>
+              <MenuItem
+                icon={(props.showFeatureEdges ?? true) ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
+                onClick={() => props.onToggleShowFeatureEdges?.()}
+              >
+                Show Feature Edges
               </MenuItem>
               <MenuDivider />
               <MenuItem

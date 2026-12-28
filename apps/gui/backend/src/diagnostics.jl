@@ -201,14 +201,23 @@ end
 
 function _deform_volume_with_cp_deltas!(st::GUIState)
     sess = st.session
-    X_surfs, _ = _compute_deformed_surfaces(st)
-    for (iz, stage) in enumerate(sess.pipeline.zones)
-        deform_volume_idwarp!(
-            sess.mesh.zones[iz].coords, stage.X_vol0, X_surfs[iz],
-            stage.topo, stage.conn, stage.extractor, stage.state;
-            method = sess.pipeline.method, threaded = sess.pipeline.threaded
-        )
-        apply_session_post_volume!(sess.mesh.zones[iz].coords, sess, iz)
+    sm = sess.pipeline.surf_map!
+    has_2d = sm.ffd_2d !== nothing &&
+             sm.coord_sys isa CylindricalCoordSystem &&
+             ((size(st.cp_deltas_2d, 2) > 0 && any(!iszero, st.cp_deltas_2d)) ||
+              (sm.ffd_tree === nothing && sm.has_ffd && any(!iszero, st.alpha)))
+    if has_2d
+        _ensure_2d_embs!(st.vol_2d_embs, [z.X_vol0 for z in sess.pipeline.zones], sm)
+    end
+    X_vols = [copy(z.X_vol0) for z in sess.pipeline.zones]
+    deform_session_composite!(
+        X_vols, sess, st.alpha;
+        cp_deltas_3d = size(st.cp_deltas, 2) > 0 ? st.cp_deltas : nothing,
+        cp_deltas_2d = size(st.cp_deltas_2d, 2) > 0 ? st.cp_deltas_2d : nothing,
+        vol_2d_embs = has_2d ? st.vol_2d_embs : nothing
+    )
+    for iz in eachindex(sess.mesh.zones)
+        copyto!(sess.mesh.zones[iz].coords, X_vols[iz])
     end
     return sess.mesh
 end
@@ -245,28 +254,50 @@ function run_volume_quality!(st::GUIState)::Vector{Dict{String, Any}}
         mesh = _deform_volume_with_cp_deltas!(st)
         reports = compute_mesh_quality(mesh)
         eval_ms = (time_ns() - t0) / 1.0e6
-        for iz in eachindex(st.surfaces)
-            sc = st.surfaces[iz]
-            z = mesh.zones[iz]
-            @inbounds for k in eachindex(sc.vol_indices)
-                gv = sc.vol_indices[k]
-                sc.verts[1, k] = z.coords[1, gv]
-                sc.verts[2, k] = z.coords[2, gv]
-                sc.verts[3, k] = z.coords[3, gv]
+        _sync_surfaces_from_volume!(st)
+        sess = st.session
+        ps_active = sess.post_smoothing_options.enabled &&
+                    any(!isnothing, sess.post_smoothing_plans)
+        qlist = Vector{Dict{String, Any}}(undef, length(reports))
+        for (iz, r) in enumerate(reports)
+            ps_st = iz <= length(sess.post_smoothing_stats) ?
+                    sess.post_smoothing_stats[iz] : nothing
+            ps_dict = if ps_st !== nothing && ps_active
+                grel_f = Float64(ps_st.grel)
+                sh_f = Float64(ps_st.ic0_shift)
+                st_f = Float64(ps_st.solve_time_s)
+                ar_f = Float64(ps_st.adj_rel_res)
+                Dict{String, Any}(
+                    "converged" => ps_st.converged,
+                    "status" => String(ps_st.status),
+                    "grel" => isfinite(grel_f) ? grel_f : 1.0,
+                    "newton_iters" => ps_st.newton_iters,
+                    "cg_iters" => ps_st.cg_iters,
+                    "n_active_corners" => ps_st.n_active_corners,
+                    "ic0_shift" => isfinite(sh_f) ? sh_f : -1.0,
+                    "solve_time_s" => isfinite(st_f) ? st_f : 0.0,
+                    "adj_cg_iters" => ps_st.adj_cg_iters,
+                    "adj_rel_res" => isfinite(ar_f) ? ar_f : 0.0
+                )
+            else
+                nothing
             end
+            qlist[iz] = Dict{String, Any}(
+                "zone_index" => iz,
+                "name" => r.zone_name,
+                "min_scaled_jacobian" => r.min_scaled_jacobian,
+                "min_volume" => r.min_volume,
+                "min_angle_deg" => r.min_angle_deg,
+                "n_inverted" => r.n_inverted,
+                "n_negative_jacobian" => r.n_negative_jacobian,
+                "eval_ms" => eval_ms,
+                "post_smoothing_active" => ps_active,
+                "post_smoothing_stats" => ps_dict
+            )
         end
-        qlist = [Dict{String, Any}(
-                     "zone_index" => iz,
-                     "name" => r.zone_name,
-                     "min_scaled_jacobian" => r.min_scaled_jacobian,
-                     "min_volume" => r.min_volume,
-                     "min_angle_deg" => r.min_angle_deg,
-                     "n_inverted" => r.n_inverted,
-                     "eval_ms" => eval_ms
-                 )
-                 for (iz, r) in enumerate(reports)]
         st.last_quality = qlist
         st.volume_stale = false
+        st.volume_solved = true
         qlist
     end
 end
@@ -276,8 +307,9 @@ end
 
 Intersect axis-aligned plane `x[axis] = position` with volume cells of `zone_index` using
 half-open straddling (`dmin < 0 <= dmax`) to avoid coplanar face duplication. Returns
-triangulated cross-section vertices, per-cell scaled Jacobians, and `n_inverted` (count of
-sliced cells with `cell_volume <= 0`).
+triangulated cross-section vertices, deduplicated polygon-boundary `edge_positions`
+(omitting internal fan-triangulation diagonals), per-cell scaled Jacobians, and
+`n_inverted` (count of sliced cells with `cell_volume <= 0`).
 """
 function extract_volume_slice(
         st::GUIState,
@@ -300,7 +332,27 @@ function extract_volume_slice(
             throw(ArgumentError("`zone_index` ($zone_index) outside 1:$(length(zones))."))
         zone = zones[zone_index]
         coords = zone.coords
+        x_min, x_max = Inf, -Inf
+        y_min, y_max = Inf, -Inf
+        z_min, z_max = Inf, -Inf
+        @inbounds for j in axes(coords, 2)
+            vx, vy, vz = coords[1, j], coords[2, j], coords[3, j]
+            vx < x_min && (x_min = vx)
+            vx > x_max && (x_max = vx)
+            vy < y_min && (y_min = vy)
+            vy > y_max && (y_max = vy)
+            vz < z_min && (z_min = vz)
+            vz > z_max && (z_max = vz)
+        end
+        if !isfinite(x_min)
+            x_min, x_max, y_min, y_max, z_min, z_max = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        end
+        bbox_span = max(x_max - x_min, y_max - y_min, z_max - z_min, 1.0e-12)
+        q_step = max(1.0e-7 * bbox_span, 1.0e-12)
+        inv_q = 1.0 / q_step
         positions = Float64[]
+        edge_positions = Float64[]
+        seen_edges = Set{NTuple{6, Int}}()
         sj_values = Float64[]
         min_sj = Inf
         max_sj = -Inf
@@ -345,8 +397,30 @@ function extract_volume_slice(
             max_sj = max(max_sj, sj)
             cell_volume(zone, c) <= 0.0 && (n_inv += 1)
             n_sliced += 1
+            np_poly = length(pts_buf)
+            for i in 1:np_poly
+                pa = pts_buf[i]
+                pb = pts_buf[i == np_poly ? 1 : i + 1]
+                ka = (
+                    round(Int, (pa[1] - x_min) * inv_q),
+                    round(Int, (pa[2] - y_min) * inv_q),
+                    round(Int, (pa[3] - z_min) * inv_q)
+                )
+                kb = (
+                    round(Int, (pb[1] - x_min) * inv_q),
+                    round(Int, (pb[2] - y_min) * inv_q),
+                    round(Int, (pb[3] - z_min) * inv_q)
+                )
+                ka == kb && continue
+                skey = ka <= kb ? (ka[1], ka[2], ka[3], kb[1], kb[2], kb[3]) :
+                       (kb[1], kb[2], kb[3], ka[1], ka[2], ka[3])
+                if !(skey in seen_edges)
+                    push!(seen_edges, skey)
+                    append!(edge_positions, (pa[1], pa[2], pa[3], pb[1], pb[2], pb[3]))
+                end
+            end
             p1 = pts_buf[1]
-            for i in 2:(length(pts_buf) - 1)
+            for i in 2:(np_poly - 1)
                 p2, p3 = pts_buf[i], pts_buf[i + 1]
                 append!(positions, (p1[1], p1[2], p1[3], p2[1], p2[2], p2[3],
                     p3[1], p3[2], p3[3]))
@@ -357,6 +431,7 @@ function extract_volume_slice(
             "ok" => true,
             "n_tris" => length(sj_values),
             "positions" => positions,
+            "edge_positions" => edge_positions,
             "sj_values" => sj_values,
             "min_sj" => isfinite(min_sj) ? min_sj : 0.0,
             "max_sj" => isfinite(max_sj) ? max_sj : 0.0,
@@ -396,6 +471,7 @@ function run_stress_test!(
         alpha_saved = copy(st.alpha)
         coords_saved = [copy(z.coords) for z in sess.mesh.zones]
         vol_stale_saved = st.volume_stale
+        vol_solved_saved = st.volume_solved
         n_dv = sess.n_dv
         lo_vec = fill(-scale, n_dv)
         hi_vec = fill(scale, n_dv)
@@ -456,8 +532,12 @@ function run_stress_test!(
             for iz in eachindex(sess.mesh.zones)
                 copyto!(sess.mesh.zones[iz].coords, coords_saved[iz])
             end
-            eval_surface_and_constraints!(st; run_preview = false)
+            eval_surface_and_constraints!(st; run_preview = st.preview_idwarp)
             st.volume_stale = vol_stale_saved
+            st.volume_solved = vol_solved_saved
+            if vol_solved_saved && !vol_stale_saved
+                _sync_surfaces_from_volume!(st)
+            end
         end
         samples
     end

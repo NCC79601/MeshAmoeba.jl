@@ -28,6 +28,7 @@ export interface JournalPlayerHost {
 
 const RUNTIME_METHODS: JournalMethodName[] = [
   "openNode",
+  "focusTab",
   "syncWorkflow",
   "importMesh",
   "nodeAction",
@@ -44,6 +45,9 @@ const RUNTIME_METHODS: JournalMethodName[] = [
   "refGeomAction",
   "obstacleAction",
   "setAlpha",
+  "setCpDelta",
+  "setCpsBatchDelta",
+  "setCp2dDelta",
   "setCpBaseline",
   "setCpsBaselineBatch",
   "runVolumeDeform"
@@ -535,22 +539,35 @@ export class JournalPlayer {
   }
 
   async stepBack(): Promise<boolean> {
-    this.playToken += 1;
     if (!this.state.active || this.state.busy || this.state.currentStep <= 0) return false;
-    const targetStep = this.state.currentStep - 1;
+    return this.stepTo(this.state.currentStep - 1);
+  }
+
+  async stepTo(targetStep: number): Promise<boolean> {
+    this.playToken += 1;
+    if (!this.state.active || this.state.busy) return false;
+    const clamped = Math.max(0, Math.min(this.steps.length, Math.round(targetStep)));
+    if (clamped === this.state.currentStep) return true;
     this.setState({ playing: false, busy: true, error: null });
     try {
-      await this.host.resetSession();
-      for (let i = 0; i < targetStep; i += 1) {
-        const isLast = i === targetStep - 1;
-        await this.runSingleStep(this.steps[i], !isLast);
+      if (clamped < this.state.currentStep) {
+        await this.host.resetSession();
+        for (let i = 0; i < clamped; i += 1) {
+          const isLast = i === clamped - 1;
+          await this.runSingleStep(this.steps[i], !isLast);
+        }
+      } else {
+        for (let i = this.state.currentStep; i < clamped; i += 1) {
+          const isLast = i === clamped - 1;
+          await this.runSingleStep(this.steps[i], !isLast);
+        }
       }
       const label =
-        targetStep < this.steps.length
-          ? this.steps[targetStep].meta.label
-          : this.steps[this.steps.length - 1]?.meta.label ?? "";
+        clamped < this.steps.length
+          ? this.steps[clamped].meta.label
+          : `Completed (${this.steps.length}/${this.steps.length})`;
       this.setState({
-        currentStep: targetStep,
+        currentStep: clamped,
         currentLabel: label,
         busy: false
       });
@@ -558,7 +575,8 @@ export class JournalPlayer {
     } catch (err) {
       this.setState({
         busy: false,
-        error: `Step back failed: ${String(err)}`
+        playing: false,
+        error: `Jump to step ${clamped} failed: ${String(err)}`
       });
       return false;
     }

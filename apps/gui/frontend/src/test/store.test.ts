@@ -3,10 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 import { DeformSocketClient } from "../api/client";
 import type { AppStatePayload, Mag1Frame } from "../api/types";
 import {
+  DEFAULT_POST_SMOOTHING,
+  normalizePostSmoothing
+} from "../components/ConfigSectionEditor";
+import {
   addMeasurePoint,
   clearMeasure,
   closeTab,
   computeMeasureStats,
+  derivePreviewSyncStatus,
   formatPatchDisplayName,
   getPatchVisibility,
   guiReducer,
@@ -15,26 +20,43 @@ import {
   reorderTabs,
   setTabCamera
 } from "../state/store";
-import { getRoleSwatchColor } from "../theme/cadTheme";
+import { getPatchKindColor } from "../theme/cadTheme";
 import { validateConnection } from "../workflow/dagValidation";
-import { applyGroupTransform, pruneReverseTranslateHandles } from "../viewport/FFDGizmo";
+import {
+  applyGroupTransform,
+  computeCpClickSelection,
+  computeFullCircleRotateAngle,
+  installXYPlaneVisibilityGuard,
+  pruneReverseTranslateHandles,
+  upgradeRotateRingsToFullCircles
+} from "../viewport/FFDGizmo";
 import {
   classifyWheelGesture,
+  computeAdaptiveClipPlanes,
   getPatchColorCss,
   getPatchColorHex,
   slerpDirection
 } from "../viewport/SceneView";
 import {
+  VIEWCUBE_GEOM,
+  advanceViewCubeClickState,
+  nearestCanonicalUp,
+  rollAlignedUpByAngle,
+  rollAlignedUpCW
+} from "../viewport/ViewCube";
+import {
+  deform2DMeridionalCurve,
   evalClampedUniformBSplineCurve,
   sample2DBlockBoundaryCurves,
   sample3DBlockBoundaryCurves
 } from "../viewport/bsplineEval";
+import { buildDeformGhostPreviews } from "../components/editors/DeformMeshEditor";
 
 const sampleApp: AppStatePayload = {
   ok: true,
   config_path: "examples/SimpleEllipsoid/config.yml",
   metadata: { name: "SimpleEllipsoid", description: "test case" },
-  zones: [{ zone_index: 1, name: "z1", n_nodes: 4, n_cells: 1, patches: [{ name: "wall", role: "moving" }] }],
+  zones: [{ zone_index: 1, name: "z1", n_nodes: 4, n_cells: 1, patches: [{ name: "wall", kind: "wall", motion: "deform" }] }],
   ref_geom: [],
   ffd: {
     name: "box",
@@ -267,7 +289,8 @@ describe("guiReducer store transitions", () => {
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, {
       type: "SET_APP_STATE",
@@ -307,7 +330,8 @@ describe("guiReducer store transitions", () => {
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, {
       type: "SET_APP_STATE",
@@ -749,7 +773,10 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
       cp_coords0: [[0, 0, 0]],
       cp_coords: [[0, 0, 0]],
       edges: [] as [number, number][],
-      cp_offset: 0
+      cp_offset: 0,
+      bind: dim === 2
+        ? { kind: "zones" as const, targets: ["z1"] }
+        : { kind: "container" as const, targets: [] as string[] }
     });
     let st = guiReducer(initialStoreState, { type: "SET_ACTIVE_FFD_BLOCK", index: 1 });
     st = guiReducer(st, {
@@ -863,7 +890,8 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
     const mkPatch = (name: string) => ({
       name,
       cgns_patch: name,
-      role: "free" as const,
+      kind: "boundary" as const,
+      motion: "free" as const,
       partner: ""
     });
     const singleZone = [
@@ -918,8 +946,8 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
     expect(st.stageStateByTab).toEqual({});
     expect(st.stageSurfaceByTab).toEqual({});
 
-    expect(getRoleSwatchColor("moving", "light")).toBe("#E8641B");
-    expect(getRoleSwatchColor("moving", "dark")).toBe("#FB923C");
+    expect(getPatchKindColor("wall", "deform", "light")).toBe("#E8641B");
+    expect(getPatchKindColor("wall", "deform", "dark")).toBe("#FB923C");
 
     // Verify split coordinate_system and mesh_transform nodes are rejected downstream of FFD
     const ffdNode = {
@@ -956,5 +984,570 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
         targetHandle: "mesh_in"
       }).valid
     ).toBe(false);
+  });
+});
+
+describe("Round 13 FFD CP selection, ViewCube CCW multi-click, and full-circle rotate gizmo", () => {
+  it("supports Ctrl/Cmd toggle and Shift diagonal box selection in 2D and 3D", () => {
+    // 2D 4x3 grid: anchor=1 (0,0), Shift+click=10 (1,2) -> (0..1)x(0..2) = [1,2,5,6,9,10]
+    const r2d = computeCpClickSelection([1], 1, 10, [4, 3, 1], { shiftKey: true });
+    expect(r2d.selected).toEqual([1, 2, 5, 6, 9, 10]);
+    expect(r2d.anchor).toBe(1);
+
+    // 3D 3x3x3 grid: anchor=1 (0,0,0), Shift+click=14 (1,1,1) -> 2x2x2 cube
+    const r3d = computeCpClickSelection([1], 1, 14, [3, 3, 3], { shiftKey: true });
+    expect(r3d.selected).toEqual([1, 2, 4, 5, 10, 11, 13, 14]);
+
+    // Ctrl/Cmd toggle adds and removes single CPs without wiping others
+    const rAdd = computeCpClickSelection([1, 5], 5, 9, [4, 3, 1], { ctrlKey: true });
+    expect(rAdd.selected).toEqual([1, 5, 9]);
+    expect(rAdd.anchor).toBe(9);
+    const rRem = computeCpClickSelection(rAdd.selected, rAdd.anchor, 5, [4, 3, 1], { metaKey: true });
+    expect(rRem.selected).toEqual([1, 9]);
+    expect(rRem.anchor).toBe(5);
+
+    // Shift + Ctrl unions diagonal box with existing selection
+    const rUnion = computeCpClickSelection([12], 1, 6, [4, 3, 1], { shiftKey: true, ctrlKey: true });
+    expect(rUnion.selected).toEqual([1, 2, 5, 6, 12]);
+  });
+
+  it("rolls CCW on double-click and accumulates 3x90° CCW across 6 rapid clicks", () => {
+    const face = { id: "face:pz", kind: "face" as const, dir: [0, 0, 1] as [number, number, number], upHint: [0, 1, 0] as [number, number, number] };
+    let st = { regionId: null as string | null, time: 0, count: 0, pendingDir: null as [number, number, number] | null, pendingUp: null as [number, number, number] | null, pendingTime: 0 };
+    const targets: Array<[number, number, number]> = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = advanceViewCubeClickState(st, face, [0, 1, 0], 1000 + i * 120);
+      st = res.nextState;
+      if (res.target) targets.push(res.target.up);
+    }
+    // Click 1 snaps to +Y; clicks 2, 4, 6 roll -90° CCW each (+Y -> +X -> -Y -> -X)
+    expect(targets).toHaveLength(4);
+    expect(targets[0][1]).toBeCloseTo(1, 10);
+    expect(targets[1][0]).toBeCloseTo(1, 10);
+    expect(targets[2][1]).toBeCloseTo(-1, 10);
+    expect(targets[3][0]).toBeCloseTo(-1, 10);
+  });
+
+  it("upgrades X/Y/Z rotate rings to full 2*PI while preserving the outer E ring", () => {
+    const rGroup = new THREE.Group();
+    for (const name of ["X", "Y", "Z"]) {
+      const m = new THREE.Mesh(
+        new THREE.TorusGeometry(0.5, 0.0075, 3, 32, Math.PI),
+        new THREE.MeshBasicMaterial()
+      );
+      m.name = name;
+      rGroup.add(m);
+    }
+    const eRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.75, 0.0075, 3, 32, Math.PI * 2),
+      new THREE.MeshBasicMaterial()
+    );
+    eRing.name = "E";
+    rGroup.add(eRing);
+    const fakeGizmo = Object.assign(new THREE.Object3D(), {
+      isTransformControlsGizmo: true,
+      gizmo: { rotate: rGroup }
+    });
+    expect(upgradeRotateRingsToFullCircles(fakeGizmo)).toBe(3);
+    const eAfter = rGroup.children.find((c) => c.name === "E");
+    expect(eAfter).toBeDefined();
+    const expectedNormalAxis: Record<string, "x" | "y" | "z"> = { X: "x", Y: "y", Z: "z" };
+    for (const name of ["X", "Y", "Z"]) {
+      const m = rGroup.children.find((c) => c.name === name) as THREE.Mesh;
+      const box = new THREE.Box3().setFromObject(m);
+      const size = box.getSize(new THREE.Vector3());
+      const normAxis = expectedNormalAxis[name];
+      expect(size[normAxis]).toBeLessThan(0.05);
+      for (const ax of ["x", "y", "z"] as const) {
+        if (ax !== normAxis) {
+          expect(size[ax]).toBeGreaterThan(0.95);
+        }
+      }
+    }
+  });
+});
+
+describe("Round 07 ViewCube geometry and 2D root-only validation", () => {
+  it("uses exact regular-hexagon corner bevel geometry and rolls aligned face up 90 deg CW", () => {
+    const { S, C, K } = VIEWCUBE_GEOM;
+    expect(S).toBe(1.0);
+    // Regular hexagon requires S - C === C - K identically.
+    expect(S - C).toBeCloseTo(C - K, 12);
+    // Prominent corner bevel chamfer (>= 0.25).
+    expect(S - C).toBeGreaterThanOrEqual(0.25);
+
+    // Looking along -Z from +Z with up=+Y, tilting camera up to -X rolls the scene 90 deg CW.
+    const rolled = rollAlignedUpCW([0, 0, 1], [0, 1, 0]);
+    expect(rolled[0]).toBeCloseTo(-1, 10);
+    expect(rolled[1]).toBeCloseTo(0, 10);
+    expect(rolled[2]).toBeCloseTo(0, 10);
+
+    // Three 120-degree CW rolls around a 3-fold corner return to the starting up vector.
+    const cDir: [number, number, number] = [1, 1, 1];
+    const startUp = nearestCanonicalUp(cDir, "corner", [0, 1, 0], [0, 1, 0]);
+    const r1 = rollAlignedUpByAngle(cDir, startUp, (2 * Math.PI) / 3);
+    const r2 = rollAlignedUpByAngle(cDir, r1, (2 * Math.PI) / 3);
+    const r3 = rollAlignedUpByAngle(cDir, r2, (2 * Math.PI) / 3);
+    expect(r3[0]).toBeCloseTo(startUp[0], 10);
+    expect(r3[1]).toBeCloseTo(startUp[1], 10);
+    expect(r3[2]).toBeCloseTo(startUp[2], 10);
+
+    // Edge chamfer snap picks the nearest projected axis instead of flipping upside down.
+    const eDir: [number, number, number] = [1, 0, 1];
+    const negUp = nearestCanonicalUp(eDir, "edge", [0, -1, 0], [0, 1, 0]);
+    expect(negUp[1]).toBeLessThan(-0.99);
+  });
+
+  it("removes XY plane handle only when requested in 2D translate gizmo pruning", () => {
+    const makeFakeHelper = () => {
+      const gizmoT = new THREE.Group();
+      const pickerT = new THREE.Group();
+      for (const name of ["X", "Y", "Z", "XY", "XYZ"]) {
+        const gm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+        gm.name = name;
+        gizmoT.add(gm);
+        const pm = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+        pm.name = name;
+        pickerT.add(pm);
+      }
+      const helper = Object.assign(new THREE.Object3D(), {
+        isTransformControlsGizmo: true,
+        gizmo: { translate: gizmoT },
+        picker: { translate: pickerT }
+      });
+      return { helper, gizmoT, pickerT };
+    };
+
+    const h3d = makeFakeHelper();
+    pruneReverseTranslateHandles(h3d.helper, false);
+    expect(h3d.gizmoT.children.some((c) => c.name === "XYZ")).toBe(false);
+    expect(h3d.gizmoT.children.some((c) => c.name === "XY")).toBe(true);
+    expect(h3d.pickerT.children.some((c) => c.name === "XY")).toBe(true);
+
+    const h2d = makeFakeHelper();
+    pruneReverseTranslateHandles(h2d.helper, true);
+    expect(h2d.gizmoT.children.some((c) => c.name === "XYZ")).toBe(false);
+    expect(h2d.gizmoT.children.some((c) => c.name === "XY")).toBe(false);
+    expect(h2d.pickerT.children.some((c) => c.name === "XY")).toBe(false);
+    expect(h2d.gizmoT.children.some((c) => c.name === "X")).toBe(true);
+    expect(h2d.gizmoT.children.some((c) => c.name === "Y")).toBe(true);
+  });
+
+  it("rejects ffd -> define_2d_ffd connections under the 2D root-only rule", () => {
+    const f3 = {
+      id: "f3",
+      type: "define_3d_ffd" as const,
+      position: { x: 0, y: 0 },
+      data: { label: "3D FFD", nodeType: "define_3d_ffd" as const, phase: "3B" as const }
+    };
+    const f2 = {
+      id: "f2",
+      type: "define_2d_ffd" as const,
+      position: { x: 240, y: 0 },
+      data: { label: "2D FFD", nodeType: "define_2d_ffd" as const, phase: "3B" as const }
+    };
+    const res = validateConnection([f3, f2], [], {
+      source: "f3",
+      sourceHandle: "ffd-out",
+      target: "f2",
+      targetHandle: "ffd-in"
+    });
+    expect(res.valid).toBe(false);
+  });
+});
+
+describe("Round 08 Instant Fix #2 helpers", () => {
+  it("deforms 2D meridional curves identically at zero delta and tracks 2D FFD translations", () => {
+    const cp0 = [
+      [0, 0.05], [0.5, 0.05], [1, 0.05],
+      [0, 0.10], [0.5, 0.10], [1, 0.10]
+    ];
+    const pts: [number, number][] = [[0.2, 0.06], [0.5, 0.075], [0.8, 0.09]];
+    const same = deform2DMeridionalCurve(pts, cp0, cp0, [3, 2], [2, 1]);
+    expect(same).toEqual(pts);
+
+    const cpLive = cp0.map(([z, r]) => [z + 0.12, r + 0.04]);
+    const moved = deform2DMeridionalCurve(pts, cp0, cpLive, [3, 2], [2, 1]);
+    for (let i = 0; i < pts.length; i += 1) {
+      expect(moved[i][0]).toBeCloseTo(pts[i][0] + 0.12, 6);
+      expect(moved[i][1]).toBeCloseTo(pts[i][1] + 0.04, 6);
+    }
+  });
+
+  it("dynamically hides/shows the XY plane handle via installXYPlaneVisibilityGuard", () => {
+    const gizmoT = new THREE.Group();
+    const pickerT = new THREE.Group();
+    for (const grp of [gizmoT, pickerT]) {
+      const xy = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial());
+      xy.name = "XY";
+      grp.add(xy);
+    }
+    const helper = Object.assign(new THREE.Object3D(), {
+      isTransformControlsGizmo: true,
+      gizmo: { translate: gizmoT },
+      picker: { translate: pickerT }
+    });
+    let show = false;
+    expect(installXYPlaneVisibilityGuard(helper, () => show)).toBe(2);
+    gizmoT.updateMatrixWorld(true);
+    pickerT.updateMatrixWorld(true);
+    expect(gizmoT.children[0].visible).toBe(false);
+    expect(pickerT.children[0].visible).toBe(false);
+
+    show = true;
+    gizmoT.children[0].visible = true;
+    gizmoT.children[0].scale.set(0.03, 0.03, 0.03);
+    gizmoT.updateMatrixWorld(true);
+    expect(gizmoT.children[0].visible).toBe(true);
+    expect(gizmoT.children[0].scale.x).toBeCloseTo(0.03, 8);
+  });
+
+  it("produces consistent CCW angle sign on opposite sides of a full-circle rotate ring", () => {
+    const axis = new THREE.Vector3(0, 0, 1);
+    const center = new THREE.Vector3(0, 0, 0);
+    const camDir = new THREE.Vector3(0, 0, -1);
+    const rayAt = (x: number, y: number) =>
+      new THREE.Ray(new THREE.Vector3(x, y, 5), new THREE.Vector3(0, 0, -1));
+
+    // +X side dragging +Y => CCW (+theta)
+    const angRight = computeFullCircleRotateAngle(
+      axis,
+      center,
+      camDir,
+      rayAt(1, 0),
+      rayAt(1, 0.5),
+      new THREE.Vector3(1, 0, 0)
+    );
+    // -X side dragging -Y => ALSO CCW (+theta)
+    const angLeft = computeFullCircleRotateAngle(
+      axis,
+      center,
+      camDir,
+      rayAt(-1, 0),
+      rayAt(-1, -0.5),
+      new THREE.Vector3(-1, 0, 0)
+    );
+    expect(angRight).not.toBeNull();
+    expect(angLeft).not.toBeNull();
+    expect(angRight!).toBeGreaterThan(0);
+    expect(angLeft!).toBeCloseTo(angRight!, 10);
+  });
+
+  it("restores deformed liveCoords when APPLY_MAG1 follows SET_SURFACE", () => {
+    const baseZone = {
+      meta: {
+        zone_index: 1,
+        name: "R1",
+        n_verts: 2,
+        n_tris: 0,
+        n_edges: 0,
+        verts_byte_offset: 0,
+        tris_byte_offset: 0,
+        patches: []
+      },
+      positions: new Float32Array([0, 0, 0, 1, 0, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([]),
+      edges: new Uint32Array([]),
+      edgeIndices: new Uint32Array([]),
+      patchTriRanges: [],
+      patchVertIndices: {}
+    };
+    const st1 = guiReducer(initialStoreState, {
+      type: "SET_SURFACE",
+      surface: { zones: [baseZone] }
+    });
+    expect(Array.from(st1.liveCoords[1])).toEqual([0, 0, 0, 1, 0, 0]);
+    const deformed = new Float32Array([0.1, 0.2, 0.3, 1.1, 0.2, 0.3]);
+    const st2 = guiReducer(st1, {
+      type: "APPLY_MAG1",
+      frame: {
+        header: {
+          seq: 1,
+          alpha: [],
+          zones: [],
+          constraints: [],
+          any_violated: false,
+          constraints_stale: false,
+          eval_ms: 1.0,
+          cp_coords: []
+        },
+        zoneCoords: new Map([[1, deformed]])
+      }
+    });
+    expect(st2.liveCoords[1][0]).toBeCloseTo(0.1, 6);
+    expect(st2.liveCoords[1][3]).toBeCloseTo(1.1, 6);
+  });
+
+  it("buildDeformGhostPreviews returns one ghost entry per periodic zone", () => {
+    const multiApp: AppStatePayload = {
+      ...sampleApp,
+      coordinate_system: { type: "cylindrical", origin: [0, 0, 0], axis: [0, 0, 1] },
+      zones: [
+        {
+          zone_index: 1,
+          name: "R1",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "rotational", n_blades: 15 }
+        },
+        {
+          zone_index: 2,
+          name: "S1",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "rotational", n_blades: 23 }
+        },
+        {
+          zone_index: 3,
+          name: "Duct",
+          n_nodes: 4,
+          n_cells: 1,
+          patches: [],
+          periodicity: { type: "none" }
+        }
+      ]
+    };
+    expect(buildDeformGhostPreviews(multiApp, false)).toBeNull();
+    const ghosts = buildDeformGhostPreviews(multiApp, true);
+    expect(ghosts).not.toBeNull();
+    expect(ghosts).toHaveLength(2);
+    expect(ghosts?.[0]).toMatchObject({ enabled: true, zoneIndex: 1, type: "rotational", n_blades: 15 });
+    expect(ghosts?.[1]).toMatchObject({ enabled: true, zoneIndex: 2, type: "rotational", n_blades: 23 });
+  });
+
+  it("syncs runtime deform_mesh flags into stageStateByTab on SET_APP_STATE without touching other stages", () => {
+    const deformStage: AppStatePayload = {
+      ...sampleApp,
+      node_id: "deform_1",
+      node_kind: "deform_mesh",
+      preview_idwarp: false,
+      volume_stale: false,
+      last_quality: [{ zone_index: 1, name: "z1", min_scaled_jacobian: 0.9, min_volume: 1, min_angle_deg: 80, n_inverted: 0, eval_ms: 1 }],
+      constraints_stale: true,
+      any_violated: true
+    };
+    const importStage: AppStatePayload = {
+      ...sampleApp,
+      node_id: "import_1",
+      node_kind: "import_mesh",
+      preview_idwarp: false,
+      volume_stale: false
+    };
+    let st = guiReducer(initialStoreState, {
+      type: "SET_TAB_STAGE_STATE",
+      tabId: "node:deform_1",
+      payload: deformStage
+    });
+    st = guiReducer(st, {
+      type: "SET_TAB_STAGE_STATE",
+      tabId: "node:import_1",
+      payload: importStage
+    });
+    const updatedGlobal: AppStatePayload = {
+      ...sampleApp,
+      preview_idwarp: true,
+      volume_stale: false,
+      last_quality: [{ zone_index: 1, name: "z1", min_scaled_jacobian: 0.85, min_volume: 0.9, min_angle_deg: 75, n_inverted: 0, eval_ms: 2 }],
+      constraints_stale: false,
+      any_violated: false
+    };
+    st = guiReducer(st, { type: "SET_APP_STATE", payload: updatedGlobal });
+    expect(st.app?.preview_idwarp).toBe(true);
+    expect(st.stageStateByTab["node:deform_1"].preview_idwarp).toBe(true);
+    expect(st.stageStateByTab["node:deform_1"].volume_stale).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].constraints_stale).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].any_violated).toBe(false);
+    expect(st.stageStateByTab["node:deform_1"].last_quality?.[0].min_scaled_jacobian).toBe(0.85);
+    // Isolated non-deform stage must remain untouched
+    expect(st.stageStateByTab["node:import_1"].preview_idwarp).toBe(false);
+  });
+
+  it("normalizes PostSmoothingConfig defaults and clamps invalid ranges cleanly", () => {
+    expect(normalizePostSmoothing(null)).toEqual(DEFAULT_POST_SMOOTHING);
+    expect(normalizePostSmoothing(undefined).enabled).toBe(false);
+    expect(
+      normalizePostSmoothing({
+        enabled: true,
+        target_scaled_jacobian: 1.5,
+        bl_weight: -2,
+        untangle_weight: -10,
+        grad_tol: -1,
+        max_newton_iter: 0
+      })
+    ).toEqual({
+      enabled: true,
+      target_scaled_jacobian: 0.99,
+      bl_weight: 0,
+      untangle_weight: 0,
+      grad_tol: 1e-8,
+      max_newton_iter: 1
+    });
+    expect(
+      normalizePostSmoothing({
+        enabled: true,
+        target_scaled_jacobian: 0.15,
+        bl_weight: 2.5,
+        untangle_weight: 250,
+        grad_tol: 1e-9,
+        max_newton_iter: 40
+      })
+    ).toEqual({
+      enabled: true,
+      target_scaled_jacobian: 0.15,
+      bl_weight: 2.5,
+      untangle_weight: 250,
+      grad_tol: 1e-9,
+      max_newton_iter: 40
+    });
+  });
+
+  it("tracks Draft vs Solved preview status and rejects stale in-flight volume solves", () => {
+    const quality = [
+      {
+        zone_index: 1,
+        name: "R1",
+        min_scaled_jacobian: 0.12,
+        min_volume: 1e-12,
+        min_angle_deg: 55,
+        n_inverted: 0,
+        eval_ms: 42
+      }
+    ];
+    const stats = {
+      converged: true,
+      grel: 3.1e-9,
+      newton_iters: 18,
+      cg_iters: 640,
+      solve_time_s: 3.85
+    };
+
+    // Post-smoothing OFF always reports explicit mode
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: false,
+        volumeStale: true,
+        hasSolvedQuality: false,
+        deformRevision: 2,
+        solvedVolumeRevision: null
+      })
+    ).toBe("explicit");
+
+    let st = guiReducer(initialStoreState, { type: "SET_APP_STATE", payload: sampleApp });
+    expect(st.deformRevision).toBe(0);
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("draft");
+
+    // Matching solve promotes to Solved (Volume-Synced)
+    st = guiReducer(st, { type: "SET_QUALITY", quality, revision: 0, stats });
+    expect(st.solvedVolumeRevision).toBe(0);
+    expect(st.lastVolumeStats).toEqual(stats);
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("solved");
+
+    // Disabling Preview IDWarp must NOT show green Solved over an un-warped viewport
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision,
+        previewIdwarp: false
+      })
+    ).toBe("draft");
+
+    // Any CP/alpha edit bumps revision and immediately returns to Draft
+    st = guiReducer(st, { type: "SET_ALPHA_LOCAL", alpha: [0.25], pushHistory: true });
+    expect(st.deformRevision).toBe(1);
+    expect(
+      derivePreviewSyncStatus({
+        postSmoothingEnabled: true,
+        volumeStale: Boolean(st.app?.volume_stale),
+        hasSolvedQuality: Boolean(st.app?.last_quality?.length),
+        deformRevision: st.deformRevision,
+        solvedVolumeRevision: st.solvedVolumeRevision
+      })
+    ).toBe("draft");
+
+    // Stale in-flight solve for revision 0 MUST be ignored
+    const prevQuality = st.app?.last_quality;
+    st = guiReducer(st, {
+      type: "SET_QUALITY",
+      quality: [{ ...quality[0], min_scaled_jacobian: 0.99 }],
+      revision: 0,
+      stats: { ...stats, grel: 1e-12 }
+    });
+    expect(st.app?.last_quality).toBe(prevQuality);
+    expect(st.solvedVolumeRevision).toBe(0);
+    expect(st.lastVolumeStats).toEqual(stats);
+
+    // Fresh solve for revision 1 promotes cleanly
+    st = guiReducer(st, {
+      type: "SET_QUALITY",
+      quality: [{ ...quality[0], min_scaled_jacobian: 0.15 }],
+      revision: 1,
+      stats: { ...stats, solve_time_s: 2.9 }
+    });
+    expect(st.solvedVolumeRevision).toBe(1);
+    expect(st.lastVolumeStats?.solve_time_s).toBe(2.9);
+
+    // Stale MAG1 frame clears solvedVolumeRevision & stats
+    st = guiReducer(st, {
+      type: "APPLY_MAG1",
+      frame: {
+        header: {
+          seq: 20,
+          eval_ms: 1.0,
+          alpha: [0.3],
+          cp_coords: [[0.3, 0, 0]],
+          constraints: [],
+          any_violated: false,
+          volume_stale: true,
+          zones: [{ zone_index: 1, n_verts: 1, byte_offset: 0 }]
+        },
+        zoneCoords: new Map([[1, new Float32Array([0, 0, 0])]])
+      }
+    });
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(st.lastVolumeStats).toBeNull();
+
+    // Reset clears revision tracking cleanly
+    st = guiReducer(st, { type: "BUMP_DEFORM_REVISION" });
+    st = guiReducer(st, { type: "RESET_SESSION_UI" });
+    expect(st.deformRevision).toBe(0);
+    expect(st.solvedVolumeRevision).toBeNull();
+    expect(st.lastVolumeStats).toBeNull();
+  });
+
+  it("keeps 24-bit depth resolution well below a 0.5 mm tip gap across close and far zoom levels", () => {
+    const r = 0.12;
+    const distances = [0.005, 0.3, 1.0, 2.5, 5.0];
+    for (const d of distances) {
+      const { near, far } = computeAdaptiveClipPlanes(d, d, r);
+      expect(near).toBeGreaterThan(0);
+      expect(far).toBeGreaterThan(near);
+      expect(far / near).toBeLessThan(d >= r ? 600 : 10000);
+      // Approximate 24-bit perspective depth quantum at distance d
+      const dz = (d * d) / (near * 16777216);
+      expect(dz).toBeLessThan(5e-5); // < 0.05 mm (< 1/10 of a 0.5 mm tip gap)
+    }
   });
 });

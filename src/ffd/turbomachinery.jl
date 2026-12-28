@@ -481,3 +481,404 @@ function apply_variable_stagger!(
     end
     return nothing
 end
+
+function _build_deformed_ffd2d(
+        ffd2d::BSplineFFD{2, T}, dP_2d::AbstractMatrix{T}
+)::BSplineFFD{2, T} where {T <: AbstractFloat}
+    nu, nv = n_cp_per_axis(ffd2d)
+    nt = nu * nv
+    size(dP_2d, 1) == 2 && size(dP_2d, 2) == nt || throw(
+        ArgumentError("Expected `dP_2d` with shape (2, $nt), got $(size(dP_2d)).")
+    )
+    cp_def = Array{T, 3}(undef, 2, nu, nv)
+    @inbounds for j in 1:nv, i in 1:nu
+
+        col = (j - 1) * nu + i
+        cp_def[1, i, j] = ffd2d.control_points[1, i, j] + dP_2d[1, col]
+        cp_def[2, i, j] = ffd2d.control_points[2, i, j] + dP_2d[2, col]
+    end
+    return BSplineFFD{2, T}(
+        ffd2d.name, ffd2d.degrees, ffd2d.knots, cp_def, ffd2d.clamped_faces
+    )
+end
+
+@inline function _polar_rot_2d(M::SMatrix{2, 2, T, 4})::SMatrix{2, 2, T, 4} where {T}
+    α = M[1, 1] + M[2, 2]
+    β = M[2, 1] - M[1, 2]
+    s = hypot(α, β)
+    s <= T(1.0e-15) && return SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+    c = α / s
+    sn = β / s
+    return SMatrix{2, 2, T, 4}(c, sn, -sn, c)
+end
+
+@inline function _polish_boundary_param(
+        ffd::BSplineFFD{2, T}, q::SVector{2, T}, xi::SVector{2, T}
+)::SVector{2, T} where {T <: AbstractFloat}
+    eps_b = T(1.0e-11)
+    u_b = xi[1] <= eps_b || xi[1] >= one(T) - eps_b
+    v_b = xi[2] <= eps_b || xi[2] >= one(T) - eps_b
+    ((v_b && !u_b) || (u_b && !v_b)) || return xi
+    ax = v_b ? 1 : 2
+    t_val = xi[ax]
+    fixed_val = v_b ? (xi[2] <= eps_b ? zero(T) : one(T)) :
+                (xi[1] <= eps_b ? zero(T) : one(T))
+    # Solve (p(t) - q) · p'(t) = 0 along the boundary curve so closest-point projection is exact.
+    @inbounds for _ in 1:8
+        xi_c = ax == 1 ? SVector{2, T}(t_val, fixed_val) : SVector{2, T}(fixed_val, t_val)
+        p, J = _eval_ffd_val_and_jac(ffd, xi_c)
+        tan = SVector{2, T}(J[1, ax], J[2, ax])
+        dt_den = dot(tan, tan)
+        dt_den <= T(1.0e-24) && break
+        r_vec = p - q
+        g = dot(r_vec, tan)
+        dt = -g / dt_den
+        t_next = clamp(t_val + dt, zero(T), one(T))
+        abs(t_next - t_val) <= T(1.0e-14) && return ax == 1 ?
+               SVector{2, T}(t_next, fixed_val) :
+               SVector{2, T}(fixed_val, t_next)
+        t_val = t_next
+    end
+    return ax == 1 ? SVector{2, T}(t_val, fixed_val) : SVector{2, T}(fixed_val, t_val)
+end
+
+@inline function _exterior_rot_2d(
+        ffd0::BSplineFFD{2, T},
+        ffd1::BSplineFFD{2, T},
+        xi::SVector{2, T}
+)::Tuple{SVector{2, T}, SVector{2, T}, SMatrix{2, 2, T, 4}} where {T <: AbstractFloat}
+    p0, J0 = _eval_ffd_val_and_jac(ffd0, xi)
+    p1, J1 = _eval_ffd_val_and_jac(ffd1, xi)
+    eps_b = T(1.0e-11)
+    u_b = xi[1] <= eps_b || xi[1] >= one(T) - eps_b
+    v_b = xi[2] <= eps_b || xi[2] >= one(T) - eps_b
+    R = if (v_b && !u_b) || (u_b && !v_b)
+        col = v_b ? 1 : 2
+        t0 = SVector{2, T}(J0[1, col], J0[2, col])
+        t1 = SVector{2, T}(J1[1, col], J1[2, col])
+        l0 = norm(t0)
+        l1 = norm(t1)
+        if l0 > T(1.0e-15) && l1 > T(1.0e-15)
+            u0 = t0 / l0
+            u1 = t1 / l1
+            c = dot(u0, u1)
+            sn = u0[1] * u1[2] - u0[2] * u1[1]
+            SMatrix{2, 2, T, 4}(c, sn, -sn, c)
+        else
+            SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+        end
+    else
+        det0 = _mat_det(J0)
+        abs(det0) > T(1.0e-24) ? _polar_rot_2d(J1 * inv(J0)) :
+        SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
+    end
+    return p0, p1, R
+end
+
+"""
+    eval_meridional_2d_point(ffd2d, dP_2d, cs, x; seed_tree, seed_pts, seed_xis, seed_xi, tol, max_iter) -> SVector{3, T}
+
+Evaluate the smooth ambient 2D meridional diffeomorphism `F_2D(x)` preserving azimuth
+`theta`: `(z, r) -> (z, r) + S_def(xi) - S_0(xi)` where `xi = S_0^{-1}(z, r)`.
+Returns `x` bit-exactly when `dP_2d` is zero.
+"""
+function eval_meridional_2d_point(
+        ffd2d::BSplineFFD{2, T},
+        dP_2d::AbstractMatrix{T},
+        cs::CylindricalCoordSystem,
+        x::SVector{3, T};
+        ffd2d_def::Union{Nothing, BSplineFFD{2, T}} = nothing,
+        seed_tree::Union{Nothing, FlatAABBTree{2, T}} = nothing,
+        seed_pts::Union{Nothing, Vector{SVector{2, T}}} = nothing,
+        seed_xis::Union{Nothing, Vector{SVector{2, T}}} = nothing,
+        seed_xi::Union{Nothing, SVector{2, T}} = nothing,
+        tol::Real = 1.0e-12,
+        max_iter::Int = 50,
+        axis_tol::T = T(1.0e-12)
+)::SVector{3, T} where {T <: AbstractFloat}
+    all(iszero, dP_2d) && return x
+    def_blk = ffd2d_def === nothing ? _build_deformed_ffd2d(ffd2d, dP_2d) : ffd2d_def
+    st, sp, sx = if seed_xi === nothing &&
+                    (seed_tree === nothing || seed_pts === nothing || seed_xis === nothing)
+        _build_coarse_seed_tree(ffd2d)
+    else
+        (seed_tree, seed_pts, seed_xis)
+    end
+    origin = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
+    e1f, e2f, e3f = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    e1 = SVector{3, T}(T(e1f[1]), T(e1f[2]), T(e1f[3]))
+    e2 = SVector{3, T}(T(e2f[1]), T(e2f[2]), T(e2f[3]))
+    e3 = SVector{3, T}(T(e3f[1]), T(e3f[2]), T(e3f[3]))
+    d = x - origin
+    z = dot(d, e3)
+    c1 = dot(d, e1)
+    c2 = dot(d, e2)
+    r2 = c1 * c1 + c2 * c2
+    on_axis = r2 <= axis_tol * axis_tol
+    r = on_axis ? zero(T) : sqrt(r2)
+    xi, res = invert_ffd_point(
+        ffd2d, SVector{2, T}(z, r);
+        seed_tree = st, seed_pts = sp, seed_xis = sx,
+        seed_xi = seed_xi, tol = tol, max_iter = max_iter
+    )
+    if res <= T(max(10.0 * tol, 1.0e-10))
+        p1 = _eval_ffd_val(def_blk, xi)
+        z_new = p1[1]
+        r_new = max(zero(T), p1[2])
+    else
+        xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+        p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+        q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+        z_new = q_new[1]
+        r_new = max(zero(T), q_new[2])
+    end
+    if on_axis
+        return origin + z_new * e3
+    end
+    return origin + z_new * e3 + (r_new / r) * (c1 * e1 + c2 * e2)
+end
+
+"""
+    invert_meridional_2d_point(ffd2d, dP_2d, cs, x_world; ffd2d_def, seed_tree, seed_pts, seed_xis, seed_xi, tol, max_iter) -> SVector{3, T}
+
+Invert the ambient 2D meridional diffeomorphism `F_2D` to recover the reference-frame
+3D point `x_ref` satisfying `F_2D(x_ref) == x_world` while preserving azimuth `theta`.
+Returns `x_world` bit-exactly when `dP_2d` is zero.
+"""
+function invert_meridional_2d_point(
+        ffd2d::BSplineFFD{2, T},
+        dP_2d::AbstractMatrix{T},
+        cs::CylindricalCoordSystem,
+        x_world::SVector{3, T};
+        ffd2d_def::Union{Nothing, BSplineFFD{2, T}} = nothing,
+        seed_tree::Union{Nothing, FlatAABBTree{2, T}} = nothing,
+        seed_pts::Union{Nothing, Vector{SVector{2, T}}} = nothing,
+        seed_xis::Union{Nothing, Vector{SVector{2, T}}} = nothing,
+        seed_xi::Union{Nothing, SVector{2, T}} = nothing,
+        tol::Real = 1.0e-12,
+        max_iter::Int = 50,
+        axis_tol::T = T(1.0e-12)
+)::SVector{3, T} where {T <: AbstractFloat}
+    all(iszero, dP_2d) && return x_world
+    def_blk = ffd2d_def === nothing ? _build_deformed_ffd2d(ffd2d, dP_2d) : ffd2d_def
+    st, sp, sx = if seed_xi === nothing &&
+                    (seed_tree === nothing || seed_pts === nothing || seed_xis === nothing)
+        _build_coarse_seed_tree(def_blk)
+    else
+        (seed_tree, seed_pts, seed_xis)
+    end
+    origin = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
+    e1f, e2f, e3f = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    e1 = SVector{3, T}(T(e1f[1]), T(e1f[2]), T(e1f[3]))
+    e2 = SVector{3, T}(T(e2f[1]), T(e2f[2]), T(e2f[3]))
+    e3 = SVector{3, T}(T(e3f[1]), T(e3f[2]), T(e3f[3]))
+    d = x_world - origin
+    zt = dot(d, e3)
+    c1 = dot(d, e1)
+    c2 = dot(d, e2)
+    r2 = c1 * c1 + c2 * c2
+    on_axis = r2 <= axis_tol * axis_tol
+    rt = on_axis ? zero(T) : sqrt(r2)
+    xi, res = invert_ffd_point(
+        def_blk, SVector{2, T}(zt, rt);
+        seed_tree = st, seed_pts = sp, seed_xis = sx,
+        seed_xi = seed_xi, tol = tol, max_iter = max_iter
+    )
+    if res <= T(max(10.0 * tol, 1.0e-10))
+        p0 = _eval_ffd_val(ffd2d, xi)
+        z_ref = p0[1]
+        r_ref = max(zero(T), p0[2])
+    else
+        # Exact boundary-normal polar-rotation exterior inverse with fixed-point polish
+        # so curved exterior boundaries satisfy F_2D(F_2D^-1(q_w)) == q_w to `tol`.
+        q_target = SVector{2, T}(zt, rt)
+        xi = _polish_boundary_param(def_blk, q_target, xi)
+        p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+        q_ref = p0 + R' * (q_target - p1)
+        st_ref, sp_ref, sx_ref = _build_coarse_seed_tree(ffd2d)
+        xi_ref = xi
+        t_tol = T(tol)
+        ext_tol = T(max(10.0 * tol, 1.0e-10))
+        for _ in 1:12
+            xi_r, res_r = invert_ffd_point(
+                ffd2d, q_ref;
+                seed_tree = st_ref, seed_pts = sp_ref, seed_xis = sx_ref,
+                seed_xi = xi_ref, tol = t_tol, max_iter = max_iter
+            )
+            if res_r <= ext_tol
+                xi_ref = xi_r
+                q_fwd = _eval_ffd_val(def_blk, xi_r)
+                R_cur = R
+            else
+                xi_r = _polish_boundary_param(ffd2d, q_ref, xi_r)
+                xi_ref = xi_r
+                p0_r, p1_r, R_cur = _exterior_rot_2d(ffd2d, def_blk, xi_r)
+                q_fwd = p1_r + R_cur * (q_ref - p0_r)
+            end
+            err = q_target - q_fwd
+            norm(err) <= t_tol && break
+            q_ref = q_ref + R_cur' * err
+        end
+        z_ref = q_ref[1]
+        r_ref = max(zero(T), q_ref[2])
+    end
+    if on_axis
+        return origin + z_ref * e3
+    end
+    return origin + z_ref * e3 + (r_ref / rt) * (c1 * e1 + c2 * e2)
+end
+
+"""
+    apply_meridional_2d_map!(X, ffd2d, dP_2d, cs; base_emb=nothing, is_baseline=false, threaded=true, tol=1e-12, max_iter=50) -> nothing
+
+Push forward all 3D vertices of `X` (`3 × N`) through the smooth ambient 2D meridional
+diffeomorphism `F_2D` induced by `dP_2d` (`2 × n_cp_2d`) while preserving azimuth `theta`.
+Uses a fast sparse embedding evaluation when `is_baseline && base_emb !== nothing`, and a
+warm-started threaded 2D Newton inversion otherwise. Returns immediately when `dP_2d` is
+all zero.
+"""
+function apply_meridional_2d_map!(
+        X::AbstractMatrix{T},
+        ffd2d::BSplineFFD{2, T},
+        dP_2d::AbstractMatrix{T},
+        cs::CylindricalCoordSystem;
+        base_emb::Union{Nothing, FFDBlockEmbedding{2, T}} = nothing,
+        is_baseline::Bool = false,
+        threaded::Bool = true,
+        tol::Real = 1.0e-12,
+        max_iter::Int = 50,
+        axis_tol::T = T(1.0e-12)
+) where {T <: AbstractFloat}
+    size(X, 1) == 3 ||
+        throw(ArgumentError("Expected `X` with 3 rows, got $(size(X, 1))."))
+    all(iszero, dP_2d) && return nothing
+    n_pts = size(X, 2)
+    n_pts == 0 && return nothing
+    origin = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
+    e1f, e2f, e3f = orthonormal_frame(SVector{3, Float64}(cs.axis))
+    e1 = SVector{3, T}(T(e1f[1]), T(e1f[2]), T(e1f[3]))
+    e2 = SVector{3, T}(T(e2f[1]), T(e2f[2]), T(e2f[3]))
+    e3 = SVector{3, T}(T(e3f[1]), T(e3f[2]), T(e3f[3]))
+    tol2 = axis_tol * axis_tol
+
+    ext_tol = T(max(10.0 * tol, 1.0e-10))
+    if is_baseline && base_emb !== nothing && size(base_emb.weights, 2) == n_pts
+        def_blk = _build_deformed_ffd2d(ffd2d, dP_2d)
+        d2d = zeros(T, 2, n_pts)
+        eval_ffd_displacement!(d2d, dP_2d, base_emb)
+        has_params = size(base_emb.params, 2) == n_pts
+        @inbounds for j in 1:n_pts
+            x = SVector{3, T}(X[1, j], X[2, j], X[3, j])
+            d = x - origin
+            z = dot(d, e3)
+            c1 = dot(d, e1)
+            c2 = dot(d, e2)
+            r2 = c1 * c1 + c2 * c2
+            on_axis = r2 <= tol2
+            r0 = r2 > zero(T) ? sqrt(r2) : zero(T)
+            if has_params
+                xi0 = SVector{2, T}(base_emb.params[1, j], base_emb.params[2, j])
+                p0_chk = _eval_ffd_val(ffd2d, xi0)
+                if norm(SVector{2, T}(z, r0) - p0_chk) > ext_tol
+                    xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r0), xi0)
+                    p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+                    q_new = p1 + R * (SVector{2, T}(z, r0) - p0)
+                    z_new = q_new[1]
+                    r_new = max(zero(T), q_new[2])
+                    xn = on_axis ? (origin + z_new * e3) :
+                         (origin + z_new * e3 + (r_new / r0) * (c1 * e1 + c2 * e2))
+                    X[1, j] = xn[1]
+                    X[2, j] = xn[2]
+                    X[3, j] = xn[3]
+                    continue
+                end
+            end
+            dr_safe = max(-r0, d2d[2, j])
+            r_shift = r0 > axis_tol ? (dr_safe / r0) * (c1 * e1 + c2 * e2) :
+                      zero(SVector{3, T})
+            xn = x + d2d[1, j] * e3 + r_shift
+            X[1, j] = xn[1]
+            X[2, j] = xn[2]
+            X[3, j] = xn[3]
+        end
+        return nothing
+    end
+
+    def_blk = _build_deformed_ffd2d(ffd2d, dP_2d)
+    use_warm = base_emb !== nothing && size(base_emb.params, 2) == n_pts
+    seed_tree, seed_pts, seed_xis = use_warm ? (nothing, nothing, nothing) :
+                                    _build_coarse_seed_tree(ffd2d)
+    t_tol = T(tol)
+    if threaded && Threads.nthreads() > 1 && n_pts >= 64
+        Threads.@threads :static for j in 1:n_pts
+            @inbounds begin
+                x = SVector{3, T}(X[1, j], X[2, j], X[3, j])
+                d = x - origin
+                z = dot(d, e3)
+                c1 = dot(d, e1)
+                c2 = dot(d, e2)
+                r2 = c1 * c1 + c2 * c2
+                on_axis = r2 <= tol2
+                r = on_axis ? zero(T) : sqrt(r2)
+                sxi = use_warm ?
+                      SVector{2, T}(base_emb.params[1, j], base_emb.params[2, j]) : nothing
+                xi, res = invert_ffd_point(
+                    ffd2d, SVector{2, T}(z, r);
+                    seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
+                    seed_xi = sxi, tol = t_tol, max_iter = max_iter
+                )
+                if res <= ext_tol
+                    p1 = _eval_ffd_val(def_blk, xi)
+                    z_new = p1[1]
+                    r_new = max(zero(T), p1[2])
+                else
+                    xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+                    p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+                    q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+                    z_new = q_new[1]
+                    r_new = max(zero(T), q_new[2])
+                end
+                xn = on_axis ? (origin + z_new * e3) :
+                     (origin + z_new * e3 + (r_new / r) * (c1 * e1 + c2 * e2))
+                X[1, j] = xn[1]
+                X[2, j] = xn[2]
+                X[3, j] = xn[3]
+            end
+        end
+    else
+        @inbounds for j in 1:n_pts
+            x = SVector{3, T}(X[1, j], X[2, j], X[3, j])
+            d = x - origin
+            z = dot(d, e3)
+            c1 = dot(d, e1)
+            c2 = dot(d, e2)
+            r2 = c1 * c1 + c2 * c2
+            on_axis = r2 <= tol2
+            r = on_axis ? zero(T) : sqrt(r2)
+            sxi = use_warm ? SVector{2, T}(base_emb.params[1, j], base_emb.params[2, j]) :
+                  nothing
+            xi, res = invert_ffd_point(
+                ffd2d, SVector{2, T}(z, r);
+                seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
+                seed_xi = sxi, tol = t_tol, max_iter = max_iter
+            )
+            if res <= ext_tol
+                p1 = _eval_ffd_val(def_blk, xi)
+                z_new = p1[1]
+                r_new = max(zero(T), p1[2])
+            else
+                xi = _polish_boundary_param(ffd2d, SVector{2, T}(z, r), xi)
+                p0, p1, R = _exterior_rot_2d(ffd2d, def_blk, xi)
+                q_new = p1 + R * (SVector{2, T}(z, r) - p0)
+                z_new = q_new[1]
+                r_new = max(zero(T), q_new[2])
+            end
+            xn = on_axis ? (origin + z_new * e3) :
+                 (origin + z_new * e3 + (r_new / r) * (c1 * e1 + c2 * e2))
+            X[1, j] = xn[1]
+            X[2, j] = xn[2]
+            X[3, j] = xn[3]
+        end
+    end
+    return nothing
+end

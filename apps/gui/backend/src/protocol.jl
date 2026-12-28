@@ -133,21 +133,28 @@ function pack_mag2_surface(zones)::Vector{UInt8}
                 nt = size(zc.tris, 2)
                 edges = hasproperty(zc, :edges) ? zc.edges : zeros(Int, 2, 0)
                 ne = size(edges, 2)
+                fedges = hasproperty(zc, :feature_edges) ? zc.feature_edges :
+                         zeros(Int, 2, 0)
+                nfe = size(fedges, 2)
                 v_off = off
                 off += nv * 3 * 4
                 t_off = off
                 off += nt * 3 * 4
                 e_off = off
                 off += ne * 2 * 4
+                fe_off = off
+                off += nfe * 2 * 4
                 zlist[iz] = Dict{String, Any}(
                     "zone_index" => iz,
                     "name" => zc.name,
                     "n_verts" => nv,
                     "n_tris" => nt,
                     "n_edges" => ne,
+                    "n_feature_edges" => nfe,
                     "verts_byte_offset" => v_off,
                     "tris_byte_offset" => t_off,
                     "edges_byte_offset" => e_off,
+                    "feature_edges_byte_offset" => fe_off,
                     "patches" => zc.patches
                 )
             end
@@ -159,6 +166,9 @@ function pack_mag2_surface(zones)::Vector{UInt8}
         _write_u32_le_tris!(io, zc.tris)
         if hasproperty(zc, :edges)
             _write_u32_le_edges!(io, zc.edges)
+        end
+        if hasproperty(zc, :feature_edges)
+            _write_u32_le_edges!(io, zc.feature_edges)
         end
     end
     return take!(io)

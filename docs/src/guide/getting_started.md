@@ -43,7 +43,7 @@ design-variable chains, volume IDWarp options, and geometric constraints:
 metadata:
   name: wing_demo
   description: Minimal FFD + IDWarp + constraint session
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: wing_domain
@@ -54,9 +54,11 @@ mesh:
     unit: m
   patches:
     wing:
-      role: moving
+      kind: wall
+      motion: deform
     farfield:
-      role: fixed
+      kind: boundary
+      motion: fixed
 
 output:
   directory: output/wing_demo
@@ -77,6 +79,8 @@ ffd:
       min: [-0.1, -0.1, -0.1]
       max: [1.1, 1.1, 0.2]
       n_cp: [4, 3, 2]
+      bind:
+        patches: [wing]
 
 design_variables:
   - name: wing_le_z
@@ -185,8 +189,8 @@ See the [IDWarp & Pipeline API](../api/idwarp_pipeline.md) and
 - Enable `normalize_ks: true` on dense-mesh `obstacle_containment` entries to subtract
   `log(15 * m * n) / ks_rho` from `KS_clear`; see
   [Geometric Constraints](geometric_constraints.md).
-- For turbomachinery domains using `meridional_2d` nesting, tip clearance, and conformal
-  2D endwall following, see [FFD Parameterization](ffd_parameterization.md) and
+- For turbomachinery domains using `meridional_2d` nesting, tip clearance preservation, and
+  unified flowpath deformation, see [FFD Parameterization](ffd_parameterization.md) and
   [IDWarp & Reverse AD](idwarp_adjoint.md).
 - For interactive 3D mesh inspection, FFD gizmo editing, live constraint telemetry, and
   perturbation stress tests, see the decoupled Web GUI quick start in `apps/gui/README.md`

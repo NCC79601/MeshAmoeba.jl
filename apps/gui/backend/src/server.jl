@@ -126,6 +126,19 @@ function _route_api(
             return _json_resp(200, handle_node_action!(st, String(body["node_id"]), body), origin)
         end
         return _json_resp(200, handle_mesh_import!(st, body), origin)
+    elseif method == "POST" && path == "/api/mesh/repair-baseline"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(
+                    st, String(body["node_id"]),
+                    Dict{String, Any}("action" => "repair_baseline")
+                ),
+                origin
+            )
+        end
+        return _json_resp(200, handle_mesh_repair_baseline!(st), origin)
     elseif method == "POST" && path == "/api/mesh/transform"
         if haskey(body, "node_id") && body["node_id"] !== nothing &&
            !isempty(String(body["node_id"]))
@@ -181,25 +194,29 @@ function _route_api(
     elseif (method == "POST" || method == "GET") && path == "/api/mesh/flowpath"
         return _json_resp(200, compute_flowpath(st, body), origin)
     elseif method == "POST" && path == "/api/history/undo"
+        nid_opt = String(strip(String(get(body, "node_id", ""))))
         snap_res = lock(st.lock) do
             if !isempty(st.undo_stack)
-                cur = _capture_history_snapshot(st)
                 prev = pop!(st.undo_stack)
+                cur = _capture_matching_snapshot(st, prev)
                 push!(st.redo_stack, cur)
                 _restore_history_snapshot!(st, prev)
             end
-            state_dict(st)
+            (!isempty(nid_opt) && haskey(st.node_records, nid_opt)) ?
+            node_state_dict(st, nid_opt) : state_dict(st)
         end
         return _json_resp(200, snap_res, origin)
     elseif method == "POST" && path == "/api/history/redo"
+        nid_opt = String(strip(String(get(body, "node_id", ""))))
         snap_res = lock(st.lock) do
             if !isempty(st.redo_stack)
-                cur = _capture_history_snapshot(st)
                 nxt = pop!(st.redo_stack)
+                cur = _capture_matching_snapshot(st, nxt)
                 push!(st.undo_stack, cur)
                 _restore_history_snapshot!(st, nxt)
             end
-            state_dict(st)
+            (!isempty(nid_opt) && haskey(st.node_records, nid_opt)) ?
+            node_state_dict(st, nid_opt) : state_dict(st)
         end
         return _json_resp(200, snap_res, origin)
     elseif method == "POST" &&
@@ -212,6 +229,54 @@ function _route_api(
     elseif method == "POST" && path == "/api/config/load"
         load_case!(st, String(body["path"]))
         return _json_resp(200, state_dict(st), origin)
+    elseif method == "POST" && path == "/api/state/save"
+        dst = abspath(String(body["path"]))
+        out_path = lock(st.lock) do
+            st.session === nothing && throw(ArgumentError("No active session loaded."))
+            save_deformation_state(
+                dst, st.session;
+                alpha = st.alpha,
+                cp_deltas_3d = st.cp_deltas,
+                cp_deltas_2d = st.cp_deltas_2d
+            )
+        end
+        return _json_resp(200, Dict("ok" => true, "path" => out_path), origin)
+    elseif method == "POST" && path == "/api/state/load"
+        src = abspath(String(body["path"]))
+        res = lock(st.lock) do
+            st.session === nothing && throw(ArgumentError("No active session loaded."))
+            alpha_l, cp3_l, cp2_l = load_deformation_state(src, st.session)
+            if length(alpha_l) == length(st.alpha)
+                copyto!(st.alpha, alpha_l)
+            end
+            if size(cp3_l) == size(st.cp_deltas)
+                copyto!(st.cp_deltas, cp3_l)
+            end
+            if size(cp2_l) == size(st.cp_deltas_2d)
+                copyto!(st.cp_deltas_2d, cp2_l)
+            end
+            eval_surface_and_constraints!(st)
+            st.volume_solved = false
+            st.volume_stale = st.last_quality !== nothing
+            state_dict(st)
+        end
+        return _json_resp(200, res, origin)
+    elseif method == "POST" && path == "/api/script/save"
+        dst = abspath(String(body["path"]))
+        content = String(get(body, "content", ""))
+        mkpath(dirname(dst))
+        write(dst, content)
+        return _json_resp(200, Dict("ok" => true, "path" => dst), origin)
+    elseif method == "POST" && path == "/api/script/load"
+        src = abspath(String(body["path"]))
+        isfile(src) || throw(ArgumentError("Script file not found: `$src`."))
+        content = read(src, String)
+        return _json_resp(
+            200,
+            Dict("ok" => true, "path" => src, "name" => basename(src), "content" =>
+                content),
+            origin
+        )
     elseif method == "POST" && path == "/api/config/save"
         dst = String(body["path"])
         rel = Bool(get(body, "relativize", true))
@@ -298,16 +363,30 @@ function _route_api(
         end
         return _json_resp(200, res, origin)
     elseif method == "POST" && path == "/api/export"
-        written = lock(st.lock) do
+        resp = lock(st.lock) do
             st.session === nothing && throw(ArgumentError("No active session loaded."))
             out_dir = haskey(body, "output_dir") ? String(body["output_dir"]) :
                       st.config.output.directory
-            _, tfiles = _write_transformed_cgns_and_repoint(st, out_dir)
-            _deform_volume_with_cp_deltas!(st)
+            reused_volume = st.volume_solved && !st.volume_stale
+            qlist = st.last_quality
+            if reused_volume
+                _sync_surfaces_from_volume!(st)
+            else
+                qlist = run_volume_quality!(st)
+            end
+            ps_active, ps_agg = qlist === nothing ? (false, nothing) :
+                                _aggregate_post_smoothing_stats(qlist)
             exp_files = export_session(st.session; output_dir = out_dir)
-            vcat(exp_files, tfiles)
+            Dict{String, Any}(
+                "ok" => true,
+                "files" => exp_files,
+                "reused_volume" => reused_volume,
+                "quality" => qlist,
+                "post_smoothing_active" => ps_active,
+                "post_smoothing_stats" => ps_agg
+            )
         end
-        return _json_resp(200, Dict("ok" => true, "files" => written), origin)
+        return _json_resp(200, resp, origin)
     elseif method == "POST" && path == "/api/ref-geom"
         if haskey(body, "node_id") && body["node_id"] !== nothing &&
            !isempty(String(body["node_id"]))
@@ -368,7 +447,11 @@ function _route_api(
         res = lock(st.lock) do
             st.preview_idwarp = enabled
             if st.session !== nothing && st.config !== nothing
-                eval_surface_fast!(st; run_preview = enabled)
+                if enabled && st.volume_solved && !st.volume_stale
+                    _sync_surfaces_from_volume!(st)
+                else
+                    eval_surface_fast!(st; run_preview = enabled, mark_volume_stale = false)
+                end
             end
             state_dict(st)
         end
@@ -377,8 +460,17 @@ function _route_api(
         max_neg = Int(get(body, "max_negative_cells", 200))
         qlist = run_volume_quality!(st)
         neg = extract_negative_cells(st; max_cells = max_neg)
+        ps_active, ps_agg = _aggregate_post_smoothing_stats(qlist)
         return _json_resp(
-            200, Dict("ok" => true, "quality" => qlist, "negative_cells" => neg), origin
+            200,
+            Dict(
+                "ok" => true,
+                "quality" => qlist,
+                "negative_cells" => neg,
+                "post_smoothing_active" => ps_active,
+                "post_smoothing_stats" => ps_agg
+            ),
+            origin
         )
     elseif method == "POST" && path == "/api/volume/negative-cells"
         max_cells = Int(get(body, "max_cells", 200))
@@ -405,6 +497,31 @@ function _route_api(
     return _json_resp(
         404, Dict("ok" => false, "error" => "Unknown endpoint: $method $path"), origin
     )
+end
+
+function _aggregate_post_smoothing_stats(
+        qlist::Vector{Dict{String, Any}}
+)::Tuple{Bool, Union{Nothing, Dict{String, Any}}}
+    ps_active = any(q -> get(q, "post_smoothing_active", false) === true, qlist)
+    ps_items = [q["post_smoothing_stats"]
+                for q in qlist
+                if get(q, "post_smoothing_stats", nothing) !== nothing]
+    ps_agg = if ps_active && !isempty(ps_items)
+        Dict{String, Any}(
+            "converged" => all(d -> Bool(d["converged"]), ps_items),
+            "grel" => maximum(d -> Float64(d["grel"]), ps_items),
+            "newton_iters" => sum(d -> Int(d["newton_iters"]), ps_items),
+            "cg_iters" => sum(d -> Int(d["cg_iters"]), ps_items),
+            "n_active_corners" => sum(d -> Int(d["n_active_corners"]), ps_items),
+            "ic0_shift" => maximum(d -> Float64(d["ic0_shift"]), ps_items),
+            "solve_time_s" => sum(d -> Float64(d["solve_time_s"]), ps_items),
+            "adj_cg_iters" => sum(d -> Int(d["adj_cg_iters"]), ps_items),
+            "adj_rel_res" => maximum(d -> Float64(d["adj_rel_res"]), ps_items)
+        )
+    else
+        nothing
+    end
+    return ps_active, ps_agg
 end
 
 """
@@ -459,6 +576,7 @@ function _handle_ws_deform(st::GUIState, ws)
         run_prev = Bool(get(data, "run_preview", eval_c))
         frame = try
             lock(st.lock) do
+                override_frame = nothing
                 eval_ms = if mtype == "set_alpha"
                     vals = Float64[Float64(x) for x in data["alpha"]]
                     length(vals) == length(st.alpha) ||
@@ -469,24 +587,92 @@ function _handle_ws_deform(st::GUIState, ws)
                     eval_c ? eval_surface_and_constraints!(st; run_preview = run_prev) :
                     eval_surface_fast!(st; run_preview = run_prev)
                 elseif mtype == "set_cp"
+                    if eval_c || Bool(get(data, "commit", false))
+                        push_deform_undo_snapshot!(st)
+                    end
                     _apply_cp_delta_unlocked!(
                         st, Int(data["cp_index"]), data["delta"];
                         eval_constraints = eval_c,
                         block_index = Int(get(data, "block_index", 1)),
-                        run_preview = run_prev
+                        run_preview = run_prev,
+                        world_space = lowercase(string(get(data, "space", "local"))) ==
+                                      "world"
                     )
                 elseif mtype == "set_cps"
+                    if eval_c || Bool(get(data, "commit", false))
+                        push_deform_undo_snapshot!(st)
+                    end
                     _apply_cp_deltas_batch_unlocked!(
                         st, get(data, "updates", Any[]);
                         eval_constraints = eval_c,
                         block_index = Int(get(data, "block_index", 1)),
-                        run_preview = run_prev
+                        run_preview = run_prev,
+                        world_space = lowercase(string(get(data, "space", "local"))) ==
+                                      "world"
                     )
                 elseif mtype == "eval_constraints"
                     eval_constraints_only!(st)
                 elseif mtype == "eval_preview"
-                    eval_surface_and_constraints!(st; run_preview = true)
+                    if st.volume_solved && !st.volume_stale
+                        ms = st.constraints_stale ? eval_constraints_only!(st) : 0.0
+                        _sync_surfaces_from_volume!(st)
+                        ms
+                    else
+                        eval_surface_and_constraints!(st; run_preview = true)
+                    end
+                elseif mtype == "preview_scale"
+                    sc = Float64(get(data, "scale", 1.0))
+                    (isfinite(sc) && 0.0 <= sc <= 1.0) ||
+                        throw(ArgumentError("`scale` must be finite and in [0, 1]."))
+                    if sc == 1.0 && st.volume_solved && !st.volume_stale
+                        _sync_surfaces_from_volume!(st)
+                        0.0
+                    else
+                        a_saved = copy(st.alpha)
+                        d3_saved = copy(st.cp_deltas)
+                        d2_saved = copy(st.cp_deltas_2d)
+                        verts_saved = [copy(sc_z.verts) for sc_z in st.surfaces]
+                        cp_saved = deepcopy(st.cp_coords)
+                        cp_blk_saved = deepcopy(st.cp_block_coords)
+                        cs_saved = st.constraints_stale
+                        vs_saved = st.volume_stale
+                        vsol_saved = st.volume_solved
+                        try
+                            st.alpha .*= sc
+                            st.cp_deltas .*= sc
+                            st.cp_deltas_2d .*= sc
+                            ms_s = eval_surface_fast!(
+                                st; run_preview = run_prev, mark_volume_stale = false
+                            )
+                            zverts_s = [sc_z.verts for sc_z in st.surfaces]
+                            override_frame = pack_mag1_frame(
+                                seq, ms_s, copy(a_saved), deepcopy(st.cp_coords),
+                                deepcopy(st.last_constraints), st.any_violated, zverts_s;
+                                constraints_stale = cs_saved,
+                                cp_block_coords = deepcopy(st.cp_block_coords),
+                                volume_stale = vs_saved
+                            )
+                            ms_s
+                        finally
+                            copyto!(st.alpha, a_saved)
+                            copyto!(st.cp_deltas, d3_saved)
+                            copyto!(st.cp_deltas_2d, d2_saved)
+                            st.cp_coords = cp_saved
+                            st.cp_block_coords = cp_blk_saved
+                            st.constraints_stale = cs_saved
+                            st.volume_stale = vs_saved
+                            st.volume_solved = vsol_saved
+                            if vsol_saved && !vs_saved
+                                _sync_surfaces_from_volume!(st)
+                            else
+                                for iz in eachindex(st.surfaces)
+                                    copyto!(st.surfaces[iz].verts, verts_saved[iz])
+                                end
+                            end
+                        end
+                    end
                 elseif mtype == "reset"
+                    push_deform_undo_snapshot!(st)
                     fill!(st.alpha, 0.0)
                     fill!(st.cp_deltas, 0.0)
                     fill!(st.cp_deltas_2d, 0.0)
@@ -494,14 +680,18 @@ function _handle_ws_deform(st::GUIState, ws)
                 else
                     throw(ArgumentError("Unsupported WebSocket message type: `$mtype`."))
                 end
-                zverts = [sc.verts for sc in st.surfaces]
-                pack_mag1_frame(
-                    seq, eval_ms, copy(st.alpha), deepcopy(st.cp_coords),
-                    deepcopy(st.last_constraints), st.any_violated, zverts;
-                    constraints_stale = st.constraints_stale,
-                    cp_block_coords = deepcopy(st.cp_block_coords),
-                    volume_stale = st.volume_stale
-                )
+                if override_frame !== nothing
+                    override_frame
+                else
+                    zverts = [sc.verts for sc in st.surfaces]
+                    pack_mag1_frame(
+                        seq, eval_ms, copy(st.alpha), deepcopy(st.cp_coords),
+                        deepcopy(st.last_constraints), st.any_violated, zverts;
+                        constraints_stale = st.constraints_stale,
+                        cp_block_coords = deepcopy(st.cp_block_coords),
+                        volume_stale = st.volume_stale
+                    )
+                end
             end
         catch err
             JSON3.write(

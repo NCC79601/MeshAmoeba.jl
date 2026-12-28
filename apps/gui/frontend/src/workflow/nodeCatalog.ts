@@ -70,12 +70,12 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
   {
-    kind: "periodic_interfaces",
-    title: "Periodic Interfaces",
+    kind: "boundary_conditions",
+    title: "Boundary Conditions",
     category: "Mesh Setup",
     phase: "3B",
-    description: "Configure rotational or translational periodicity, auto-detect pitch, and preview ghost copies.",
-    keywords: ["periodic", "periodic interface", "rotational", "translational", "pitch", "blades", "symmetry", "ghost"],
+    description: "Assign patch kind and motion, periodicity pairs, symmetry planes, and cylindrical tip clearances.",
+    keywords: ["boundary", "bc", "kind", "motion", "wall", "hub", "shroud", "mixing plane", "periodic", "rotational", "translational", "pitch", "blades", "symmetry", "clearance", "ghost"],
     inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
     outputs: [{ id: "mesh-out", label: "Mesh", kind: "mesh" }]
   },
@@ -94,20 +94,17 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Define 2D Meridional FFD",
     category: "Parameterization",
     phase: "3B",
-    description: "Author 2D (z, r) meridional B-spline control grids over projected flowpath geometry.",
-    keywords: ["2d ffd", "meridional", "flowpath", "hub", "shroud", "bspline", "turbomachinery"],
-    inputs: [
-      { id: "mesh-in", label: "Mesh", kind: "mesh" },
-      { id: "ffd-in", label: "Parent FFD", kind: "ffd" }
-    ],
-    outputs: [{ id: "ffd-out", label: "FFD", kind: "ffd" }]
+    description: "Author root-level 2D (z, r) meridional B-spline control grids over projected flowpath geometry.",
+    keywords: ["2d ffd", "meridional", "flowpath", "hub", "shroud", "bspline", "axisymmetric"],
+    inputs: [{ id: "mesh-in", label: "Mesh", kind: "mesh" }],
+    outputs: [{ id: "ffd-out", label: "2D FFD", kind: "ffd" }]
   },
   {
     kind: "define_3d_ffd",
     title: "Define 3D FFD",
     category: "Parameterization",
     phase: "3B",
-    description: "Build single-block or nested 3D B-spline FFD volumes and reshape baseline control points.",
+    description: "Build single-block or nested 3D B-spline FFD volumes (`mesh-in` required; `ffd-in` optional parent FFD).",
     keywords: ["3d ffd", "box", "nested", "control points", "bspline", "volume", "lattice"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
@@ -120,8 +117,8 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Surface Projection",
     category: "Deformation & Constraints",
     phase: "3B",
-    description: "Enforce endwall projection, hub/shroud tip clearance, axisymmetric inlet/outlet boundaries, and surface constraints.",
-    keywords: ["projection", "surface projection", "endwall", "tip clearance", "axisymmetric", "inlet", "outlet", "mirror", "plane"],
+    description: "Apply optional post-FFD plane projection and mirrored control-point surface constraints.",
+    keywords: ["projection", "surface projection", "mirror", "plane", "symmetry"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "FFD", kind: "ffd" },
@@ -160,8 +157,8 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     title: "Deform Mesh",
     category: "Deformation & Constraints",
     phase: "3A",
-    description: "Interactive FFD deformation preview, boundary roles, IDWarp volume solve, quality audit, slice heatmap, and export.",
-    keywords: ["deform", "idwarp", "volume", "quality", "slice", "stress", "export", "boundary roles"],
+    description: "Interactive FFD deformation preview, resolved boundary summary, IDWarp volume solve, quality audit, slice heatmap, and export.",
+    keywords: ["deform", "idwarp", "volume", "quality", "slice", "stress", "export", "resolved boundaries"],
     inputs: [
       { id: "mesh-in", label: "Mesh", kind: "mesh" },
       { id: "ffd-in", label: "FFD", kind: "ffd" },

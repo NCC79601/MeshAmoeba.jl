@@ -1,7 +1,7 @@
 metadata:
   name: CentrifugalCompressor
   description: Centrifugal compressor components (impeller IMP, radial diffuser RD, axial diffuser AD).
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   coordinate_system:
@@ -24,68 +24,88 @@ mesh:
       patches:
         inlet_block_hub:
           cgns_patch: INBlock HUB
-          role: fixed
+          kind: hub
+          motion: fixed
         inlet:
           cgns_patch: INBlock INFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         inlet_block_per_1:
           cgns_patch: INBlock PER1
-          role: periodic
+          kind: periodic
+          motion: free
           partner: inlet_block_per_2
         inlet_block_per_2:
           cgns_patch: INBlock PER2
-          role: periodic
+          kind: periodic
+          motion: free
           partner: inlet_block_per_1
         inlet_block_shroud:
           cgns_patch: INBlock SHROUD
-          role: fixed
+          kind: shroud
+          motion: fixed
         main_blade:
           cgns_patch: Main Blade
-          role: moving
+          kind: wall
+          motion: deform
         main_blade_geo_high:
           cgns_patch: Main Blade GEO HIGH
-          role: moving
+          kind: wall
+          motion: deform
         main_blade_geo_low:
           cgns_patch: Main Blade GEO LOW
-          role: moving
+          kind: wall
+          motion: deform
         main_blade_high:
           cgns_patch: Main Blade HIGH
-          role: moving
+          kind: wall
+          motion: deform
         main_blade_low:
           cgns_patch: Main Blade LOW
-          role: moving
+          kind: wall
+          motion: deform
         hub:
           cgns_patch: Passage HUB
-          role: free
+          kind: hub
+          motion: slide
         outlet:
           cgns_patch: Passage OUTFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         periodic_1:
           cgns_patch: Passage PER1
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_2
         periodic_2:
           cgns_patch: Passage PER2
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_1
         shroud:
           cgns_patch: Passage SHROUD
-          role: free
+          kind: shroud
+          motion: slide
         splitter_blade:
           cgns_patch: Splitter Blade 1
-          role: moving
+          kind: wall
+          motion: deform
         splitter_blade_geo_high:
           cgns_patch: Splitter Blade 1 GEO HIGH
-          role: moving
+          kind: wall
+          motion: deform
         splitter_blade_geo_low:
           cgns_patch: Splitter Blade 1 GEO LOW
-          role: moving
+          kind: wall
+          motion: deform
         splitter_blade_high:
           cgns_patch: Splitter Blade 1 HIGH
-          role: moving
+          kind: wall
+          motion: deform
         splitter_blade_low:
           cgns_patch: Splitter Blade 1 LOW
-          role: moving
+          kind: wall
+          motion: deform
     - name: RD
       cgns_zone: Passage
       reader:
@@ -98,39 +118,50 @@ mesh:
       patches:
         blade:
           cgns_patch: BLADE
-          role: moving
+          kind: wall
+          motion: deform
         blade_geo_high:
           cgns_patch: BLD GEO HIGH
-          role: moving
+          kind: wall
+          motion: deform
         blade_geo_low:
           cgns_patch: BLD GEO LOW
-          role: moving
+          kind: wall
+          motion: deform
         blade_high:
           cgns_patch: BLD HIGH
-          role: moving
+          kind: wall
+          motion: deform
         blade_low:
           cgns_patch: BLD LOW
-          role: moving
+          kind: wall
+          motion: deform
         hub:
           cgns_patch: HUB
-          role: free
+          kind: hub
+          motion: slide
         inlet:
           cgns_patch: INFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         outlet:
           cgns_patch: OUTFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         periodic_1:
           cgns_patch: PER1
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_2
         periodic_2:
           cgns_patch: PER2
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_1
         shroud:
           cgns_patch: SHROUD
-          role: free
+          kind: shroud
+          motion: slide
     - name: AD
       cgns_zone: Passage
       reader:
@@ -146,53 +177,68 @@ mesh:
       patches:
         blade:
           cgns_patch: BLADE
-          role: moving
+          kind: wall
+          motion: deform
         blade_geo_high:
           cgns_patch: BLD GEO HIGH
-          role: moving
+          kind: wall
+          motion: deform
         blade_geo_low:
           cgns_patch: BLD GEO LOW
-          role: moving
+          kind: wall
+          motion: deform
         blade_high:
           cgns_patch: BLD HIGH
-          role: moving
+          kind: wall
+          motion: deform
         blade_low:
           cgns_patch: BLD LOW
-          role: moving
+          kind: wall
+          motion: deform
         outlet_block_hub:
           cgns_patch: OUTBlock HUB
-          role: fixed
+          kind: hub
+          motion: fixed
         outlet:
           cgns_patch: OUTBlock OUTFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         outlet_block_per_1:
           cgns_patch: OUTBlock PER1
-          role: periodic
+          kind: periodic
+          motion: free
           partner: outlet_block_per_2
         outlet_block_per_2:
           cgns_patch: OUTBlock PER2
-          role: periodic
+          kind: periodic
+          motion: free
           partner: outlet_block_per_1
         outlet_block_shroud:
           cgns_patch: OUTBlock SHROUD
-          role: fixed
+          kind: shroud
+          motion: fixed
         hub:
           cgns_patch: Passage HUB
-          role: free
+          kind: hub
+          motion: slide
         inlet:
           cgns_patch: Passage INFLOW
-          role: fixed
+          kind: mixing_plane
+          motion: slide
         periodic_1:
           cgns_patch: Passage PER1
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_2
         periodic_2:
           cgns_patch: Passage PER2
-          role: periodic
+          kind: periodic
+          motion: free
           partner: periodic_1
         shroud:
           cgns_patch: Passage SHROUD
-          role: free
+          kind: shroud
+          motion: slide
 
 output:
   directory: output

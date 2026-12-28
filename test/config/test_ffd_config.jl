@@ -3,15 +3,15 @@ using YAML
 using StaticArrays: SVector
 using MeshAmoeba
 
-@testset "FFD, Design Variable & Turbomachinery YAML Config" begin
-    @testset "Backward Compatibility with Absent Sections" begin
+@testset "FFD & Design Variable YAML Config (Schema v2)" begin
+    @testset "Absent Sections" begin
         @test isempty(parse_ref_geom_config(nothing))
-        @test parse_ffd_config(nothing, nothing) === nothing
+        @test parse_ffd_config(nothing) === nothing
         @test isempty(parse_design_variables_config(nothing))
         @test isempty(parse_surface_constraints_config(nothing))
     end
 
-    @testset "Nested Meridional + Blade FFD, VariableNGV & Mixing-Plane YAML Round-Trip" begin
+    @testset "Nested Meridional + Blade FFD YAML Round-Trip" begin
         yml_text = """
         ref_geom:
           - name: hinge_axis
@@ -31,6 +31,8 @@ using MeshAmoeba
               max: [0.06, 0.11]
               n_cp: [5, 4]
               clamped_faces: [[1, 1], [0, 0]]
+              bind:
+                zones: [R1]
             - name: blade_box
               type: box
               dim: 3
@@ -39,14 +41,8 @@ using MeshAmoeba
               n_cp: [4, 4, 3]
               parent: meridional
               nesting_mode: physical_additive
-        turbomachinery:
-          tip_clearance: 0.0005
-          endwall_patches: [hub, shroud]
-          mixing_plane_uv:
-            - [0.5, 0.0]
-            - [0.5, 0.5]
-            - [0.5, 1.0]
-          mixing_plane_patches: [outlet]
+              bind:
+                patches: ["R1:Blade"]
         design_variables:
           - name: shift_x
             type: local_shift
@@ -71,12 +67,6 @@ using MeshAmoeba
             type: plane_projection
             ref_plane: sym_plane
             node_indices: [1, 2]
-          - name: ew_proj
-            type: endwall_projection
-            patches: [hub, shroud]
-          - name: mix_proj
-            type: mixing_plane
-            patches: [outlet]
         """
         raw = YAML.load(yml_text)
 
@@ -88,13 +78,13 @@ using MeshAmoeba
             r.kind == :plane && register_ref!(reg, RefPlane(r.name, r.origin, r.vector))
         end
 
-        fcfg = parse_ffd_config(raw["ffd"], raw["turbomachinery"])
+        fcfg = parse_ffd_config(raw["ffd"])
         @test length(fcfg.blocks) == 2
         @test fcfg.blocks[1].dim == 2
+        @test fcfg.blocks[1].bind == FFDBlockBind(:zones, ["R1"])
+        @test fcfg.blocks[2].bind == FFDBlockBind(:patches, ["R1:Blade"])
         @test fcfg.couplings[2].parent_name == "meridional"
         @test fcfg.couplings[2].mode == :physical_additive
-        @test fcfg.turbomachinery.tip_clearance == 0.0005
-        @test size(fcfg.turbomachinery.mixing_plane_uv) == (2, 3)
 
         dvs = parse_design_variables_config(raw["design_variables"])
         @test [d.name for d in dvs] == ["shift_x", "ngv_stagger"]
@@ -105,28 +95,71 @@ using MeshAmoeba
         @test_throws ConfigError build_design_variable(dvs[2])
 
         scs = parse_surface_constraints_config(raw["surface_constraints"])
-        @test [s.kind for s in scs] ==
-              [:mirrored_cp, :plane_projection, :endwall_projection, :mixing_plane]
+        @test [s.kind for s in scs] == [:mirrored_cp, :plane_projection]
         @test build_planar_constraint(scs[1]; ref_registry = reg) isa MirroredCPConstraint
         @test build_planar_constraint(scs[2]; ref_registry = reg) isa
               PlaneProjectionConstraint
         @test_throws ConfigError build_planar_constraint(scs[1])
-        @test_throws ConfigError build_planar_constraint(scs[3]; ref_registry = reg)
     end
 
-    @testset "Validation, Cross-Validation & Unknown Field Rejection" begin
+    @testset "Validation, Cross-Validation & Legacy Rejection" begin
         @test_throws ConfigError parse_ffd_config(
             Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
-            "degrees" => [3, 1, 1])])
+            "degrees" => [3, 1, 1], "bind" => Dict("patches" => ["p"]))])
         )
         @test_throws ConfigError parse_ffd_config(
             Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [4, 4, 4],
-            "parent" => "missing")])
+            "parent" => "missing", "bind" => Dict("patches" => ["p"]))])
         )
         @test_throws ConfigError parse_ffd_config(
             Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [4, 4, 4],
-            "bogus" => 1)])
+            "bogus" => 1, "bind" => Dict("patches" => ["p"]))])
         )
+        # Missing bind, empty bind, wrong dimension, container: false, legacy keys
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2])])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
+            "bind" => Dict("patches" => String[]))])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5], "n_cp" => [2, 2],
+            "bind" => Dict("zones" => String[]))])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
+            "bind" => Dict("zones" => ["z1"]))])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5], "n_cp" => [2, 2],
+            "bind" => Dict("patches" => ["p"]))])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
+            "bind" => Dict("container" => false))])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
+            "target_patches" => ["p"])])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5], "n_cp" => [2, 2],
+            "target_zones" => ["z1"])])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "a", "type" => "box", "n_cp" => [2, 2, 2],
+            "container_only" => true)])
+        )
+        @test_throws ConfigError parse_surface_constraints_config([
+            Dict("name" => "ew", "type" => "endwall_projection", "patches" => ["hub"])
+        ])
+        @test_throws ConfigError parse_surface_constraints_config([
+            Dict("name" => "mp", "type" => "mixing_plane", "patches" => ["outlet"])
+        ])
         @test_throws ConfigError parse_design_variables_config([
             Dict("name" => "d", "type" => "unknown", "target_indices" => [1])
         ])
@@ -142,11 +175,7 @@ using MeshAmoeba
             Dict("name" => "c", "type" => "mirrored_cp", "src_indices" => [1, 2],
             "mirror_indices" => [3], "normal" => [0.0, 1.0, 0.0])
         ])
-        @test_throws ConfigError parse_ffd_config(
-            nothing, Dict("tip_clearance" => -0.01)
-        )
 
-        # validate_config cross-checks ref_axis and ref_plane references.
         base_cfg = load_config(
             normpath(joinpath(
             @__DIR__, "..", "..", "examples", "SimpleEllipsoid", "config.yml"))
@@ -196,6 +225,76 @@ using MeshAmoeba
             base_cfg.metadata, base_cfg.mesh, base_cfg.output,
             refs, nothing, DesignVarConfig[], sc_wrong_kind
         )
+        )
+        # Binding non-deform patch fails validate_config
+        ffd_non_deform = parse_ffd_config(
+            Dict("blocks" => [Dict("name" => "b", "type" => "box", "dim" => 3,
+            "min" => [-1.0, -1.0, -1.0], "max" => [1.0, 1.0, 1.0], "n_cp" => [2, 2, 2],
+            "bind" => Dict("patches" => ["farfield"]))])
+        )
+        @test_throws ConfigError validate_config(
+            DeformationConfig(
+            base_cfg.metadata, base_cfg.mesh, base_cfg.output,
+            refs, ffd_non_deform, DesignVarConfig[], SurfaceConstraintConfig[]
+        )
+        )
+    end
+
+    @testset "Explicit Bind & Container-Only 3D Serialization" begin
+        yml_bc = """
+        blocks:
+          - name: merid_shared
+            type: meridional_2d
+            dim: 2
+            min: [0.0, 0.1]
+            max: [1.0, 0.5]
+            n_cp: [3, 2]
+            bind:
+              zones: [R1, S1]
+          - name: wing_container
+            type: box
+            dim: 3
+            min: [-1.0, -1.0, -1.0]
+            max: [1.0, 1.0, 1.0]
+            n_cp: [2, 2, 2]
+            degrees: [1, 1, 1]
+            bind:
+              container: true
+          - name: r1_box
+            type: box
+            dim: 3
+            min: [0.0, -0.2, 0.1]
+            max: [0.5, 0.2, 0.5]
+            n_cp: [2, 2, 2]
+            parent: merid_shared
+            nesting_mode: param_space
+            bind:
+              patches: ["R1:Blade", "R1:BladeTip"]
+        """
+        fcfg = parse_ffd_config(YAML.load(yml_bc))
+        @test fcfg.blocks[1].bind == FFDBlockBind(:zones, ["R1", "S1"])
+        @test fcfg.blocks[2].bind == FFDBlockBind(:container, String[])
+        @test fcfg.blocks[3].bind == FFDBlockBind(:patches, ["R1:Blade", "R1:BladeTip"])
+
+        d_ffd = MeshAmoeba._ffd_to_dict(fcfg)
+        @test d_ffd["blocks"][1]["bind"] == Dict("zones" => ["R1", "S1"])
+        @test d_ffd["blocks"][2]["bind"] == Dict("container" => true)
+        @test d_ffd["blocks"][3]["bind"] == Dict("patches" => ["R1:Blade", "R1:BladeTip"])
+
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict(
+            "name" => "bad_2d_co", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5],
+            "n_cp" => [2, 2], "degrees" => [1, 1], "bind" => Dict("container" => true)
+        )])
+        )
+        @test_throws ConfigError parse_ffd_config(
+            Dict("blocks" => [Dict(
+            "name" => "merid_leg", "type" => "meridional_2d", "dim" => 2,
+            "min" => [0.0, 0.1], "max" => [1.0, 0.5],
+            "n_cp" => [7, 2], "degrees" => [3, 1], "curve_type" => "bezier_hermite",
+            "bind" => Dict("zones" => ["R1"])
+        )])
         )
     end
 end

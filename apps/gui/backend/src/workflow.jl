@@ -1,3 +1,5 @@
+const CURRENT_WORKFLOW_SCHEMA_VERSION = 1
+
 const _WORKFLOW_NODE_TYPES = Set{String}([
     "import_mesh",
     "patch_rename",
@@ -5,7 +7,7 @@ const _WORKFLOW_NODE_TYPES = Set{String}([
     "coordinate_system",
     "mesh_transform",
     "coordinate_transform",
-    "periodic_interfaces",
+    "boundary_conditions",
     "define_2d_ffd",
     "define_3d_ffd",
     "surface_projection",
@@ -35,7 +37,7 @@ function _default_node_phase(node_type::AbstractString)::String
     )
         return "3A"
     elseif node_type in (
-        "periodic_interfaces", "define_2d_ffd", "define_3d_ffd",
+        "boundary_conditions", "define_2d_ffd", "define_3d_ffd",
         "surface_projection", "define_reference"
     )
         return "3B"
@@ -43,42 +45,18 @@ function _default_node_phase(node_type::AbstractString)::String
     return "3C"
 end
 
-const _LEGACY_HANDLE_TO_CANONICAL_OUT = Dict{String, String}(
-    "mesh" => "mesh-out",
-    "ffd" => "ffd-out",
-    "ref_geom" => "ref-out",
-    "design_vars" => "dv-out",
-    "constraints" => "con-out"
-)
-
-const _LEGACY_HANDLE_TO_CANONICAL_IN = Dict{String, String}(
-    "mesh" => "mesh-in",
-    "ffd" => "ffd-in",
-    "ref_geom" => "ref-in",
-    "design_vars" => "dv-in",
-    "constraints" => "con-in"
-)
-
-function _canonical_handle(handle::AbstractString, direction::Symbol)::String
-    h = strip(String(handle))
-    isempty(h) && return ""
-    tbl = direction === :out ? _LEGACY_HANDLE_TO_CANONICAL_OUT :
-          _LEGACY_HANDLE_TO_CANONICAL_IN
-    return get(tbl, lowercase(h), h)
-end
-
 function _infer_port_kind(handle::AbstractString)::Union{Nothing, String}
     h = lowercase(strip(handle))
     isempty(h) && return nothing
-    if h == "mesh-out" || h == "mesh-in" || h == "mesh" || startswith(h, "mesh-")
+    if h == "mesh-out" || h == "mesh-in"
         return "mesh"
-    elseif h == "ffd-out" || h == "ffd-in" || h == "ffd" || startswith(h, "ffd-")
+    elseif h == "ffd-out" || h == "ffd-in"
         return "ffd"
-    elseif h == "ref-out" || h == "ref-in" || h == "ref_geom" || startswith(h, "ref-")
+    elseif h == "ref-out" || h == "ref-in"
         return "ref_geom"
-    elseif h == "dv-out" || h == "dv-in" || h == "design_vars" || startswith(h, "dv-")
+    elseif h == "dv-out" || h == "dv-in"
         return "design_vars"
-    elseif h == "con-out" || h == "con-in" || h == "constraints" || startswith(h, "con-")
+    elseif h == "con-out" || h == "con-in"
         return "constraints"
     end
     return nothing
@@ -101,7 +79,12 @@ function normalize_workflow(raw)::Union{Nothing, Dict{String, Any}}
     raw isa AbstractDict ||
         throw(ArgumentError("`workflow` must be a mapping or null."))
     d = _deep_str_keys(raw)
-    version = Int(get(d, "version", 1))
+    version = Int(get(d, "version", CURRENT_WORKFLOW_SCHEMA_VERSION))
+    version == CURRENT_WORKFLOW_SCHEMA_VERSION || throw(
+        ArgumentError(
+        "Unsupported workflow version: $version (expected $CURRENT_WORKFLOW_SCHEMA_VERSION)."
+    )
+    )
     edge_style = String(get(d, "edge_style", "bezier"))
     edge_style in _WORKFLOW_EDGE_STYLES ||
         throw(ArgumentError("Unsupported workflow edge_style `$edge_style`."))
@@ -171,8 +154,8 @@ function normalize_workflow(raw)::Union{Nothing, Dict{String, Any}}
         dst = strip(String(get(re, "target", "")))
         (isempty(src) || isempty(dst)) &&
             throw(ArgumentError("Workflow edge `$eid` requires non-empty source/target."))
-        sh = _canonical_handle(String(get(re, "sourceHandle", "")), :out)
-        th = _canonical_handle(String(get(re, "targetHandle", "")), :in)
+        sh = strip(String(get(re, "sourceHandle", "")))
+        th = strip(String(get(re, "targetHandle", "")))
         ed = Dict{String, Any}(
             "id" => eid,
             "source" => src,
@@ -219,14 +202,6 @@ function normalize_workflow(raw)::Union{Nothing, Dict{String, Any}}
         end
         out["patch_groups"] = pgs
     end
-    for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-        if haskey(d, key) && d[key] !== nothing
-            raw_list = d[key]
-            raw_list isa AbstractVector ||
-                throw(ArgumentError("`workflow.$key` must be a list of patch names."))
-            out[key] = String[String(p) for p in raw_list]
-        end
-    end
     return out
 end
 
@@ -255,7 +230,7 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
     cfg = st.config
     if cfg === nothing
         return Dict{String, Any}(
-            "version" => 1,
+            "version" => CURRENT_WORKFLOW_SCHEMA_VERSION,
             "edge_style" => edge_style,
             "nodes" => Dict{String, Any}[],
             "edges" => Dict{String, Any}[]
@@ -340,28 +315,48 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
     y_main = 160.0
     y_sub = 340.0
 
-    import_id = add_node!(
-        "import_mesh_1", "import_mesh", "Import Mesh", x, y_main;
-        msg = "$(length(cfg.mesh.zones)) zone(s)", config_ref = "mesh"
-    )
-    x += dx
-    mesh_tail = import_id
-
-    patch_id = add_node!(
-        "patch_rename_1", "patch_rename", "Patch Rename", x, y_main;
-        msg = "$(sum(length(z.patches) for z in cfg.mesh.zones)) patch(es)",
-        config_ref = "mesh.patches"
-    )
-    add_edge!(mesh_tail, "mesh-out", patch_id, "mesh-in", "mesh")
-    mesh_tail = patch_id
-    x += dx
-
-    if length(cfg.mesh.zones) > 1
+    nz = length(cfg.mesh.zones)
+    mesh_tail = ""
+    if nz == 1
+        import_id = add_node!(
+            "import_mesh_1", "import_mesh", "Import Mesh", x, y_main;
+            msg = "1 zone(s)", config_ref = "mesh"
+        )
+        patch_id = add_node!(
+            "patch_rename_1", "patch_rename", "Patch Manager", x + dx, y_main;
+            msg = "$(length(cfg.mesh.zones[1].patches)) patch(es)",
+            config_ref = "mesh.patches"
+        )
+        add_edge!(import_id, "mesh-out", patch_id, "mesh-in", "mesh")
+        mesh_tail = patch_id
+        x += 2.0 * dx
+    else
+        y_start = y_main - 0.5 * (nz - 1) * 140.0
+        branch_tails = String[]
+        for k in 1:nz
+            yk = y_start + (k - 1) * 140.0
+            imp_label = k == 1 ? "Import Mesh" : "Import Mesh $k"
+            pm_label = k == 1 ? "Patch Manager" : "Patch Manager $k"
+            imp_k = add_node!(
+                "import_mesh_$k", "import_mesh", imp_label, x, yk;
+                msg = "1 zone(s) loaded", config_ref = "mesh"
+            )
+            pm_k = add_node!(
+                "patch_rename_$k", "patch_rename", pm_label, x + dx, yk;
+                msg = "$(length(cfg.mesh.zones[k].patches)) patch(es)",
+                config_ref = "mesh.patches"
+            )
+            add_edge!(imp_k, "mesh-out", pm_k, "mesh-in", "mesh")
+            push!(branch_tails, pm_k)
+        end
+        x += 2.0 * dx
         asm_id = add_node!(
             "mesh_assembly_1", "mesh_assembly", "Mesh Assembly", x, y_main;
-            msg = "$(length(cfg.mesh.zones)) zones", config_ref = "mesh.zones"
+            msg = "$nz zone(s) assembled", config_ref = "mesh.zones"
         )
-        add_edge!(mesh_tail, "mesh-out", asm_id, "mesh-in", "mesh")
+        for pm_k in branch_tails
+            add_edge!(pm_k, "mesh-out", asm_id, "mesh-in", "mesh")
+        end
         mesh_tail = asm_id
         x += dx
     end
@@ -376,19 +371,24 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
         x += dx
     end
 
-    has_per = any(
-        !(z.periodicity isa NoPeriodicity) || !isempty(z.symmetry_planes)
-    for z in cfg.mesh.zones
+    cs_label = cfg.mesh.coordinate_system isa CylindricalCoordSystem ? "cylindrical" :
+               "cartesian"
+    cs_id = add_node!(
+        "coordinate_system_1", "coordinate_system", "Coordinate System",
+        x, y_main; msg = cs_label, config_ref = "mesh.coordinate_system"
     )
-    if has_per
-        per_id = add_node!(
-            "periodic_interfaces_1", "periodic_interfaces", "Periodic / Symmetry",
-            x, y_main; msg = "configured", config_ref = "mesh.periodicity"
-        )
-        add_edge!(mesh_tail, "mesh-out", per_id, "mesh-in", "mesh")
-        mesh_tail = per_id
-        x += dx
-    end
+    add_edge!(mesh_tail, "mesh-out", cs_id, "mesh-in", "mesh")
+    mesh_tail = cs_id
+    x += dx
+
+    bc_id = add_node!(
+        "boundary_conditions_1", "boundary_conditions", "Boundary Conditions",
+        x, y_main; msg = "$(sum(length(z.patches) for z in cfg.mesh.zones)) patch(es)",
+        config_ref = "mesh.patches"
+    )
+    add_edge!(mesh_tail, "mesh-out", bc_id, "mesh-in", "mesh")
+    mesh_tail = bc_id
+    x += dx
 
     ref_id = nothing
     if !isempty(cfg.ref_geom)
@@ -418,17 +418,16 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
                 "define_3d_ffd_1", "define_3d_ffd", "Define 3D FFD", x, y_main;
                 msg = "$n3d block(s)", config_ref = "ffd"
             )
+            add_edge!(mesh_tail, "mesh-out", f3_id, "mesh-in", "mesh")
             if ffd_tail !== nothing
                 add_edge!(ffd_tail, "ffd-out", f3_id, "ffd-in", "ffd")
-            else
-                add_edge!(mesh_tail, "mesh-out", f3_id, "mesh-in", "mesh")
             end
             ffd_tail = f3_id
             x += dx
         end
         if !isempty(cfg.surface_constraints)
             proj_id = add_node!(
-                "surface_projection_1", "surface_projection", "Surface Constraints",
+                "surface_projection_1", "surface_projection", "Surface Projection",
                 x, y_main;
                 msg = "$(length(cfg.surface_constraints)) rule(s)",
                 config_ref = "surface_constraints"
@@ -481,20 +480,13 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
         add_edge!(con_id, "con-out", def_id, "con-in", "constraints")
 
     out = Dict{String, Any}(
-        "version" => 1,
+        "version" => CURRENT_WORKFLOW_SCHEMA_VERSION,
         "edge_style" => edge_style,
         "nodes" => nodes,
         "edges" => edges
     )
     if st.workflow !== nothing && haskey(st.workflow, "patch_groups")
         out["patch_groups"] = deepcopy(st.workflow["patch_groups"])
-    end
-    if st.workflow !== nothing
-        for key in ("flowpath_hub_patches", "flowpath_shroud_patches")
-            if haskey(st.workflow, key)
-                out[key] = deepcopy(st.workflow[key])
-            end
-        end
     end
     return out
 end

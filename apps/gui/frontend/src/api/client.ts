@@ -9,6 +9,7 @@ import type {
   NegativeCellsPayload,
   PeriodicityInfo,
   PeriodicInferResponse,
+  PostSmoothingStats,
   RawPatchInfo,
   SliceResponse,
   StressSample,
@@ -17,6 +18,7 @@ import type {
   WorkflowGraph,
   WsClientMessage,
   WsStatus,
+  ZoneClearanceInfo,
   ZoneQualityItem
 } from "./types";
 
@@ -99,6 +101,17 @@ export const api = {
       body: JSON.stringify(body)
     }),
 
+  repairBaselineMesh: (nodeId?: string) =>
+    nodeId
+      ? jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/action`, {
+          method: "POST",
+          body: JSON.stringify({ action: "repair_baseline" })
+        })
+      : jsonRequest<AppStatePayload>("/api/mesh/repair-baseline", {
+          method: "POST",
+          body: JSON.stringify({})
+        }),
+
   transformMesh: (body: {
     zone_indices: number[];
     op: "translate" | "rotate" | "scale" | "reset";
@@ -124,7 +137,8 @@ export const api = {
   patchAction: (body: {
     zone_index: number;
     action:
-      | "set_role"
+      | "set_bc"
+      | "set_clearances"
       | "rename_alias"
       | "batch_alias_prefix"
       | "merge_patches"
@@ -134,11 +148,13 @@ export const api = {
     cgns_patches?: string[];
     raw_patch?: string;
     preserved?: boolean;
-    role?: string;
+    kind?: string;
+    motion?: string;
     partner?: string;
     new_name?: string;
     prefix?: string;
     periodicity?: PeriodicityInfo;
+    clearances?: ZoneClearanceInfo[];
     node_id?: string;
   }) =>
     jsonRequest<AppStatePayload>("/api/mesh/patches", {
@@ -211,6 +227,30 @@ export const api = {
       body: JSON.stringify({ path })
     }),
 
+  saveState: (path: string) =>
+    jsonRequest<{ path: string }>("/api/state/save", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
+  loadState: (path: string) =>
+    jsonRequest<AppStatePayload>("/api/state/load", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
+  saveScript: (path: string, content: string) =>
+    jsonRequest<{ path: string }>("/api/script/save", {
+      method: "POST",
+      body: JSON.stringify({ path, content })
+    }),
+
+  loadScript: (path: string) =>
+    jsonRequest<{ path: string; name: string; content: string }>("/api/script/load", {
+      method: "POST",
+      body: JSON.stringify({ path })
+    }),
+
   saveConfig: (path: string, relativize = true, workflow?: WorkflowGraph | null) =>
     jsonRequest<{ path: string }>("/api/config/save", {
       method: "POST",
@@ -241,7 +281,13 @@ export const api = {
     }),
 
   exportOutputs: (output_dir: string) =>
-    jsonRequest<{ files: string[] }>("/api/export", {
+    jsonRequest<{
+      files: string[];
+      reused_volume?: boolean;
+      quality?: ZoneQualityItem[] | null;
+      post_smoothing_active?: boolean;
+      post_smoothing_stats?: PostSmoothingStats | null;
+    }>("/api/export", {
       method: "POST",
       body: JSON.stringify({ output_dir })
     }),
@@ -277,13 +323,15 @@ export const api = {
     }),
 
   runVolume: (maxNegativeCells = 200) =>
-    jsonRequest<{ quality: ZoneQualityItem[]; negative_cells?: NegativeCellsPayload }>(
-      "/api/volume/run",
-      {
-        method: "POST",
-        body: JSON.stringify({ max_negative_cells: maxNegativeCells })
-      }
-    ),
+    jsonRequest<{
+      quality: ZoneQualityItem[];
+      negative_cells?: NegativeCellsPayload;
+      post_smoothing_active?: boolean;
+      post_smoothing_stats?: PostSmoothingStats | null;
+    }>("/api/volume/run", {
+      method: "POST",
+      body: JSON.stringify({ max_negative_cells: maxNegativeCells })
+    }),
 
   fetchNegativeCells: (maxCells: number) =>
     jsonRequest<NegativeCellsPayload>("/api/volume/negative-cells", {
@@ -314,16 +362,16 @@ export const api = {
       body: JSON.stringify(params)
     }),
 
-  undo: () =>
+  undo: (nodeId?: string) =>
     jsonRequest<AppStatePayload>("/api/history/undo", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(nodeId ? { node_id: nodeId } : {})
     }),
 
-  redo: () =>
+  redo: (nodeId?: string) =>
     jsonRequest<AppStatePayload>("/api/history/redo", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(nodeId ? { node_id: nodeId } : {})
     }),
 
   inferPeriodicity: (body: {
@@ -366,6 +414,7 @@ export class DeformSocketClient {
   private seq = 0;
   private pendingMessage: WsClientMessage | null = null;
   private rafId: number | null = null;
+  private frameWaiters: Array<{ seq: number; resolve: () => void; timer: number }> = [];
   private readonly callbacks: DeformSocketCallbacks;
 
   constructor(callbacks: DeformSocketCallbacks) {
@@ -384,6 +433,7 @@ export class DeformSocketClient {
       this.reconnectTimer = null;
     }
     this.cancelPending();
+    this.resolveAllFrameWaiters();
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -420,7 +470,8 @@ export class DeformSocketClient {
     delta: Vec3 | [number, number],
     evalConstraints = true,
     blockIndex = 1,
-    runPreview = evalConstraints
+    runPreview = evalConstraints,
+    opts?: { space?: "local" | "world"; commit?: boolean }
   ): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
@@ -430,9 +481,11 @@ export class DeformSocketClient {
       delta,
       block_index: blockIndex,
       eval_constraints: evalConstraints,
-      run_preview: runPreview
+      run_preview: runPreview,
+      ...(opts?.space ? { space: opts.space } : {}),
+      ...(opts?.commit !== undefined ? { commit: opts.commit } : {})
     };
-    if (evalConstraints || runPreview) {
+    if (evalConstraints || runPreview || opts?.commit) {
       this.cancelPending();
       this.sendNow(msg);
     } else {
@@ -445,7 +498,8 @@ export class DeformSocketClient {
     updates: Array<{ cp_index: number; delta: number[] }>,
     evalConstraints = true,
     blockIndex = 1,
-    runPreview = evalConstraints
+    runPreview = evalConstraints,
+    opts?: { space?: "local" | "world"; commit?: boolean }
   ): number {
     const seq = this.nextSeq();
     const msg: WsClientMessage = {
@@ -454,9 +508,11 @@ export class DeformSocketClient {
       block_index: blockIndex,
       updates,
       eval_constraints: evalConstraints,
-      run_preview: runPreview
+      run_preview: runPreview,
+      ...(opts?.space ? { space: opts.space } : {}),
+      ...(opts?.commit !== undefined ? { commit: opts.commit } : {})
     };
-    if (evalConstraints || runPreview) {
+    if (evalConstraints || runPreview || opts?.commit) {
       this.cancelPending();
       this.sendNow(msg);
     } else {
@@ -497,6 +553,50 @@ export class DeformSocketClient {
     const seq = this.nextSeq();
     this.sendNow({ type: "eval_preview", seq });
     return seq;
+  }
+
+  sendPreviewScale(scale: number, runPreview = true): number {
+    this.cancelPending();
+    const seq = this.nextSeq();
+    const clamped = Number.isFinite(scale) ? Math.max(0, Math.min(1, scale)) : 1;
+    this.sendNow({ type: "preview_scale", seq, scale: clamped, run_preview: runPreview });
+    return seq;
+  }
+
+  sendPreviewScaleAndWait(scale: number, runPreview = true, timeoutMs = 15000): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    const seq = this.sendPreviewScale(scale, runPreview);
+    return new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.frameWaiters = this.frameWaiters.filter((w) => w.seq !== seq);
+        resolve();
+      }, timeoutMs);
+      this.frameWaiters.push({ seq, resolve, timer });
+    });
+  }
+
+  private resolveFrameWaitersUpTo(ackSeq: number): void {
+    const keep: Array<{ seq: number; resolve: () => void; timer: number }> = [];
+    for (const w of this.frameWaiters) {
+      if (w.seq <= ackSeq) {
+        window.clearTimeout(w.timer);
+        w.resolve();
+      } else {
+        keep.push(w);
+      }
+    }
+    this.frameWaiters = keep;
+  }
+
+  private resolveAllFrameWaiters(): void {
+    const all = this.frameWaiters;
+    this.frameWaiters = [];
+    for (const w of all) {
+      window.clearTimeout(w.timer);
+      w.resolve();
+    }
   }
 
   sendReset(): number {
@@ -554,6 +654,7 @@ export class DeformSocketClient {
       if (ev.data instanceof ArrayBuffer) {
         try {
           const frame = parseMag1Frame(ev.data);
+          this.resolveFrameWaitersUpTo(frame.header.seq);
           this.callbacks.onFrame(frame);
         } catch (err) {
           this.callbacks.onError(err instanceof Error ? err.message : String(err));
@@ -562,6 +663,7 @@ export class DeformSocketClient {
         try {
           const parsed = JSON.parse(ev.data) as { ok?: boolean; error?: string };
           if (parsed.ok === false && parsed.error) {
+            this.resolveAllFrameWaiters();
             this.callbacks.onError(parsed.error);
           }
         } catch {
@@ -571,11 +673,13 @@ export class DeformSocketClient {
     };
 
     ws.onerror = () => {
+      this.resolveAllFrameWaiters();
       this.callbacks.onStatus("disconnected");
     };
 
     ws.onclose = () => {
       this.ws = null;
+      this.resolveAllFrameWaiters();
       this.callbacks.onStatus("disconnected");
       if (!this.closedByUser) {
         const delay = this.retryDelayMs;

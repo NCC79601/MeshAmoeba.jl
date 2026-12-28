@@ -14,6 +14,83 @@ using StaticArrays: SVector
         @test "none" in available_names(AbstractPeriodicityConfig)
     end
 
+    @testset "Schema v2 Strict BC Matrix & patch_bc_schema" begin
+        # Schema v1 must be rejected with clear ConfigError
+        mktempdir() do dir
+            v1_path = joinpath(dir, "legacy_v1.yml")
+            write(
+                v1_path,
+                """
+                metadata:
+                  name: "legacy_case"
+                  schema_version: 1
+                mesh:
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    wing: { kind: "wall", motion: "deform" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(v1_path)
+        end
+
+        # (mixing_plane, free) and Cartesian (boundary, slide) must be rejected
+        mktempdir() do dir
+            bad_mp = joinpath(dir, "bad_mp.yml")
+            write(
+                bad_mp,
+                """
+                metadata: { name: "bad_mp", schema_version: 2 }
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    inlet: { kind: "mixing_plane", motion: "free" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(bad_mp)
+
+            bad_cart_slide = joinpath(dir, "bad_cart_slide.yml")
+            write(
+                bad_cart_slide,
+                """
+                metadata: { name: "bad_cart_slide", schema_version: 2 }
+                mesh:
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    inlet: { kind: "boundary", motion: "slide" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(bad_cart_slide)
+        end
+
+        # patch_bc_schema single source of truth & centralized schema version constants
+        @test CURRENT_CONFIG_SCHEMA_VERSION == 2
+        @test CURRENT_STATE_SCHEMA_VERSION == 1
+        s_cart = patch_bc_schema(CartesianCoordSystem())
+        @test s_cart["coordinate_system"] == "cartesian"
+        @test !("slide" in s_cart["allowed_motions"]["boundary"])
+        @test s_cart["default_motion"]["wall"] == "fixed"
+        @test !haskey(s_cart["allowed_motions"], "mixing_plane")
+        s_cyl = patch_bc_schema(
+            CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        )
+        @test s_cyl["coordinate_system"] == "cylindrical"
+        @test "slide" in s_cyl["allowed_motions"]["boundary"]
+        @test s_cyl["allowed_motions"]["mixing_plane"] == ["slide", "fixed"]
+        @test s_cyl["default_motion"]["mixing_plane"] == "slide"
+        @test s_cyl["default_motion"]["hub"] == "slide"
+        @test s_cyl["default_motion"]["shroud"] == "slide"
+    end
+
     @testset "Single-Zone YAML Loading" begin
         mktempdir() do dir
             yml_path = joinpath(dir, "wing.yml")
@@ -23,16 +100,16 @@ using StaticArrays: SVector
                 metadata:
                   name: "crm_wing"
                   description: "Single-zone test"
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   reader:
                     type: "cgns"
                     path: "meshes/wing.cgns"
                     unit: "mm"
                   patches:
-                    wing:     { role: "moving" }
-                    farfield: { role: "fixed" }
-                    sym_y0:   { role: "symmetry" }
+                    wing:     { kind: "wall", motion: "deform" }
+                    farfield: { kind: "boundary", motion: "fixed" }
+                    sym_y0:   { kind: "symmetry", motion: "slide" }
                   symmetry_planes:
                     - name: "sym_y0_plane"
                       origin: [0.0, 0.0, 0.0]
@@ -88,22 +165,22 @@ using StaticArrays: SVector
                     - name: "rotor"
                       cgns_zone: "Rotor"
                       patches:
-                        blade:    { role: "moving" }
-                        hub:      { role: "moving" }
-                        shroud:   { role: "moving" }
-                        per_low:  { role: "periodic", partner: "per_high" }
-                        per_high: { role: "periodic", partner: "per_low" }
+                        blade:    { kind: "wall", motion: "deform" }
+                        hub:      { kind: "wall", motion: "deform" }
+                        shroud:   { kind: "wall", motion: "deform" }
+                        per_low:  { kind: "periodic", motion: "free", partner: "per_high" }
+                        per_high: { kind: "periodic", motion: "free", partner: "per_low" }
                       periodicity:
                         type: "rotational"
                         n_blades: 36
                     - name: "stator"
                       cgns_zone: "Stator"
                       patches:
-                        vane:     { role: "moving" }
-                        inlet:    { role: "fixed" }
-                        outlet:   { role: "free" }
-                        per_a:    { role: "periodic", partner: "per_b" }
-                        per_b:    { role: "periodic", partner: "per_a" }
+                        vane:     { kind: "wall", motion: "deform" }
+                        inlet:    { kind: "boundary", motion: "fixed" }
+                        outlet:   { kind: "boundary", motion: "free" }
+                        per_a:    { kind: "periodic", motion: "free", partner: "per_b" }
+                        per_b:    { kind: "periodic", motion: "free", partner: "per_a" }
                       periodicity:
                         type: "translational"
                         pitch_vector: [0.0, 0.05, 0.0]
@@ -146,8 +223,8 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    p1: { role: "periodic", partner: "p2" }
-                    p2: { role: "fixed" }
+                    p1: { kind: "periodic", motion: "free", partner: "p2" }
+                    p2: { kind: "boundary", motion: "fixed" }
                 """
             )
             @test_throws ConfigError load_config(bad_partner)
@@ -161,7 +238,7 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    wall: { role: "fixed" }
+                    wall: { kind: "boundary", motion: "fixed" }
                   symmetry_planes:
                     - name: "s"
                       normal: [0.0, 1.0, 0.0]
@@ -198,8 +275,8 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    p1: { role: "periodic", partner: "p2" }
-                    p2: { role: "periodic", partner: "p1" }
+                    p1: { kind: "periodic", motion: "free", partner: "p2" }
+                    p2: { kind: "periodic", motion: "free", partner: "p1" }
                   periodicity:
                     type: "rotational"
                     n_blades: 12
@@ -217,7 +294,7 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    p1: { role: "periodic", partner: "p1" }
+                    p1: { kind: "periodic", motion: "free", partner: "p1" }
                   periodicity:
                     type: "translational"
                     pitch_vector: [0.0, 1.0, 0.0]
@@ -236,8 +313,8 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    p1: { role: "periodic", partner: "p2" }
-                    p2: { role: "periodic", partner: "p1" }
+                    p1: { kind: "periodic", motion: "free", partner: "p2" }
+                    p2: { kind: "periodic", motion: "free", partner: "p1" }
                   periodicity:
                     type: "rotational"
                     n_blades: 1
@@ -254,8 +331,8 @@ using StaticArrays: SVector
                     type: "cgns"
                     path: "a.cgns"
                   patches:
-                    p1: { role: "periodic", partner: "p2" }
-                    p2: { role: "periodic", partner: "p1" }
+                    p1: { kind: "periodic", motion: "free", partner: "p2" }
+                    p2: { kind: "periodic", motion: "free", partner: "p1" }
                   periodicity:
                     type: "translational"
                     pitch_vector: [0.0, 0.0, 0.0]
@@ -336,8 +413,8 @@ using StaticArrays: SVector
     end
 
     @testset "Patch Aliasing (`cgns_patch`)" begin
-        @test source_patch_name(PatchConfig("blade", :moving, "")) == "blade"
-        @test source_patch_name(PatchConfig("blade", "Passage.Blade", :moving, "")) ==
+        @test source_patch_name(PatchConfig("blade", :wall, :deform)) == "blade"
+        @test source_patch_name(PatchConfig("blade", "Passage.Blade", :wall, :deform)) ==
               "Passage.Blade"
 
         mktempdir() do dir
@@ -357,18 +434,22 @@ using StaticArrays: SVector
                   patches:
                     blade:
                       cgns_patch: "Passage.Blade"
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                     per_low:
                       cgns_patch: "Passage.PeriodicLow"
-                      role: "periodic"
+                      kind: "periodic"
+                      motion: "free"
                       partner: "per_high"
                     per_high:
                       cgns_patch: "Passage.PeriodicHigh"
-                      role: "periodic"
+                      kind: "periodic"
+                      motion: "free"
                       partner: "per_low"
                     symmetry:
                       cgns_patch: "Fluid.Enclosure.Symmetry"
-                      role: "symmetry"
+                      kind: "symmetry"
+                      motion: "slide"
                   symmetry_planes:
                     - name: "y_sym"
                       normal: [0.0, 1.0, 0.0]
@@ -395,10 +476,12 @@ using StaticArrays: SVector
                   patches:
                     blade_a:
                       cgns_patch: "Passage.Blade"
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                     blade_b:
                       cgns_patch: "Passage.Blade"
-                      role: "fixed"
+                      kind: "boundary"
+                      motion: "fixed"
                 """
             )
             @test_throws ConfigError load_config(dup_src_yml)
@@ -406,11 +489,13 @@ using StaticArrays: SVector
     end
 
     @testset "Multi-Raw-Patch Union & Overlap Detection (`cgns_patches`)" begin
-        pm = PatchConfig("per_low", ["Passage PER1", "INBlock PER1"], :periodic, "per_high")
+        pm = PatchConfig(
+            "per_low", ["Passage PER1", "INBlock PER1"], :periodic, :free, "per_high"
+        )
         @test source_patch_name(pm) == "Passage PER1"
         @test source_patch_names(pm) == ["Passage PER1", "INBlock PER1"]
-        @test source_patch_names(PatchConfig("blade", :moving, "")) == ["blade"]
-        @test source_patch_names(PatchConfig("blade", "RawBlade", :moving, "")) ==
+        @test source_patch_names(PatchConfig("blade", :wall, :deform)) == ["blade"]
+        @test source_patch_names(PatchConfig("blade", "RawBlade", :wall, :deform)) ==
               ["RawBlade"]
 
         mktempdir() do dir
@@ -425,10 +510,12 @@ using StaticArrays: SVector
                   patches:
                     per_low:
                       cgns_patches: ["Passage PER1", "INBlock PER1"]
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                     hub:
                       cgns_patch: "HubWall"
-                      role: "fixed"
+                      kind: "boundary"
+                      motion: "fixed"
                 """
             )
             cfg = load_config(merge_yml)
@@ -455,7 +542,8 @@ using StaticArrays: SVector
                     p1:
                       cgns_patch: "A"
                       cgns_patches: ["A", "B"]
-                      role: "moving"
+                      kind: "wall"
+                      motion: "deform"
                 """
             )
             @test_throws ConfigError load_config(both_yml)
@@ -468,8 +556,8 @@ using StaticArrays: SVector
                 mesh:
                   reader: { type: "cgns", path: "a.cgns" }
                   patches:
-                    p1: { cgns_patches: ["A", "B"], role: "moving" }
-                    p2: { cgns_patch: "B", role: "fixed" }
+                    p1: { cgns_patches: ["A", "B"], kind: "wall", motion: "deform" }
+                    p2: { cgns_patch: "B", kind: "boundary", motion: "fixed" }
                 """
             )
             @test_throws ConfigError load_config(claim_yml)
@@ -490,7 +578,7 @@ using StaticArrays: SVector
 
         zcfg = MeshZoneConfig(
             "z", "", CGNSReader(), "dummy.cgns", 1.0,
-            [PatchConfig("merged", ["raw_a", "raw_b"], :moving, "")],
+            [PatchConfig("merged", ["raw_a", "raw_b"], :wall, :deform)],
             NoPeriodicity(), SymmetryPlaneConfig[]
         )
         z_merged = MeshAmoeba._apply_patch_aliases(z_raw, zcfg)
@@ -508,11 +596,11 @@ using StaticArrays: SVector
                 mesh:
                   coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
                   reader: { type: cgns, path: "stage.cgns" }
-                  patches: { blade: { role: moving } }
+                  patches: { blade: { kind: wall, motion: deform } }
                 ffd:
                   blocks:
-                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2] }
-                    - { name: ffd_3d, type: box, dim: 3, min: [0, -0.1, 0], max: [1, 0.5, 1], n_cp: [2, 2, 2], parent: ffd_2d, nesting_mode: physical_additive }
+                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2], bind: { zones: [zone_1] } }
+                    - { name: ffd_3d, type: box, dim: 3, min: [0, -0.1, 0], max: [1, 0.5, 1], n_cp: [2, 2, 2], parent: ffd_2d, nesting_mode: physical_additive, bind: { patches: [blade] } }
                 """
             )
             cfg = load_config(p)
@@ -536,16 +624,19 @@ using StaticArrays: SVector
                   reader: { type: cgns, path: "stage.cgns" }
                   patches:
                     hub_clean:
-                      role: fixed
+                      kind: boundary
+                      motion: fixed
                       cgns_atoms:
                         - include: [raw_hub]
                           exclude: [raw_blade]
                     hub_junction:
-                      role: moving
+                      kind: wall
+                      motion: deform
                       cgns_atoms:
                         - include: [raw_hub, raw_blade]
                     blade_only:
-                      role: moving
+                      kind: wall
+                      motion: deform
                       cgns_atoms:
                         - include: [raw_blade]
                           exclude: [raw_hub]
@@ -574,7 +665,8 @@ using StaticArrays: SVector
                   reader: { type: cgns, path: "stage.cgns" }
                   patches:
                     bad:
-                      role: moving
+                      kind: wall
+                      motion: deform
                       cgns_patch: raw_hub
                       cgns_atoms:
                         - include: [raw_hub]
@@ -591,7 +683,8 @@ using StaticArrays: SVector
                   reader: { type: cgns, path: "stage.cgns" }
                   patches:
                     bad:
-                      role: moving
+                      kind: wall
+                      motion: deform
                       cgns_atoms:
                         - include: []
                 """
@@ -646,7 +739,7 @@ using StaticArrays: SVector
             "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
             [
                 PatchConfig(
-                    "a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :fixed, ""
+                    "a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :boundary, :fixed
                 ),
                 PatchConfig(
                     "ab_union",
@@ -654,7 +747,7 @@ using StaticArrays: SVector
                         PatchAtomSpec(["wall_a", "wall_b"], String[]),
                         PatchAtomSpec(["wall_c"], String[])
                     ],
-                    :moving, ""
+                    :wall, :deform
                 )
             ],
             NoPeriodicity(), SymmetryPlaneConfig[]
@@ -667,7 +760,7 @@ using StaticArrays: SVector
         # Exclude-only raw patch stays preserved in passthrough
         zc_excl = MeshZoneConfig(
             "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
-            [PatchConfig("a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :fixed, "")],
+            [PatchConfig("a_only", [PatchAtomSpec(["wall_a"], ["wall_b"])], :boundary, :fixed)],
             NoPeriodicity(), SymmetryPlaneConfig[]
         )
         aliased_excl = MeshAmoeba._apply_patch_aliases(zone, zc_excl)
@@ -679,66 +772,125 @@ using StaticArrays: SVector
         zc_mix = MeshZoneConfig(
             "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
             [
-                PatchConfig("legacy_a", "wall_a", :fixed, ""),
-                PatchConfig("atom_a", [PatchAtomSpec(["wall_a"], ["wall_b"])], :moving, "")
+                PatchConfig("legacy_a", "wall_a", :boundary, :fixed),
+                PatchConfig("atom_a", [PatchAtomSpec(["wall_a"], ["wall_b"])], :wall, :deform)
             ],
             NoPeriodicity(), SymmetryPlaneConfig[]
         )
         @test_throws ConfigError MeshAmoeba.validate_component(zc_mix, "zone")
         @test_throws ErrorException MeshAmoeba._apply_patch_aliases(zone, zc_mix)
+
+        # Empty combined cgns_atoms patch (e.g., accidental intersection of disjoint patches) is rejected
+        zc_empty = MeshZoneConfig(
+            "Z1", "Z1", CGNSReader(), "dummy.cgns", 1.0,
+            [
+                PatchConfig(
+                "bad_union",
+                [PatchAtomSpec(["wall_a", "wall_c"], String[])],
+                :wall, :deform
+            )
+            ],
+            NoPeriodicity(), SymmetryPlaneConfig[]
+        )
+        err_empty = try
+            MeshAmoeba._apply_patch_aliases(zone, zc_empty)
+            nothing
+        catch e
+            e
+        end
+        @test err_empty isa ErrorException
+        @test occursin("0 faces", sprint(showerror, err_empty))
+        @test occursin("intersection", sprint(showerror, err_empty))
     end
 
-    @testset "Turbomachinery Hub/Shroud Tip Clearances Round-Trip" begin
-        tc_compat = TurbomachineryConfig(
-            0.002, Float64[], ["hub", "shroud"], zeros(Float64, 2, 0), String[]
-        )
-        @test isempty(tc_compat.hub_tip_patches)
-        @test tc_compat.hub_tip_clearance === nothing
-        @test isempty(tc_compat.shroud_tip_patches)
-        @test tc_compat.shroud_tip_clearance === nothing
-
+    @testset "ZoneClearanceConfig & Schema v2 Strict Validation" begin
         mktempdir() do dir
             p = joinpath(dir, "tips.yml")
             write(
                 p,
                 """
+                metadata:
+                  name: tips_v2
+                  schema_version: 2
                 mesh:
                   coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
                   reader: { type: cgns, path: "stage.cgns" }
-                  patches: { blade: { role: moving } }
+                  zones:
+                    - name: Z1
+                      cgns_zone: Z1
+                      patches:
+                        blade:  { kind: wall, motion: deform }
+                        hub:    { kind: hub, motion: slide }
+                        shroud: { kind: shroud, motion: slide }
+                      clearances:
+                        - { endwall: shroud, patches: [blade], mode: prescribed, clearance: 0.0025 }
+                        - { endwall: hub, patches: [blade], mode: preserve_baseline }
+                    - name: Z2
+                      cgns_zone: Z2
+                      patches:
+                        vane: { kind: wall, motion: deform }
+                        hub:  { kind: hub, motion: slide }
+                      clearances:
+                        - { endwall: hub, patches: [vane], mode: prescribed, clearance: 0.0015 }
                 ffd:
                   blocks:
-                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2] }
-                turbomachinery:
-                  endwall_patches: [hub, shroud]
-                  mixing_plane_patches: [inlet, outlet]
-                  hub_tip_patches: ["Z2:vane"]
-                  hub_tip_clearance: 0.0015
-                  shroud_tip_patches: ["Z1:blade"]
-                  shroud_tip_clearance: 0.0025
+                    - { name: ffd_2d, type: meridional_2d, dim: 2, min: [0, 0.1], max: [1, 0.5], n_cp: [2, 2], bind: { zones: [Z1, Z2] } }
                 """
             )
             cfg = load_config(p)
-            tc = cfg.ffd.turbomachinery
-            @test tc.hub_tip_patches == ["Z2:vane"]
-            @test tc.hub_tip_clearance == 0.0015
-            @test tc.shroud_tip_patches == ["Z1:blade"]
-            @test tc.shroud_tip_clearance == 0.0025
+            @test cfg.mesh.zones[1].clearances == [
+                ZoneClearanceConfig(:shroud, "", ["blade"], :prescribed, 0.0025),
+                ZoneClearanceConfig(:hub, "", ["blade"], :preserve_baseline, nothing)
+            ]
+            @test cfg.mesh.zones[2].clearances == [
+                ZoneClearanceConfig(:hub, "", ["vane"], :prescribed, 0.0015)
+            ]
             rt = joinpath(dir, "tips_rt.yml")
             save_config(rt, cfg)
             cfg2 = load_config(rt)
-            tc2 = cfg2.ffd.turbomachinery
-            @test tc2.hub_tip_patches == ["Z2:vane"]
-            @test tc2.hub_tip_clearance == 0.0015
-            @test tc2.shroud_tip_patches == ["Z1:blade"]
-            @test tc2.shroud_tip_clearance == 0.0025
+            @test cfg2.mesh.zones[1].clearances == cfg.mesh.zones[1].clearances
+            @test cfg2.mesh.zones[2].clearances == cfg.mesh.zones[2].clearances
 
+            # Reject negative clearance, legacy role, legacy turbomachinery, cylindrical kind in cartesian
             p_neg = joinpath(dir, "tips_neg.yml")
-            write(
-                p_neg,
-                replace(read(p, String), "hub_tip_clearance: 0.0015" => "hub_tip_clearance: -0.001")
-            )
+            write(p_neg, replace(read(p, String), "clearance: 0.0015" => "clearance: -0.001"))
             @test_throws ConfigError load_config(p_neg)
+
+            p_role = joinpath(dir, "leg_role.yml")
+            write(p_role, replace(read(p, String), "kind: wall, motion: deform" =>
+                "ro" * "le: moving"))
+            @test_throws ConfigError load_config(p_role)
+
+            p_turbo = joinpath(dir, "leg_turbo.yml")
+            write(p_turbo, read(p, String) *
+                           "\nturbomachinery:\n  endwall_patches: [hub]\n")
+            @test_throws ConfigError load_config(p_turbo)
+
+            p_cart = joinpath(dir, "bad_cart.yml")
+            write(
+                p_cart,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    hub: { kind: hub, motion: slide }
+                """
+            )
+            @test_throws ConfigError load_config(p_cart)
+
+            p_incompat = joinpath(dir, "bad_motion.yml")
+            write(
+                p_incompat,
+                """
+                mesh:
+                  coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches:
+                    hub: { kind: hub, motion: deform }
+                """
+            )
+            @test_throws ConfigError load_config(p_incompat)
         end
     end
 end
