@@ -71,6 +71,7 @@ include("idwarp/condensed_tree.jl")
 include("idwarp/evaluate.jl")
 include("idwarp/pushdown.jl")
 include("idwarp/adjoint.jl")
+include("idwarp/phase_transport.jl")
 include("idwarp/flowpath_plan.jl")
 include("idwarp/flowpath_eval.jl")
 

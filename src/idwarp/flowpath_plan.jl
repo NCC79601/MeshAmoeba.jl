@@ -79,6 +79,8 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     M_tree_eye::Vector{SMatrix{3, 3, T, 9}}
     s_u::Vector{T}            # N_vol Const wall damping for axial residual
     s_h::Vector{T}            # N_vol Const wall damping for spanwise residual
+    # Pure-metric duct conformal circumferential phase transport (Const)
+    phase_transport::_DuctPhaseTransport{T}
 end
 
 @inline function _exact_gap_h_at_u(
@@ -544,9 +546,9 @@ function _build_psi_operator(
     M_red = A \ B_red'
     M_psi = zeros(T, np, nb)
     @inbounds for j in 1:nh, i in 1:nu
-        # Zero spanwise slope at the upstream inlet while preserving endpoint angles.
-        j_eff = (i < i_le && i_le >= 3 && nh >= 4) ?
-                (j == 2 ? 1 : (j == nh - 1 ? nh : j)) : j
+        # Zero spanwise slope at both upstream and downstream endwalls while preserving endpoint angles.
+        in_duct_row = ((i < i_le && i_le >= 3) || (i > i_te && i_te <= nu - 2)) && nh >= 4
+        j_eff = in_duct_row ? (j == 2 ? 1 : (j == nh - 1 ? nh : j)) : j
         r_full = i + (j - 1) * nu
         r_red = col_map[i] + (j_eff - 1) * n_act_u
         for k in 1:nb
@@ -631,7 +633,8 @@ function build_flowpath_plan(
         inlet_verts::Vector{Int} = Int[],
         outlet_verts::Vector{Int} = Int[],
         n_blades::Int = 0,
-        idw_options::IDWarpOptions = IDWarpOptions()
+        idw_options::IDWarpOptions = IDWarpOptions(),
+        periodic_patch_names::Vector{String} = String[]
 )::FlowpathPlan{T} where {T <: AbstractFloat}
     nv = size(X_vol0, 2)
     origin = SVector{3, T}(T(cs.origin[1]), T(cs.origin[2]), T(cs.origin[3]))
@@ -909,7 +912,8 @@ function build_flowpath_plan(
             is_ext, ext_ax, ext_xi, ext_off, u_min, u_max, L_m, H_m, r_mean,
             psi_nu, psi_nh, psi_du, psi_dh, psi_ku, psi_kh, M_psi, psi_idx, psi_w,
             blade_verts, X_blade0, blade_on_ew, psi_b_idx, psi_b_w,
-            nothing, q_vol0, q_surf0, SMatrix{3, 3, T, 9}[], SMatrix{3, 3, T, 9}[], s_u, s_h
+            nothing, q_vol0, q_surf0, SMatrix{3, 3, T, 9}[], SMatrix{3, 3, T, 9}[], s_u, s_h,
+            _empty_duct_phase_transport(T)
         )
     end
 
@@ -982,6 +986,11 @@ function build_flowpath_plan(
         end
     end
 
+    phase_transport = _build_duct_phase_transport(
+        zone, n_blades, periodic_patch_names, io_set, blade_verts,
+        u0, h0, X_vol0, origin, e1, e2, e3
+    )
+
     return FlowpathPlan{T, typeof(sym_b)}(
         has_2d, true, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
         delta_tip0, delta_hub0, a_tip0, a_hub0,
@@ -991,6 +1000,7 @@ function build_flowpath_plan(
         is_ext, ext_ax, ext_xi, ext_off, u_min, u_max, L_m, H_m, r_mean,
         psi_nu, psi_nh, psi_du, psi_dh, psi_ku, psi_kh, M_psi, psi_idx, psi_w,
         blade_verts, X_blade0, blade_on_ew, psi_b_idx, psi_b_w,
-        topo_b, q_vol0, q_surf0, M_surf_eye, M_tree_eye, s_u, s_h
+        topo_b, q_vol0, q_surf0, M_surf_eye, M_tree_eye, s_u, s_h,
+        phase_transport
     )
 end

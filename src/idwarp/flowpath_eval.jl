@@ -159,7 +159,6 @@ function _build_blade_ift_cache(
     st, sp, sx = _build_coarse_seed_tree(plan.blk0)
     ext_tol = T(1.0e-10)
     eps_b = T(1.0e-11)
-    eps_t = T(1.0e-6)
     id2 = SMatrix{2, 2, T, 4}(one(T), zero(T), zero(T), one(T))
     @inbounds for k in 1:nb
         gv = plan.blade_verts[k]
@@ -441,12 +440,73 @@ function update_flowpath_state!(
     return nothing
 end
 
+@inline function _flowpath_meridional_at(
+        plan::FlowpathPlan{T},
+        cp_def_2d::Array{T, 3},
+        u1::T,
+        h_in::T,
+        v::Int,
+        has_2d_def::Bool,
+        has_res::Bool
+)::Tuple{T, T} where {T <: AbstractFloat}
+    @inbounds begin
+        h1 = _eval_h_eff(plan, cp_def_2d, u1, h_in, v, has_2d_def, has_res)
+        v1 = if plan.is_body_fitted
+            h1
+        else
+            u_hat1 = _flowpath_u_hat(plan, u1)
+            vh, _ = _eval_1d_bspline_val_deriv(
+                plan.hub_cps, plan.ew_deg, plan.ew_knots, u_hat1
+            )
+            vs, _ = _eval_1d_bspline_val_deriv(
+                plan.shr_cps, plan.ew_deg, plan.ew_knots, u_hat1
+            )
+            (one(T) - h1) * vh + h1 * vs
+        end
+        uc = clamp(u1, zero(T), one(T))
+        vc = clamp(v1, zero(T), one(T))
+        if plan.is_ext[v]
+            xi_b = plan.ext_xi[v]
+            p0, p1, R = _exterior_rot_2d_cp(
+                plan.cp0_2d, cp_def_2d, plan.degs_2d, plan.knots_2d, xi_b
+            )
+            p_base = eval_bspline_surface(
+                plan.cp0_2d, uc, vc,
+                plan.degs_2d[1], plan.degs_2d[2],
+                plan.knots_2d[1], plan.knots_2d[2], Val(2)
+            )
+            q_eff = p_base + plan.ext_off[v]
+            q_new = p1 + R * (q_eff - p0)
+            return (q_new[1], max(zero(T), q_new[2]))
+        else
+            p1 = eval_bspline_surface(
+                cp_def_2d, uc, vc,
+                plan.degs_2d[1], plan.degs_2d[2],
+                plan.knots_2d[1], plan.knots_2d[2], Val(2)
+            )
+            return (p1[1], max(zero(T), p1[2]))
+        end
+    end
+end
+
+@inline function _flowpath_meridional_2d(
+        plan::FlowpathPlan{T},
+        cp_def_2d::Array{T, 3},
+        v::Int,
+        has_2d_def::Bool
+)::Tuple{T, T} where {T <: AbstractFloat}
+    return _flowpath_meridional_at(
+        plan, cp_def_2d, plan.u0[v], plan.h0[v], v, has_2d_def, false
+    )
+end
+
 function _flowpath_stage_a_range!(
         X_out::AbstractMatrix{T},
         Q_res_buf::AbstractMatrix{T},
         plan::FlowpathPlan{T},
         cp_def_2d::Array{T, 3},
         c_psi::Vector{T},
+        phase::Vector{T},
         has_3d_res::Bool,
         has_2d_def::Bool,
         node_indices::AbstractVector{Int},
@@ -458,6 +518,7 @@ function _flowpath_stage_a_range!(
     inv_rm = one(T) / max(plan.r_mean, T(1.0e-12))
     inv_Hm = one(T) / max(plan.H_m, T(1.0e-12))
     has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
+    has_phase = !isempty(phase)
     @inbounds for k in k_lo:k_hi
         v = node_indices[k]
         if has_res
@@ -471,41 +532,16 @@ function _flowpath_stage_a_range!(
             dh = zero(T)
             psi_v = zero(T)
         end
-        u1 = plan.u0[v] + du
-        h1 = _eval_h_eff(plan, cp_def_2d, u1, plan.h0[v] + dh, v, has_2d_def, has_res)
-        v1 = if plan.is_body_fitted
-            h1
-        else
-            u_hat1 = _flowpath_u_hat(plan, u1)
-            vh, _ = _eval_1d_bspline_val_deriv(plan.hub_cps, plan.ew_deg, plan.ew_knots, u_hat1)
-            vs, _ = _eval_1d_bspline_val_deriv(plan.shr_cps, plan.ew_deg, plan.ew_knots, u_hat1)
-            (one(T) - h1) * vh + h1 * vs
-        end
-        if plan.is_ext[v]
-            xi_b = plan.ext_xi[v]
-            p0, p1, R = _exterior_rot_2d_cp(
-                plan.cp0_2d, cp_def_2d, plan.degs_2d, plan.knots_2d, xi_b
-            )
-            # Include residual (du, dh) tangent displacement on exterior vertices
-            p_base = eval_bspline_surface(
-                plan.cp0_2d, clamp(u1, zero(T), one(T)), clamp(v1, zero(T), one(T)),
-                plan.degs_2d[1], plan.degs_2d[2],
-                plan.knots_2d[1], plan.knots_2d[2], Val(2)
-            )
-            q_eff = p_base + plan.ext_off[v]
-            q_new = p1 + R * (q_eff - p0)
-            z1 = q_new[1]
-            r1 = max(zero(T), q_new[2])
-        else
-            p1 = eval_bspline_surface(
-                cp_def_2d, clamp(u1, zero(T), one(T)), clamp(v1, zero(T), one(T)),
-                plan.degs_2d[1], plan.degs_2d[2],
-                plan.knots_2d[1], plan.knots_2d[2], Val(2)
-            )
-            z1 = p1[1]
-            r1 = max(zero(T), p1[2])
-        end
+        z1, r1 = _flowpath_meridional_at(
+            plan, cp_def_2d, plan.u0[v] + du, plan.h0[v] + dh, v, has_2d_def, has_res
+        )
         dth = psi_v + dt_res
+        if has_phase
+            pe = plan.phase_transport.emb[v]
+            if pe.idx > 0
+                dth += pe.a * phase[pe.idx] + pe.b * phase[pe.idx + 1]
+            end
+        end
         sd, cd = sincos(dth)
         c0 = plan.cos_th0[v]
         s0 = plan.sin_th0[v]
@@ -537,24 +573,28 @@ function _evaluate_mesh_kernel!(
 )::Nothing where {T <: AbstractFloat}
     n_sub = length(node_indices)
     n_sub == 0 && return nothing
-    if has_3d_res && plan.has_blade && plan.idw_topo !== nothing
+    has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
+    if has_res
         _eval_idwarp_tree_subset_kernel!(
             Q_res_buf, plan.q_vol0, Q_surf_res,
             plan.M_surf_eye, b_surf_res, plan.M_tree_eye, b_tree_res,
             plan.idw_topo, node_indices, threaded, plan.idw_topo.n_chunks
         )
     end
+    phase = _eval_duct_phase_transport(plan.phase_transport, plan, cp_def_2d, has_2d_def)
     if stage_a_threaded && Threads.nthreads() > 1 && n_sub >= 256
         nc = min(Threads.nthreads(), n_sub)
         Threads.@threads :static for c in 1:nc
             _flowpath_stage_a_range!(
-                X_out, Q_res_buf, plan, cp_def_2d, c_psi, has_3d_res, has_2d_def,
+                X_out, Q_res_buf, plan, cp_def_2d, c_psi, phase,
+                has_3d_res, has_2d_def,
                 node_indices, div((c - 1) * n_sub, nc) + 1, div(c * n_sub, nc)
             )
         end
     else
         _flowpath_stage_a_range!(
-            X_out, Q_res_buf, plan, cp_def_2d, c_psi, has_3d_res, has_2d_def,
+            X_out, Q_res_buf, plan, cp_def_2d, c_psi, phase,
+            has_3d_res, has_2d_def,
             node_indices, 1, n_sub
         )
     end

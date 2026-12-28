@@ -489,14 +489,15 @@ end
         for j in 1:plan.psi_nh
             off = (j - 1) * nu
             @test st.c_psi[off + 1] ≈ st.c_psi[off + 2] atol = 1.0e-13
+            @test st.c_psi[off + nu] ≈ st.c_psi[off + nu - 1] atol = 1.0e-13
             if plan.psi_nh >= 4 && (j == 2 || j == plan.psi_nh - 1)
                 j_eff = j == 2 ? 1 : plan.psi_nh
                 @test st.c_psi[off + 1] ≈ st.c_psi[(j_eff - 1) * nu + 1] atol = 1.0e-13
+                @test st.c_psi[off + nu] ≈ st.c_psi[(j_eff - 1) * nu + nu] atol = 1.0e-13
             else
                 @test st.c_psi[off + 2] ≈ st.c_psi[off + 3] atol = 1.0e-13
+                @test st.c_psi[off + nu - 1] ≈ st.c_psi[off + nu - 2] atol = 1.0e-13
             end
-            @test st.c_psi[off + nu] ≈ st.c_psi[off + nu - 1] atol = 1.0e-13
-            @test st.c_psi[off + nu - 1] ≈ st.c_psi[off + nu - 2] atol = 1.0e-13
         end
         x_def = zeros(3, nv)
         evaluate_mesh!(x_def, plan, st, 1:nv; threaded = false)
@@ -598,13 +599,13 @@ end
         @test plan.psi_nh >= 4
         nu = plan.psi_nu
         nh = plan.psi_nh
-        # Verify offline Const M_psi folds j=2->1 and j=nh-1->nh for upstream rows i=1,2
-        # when an upstream extension exists (and keeps outlet rows untouched).
+        # Verify offline Const M_psi folds j=2->1 and j=nh-1->nh symmetrically
+        # on both upstream (i=1,2) and downstream (i=nu-1,nu) duct rows.
         M = plan.M_psi
         @test size(M, 1) == nu * nh
         has_upstream_fold = all(M[1 + (2 - 1) * nu, col] == M[1, col] for col in axes(M, 2))
         @test has_upstream_fold
-        for i in 1:2
+        for i in (1, 2, nu - 1, nu)
             for col in axes(M, 2)
                 r1 = i
                 r2 = i + nu
@@ -631,7 +632,7 @@ end
             st, plan, plan.cp0_2d, x_b; has_3d_res = true, has_2d_def = false
         )
         c_mat = reshape(st.c_psi, nu, nh)
-        for i in 1:2
+        for i in (1, 2, nu - 1, nu)
             @test c_mat[i, 2] == c_mat[i, 1]
             @test c_mat[i, nh - 1] == c_mat[i, nh]
         end
@@ -650,7 +651,7 @@ end
             Duplicated(x_b, dx_b), Const(plan), Const(ift_c)
         )
         dc_mat = reshape(dc_psi, nu, nh)
-        for i in 1:2
+        for i in (1, 2, nu - 1, nu)
             @test dc_mat[i, 2] == dc_mat[i, 1]
             @test dc_mat[i, nh - 1] == dc_mat[i, nh]
         end
@@ -711,5 +712,242 @@ end
             d2_fd = (SVector(Jp[1, ax], Jp[2, ax]) - SVector(Jm[1, ax], Jm[2, ax])) / (2h)
             @test isapprox(d2_an, d2_fd; atol = 1.0e-8, rtol = 1.0e-8)
         end
+    end
+
+    @testset "Duct-local conformal circumferential phase transport & AD" begin
+        nz, nt, nr = 7, 5, 6
+        n_pts = nz * nt * nr
+        r_hub, r_shr, z_len, dth_pitch = 0.2, 0.4, 0.6, 2.0 * pi / 18.0
+        coords = Matrix{Float64}(undef, 3, n_pts)
+        vid(i, j, k) = i + nz * ((j - 1) + nt * (k - 1))
+        for k in 1:nr, j in 1:nt, i in 1:nz
+            z = (i - 1) / (nz - 1) * z_len
+            s = (k - 1) / (nr - 1)
+            r = r_hub + (r_shr - r_hub) * s
+            # Introduce nonzero baseline outlet circumferential lean (~8 deg) and zero at inlet.
+            th_lean = 0.05 * ((i - 1) / (nz - 1))^2 * s
+            th = (j - 1) / (nt - 1) * dth_pitch + th_lean
+            v = vid(i, j, k)
+            coords[1, v] = r * cos(th)
+            coords[2, v] = r * sin(th)
+            coords[3, v] = z
+        end
+        function _qp(name::String, quads::Vector{NTuple{4, Int}})
+            ft = fill(CGNS_QUAD_4, length(quads))
+            fn = Int[]
+            fo = Int[1]
+            for q in quads
+                append!(fn, q)
+                push!(fo, length(fn) + 1)
+            end
+            return BoundaryPatch(name, ft, fn, fo)
+        end
+        hub_q = [(vid(i, j, 1), vid(i + 1, j, 1), vid(i + 1, j + 1, 1), vid(i, j + 1, 1))
+                 for j in 1:(nt - 1) for i in 1:(nz - 1)]
+        shr_q = [(vid(i, j, nr), vid(i + 1, j, nr), vid(i + 1, j + 1, nr), vid(i, j + 1, nr))
+                 for j in 1:(nt - 1) for i in 1:(nz - 1)]
+        inl_q = [(vid(1, j, k), vid(1, j + 1, k), vid(1, j + 1, k + 1), vid(1, j, k + 1))
+                 for k in 1:(nr - 1) for j in 1:(nt - 1)]
+        out_q = [(vid(nz, j, k), vid(nz, j + 1, k), vid(nz, j + 1, k + 1), vid(nz, j, k + 1))
+                 for k in 1:(nr - 1) for j in 1:(nt - 1)]
+        pl_q = [(vid(i, 1, k), vid(i + 1, 1, k), vid(i + 1, 1, k + 1), vid(i, 1, k + 1))
+                for k in 1:(nr - 1) for i in 1:(nz - 1)]
+        ph_q = [(vid(i, nt, k), vid(i + 1, nt, k), vid(i + 1, nt, k + 1), vid(i, nt, k + 1))
+                for k in 1:(nr - 1) for i in 1:(nz - 1)]
+        jb = div(nt + 1, 2)
+        bl_q = [(vid(i, jb, k), vid(i + 1, jb, k), vid(i + 1, jb, k + 1), vid(i, jb, k + 1))
+                for k in 1:(nr - 1) for i in 3:(nz - 3)]
+        patches = Dict{String, BoundaryPatch}(
+            "hub" => _qp("hub", hub_q),
+            "shroud" => _qp("shroud", shr_q),
+            "inlet" => _qp("inlet", inl_q),
+            "outlet" => _qp("outlet", out_q),
+            "per_low" => _qp("per_low", pl_q),
+            "per_high" => _qp("per_high", ph_q),
+            "blade" => _qp("blade", bl_q)
+        )
+        zone = UnstructuredZone("z_cut", coords, UInt8[], Int[], Int[1], patches)
+        hub_v = sort!(unique!(Int[vid(i, j, 1) for j in 1:nt for i in 1:nz]))
+        shr_v = sort!(unique!(Int[vid(i, j, nr) for j in 1:nt for i in 1:nz]))
+        inl_v = sort!(unique!(Int[vid(1, j, k) for k in 1:nr for j in 1:nt]))
+        out_v = sort!(unique!(Int[vid(nz, j, k) for k in 1:nr for j in 1:nt]))
+        blade_v = sort!(unique!(Int[vid(i, jb, k) for k in 1:nr for i in 3:(nz - 2)]))
+
+        blk2 = create_box_ffd(
+            "m2d_cut", SVector(-0.05, 0.15), SVector(0.65, 0.45), (4, 2); degrees = (2, 1)
+        )
+        plan_cut = build_flowpath_plan(
+            zone, coords, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18,
+            periodic_patch_names = ["per_low", "per_high"]
+        )
+        plan_nocut = build_flowpath_plan(
+            zone, coords, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18
+        )
+        @test length(plan_cut.phase_transport.traces) == 2
+        @test plan_cut.phase_transport.total_len == 2 * nr
+
+        # 1. Exact alpha = 0 identity
+        st0 = FlowpathState(plan_cut)
+        x_id = similar(coords)
+        evaluate_mesh!(x_id, plan_cut, st0, 1:n_pts; threaded = false)
+        @test maximum(abs.(x_id .- coords)) == 0.0
+
+        # 1b. Pure-3D deformation (has_2d_def = false) skips metric phase transport identically
+        x_b_pure = copy(plan_cut.X_blade0)
+        for k in axes(x_b_pure, 2)
+            dth = 0.08 * ((x_b_pure[3, k] / z_len) - 0.5)
+            s, c = sincos(dth)
+            xb, yb = x_b_pure[1, k], x_b_pure[2, k]
+            x_b_pure[1, k] = c * xb - s * yb
+            x_b_pure[2, k] = s * xb + c * yb
+        end
+        st_c3 = FlowpathState(plan_cut)
+        st_n3 = FlowpathState(plan_nocut)
+        update_flowpath_state!(
+            st_c3, plan_cut, plan_cut.cp0_2d, x_b_pure; has_3d_res = true, has_2d_def = false
+        )
+        update_flowpath_state!(
+            st_n3, plan_nocut, plan_nocut.cp0_2d, x_b_pure; has_3d_res = true, has_2d_def = false
+        )
+        x_c3 = similar(coords)
+        x_n3 = similar(coords)
+        evaluate_mesh!(x_c3, plan_cut, st_c3, 1:n_pts; threaded = false)
+        evaluate_mesh!(x_n3, plan_nocut, st_n3, 1:n_pts; threaded = false)
+        @test x_c3 == x_n3
+
+        # Large radial expansion (~3.5x radius at exit) + 3D blade twist
+        cp_def = copy(plan_cut.cp0_2d)
+        for j in axes(cp_def, 3), i in 3:size(cp_def, 2)
+            cp_def[2, i, j] += 0.55 * ((i - 2) / (size(cp_def, 2) - 2))
+        end
+        x_b = copy(plan_cut.X_blade0)
+        for k in axes(x_b, 2)
+            dth = 0.08 * ((x_b[3, k] / z_len) - 0.5)
+            s, c = sincos(dth)
+            xb, yb = x_b[1, k], x_b[2, k]
+            x_b[1, k] = c * xb - s * yb
+            x_b[2, k] = s * xb + c * yb
+        end
+        st_c = FlowpathState(plan_cut)
+        st_n = FlowpathState(plan_nocut)
+        update_flowpath_state!(st_c, plan_cut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        update_flowpath_state!(st_n, plan_nocut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        x_c = similar(coords)
+        x_n = similar(coords)
+        evaluate_mesh!(x_c, plan_cut, st_c, 1:n_pts; threaded = false)
+        evaluate_mesh!(x_n, plan_nocut, st_n, 1:n_pts; threaded = false)
+
+        # 2. Zero blade displacement relative to uncorrected Stage 1
+        @test maximum(abs.(x_c[:, blade_v] .- x_n[:, blade_v])) == 0.0
+
+        # 3. Exact rotational periodicity on inlet & outlet
+        cp_p, sp_p = cos(dth_pitch), sin(dth_pitch)
+        R_p = SMatrix{3, 3, Float64}(cp_p, sp_p, 0.0, -sp_p, cp_p, 0.0, 0.0, 0.0, 1.0)
+        for i in (1, nz), k in 1:nr
+            p_lo = SVector(x_c[1, vid(i, 1, k)], x_c[2, vid(i, 1, k)], x_c[3, vid(i, 1, k)])
+            p_hi = SVector(x_c[1, vid(i, nt, k)], x_c[2, vid(i, nt, k)], x_c[3, vid(i, nt, k)])
+            @test norm(p_hi - R_p * p_lo) < 1.0e-12
+        end
+
+        # 4. Bitwise Preview == Volume parity on outlet subset
+        x_sub = Matrix{Float64}(undef, 3, length(out_v))
+        evaluate_mesh!(x_sub, plan_cut, st_c, out_v; threaded = false)
+        @test x_sub == x_c[:, out_v]
+
+        # 5. Significant outlet skew reduction vs uncorrected
+        function _max_quad_dev(M, quads)
+            md = 0.0
+            for q in quads, kk in 1:4
+                p0 = SVector(M[1, q[kk]], M[2, q[kk]], M[3, q[kk]])
+                p1 = SVector(M[1, q[mod1(kk + 1, 4)]], M[2, q[mod1(kk + 1, 4)]], M[3, q[mod1(kk + 1, 4)]])
+                p2 = SVector(M[1, q[mod1(kk - 1, 4)]], M[2, q[mod1(kk - 1, 4)]], M[3, q[mod1(kk - 1, 4)]])
+                e1 = p1 - p0
+                e2 = p2 - p0
+                md = max(md, abs(acosd(clamp(dot(e1 / norm(e1), e2 / norm(e2)), -1.0, 1.0)) - 90.0))
+            end
+            return md
+        end
+        dev0 = _max_quad_dev(coords, out_q)
+        dev_n = _max_quad_dev(x_n, out_q)
+        dev_c = _max_quad_dev(x_c, out_q)
+        @test dev_n > dev0 + 3.0
+        @test dev_c < dev0 + 1.0
+
+        # 6. Exact Enzyme Forward & Reverse AD matching central FD
+        vol_idx = 1:n_pts
+        dcp2 = zeros(size(cp_def))
+        for j in axes(dcp2, 3), i in axes(dcp2, 2)
+            dcp2[1, i, j] = 0.02 * sin(0.7 * i + 0.3 * j)
+            dcp2[2, i, j] = 0.03 * cos(0.5 * i - 0.9 * j)
+        end
+        dc_psi = [0.01 * sin(0.4 * i) for i in eachindex(st_c.c_psi)]
+        dQs = [0.005 * cos(0.3 * a + 0.2 * b) for a in 1:3, b in axes(st_c.Q_surf_res, 2)]
+        dbs = [SVector(0.002 * sin(0.5 * i), 0.003 * cos(0.4 * i), 0.001 * sin(0.7 * i))
+               for i in eachindex(st_c.b_surf_res)]
+        dbt = [SVector(0.001 * cos(0.3 * i), 0.002 * sin(0.2 * i), 0.001 * cos(0.6 * i))
+               for i in eachindex(st_c.b_tree_res)]
+        X_fwd = similar(coords)
+        dX_fwd = zeros(size(coords))
+        Q_buf = Matrix{Float64}(undef, 3, n_pts)
+        dQ_buf = zeros(3, n_pts)
+        Enzyme.autodiff(
+            Forward, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(X_fwd, dX_fwd),
+            Duplicated(Q_buf, dQ_buf),
+            Const(plan_cut),
+            Duplicated(copy(cp_def), copy(dcp2)),
+            Duplicated(copy(st_c.c_psi), copy(dc_psi)),
+            Duplicated(copy(st_c.Q_surf_res), copy(dQs)),
+            Duplicated(copy(st_c.b_surf_res), copy(dbs)),
+            Duplicated(copy(st_c.b_tree_res), copy(dbt)),
+            Const(true), Const(true),
+            Const(vol_idx), Const(false), Const(false)
+        )
+        eps_fd = 1.0e-7
+        Xp = similar(coords); Xm = similar(coords)
+        Qp = Matrix{Float64}(undef, 3, n_pts); Qm = Matrix{Float64}(undef, 3, n_pts)
+        MeshAmoeba._evaluate_mesh_kernel!(
+            Xp, Qp, plan_cut, cp_def .+ eps_fd .* dcp2, st_c.c_psi .+ eps_fd .* dc_psi,
+            st_c.Q_surf_res .+ eps_fd .* dQs, st_c.b_surf_res .+ eps_fd .* dbs,
+            st_c.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false, false
+        )
+        MeshAmoeba._evaluate_mesh_kernel!(
+            Xm, Qm, plan_cut, cp_def .- eps_fd .* dcp2, st_c.c_psi .- eps_fd .* dc_psi,
+            st_c.Q_surf_res .- eps_fd .* dQs, st_c.b_surf_res .- eps_fd .* dbs,
+            st_c.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false, false
+        )
+        dX_fd = (Xp .- Xm) ./ (2 * eps_fd)
+        @test norm(dX_fwd .- dX_fd) / max(norm(dX_fd), 1.0e-12) < 1.0e-6
+
+        X_bar = [sin(0.13 * a + 0.29 * b) for a in 1:3, b in 1:n_pts]
+        bar_cp = zeros(size(cp_def))
+        bar_cpsi = zeros(size(st_c.c_psi))
+        bar_Qs = zeros(size(st_c.Q_surf_res))
+        bar_bs = zero.(st_c.b_surf_res)
+        bar_bt = zero.(st_c.b_tree_res)
+        Enzyme.autodiff(
+            Reverse, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(similar(coords), copy(X_bar)),
+            Duplicated(Matrix{Float64}(undef, 3, n_pts), zeros(3, n_pts)),
+            Const(plan_cut),
+            Duplicated(copy(cp_def), bar_cp),
+            Duplicated(copy(st_c.c_psi), bar_cpsi),
+            Duplicated(copy(st_c.Q_surf_res), bar_Qs),
+            Duplicated(copy(st_c.b_surf_res), bar_bs),
+            Duplicated(copy(st_c.b_tree_res), bar_bt),
+            Const(true), Const(true),
+            Const(vol_idx), Const(false), Const(false)
+        )
+        lhs = dot(X_bar, dX_fwd)
+        rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
+              sum(dot(bar_bs[i], dbs[i]) for i in eachindex(bar_bs); init = 0.0) +
+              sum(dot(bar_bt[i], dbt[i]) for i in eachindex(bar_bt); init = 0.0)
+        @test isapprox(lhs, rhs; rtol = 1.0e-10, atol = 1.0e-12)
     end
 end

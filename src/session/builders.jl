@@ -725,6 +725,7 @@ function build_session(
                 zone, zc, ew_patches, mp_patches, cs_cyl
             )
             blk2_here = ffd_2d === nothing ? nothing : ffd_2d.nodes[b2_idx].block
+            per_pnames = String[p.name for p in zc.patches if p.role === :periodic]
             plan = build_flowpath_plan(
                 zone, stage.X_vol0, blk2_here, cs_cyl;
                 blade_verts = blade_v,
@@ -734,7 +735,8 @@ function build_session(
                 inlet_verts = io_v,
                 outlet_verts = Int[],
                 n_blades = n_blades,
-                idw_options = iw_opts
+                idw_options = iw_opts,
+                periodic_patch_names = per_pnames
             )
             flowpath_plans[iz] = plan
             flowpath_states[iz] = FlowpathState(plan)
