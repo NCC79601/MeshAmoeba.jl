@@ -85,6 +85,8 @@ mutable struct NodeRecord
     stage_ref_geom::Vector{Dict{String, Any}}
     stage_zone_transformed::Vector{Bool}
     stage_baseline_coords::Vector{Matrix{Float64}}
+    stage_baseline_quality::Vector{Dict{String, Any}}
+    stage_repair_reports::Vector{Dict{String, Any}}
     stage_obstacles::Vector{ObstacleCache}
     stage_session::Union{Nothing, DeformationSession}
     last_edge_sig::Vector{Tuple{String, String}}
@@ -101,7 +103,8 @@ function NodeRecord(
         "unconnected", "", nothing, SurfaceZoneCache[],
         Vector{Dict{String, Any}}[], Dict{String, Any}[],
         Vector{Float64}[], Dict{String, Any}[], Bool[],
-        Matrix{Float64}[], ObstacleCache[], nothing,
+        Matrix{Float64}[], Dict{String, Any}[], Dict{String, Any}[],
+        ObstacleCache[], nothing,
         Tuple{String, String}[]
     )
 end
@@ -126,6 +129,8 @@ mutable struct GUIState
     obstacles::Vector{ObstacleCache}
     baseline_coords::Vector{Matrix{Float64}}
     zone_transformed::Vector{Bool}
+    baseline_quality::Vector{Dict{String, Any}}
+    repair_reports::Vector{Dict{String, Any}}
     last_constraints::Vector{Dict{String, Any}}
     last_quality::Union{Nothing, Vector{Dict{String, Any}}}
     any_violated::Bool
@@ -147,6 +152,7 @@ function GUIState()
         ReentrantLock(), "", nothing, nothing, Float64[], zeros(Float64, 3, 0),
         zeros(Float64, 2, 0), Vector{Float64}[], Vector{Vector{Float64}}[],
         SurfaceZoneCache[], ObstacleCache[], Matrix{Float64}[], Bool[],
+        Dict{String, Any}[], Dict{String, Any}[],
         Dict{String, Any}[], nothing, false, false, false, false, true,
         Vector{Dict{String, Any}}[], nothing, Dict{String, NodeRecord}(),
         HistorySnapshot[], HistorySnapshot[],
@@ -726,14 +732,46 @@ function _annotate_raw_patches(st::GUIState, iz::Int)::Vector{Dict{String, Any}}
             ) for e in st.raw_patches[iz]]
 end
 
+function _zone_baseline_quality_dict(
+        z::UnstructuredZone{Float64}, iz::Int
+)::Dict{String, Any}
+    q = compute_zone_quality(z)
+    return Dict{String, Any}(
+        "zone_index" => iz,
+        "name" => z.name,
+        "min_scaled_jacobian" => q.min_scaled_jacobian,
+        "min_volume" => q.min_volume,
+        "min_angle_deg" => q.min_angle_deg,
+        "n_inverted" => q.n_inverted,
+        "n_negative_jacobian" => q.n_negative_jacobian,
+        "n_cells" => n_cells(z),
+        "has_invalid_cells" => (q.n_inverted > 0 || q.n_negative_jacobian > 0)
+    )
+end
+
+function _repair_report_dict(rep::BaselineRepairReport)::Dict{String, Any}
+    return Dict{String, Any}(
+        "n_bad_before" => rep.n_bad_cells_before,
+        "n_bad_after" => rep.n_bad_cells_after,
+        "n_moved" => rep.n_moved_verts,
+        "max_disp" => rep.max_disp,
+        "min_sj_before" => rep.min_sj_before,
+        "min_sj_after" => rep.min_sj_after,
+        "all_repaired" => rep.repaired
+    )
+end
+
 function _install_session!(
         st::GUIState,
         cfg::DeformationConfig,
         cfg_path::AbstractString;
         preserve_alpha::Bool = false,
-        preserve_baselines::Bool = false
+        preserve_baselines::Bool = false,
+        override_coords::Union{Nothing, Vector{Matrix{Float64}}} = nothing
 )
-    session = build_session(cfg; method = :tree, threaded = true)
+    session = build_session(
+        cfg; method = :tree, threaded = true, zone_coords = override_coords
+    )
     old_n = length(st.alpha)
     n_z = length(session.mesh.zones)
     st.config_path = isempty(cfg_path) ? st.config_path : abspath(cfg_path)
@@ -760,7 +798,10 @@ function _install_session!(
     if !(preserve_baselines && length(st.baseline_coords) == n_z)
         st.baseline_coords = [copy(z.coords) for z in session.mesh.zones]
         st.zone_transformed = fill(false, n_z)
+        st.repair_reports = Dict{String, Any}[Dict{String, Any}() for _ in 1:n_z]
     end
+    st.baseline_quality = [_zone_baseline_quality_dict(z, iz)
+                           for (iz, z) in enumerate(session.mesh.zones)]
     st.surfaces = [_extract_all_zone_surface(
                        session.mesh.zones[iz], cfg.mesh.zones[iz], session.zone_s2v[iz]
                    )
@@ -835,6 +876,8 @@ function reset_session!(st::GUIState)::Dict{String, Any}
         st.obstacles = ObstacleCache[]
         st.baseline_coords = Matrix{Float64}[]
         st.zone_transformed = Bool[]
+        st.baseline_quality = Dict{String, Any}[]
+        st.repair_reports = Dict{String, Any}[]
         st.last_constraints = Dict{String, Any}[]
         st.last_quality = nothing
         st.any_violated = false
@@ -885,7 +928,8 @@ function _idwarp_dict(iw)
         "bl_weight" => ps.bl_weight,
         "untangle_weight" => ps.untangle_weight,
         "grad_tol" => ps.grad_tol,
-        "max_newton_iter" => ps.max_newton_iter
+        "max_newton_iter" => ps.max_newton_iter,
+        "wall_patches" => copy(ps.wall_patches)
     )
     return Dict{String, Any}(
         "rotation_extractor" => string(iw.rotation_extractor),
@@ -1033,6 +1077,13 @@ function state_dict(st::GUIState)::Dict{String, Any}
                      "transformed" =>
                          iz <= length(st.zone_transformed) ? st.zone_transformed[iz] :
                          false,
+                     "baseline_quality" =>
+                         iz <= length(st.baseline_quality) ? st.baseline_quality[iz] :
+                         nothing,
+                     "repair_report" =>
+                         (iz <= length(st.repair_reports) &&
+                          !isempty(st.repair_reports[iz])) ? st.repair_reports[iz] :
+                         nothing,
                      "periodicity" => _periodicity_dict(cfg.mesh.zones[iz].periodicity),
                      "periodicity_applied" =>
                          !(cfg.mesh.zones[iz].periodicity isa NoPeriodicity) &&

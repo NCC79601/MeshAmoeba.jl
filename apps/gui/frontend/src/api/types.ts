@@ -56,6 +56,29 @@ export interface PostSmoothingInfo {
   untangle_weight: number;
   grad_tol: number;
   max_newton_iter: number;
+  wall_patches?: string[];
+}
+
+export interface BaselineQualityInfo {
+  zone_index: number;
+  name: string;
+  min_scaled_jacobian: number;
+  min_volume: number;
+  min_angle_deg: number;
+  n_inverted: number;
+  n_negative_jacobian: number;
+  n_cells: number;
+  has_invalid_cells: boolean;
+}
+
+export interface BaselineRepairReportInfo {
+  n_bad_before: number;
+  n_bad_after: number;
+  n_moved: number;
+  max_disp: number;
+  min_sj_before: number;
+  min_sj_after: number;
+  all_repaired: boolean;
 }
 
 export interface IDWarpInfo {
@@ -112,6 +135,8 @@ export interface ZoneInfo {
   raw_patches?: RawPatchInfo[];
   source_path?: string;
   transformed?: boolean;
+  baseline_quality?: BaselineQualityInfo | null;
+  repair_report?: BaselineRepairReportInfo | null;
   periodicity?: PeriodicityInfo;
   periodicity_applied?: boolean;
   symmetry_planes?: SymmetryPlaneInfo[];

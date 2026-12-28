@@ -1355,6 +1355,39 @@ export function App() {
     }
   };
 
+  const handleRepairBaseline = async () => {
+    await flushPendingWorkflowSave();
+    setBusy(true);
+    const nodeId = activeTab.nodeId;
+    try {
+      const next = await api.repairBaselineMesh(nodeId);
+      await applyNodeOrGlobalMutationResult(next, nodeId, false);
+      if (nodeId) {
+        recordStep("Repair baseline mesh", "nodeAction", nodeId, {
+          action: "repair_baseline"
+        });
+      }
+      const stillInvalid = next.zones.some((z) => z.baseline_quality?.has_invalid_cells);
+      if (stillInvalid) {
+        notify(
+          "warning",
+          "Baseline Repair Incomplete",
+          "Some cells remain invalid after interior vertex adjustment."
+        );
+      } else {
+        notify(
+          "success",
+          "Baseline Repaired",
+          "All invalid baseline cells resolved with boundary vertices held fixed."
+        );
+      }
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRenameZone = async (zoneIndex: number, newName: string): Promise<boolean> => {
     const nodeId = activeTab.nodeId;
     if (!nodeId) return false;
@@ -2335,6 +2368,7 @@ export function App() {
           onFitView={handleFitView}
           onSelectPatch={(sel) => dispatch({ type: "SET_ACTIVE_PATCH_SELECTION", selection: sel })}
           onImportMesh={(p) => void handleImportMesh(p)}
+          onRepairBaseline={() => void handleRepairBaseline()}
           onClearMesh={() =>
             activeTab.nodeId
               ? void handleResetNode(activeTab.nodeId, activeTab.title)

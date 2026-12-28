@@ -3822,4 +3822,157 @@ end
             @test occursin("MISSING_RAW_PATCH", d_asm["status_message"])
         end
     end
+
+    @testset "Baseline Quality Warning, Explicit Repair & wall_patches" begin
+        mktempdir() do tmp
+            src_cgns = normpath(
+                joinpath(@__DIR__, "..", "..", "..", "..", "examples",
+                "SimpleEllipsoid", "meshes", "SimpleEllipsoid_mesh.cgns")
+            )
+            m = read_mesh(CGNSReader(), src_cgns)
+            z = m.zones[1]
+            nv = n_nodes(z)
+            is_bnd = falses(nv)
+            for (_, p) in z.patches
+                for v in p.face_nodes
+                    1 <= v <= nv && (is_bnd[v] = true)
+                end
+            end
+            # Pick one strictly interior vertex adjacent to a cell and invert it cleanly
+            # by moving it just past the centroid of its first incident cell's opposite face.
+            bad_v = 0
+            for c in 1:n_cells(z)
+                cv = cell_vertices(z, c)
+                int_vs = [v for v in cv if !is_bnd[v]]
+                if !isempty(int_vs) && length(cv) == 4
+                    v0 = int_vs[1]
+                    others = [v for v in cv if v != v0]
+                    fc = sum(z.coords[:, w] for w in others) / length(others)
+                    vec = fc - z.coords[:, v0]
+                    z.coords[:, v0] = fc + 0.05 .* vec
+                    bad_v = v0
+                    break
+                end
+            end
+            if bad_v == 0
+                for c in 1:n_cells(z)
+                    cv = cell_vertices(z, c)
+                    int_vs = [v for v in cv if !is_bnd[v]]
+                    if !isempty(int_vs)
+                        v0 = int_vs[1]
+                        others = [v for v in cv if v != v0]
+                        fc = sum(z.coords[:, w] for w in others) / length(others)
+                        z.coords[:, v0] = fc + 0.05 .* (fc - z.coords[:, v0])
+                        bad_v = v0
+                        break
+                    end
+                end
+            end
+            @test bad_v > 0
+            q_bad = compute_zone_quality(z)
+            @test q_bad.n_inverted > 0 || q_bad.n_negative_jacobian > 0
+
+            bad_cgns = joinpath(tmp, "bad_baseline.cgns")
+            write_mesh(CGNSOverwriteWriter(), bad_cgns, m; src_path = src_cgns)
+
+            st = GUIState()
+            st.workflow = Dict{String, Any}(
+                "version" => 1,
+                "edge_style" => "bezier",
+                "nodes" => Any[
+                    Dict{String, Any}(
+                        "id" => "import_1",
+                        "type" => "import_mesh",
+                        "position" => Dict("x" => 0, "y" => 0),
+                        "data" => Dict{String, Any}(
+                            "label" => "Import",
+                            "nodeType" => "import_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict{String, Any}(
+                                "path" => bad_cgns,
+                                "unit" => "m"
+                            )
+                        )
+                    ),
+                    Dict{String, Any}(
+                        "id" => "deform_1",
+                        "type" => "deform_mesh",
+                        "position" => Dict("x" => 300, "y" => 0),
+                        "data" => Dict{String, Any}(
+                            "label" => "Deform",
+                            "nodeType" => "deform_mesh",
+                            "phase" => "3A",
+                            "spec" => Dict{String, Any}()
+                        )
+                    )
+                ],
+                "edges" => Any[
+                    Dict{String, Any}(
+                        "id" => "e1",
+                        "source" => "import_1",
+                        "sourceHandle" => "mesh-out",
+                        "target" => "deform_1",
+                        "targetHandle" => "mesh-in",
+                        "data" => Dict{String, Any}("portKind" => "mesh")
+                    )
+                ]
+            )
+            d_warn = update_node!(st, "import_1")
+            @test d_warn["node_status"] == "warning"
+            bq0 = d_warn["zones"][1]["baseline_quality"]
+            @test bq0["has_invalid_cells"] == true
+            @test (bq0["n_inverted"] > 0 || bq0["n_negative_jacobian"] > 0)
+            @test d_warn["zones"][1]["n_cells"] == n_cells(z)
+            @test d_warn["zones"][1]["n_nodes"] == n_nodes(z)
+
+            # Capture original boundary coordinates before explicit repair.
+            orig_bnd = Dict{Int, Vector{Float64}}()
+            for v in 1:nv
+                is_bnd[v] && (orig_bnd[v] = copy(z.coords[:, v]))
+            end
+
+            d_rep = MeshAmoebaGUI.handle_node_action!(
+                st, "import_1", Dict{String, Any}("action" => "repair_baseline")
+            )
+            @test d_rep["node_status"] == "ready"
+            bq1 = d_rep["zones"][1]["baseline_quality"]
+            @test bq1["has_invalid_cells"] == false
+            @test bq1["n_inverted"] == 0
+            @test bq1["n_negative_jacobian"] == 0
+            rr = d_rep["zones"][1]["repair_report"]
+            @test rr !== nothing
+            @test rr["n_moved"] >= 1
+            @test rr["n_bad_after"] == 0
+
+            # Verify boundary vertices strictly unchanged after repair.
+            rep_coords = st.node_records["import_1"].stage_baseline_coords[1]
+            for (v, xyz) in orig_bnd
+                @test rep_coords[:, v] == xyz
+            end
+
+            # Verify explicit wall_patches config persists through handle_config_sections!
+            # and repaired coords propagate cleanly into deform_mesh with post-smoothing enabled.
+            zname = d_rep["zones"][1]["name"]
+            d_def = update_node!(st, "deform_1")
+            @test d_def["node_status"] == "ready"
+            d_iw = MeshAmoebaGUI.handle_config_sections!(
+                st,
+                Dict{String, Any}(
+                    "section" => "idwarp",
+                    "data" => Dict{String, Any}(
+                        "rotation_extractor" => "procrustes",
+                        "post_smoothing" => Dict{String, Any}(
+                            "enabled" => true,
+                            "wall_patches" => String["$(zname):ELLIPSOID_2D"]
+                        )
+                    )
+                )
+            )
+            @test d_iw["idwarp"]["post_smoothing"]["enabled"] == true
+            @test d_iw["idwarp"]["post_smoothing"]["wall_patches"] ==
+                  String["$(zname):ELLIPSOID_2D"]
+            @test st.session.post_smoothing_plans[1] !== nothing
+            @test st.baseline_quality[1]["has_invalid_cells"] == false
+        end
+    end
 end

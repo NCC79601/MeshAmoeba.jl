@@ -126,6 +126,19 @@ function _route_api(
             return _json_resp(200, handle_node_action!(st, String(body["node_id"]), body), origin)
         end
         return _json_resp(200, handle_mesh_import!(st, body), origin)
+    elseif method == "POST" && path == "/api/mesh/repair-baseline"
+        if haskey(body, "node_id") && body["node_id"] !== nothing &&
+           !isempty(String(body["node_id"]))
+            return _json_resp(
+                200,
+                handle_node_action!(
+                    st, String(body["node_id"]),
+                    Dict{String, Any}("action" => "repair_baseline")
+                ),
+                origin
+            )
+        end
+        return _json_resp(200, handle_mesh_repair_baseline!(st), origin)
     elseif method == "POST" && path == "/api/mesh/transform"
         if haskey(body, "node_id") && body["node_id"] !== nothing &&
            !isempty(String(body["node_id"]))

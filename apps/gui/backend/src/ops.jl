@@ -793,9 +793,9 @@ function _commit_validated_config!(
     _install_session!(
         st, new_cfg, "";
         preserve_alpha = preserve_alpha,
-        preserve_baselines = preserve_baselines
+        preserve_baselines = preserve_baselines,
+        override_coords = saved_vol0
     )
-    saved_vol0 !== nothing && _rebuild_session_with_coords!(st, saved_vol0)
     restored_cp = false
     if saved_cp_deltas !== nothing && size(st.cp_deltas) == size(saved_cp_deltas)
         copyto!(st.cp_deltas, saved_cp_deltas)

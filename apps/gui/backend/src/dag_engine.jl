@@ -272,6 +272,8 @@ function _clear_record_stage!(rec::NodeRecord)
     rec.stage_ref_geom = Dict{String, Any}[]
     rec.stage_zone_transformed = Bool[]
     rec.stage_baseline_coords = Matrix{Float64}[]
+    rec.stage_baseline_quality = Dict{String, Any}[]
+    rec.stage_repair_reports = Dict{String, Any}[]
     rec.stage_obstacles = ObstacleCache[]
     rec.stage_session = nothing
     return nothing
@@ -644,11 +646,23 @@ function _eval_import_node!(rec::NodeRecord)
     surfs = SurfaceZoneCache[]
     raws = Vector{Dict{String, Any}}[]
     bcoords = Matrix{Float64}[]
+    bqual = Dict{String, Any}[]
+    rreps = Dict{String, Any}[]
+    ztx = Bool[]
     taken = String[]
+    do_repair = Bool(get(rec.spec, "repair_baseline", false))
     for (zi, z) in enumerate(mesh.zones)
         zname = (!isempty(z_override) && zi == 1) ? String(z_override) : z.name
         zname in taken && (zname = _next_unique_name(zname, taken))
         push!(taken, zname)
+        q0 = compute_zone_quality(z)
+        repaired_here = false
+        rep_d = Dict{String, Any}()
+        if do_repair && (q0.n_inverted > 0 || q0.n_negative_jacobian > 0)
+            rep = repair_baseline_mesh!(z)
+            rep_d = _repair_report_dict(rep)
+            repaired_here = rep.n_moved_verts > 0
+        end
         pnames = sort!(collect(keys(z.patches)))
         patches = PatchConfig[PatchConfig(pn, String[pn], :free, "") for pn in pnames]
         zc = MeshZoneConfig(
@@ -662,6 +676,9 @@ function _eval_import_node!(rec::NodeRecord)
         push!(surfs, _extract_all_zone_surface(z_view, zc, Int[]))
         push!(raws, _raw_patch_entries(z))
         push!(bcoords, copy(z.coords))
+        push!(bqual, _zone_baseline_quality_dict(z_view, zi))
+        push!(rreps, rep_d)
+        push!(ztx, repaired_here)
     end
     stem = splitext(basename(p_abs))[1]
     out_cfg = OutputConfig(
@@ -677,12 +694,23 @@ function _eval_import_node!(rec::NodeRecord)
     rec.stage_surfaces = surfs
     rec.stage_raw_patches = raws
     rec.stage_baseline_coords = bcoords
-    rec.stage_zone_transformed = fill(false, length(zones_cfg))
+    rec.stage_baseline_quality = bqual
+    rec.stage_repair_reports = rreps
+    rec.stage_zone_transformed = ztx
     rec.stage_ffd_blocks = Dict{String, Any}[]
     rec.stage_cp_coords = Vector{Float64}[]
     rec.stage_ref_geom = Dict{String, Any}[]
-    rec.status = "ready"
-    rec.status_message = "$(length(zones_cfg)) zone(s) loaded"
+    has_invalid = any(q -> Bool(get(q, "has_invalid_cells", false)), bqual)
+    if has_invalid
+        rec.status = "warning"
+        rec.status_message = "$(length(zones_cfg)) zone(s) loaded — invalid baseline cells detected (repair recommended)"
+    elseif do_repair && any(ztx)
+        rec.status = "ready"
+        rec.status_message = "$(length(zones_cfg)) zone(s) loaded (baseline repaired)"
+    else
+        rec.status = "ready"
+        rec.status_message = "$(length(zones_cfg)) zone(s) loaded"
+    end
     return nothing
 end
 
@@ -710,6 +738,8 @@ function _eval_assembly_node!(st::GUIState, rec::NodeRecord)
     surfs = SurfaceZoneCache[]
     raws = Vector{Dict{String, Any}}[]
     bcoords = Matrix{Float64}[]
+    bqual = Dict{String, Any}[]
+    rreps = Dict{String, Any}[]
     ztx = Bool[]
     taken = String[]
     first_cfg = nothing
@@ -754,6 +784,17 @@ function _eval_assembly_node!(st::GUIState, rec::NodeRecord)
                 iz <= length(urec.stage_baseline_coords) ?
                 copy(urec.stage_baseline_coords[iz]) : Matrix{Float64}(undef, 3, 0)
             )
+            if iz <= length(urec.stage_baseline_quality)
+                qd = deepcopy(urec.stage_baseline_quality[iz])
+                qd["zone_index"] = new_idx
+                qd["name"] = zname
+                push!(bqual, qd)
+            end
+            push!(
+                rreps,
+                iz <= length(urec.stage_repair_reports) ?
+                deepcopy(urec.stage_repair_reports[iz]) : Dict{String, Any}()
+            )
             push!(
                 ztx,
                 iz <= length(urec.stage_zone_transformed) ?
@@ -776,6 +817,8 @@ function _eval_assembly_node!(st::GUIState, rec::NodeRecord)
     rec.stage_surfaces = surfs
     rec.stage_raw_patches = raws
     rec.stage_baseline_coords = bcoords
+    rec.stage_baseline_quality = bqual
+    rec.stage_repair_reports = rreps
     rec.stage_zone_transformed = ztx
     rec.stage_ffd_blocks = Dict{String, Any}[]
     rec.stage_cp_coords = Vector{Float64}[]
@@ -871,6 +914,8 @@ function _eval_patch_rename_node!(st::GUIState, rec::NodeRecord)
     rec.stage_surfaces = new_surfs
     rec.stage_raw_patches = new_raws
     rec.stage_baseline_coords = [copy(m) for m in urec.stage_baseline_coords]
+    rec.stage_baseline_quality = deepcopy(urec.stage_baseline_quality)
+    rec.stage_repair_reports = deepcopy(urec.stage_repair_reports)
     rec.stage_zone_transformed = copy(urec.stage_zone_transformed)
     rec.stage_ffd_blocks = Dict{String, Any}[]
     rec.stage_cp_coords = Vector{Float64}[]
@@ -1323,6 +1368,8 @@ function _seed_node_specs_from_config!(st::GUIState)
             rec.stage_surfaces = [_copy_surface_cache(s) for s in st.surfaces]
             rec.stage_raw_patches = deepcopy(st.raw_patches)
             rec.stage_baseline_coords = [copy(m) for m in st.baseline_coords]
+            rec.stage_baseline_quality = deepcopy(st.baseline_quality)
+            rec.stage_repair_reports = deepcopy(st.repair_reports)
             rec.stage_zone_transformed = copy(st.zone_transformed)
             rec.stage_ffd_blocks = _ffd_blocks_dict(st)
             rec.stage_cp_coords = deepcopy(st.cp_coords)
@@ -1343,6 +1390,8 @@ function _copy_upstream_mesh!(rec::NodeRecord, urec::NodeRecord)
     rec.stage_surfaces = [_copy_surface_cache(s) for s in urec.stage_surfaces]
     rec.stage_raw_patches = deepcopy(urec.stage_raw_patches)
     rec.stage_baseline_coords = [copy(m) for m in urec.stage_baseline_coords]
+    rec.stage_baseline_quality = deepcopy(urec.stage_baseline_quality)
+    rec.stage_repair_reports = deepcopy(urec.stage_repair_reports)
     rec.stage_zone_transformed = copy(urec.stage_zone_transformed)
     rec.stage_ffd_blocks = deepcopy(urec.stage_ffd_blocks)
     rec.stage_cp_coords = deepcopy(urec.stage_cp_coords)
@@ -1813,9 +1862,12 @@ function _evaluate_node!(st::GUIState, nid::String)
             full_cfg = rec.stage_config
             saved_cp3 = copy(st.cp_deltas)
             saved_cp2 = copy(st.cp_deltas_2d)
+            override_coords = (any(rec.stage_zone_transformed) &&
+                               !isempty(rec.stage_baseline_coords)) ?
+                              [copy(m) for m in rec.stage_baseline_coords] : nothing
             _install_session!(st, full_cfg, ""; preserve_alpha = true,
-                preserve_baselines = false)
-            if any(rec.stage_zone_transformed) &&
+                preserve_baselines = false, override_coords = override_coords)
+            if override_coords !== nothing &&
                length(rec.stage_baseline_coords) == length(st.session.mesh.zones) &&
                all(
                    i -> size(rec.stage_baseline_coords[i]) ==
@@ -1823,9 +1875,7 @@ function _evaluate_node!(st::GUIState, nid::String)
                    eachindex(st.session.mesh.zones))
                 st.baseline_coords = [copy(m) for m in rec.stage_baseline_coords]
                 st.zone_transformed = copy(rec.stage_zone_transformed)
-                _rebuild_session_with_coords!(
-                    st, [copy(m) for m in rec.stage_baseline_coords]
-                )
+                st.repair_reports = deepcopy(rec.stage_repair_reports)
             end
             restored_cp = false
             if size(st.cp_deltas) == size(saved_cp3) && any(!iszero, saved_cp3)
@@ -1975,8 +2025,17 @@ function node_state_dict(st::GUIState, nid::AbstractString)::Dict{String, Any}
                            "overlaps" => e["overlaps"],
                            "owned_by" => get(owner_map, e["name"], "")
                        ) for e in raw_z]
-            n_v = iz <= length(rec.stage_surfaces) ?
-                  size(rec.stage_surfaces[iz].verts0, 2) : 0
+            n_v = (iz <= length(rec.stage_baseline_coords) &&
+                   size(rec.stage_baseline_coords[iz], 2) > 0) ?
+                  size(rec.stage_baseline_coords[iz], 2) :
+                  (iz <= length(rec.stage_surfaces) ?
+                   size(rec.stage_surfaces[iz].verts0, 2) : 0)
+            bq_here = iz <= length(rec.stage_baseline_quality) ?
+                      rec.stage_baseline_quality[iz] : nothing
+            rr_here = (iz <= length(rec.stage_repair_reports) &&
+                       !isempty(rec.stage_repair_reports[iz])) ?
+                      rec.stage_repair_reports[iz] : nothing
+            n_c = bq_here !== nothing ? Int(get(bq_here, "n_cells", 0)) : 0
             sc_faces = Dict{String, Int}()
             if iz <= length(rec.stage_surfaces)
                 for pm in rec.stage_surfaces[iz].patches
@@ -1991,11 +2050,13 @@ function node_state_dict(st::GUIState, nid::AbstractString)::Dict{String, Any}
                     "zone_index" => iz,
                     "name" => zc.name,
                     "n_nodes" => n_v,
-                    "n_cells" => 0,
+                    "n_cells" => n_c,
                     "source_path" => zc.mesh_file,
                     "transformed" =>
                         iz <= length(rec.stage_zone_transformed) ?
                         rec.stage_zone_transformed[iz] : false,
+                    "baseline_quality" => bq_here,
+                    "repair_report" => rr_here,
                     "periodicity" => _periodicity_dict(zc.periodicity),
                     "periodicity_applied" =>
                         !(zc.periodicity isa NoPeriodicity) &&
@@ -2315,10 +2376,13 @@ function handle_node_action!(
             pushed_undo = true
         end
         if rec.kind == "import_mesh"
-            if haskey(body, "path") || haskey(body, "paths")
+            if act == "repair_baseline"
+                rec.spec["repair_baseline"] = true
+            elseif haskey(body, "path") || haskey(body, "paths")
                 p = haskey(body, "path") ? String(body["path"]) :
                     String(body["paths"][1])
                 rec.spec["path"] = p
+                delete!(rec.spec, "repair_baseline")
                 haskey(body, "unit") && (rec.spec["unit"] = String(body["unit"]))
                 haskey(body, "zone_name") &&
                     (rec.spec["zone_name"] = String(body["zone_name"]))

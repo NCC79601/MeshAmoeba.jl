@@ -67,11 +67,12 @@ export const DEFAULT_POST_SMOOTHING: PostSmoothingInfo = {
   bl_weight: 1.0,
   untangle_weight: 100.0,
   grad_tol: 1e-8,
-  max_newton_iter: 50
+  max_newton_iter: 50,
+  wall_patches: []
 };
 
 export function normalizePostSmoothing(raw?: Partial<PostSmoothingInfo> | null): PostSmoothingInfo {
-  const base = { ...DEFAULT_POST_SMOOTHING };
+  const base = { ...DEFAULT_POST_SMOOTHING, wall_patches: [] };
   if (!raw) return base;
   const targetSj =
     typeof raw.target_scaled_jacobian === "number" && Number.isFinite(raw.target_scaled_jacobian)
@@ -93,13 +94,26 @@ export function normalizePostSmoothing(raw?: Partial<PostSmoothingInfo> | null):
     typeof raw.max_newton_iter === "number" && Number.isFinite(raw.max_newton_iter)
       ? Math.max(1, Math.round(raw.max_newton_iter))
       : base.max_newton_iter;
+  const wallPatches: string[] = [];
+  if (Array.isArray(raw.wall_patches)) {
+    const seen = new Set<string>();
+    for (const item of raw.wall_patches) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        wallPatches.push(trimmed);
+      }
+    }
+  }
   return {
     enabled: Boolean(raw.enabled),
     target_scaled_jacobian: targetSj,
     bl_weight: blWeight,
     untangle_weight: untangleWeight,
     grad_tol: gradTol,
-    max_newton_iter: maxNewtonIter
+    max_newton_iter: maxNewtonIter,
+    wall_patches: wallPatches
   };
 }
 
@@ -789,7 +803,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 }}
               />
             </div>
-            <div className="field-row" style={{ marginBottom: 0 }}>
+            <div className="field-row" style={{ marginBottom: 4 }}>
               <span className="field-label">Max Newton Iters</span>
               <input
                 className="cad-input"
@@ -803,6 +817,45 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                   setPs({ max_newton_iter: intNum(e.target.value, ps.max_newton_iter, 1) })
                 }
               />
+            </div>
+            <div className="field-stack" style={{ marginTop: 6 }}>
+              <span className="field-label">Wall Patches (optional)</span>
+              <div className="hint-text" style={{ marginTop: -2, marginBottom: 4 }}>
+                Leave all unchecked to infer wall patches automatically.
+              </div>
+              <div
+                style={{
+                  maxHeight: 132,
+                  overflowY: "auto",
+                  border: "1px solid var(--cad-border)",
+                  borderRadius: 4,
+                  padding: "4px 6px",
+                  background: "var(--cad-bg-surface-alt)"
+                }}
+              >
+                {app.zones.flatMap((z) =>
+                  z.patches
+                    .filter((p) => p.role !== "periodic" && p.role !== "internal")
+                    .map((p) => {
+                      const spec = `${z.name}:${p.name}`;
+                      const cur = ps.wall_patches ?? [];
+                      const checked = cur.includes(spec) || cur.includes(p.name);
+                      return (
+                        <Checkbox
+                          key={`wp-${spec}`}
+                          size="medium"
+                          label={app.zones.length > 1 ? spec : p.name}
+                          checked={checked}
+                          onChange={(_, d) => {
+                            const next = cur.filter((x) => x !== spec && x !== p.name);
+                            if (d.checked) next.push(spec);
+                            setPs({ wall_patches: next });
+                          }}
+                        />
+                      );
+                    })
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -831,7 +884,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                   bl_weight: ps.bl_weight,
                   untangle_weight: ps.untangle_weight,
                   grad_tol: ps.grad_tol,
-                  max_newton_iter: ps.max_newton_iter
+                  max_newton_iter: ps.max_newton_iter,
+                  wall_patches: ps.wall_patches ?? []
                 }
               }
             })

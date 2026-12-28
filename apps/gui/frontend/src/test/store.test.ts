@@ -1377,7 +1377,8 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       bl_weight: 0,
       untangle_weight: 0,
       grad_tol: 1e-8,
-      max_newton_iter: 1
+      max_newton_iter: 1,
+      wall_patches: []
     });
     expect(
       normalizePostSmoothing({
@@ -1386,7 +1387,8 @@ describe("Round 08 Instant Fix #2 helpers", () => {
         bl_weight: 2.5,
         untangle_weight: 250,
         grad_tol: 1e-9,
-        max_newton_iter: 40
+        max_newton_iter: 40,
+        wall_patches: [" R1:Blade ", "R1:Hub", "R1:Blade", ""]
       })
     ).toEqual({
       enabled: true,
@@ -1394,7 +1396,8 @@ describe("Round 08 Instant Fix #2 helpers", () => {
       bl_weight: 2.5,
       untangle_weight: 250,
       grad_tol: 1e-9,
-      max_newton_iter: 40
+      max_newton_iter: 40,
+      wall_patches: ["R1:Blade", "R1:Hub"]
     });
   });
 

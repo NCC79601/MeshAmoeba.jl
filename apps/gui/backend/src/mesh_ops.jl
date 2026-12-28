@@ -183,8 +183,14 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                                 for p in zc.patches
                                 if (p.role === :periodic || !isempty(p.partner)) &&
                 haskey(zone.patches, p.name)]
+            int_pnames = String[p.name
+                                for p in zc.patches
+                                if p.role === :internal && haskey(zone.patches, p.name)]
             n_blades = zc.periodicity isa RotationalPeriodicityConfig ?
                        zc.periodicity.n_blades : 0
+            explicit_wp = cfg.idwarp !== nothing ?
+                          cfg.idwarp.post_smoothing.wall_patches : String[]
+            resolved_wp = MeshAmoeba._resolve_zone_wall_patches(zone, zc, explicit_wp)
             if flowpath_plans[iz] !== nothing
                 bl_pnames, bl_v, hb_v, sh_v, _ = MeshAmoeba._classify_flowpath_patches(
                     zone, zc, zone_ew_patches[iz], zone_mp_patches[iz],
@@ -193,7 +199,19 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                 sl_pnames = String[pn
                                    for pn in zone_ew_patches[iz]
                                    if haskey(zone.patches, pn)]
-                ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                if !isempty(resolved_wp)
+                    sl_set = Set(sl_pnames)
+                    fx_pnames = String[pn for pn in resolved_wp if !(pn in sl_set)]
+                    sl_pnames = String[pn for pn in resolved_wp if pn in sl_set]
+                    ps_wall_v = Int[]
+                    for pn in resolved_wp
+                        append!(ps_wall_v, zone.patches[pn].face_nodes)
+                    end
+                    sort!(unique!(ps_wall_v))
+                else
+                    fx_pnames = bl_pnames
+                    ps_wall_v = sort!(unique!(vcat(bl_v, hb_v, sh_v)))
+                end
                 slide_surf = MeshAmoeba._mo_slide_surface_from_flowpath(
                     flowpath_plans[iz]::FlowpathPlan{Float64}
                 )
@@ -201,25 +219,34 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                     zone, stage.X_vol0, ps_wall_v;
                     opts = ps_opts,
                     periodic_patch_names = per_pnames,
+                    internal_patch_names = int_pnames,
                     coord_sys = cfg.mesh.coordinate_system,
                     n_blades = n_blades,
-                    fixed_wall_patch_names = bl_pnames,
+                    fixed_wall_patch_names = fx_pnames,
                     slide_patch_names = sl_pnames,
                     slide_surface = slide_surf
                 )
             else
                 w_v = Int[]
-                for p in zc.patches
-                    haskey(zone.patches, p.name) || continue
-                    p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                if !isempty(resolved_wp)
+                    for pn in resolved_wp
+                        append!(w_v, zone.patches[pn].face_nodes)
+                    end
+                else
+                    for p in zc.patches
+                        haskey(zone.patches, p.name) || continue
+                        p.role === :moving && append!(w_v, zone.patches[p.name].face_nodes)
+                    end
                 end
                 ps_wall_v = sort!(unique!(w_v))
                 ps_plans[iz] = build_post_smoothing_plan(
                     zone, stage.X_vol0, ps_wall_v;
                     opts = ps_opts,
                     periodic_patch_names = per_pnames,
+                    internal_patch_names = int_pnames,
                     coord_sys = cfg.mesh.coordinate_system,
-                    n_blades = n_blades
+                    n_blades = n_blades,
+                    fixed_wall_patch_names = resolved_wp
                 )
             end
         end
@@ -250,6 +277,8 @@ function _rebuild_session_with_coords!(st::GUIState, new_coords::Vector{Matrix{F
                        st.session.mesh.zones[iz], cfg.mesh.zones[iz], zone_s2v[iz]
                    )
                    for iz in 1:n_z]
+    st.baseline_quality = [_zone_baseline_quality_dict(z, iz)
+                           for (iz, z) in enumerate(st.session.mesh.zones)]
     st.obstacles = _collect_obstacles(st.session)
     st.last_quality = nothing
     st.volume_stale = false
@@ -329,6 +358,48 @@ function handle_mesh_import!(st::GUIState, body)::Dict{String, Any}
         else
             empty!(st.node_records)
             _clear_history!(st)
+        end
+        state_dict(st)
+    end
+end
+
+function handle_mesh_repair_baseline!(st::GUIState)::Dict{String, Any}
+    return lock(st.lock) do
+        (st.config === nothing || st.session === nothing) &&
+            throw(ArgumentError("No active case loaded."))
+        snap = _capture_history_snapshot(st)
+        n_z = length(st.session.mesh.zones)
+        new_coords = [copy(s.X_vol0) for s in st.session.pipeline.zones]
+        next_transformed = copy(st.zone_transformed)
+        next_reports = length(st.repair_reports) == n_z ?
+                       deepcopy(st.repair_reports) :
+                       Dict{String, Any}[Dict{String, Any}() for _ in 1:n_z]
+        any_moved = false
+        for iz in 1:n_z
+            z_src = st.session.mesh.zones[iz]
+            z_tmp = UnstructuredZone{Float64}(
+                z_src.name, copy(new_coords[iz]), z_src.cell_types,
+                z_src.cell_nodes, z_src.cell_offsets, z_src.patches
+            )
+            q0 = compute_zone_quality(z_tmp)
+            if q0.n_inverted > 0 || q0.n_negative_jacobian > 0
+                rep = repair_baseline_mesh!(z_tmp)
+                copyto!(new_coords[iz], z_tmp.coords)
+                next_reports[iz] = _repair_report_dict(rep)
+                if rep.n_moved_verts > 0
+                    next_transformed[iz] = true
+                    any_moved = true
+                end
+            end
+        end
+        if any_moved
+            st.baseline_coords = [copy(m) for m in new_coords]
+            st.zone_transformed = next_transformed
+            st.repair_reports = next_reports
+            _rebuild_session_with_coords!(st, new_coords)
+            _commit_undo_snapshot!(st, snap)
+        else
+            st.repair_reports = next_reports
         end
         state_dict(st)
     end

@@ -100,6 +100,17 @@ export const api = {
       body: JSON.stringify(body)
     }),
 
+  repairBaselineMesh: (nodeId?: string) =>
+    nodeId
+      ? jsonRequest<AppStatePayload>(`/api/node/${encodeURIComponent(nodeId)}/action`, {
+          method: "POST",
+          body: JSON.stringify({ action: "repair_baseline" })
+        })
+      : jsonRequest<AppStatePayload>("/api/mesh/repair-baseline", {
+          method: "POST",
+          body: JSON.stringify({})
+        }),
+
   transformMesh: (body: {
     zone_indices: number[];
     op: "translate" | "rotate" | "scale" | "reset";
