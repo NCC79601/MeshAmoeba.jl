@@ -449,7 +449,8 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
             zr_max = isempty(rs) ? 0.0 : maximum(rs)
             for pm in sc.patches
                 pname = String(pm["name"])
-                role = String(pm["role"])
+                pkind = String(pm["kind"])
+                pmotion = String(pm["motion"])
                 e_start = Int(get(pm, "edge_start", 0))
                 e_count = Int(get(pm, "edge_count", 0))
                 segs = Vector{Float64}[]
@@ -506,7 +507,8 @@ function compute_flowpath(st::GUIState, body)::Dict{String, Any}
                 pd = Dict{String, Any}(
                     "zone_index" => iz,
                     "name" => pname,
-                    "role" => role,
+                    "kind" => pkind,
+                    "motion" => pmotion,
                     "segments" => segs
                 )
                 push!(patches_out, pd)

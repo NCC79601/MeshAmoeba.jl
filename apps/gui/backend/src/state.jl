@@ -497,7 +497,8 @@ function _extract_all_zone_surface(
         s2v::Vector{Int}
 )::SurfaceZoneCache
     v2s = Dict{Int, Int}(gv => si for (si, gv) in enumerate(s2v))
-    role_map = Dict{String, String}(p.name => string(p.role) for p in zc.patches)
+    kind_map = Dict{String, String}(p.name => string(p.kind) for p in zc.patches)
+    motion_map = Dict{String, String}(p.name => string(p.motion) for p in zc.patches)
     pnames = sort!(collect(keys(zone.patches)))
     node_to_local = Dict{Int, Int}()
     vol_indices = Int[]
@@ -539,7 +540,8 @@ function _extract_all_zone_surface(
             patches_meta,
             Dict{String, Any}(
                 "name" => pname,
-                "role" => get(role_map, pname, "free"),
+                "kind" => get(kind_map, pname, "boundary"),
+                "motion" => get(motion_map, pname, "fixed"),
                 "n_faces" => n_faces(patch),
                 "tri_start" => t_start,
                 "tri_count" => length(tris_list) - t_start,
@@ -928,8 +930,7 @@ function _idwarp_dict(iw)
         "bl_weight" => ps.bl_weight,
         "untangle_weight" => ps.untangle_weight,
         "grad_tol" => ps.grad_tol,
-        "max_newton_iter" => ps.max_newton_iter,
-        "wall_patches" => copy(ps.wall_patches)
+        "max_newton_iter" => ps.max_newton_iter
     )
     return Dict{String, Any}(
         "rotation_extractor" => string(iw.rotation_extractor),
@@ -940,32 +941,48 @@ function _idwarp_dict(iw)
     )
 end
 
-function _turbomachinery_dict(cfg::DeformationConfig)
-    (cfg.ffd === nothing || cfg.ffd.turbomachinery === nothing) && return nothing
-    tc = cfg.ffd.turbomachinery
-    uv_rows = [Float64[tc.mixing_plane_uv[1, j], tc.mixing_plane_uv[2, j]]
-               for j in axes(tc.mixing_plane_uv, 2)]
-    ht_p = hasproperty(tc, :hub_tip_patches) ? copy(tc.hub_tip_patches) : String[]
-    ht_c = hasproperty(tc, :hub_tip_clearance) ? tc.hub_tip_clearance : nothing
-    st_p = hasproperty(tc, :shroud_tip_patches) ? copy(tc.shroud_tip_patches) : String[]
-    st_c = hasproperty(tc, :shroud_tip_clearance) ? tc.shroud_tip_clearance : nothing
-    tc_list = hasproperty(tc, :tip_clearances) ?
-              [Dict{String, Any}(
-                   "endwall" => string(e.endwall),
-                   "clearance" => e.clearance,
-                   "patches" => copy(e.patches)
-               ) for e in tc.tip_clearances] : Dict{String, Any}[]
+function _clearances_dict(z::MeshZoneConfig)::Vector{Dict{String, Any}}
+    return [Dict{String, Any}(
+                "endwall" => string(cl.endwall),
+                "endwall_patch" => cl.endwall_patch,
+                "patches" => copy(cl.patches),
+                "mode" => string(cl.mode),
+                "clearance" => cl.clearance
+            ) for cl in z.clearances]
+end
+
+function _resolved_boundaries_dict(cfg::DeformationConfig)::Dict{String, Any}
+    deforming = String[]
+    sliding = String[]
+    fixed = String[]
+    periodic = String[]
+    symmetry = String[]
+    mixing_plane = String[]
+    internal = String[]
+    walls = String[]
+    for z in cfg.mesh.zones
+        pref = length(cfg.mesh.zones) > 1 ? "$(z.name):" : ""
+        for p in z.patches
+            label = "$(pref)$(p.name)"
+            p.motion === :deform && push!(deforming, label)
+            p.motion === :slide && push!(sliding, label)
+            p.motion === :fixed && push!(fixed, label)
+            p.kind === :periodic && push!(periodic, label)
+            p.kind === :symmetry && push!(symmetry, label)
+            p.kind === :mixing_plane && push!(mixing_plane, label)
+            p.kind === :internal && push!(internal, label)
+            is_wall_patch(p) && push!(walls, label)
+        end
+    end
     return Dict{String, Any}(
-        "tip_clearance" => tc.tip_clearance,
-        "tip_clearance_profile" => copy(tc.tip_clearance_profile),
-        "endwall_patches" => copy(tc.endwall_patches),
-        "mixing_plane_patches" => copy(tc.mixing_plane_patches),
-        "mixing_plane_uv" => uv_rows,
-        "hub_tip_patches" => ht_p,
-        "hub_tip_clearance" => ht_c,
-        "shroud_tip_patches" => st_p,
-        "shroud_tip_clearance" => st_c,
-        "tip_clearances" => tc_list
+        "deforming" => deforming,
+        "sliding" => sliding,
+        "fixed" => fixed,
+        "periodic" => periodic,
+        "symmetry" => symmetry,
+        "mixing_plane" => mixing_plane,
+        "internal" => internal,
+        "walls" => walls
     )
 end
 
@@ -1033,9 +1050,10 @@ function _ffd_blocks_dict(st::GUIState)::Vector{Dict{String, Any}}
                 "degrees" => copy(b.degrees),
                 "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
-                "target_zones" => copy(b.target_zones),
-                "target_patches" => copy(b.target_patches),
-                "container_only" => b.container_only,
+                "bind" => Dict{String, Any}(
+                    "kind" => string(b.bind.kind),
+                    "targets" => copy(b.bind.targets)
+                ),
                 "cp_coords0" => cp0, "cp_coords" => cpd, "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
             )
@@ -1050,7 +1068,12 @@ function _empty_state_dict()::Dict{String, Any}
         "metadata" => Dict("name" => "empty", "description" => ""),
         "coordinate_system" => _coord_sys_dict(CartesianCoordSystem()),
         "zones" => [], "ref_geom" => [], "ffd" => nothing, "ffd_blocks" => [],
-        "turbomachinery" => nothing, "design_variables" => [],
+        "design_variables" => [],
+        "resolved_boundaries" => Dict{String, Any}(
+            "deforming" => String[], "sliding" => String[], "fixed" => String[],
+            "periodic" => String[], "symmetry" => String[],
+            "mixing_plane" => String[], "internal" => String[], "walls" => String[]
+        ),
         "surface_constraints" => [], "constraints" => [], "obstacles" => [],
         "idwarp" => nothing, "output" => nothing, "last_quality" => nothing,
         "any_violated" => false, "constraints_stale" => false,
@@ -1087,8 +1110,9 @@ function state_dict(st::GUIState)::Dict{String, Any}
                      "periodicity" => _periodicity_dict(cfg.mesh.zones[iz].periodicity),
                      "periodicity_applied" =>
                          !(cfg.mesh.zones[iz].periodicity isa NoPeriodicity) &&
-                         any(p -> p.role === :periodic && !isempty(p.partner),
+                         any(p -> p.kind === :periodic && !isempty(p.partner),
                              cfg.mesh.zones[iz].patches),
+                     "clearances" => _clearances_dict(cfg.mesh.zones[iz]),
                      "symmetry_planes" => [Dict{String, Any}(
                           "name" => sp.name, "origin" => collect(sp.origin),
                           "normal" => collect(sp.normal), "patches" => copy(sp.patches)
@@ -1100,7 +1124,9 @@ function state_dict(st::GUIState)::Dict{String, Any}
                                "include" => copy(a.include_all),
                                "exclude" => copy(a.exclude_any)
                            ) for a in p.cgns_atoms],
-                          "role" => string(p.role), "partner" => p.partner,
+                          "kind" => string(p.kind),
+                          "motion" => string(p.motion),
+                          "partner" => p.partner,
                           "locked" => false,
                           "n_faces" =>
                               haskey(z.patches, p.name) ?
@@ -1184,7 +1210,7 @@ function state_dict(st::GUIState)::Dict{String, Any}
             "coordinate_system" => _coord_sys_dict(cfg.mesh.coordinate_system),
             "zones" => zones, "ref_geom" => ref_geom, "ffd" => _ffd_state_dict(st),
             "ffd_blocks" => _ffd_blocks_dict(st),
-            "turbomachinery" => _turbomachinery_dict(cfg),
+            "resolved_boundaries" => _resolved_boundaries_dict(cfg),
             "design_variables" => dvs, "surface_constraints" => scs,
             "constraints" => c_full, "obstacles" => obs,
             "idwarp" => _idwarp_dict(cfg.idwarp), "output" => _output_dict(cfg.output),
@@ -1194,7 +1220,7 @@ function state_dict(st::GUIState)::Dict{String, Any}
             "volume_solved" => st.volume_solved,
             "preview_idwarp" => st.preview_idwarp,
             "has_moving_patches" => any(
-                any(p -> p.role == :moving, z.patches) for z in cfg.mesh.zones
+                any(p -> p.motion === :deform, z.patches) for z in cfg.mesh.zones
             ),
             "alpha" => copy(st.alpha),
             "n_threads" => Threads.nthreads(),

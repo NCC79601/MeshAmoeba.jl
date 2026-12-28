@@ -7,7 +7,7 @@ function _compute_ffd_default_bounds(st::GUIState)
         zone = sess.mesh.zones[iz]
         x0 = sess.pipeline.zones[iz].X_vol0
         for p in zc.patches
-            p.role == :moving || continue
+            p.motion === :deform || continue
             pname = haskey(zone.patches, p.name) ? p.name : source_patch_name(p)
             haskey(zone.patches, pname) || continue
             for vid in zone.patches[pname].face_nodes
@@ -47,7 +47,7 @@ function _compute_2d_default_bounds(st::GUIState)
             zone = sess.mesh.zones[iz]
             x0 = sess.pipeline.zones[iz].X_vol0
             for p in zc.patches
-                p.role == :moving || continue
+                p.motion === :deform || continue
                 pname = haskey(zone.patches, p.name) ? p.name : source_patch_name(p)
                 haskey(zone.patches, pname) || continue
                 for vid in zone.patches[pname].face_nodes
@@ -123,11 +123,12 @@ function _init_cylindrical_sector_cp(
         sc = surfaces[iz]
         for pm in sc.patches
             pname = String(pm["name"])
-            role = String(pm["role"])
-            role == "internal" && continue
+            pkind = String(get(pm, "kind", ""))
+            pmotion = String(get(pm, "motion", ""))
+            pkind == "internal" && continue
             if !isempty(tp_set)
                 ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
-            elseif role != "moving"
+            elseif pmotion != "deform"
                 continue
             end
             ts_i = Int(pm["tri_start"])
@@ -218,7 +219,7 @@ function _compute_ffd_default_bounds_from_surfaces(
     for (iz, zc) in enumerate(cfg.mesh.zones)
         iz <= length(surfaces) || continue
         sc = surfaces[iz]
-        moving_names = Set{String}(p.name for p in zc.patches if p.role === :moving)
+        moving_names = Set{String}(p.name for p in zc.patches if p.motion === :deform)
         isempty(moving_names) && continue
         for pm in sc.patches
             String(get(pm, "name", "")) in moving_names || continue
@@ -267,7 +268,7 @@ function _compute_2d_default_bounds_from_surfaces(
         for (iz, zc) in enumerate(cfg.mesh.zones)
             iz <= length(surfaces) || continue
             sc = surfaces[iz]
-            moving_names = Set{String}(p.name for p in zc.patches if p.role === :moving)
+            moving_names = Set{String}(p.name for p in zc.patches if p.motion === :deform)
             isempty(moving_names) && continue
             for pm in sc.patches
                 String(get(pm, "name", "")) in moving_names || continue
@@ -331,11 +332,12 @@ function _compute_ffd_target_bounds_from_surfaces(
         sc = surfaces[iz]
         for pm in sc.patches
             pname = String(get(pm, "name", ""))
-            role = String(get(pm, "role", ""))
-            role == "internal" && continue
+            pkind = String(get(pm, "kind", ""))
+            pmotion = String(get(pm, "motion", ""))
+            pkind == "internal" && continue
             if !isempty(tp_set)
                 ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
-            elseif role != "moving"
+            elseif pmotion != "deform"
                 continue
             end
             t0 = Int(get(pm, "tri_start", 0))
@@ -364,12 +366,47 @@ function _compute_ffd_target_bounds_from_surfaces(
     return bmin, bmax
 end
 
-function _parse_container_only(raw, dim::Int)::Bool
-    co = Bool(raw)
-    if co && dim != 3
-        throw(ArgumentError("`container_only: true` is only supported for 3D FFD blocks."))
+function _default_ffd_bind(cfg::DeformationConfig, dim::Int)::FFDBlockBind
+    if dim == 2
+        return FFDBlockBind(:zones, String[z.name for z in cfg.mesh.zones])
     end
-    return co
+    multi = length(cfg.mesh.zones) > 1
+    ps = String[]
+    for z in cfg.mesh.zones, p in z.patches
+        p.motion === :deform && push!(ps, multi ? "$(z.name):$(p.name)" : p.name)
+    end
+    return isempty(ps) ? FFDBlockBind(:container, String[]) : FFDBlockBind(:patches, ps)
+end
+
+function _parse_ffd_bind_payload(
+        body, cfg::DeformationConfig, dim::Int;
+        fallback::Union{Nothing, FFDBlockBind} = nothing
+)::FFDBlockBind
+    if haskey(body, "bind") && body["bind"] !== nothing
+        bd = body["bind"]
+        bd isa AbstractDict || throw(ArgumentError("`bind` must be a mapping."))
+        if haskey(bd, "kind")
+            bk = Symbol(lowercase(strip(String(bd["kind"]))))
+            bk in (:zones, :patches, :container) ||
+                throw(ArgumentError("Invalid `bind.kind`: `:$bk`."))
+            if bk === :container
+                dim == 3 || throw(ArgumentError("`bind.container` is only valid for 3D FFD blocks."))
+                return FFDBlockBind(:container, String[])
+            end
+            raw_t = get(bd, "targets", Any[])
+            ts = String[strip(String(x)) for x in raw_t if !isempty(strip(String(x)))]
+            isempty(ts) && throw(ArgumentError("`bind.targets` must not be empty for `:$bk`."))
+            bk === :zones && dim != 2 &&
+                throw(ArgumentError("`bind.zones` is only valid for 2D FFD blocks."))
+            bk === :patches && dim != 3 &&
+                throw(ArgumentError("`bind.patches` is only valid for 3D FFD blocks."))
+            return FFDBlockBind(bk, unique(ts))
+        end
+        raw_d = Dict{String, Any}(String(k) => v for (k, v) in pairs(bd))
+        return MeshAmoeba._parse_ffd_bind(raw_d, dim, String(get(body, "name", "ffd")), "body")
+    end
+    fallback !== nothing && return fallback
+    return _default_ffd_bind(cfg, dim)
 end
 
 function _build_reinit_block(
@@ -388,14 +425,9 @@ function _build_reinit_block(
     length(degs) == dim || throw(ArgumentError("`degrees` must have $dim entries."))
     cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
          copy(blk.clamped_faces)
-    tz = haskey(body, "target_zones") ?
-         String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
-         copy(blk.target_zones)
-    tp = haskey(body, "target_patches") ?
-         String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
-         copy(blk.target_patches)
-    co = haskey(body, "container_only") ?
-         _parse_container_only(body["container_only"], dim) : blk.container_only
+    bind = _parse_ffd_bind_payload(body, cfg, dim; fallback = blk.bind)
+    tz = bind.kind === :zones ? bind.targets : String[]
+    tp = bind.kind === :patches ? bind.targets : String[]
     parent_in = haskey(body, "parent") ? String(strip(String(body["parent"]))) :
                 old_cpl.parent_name
     mode_in = haskey(body, "nesting_mode") ?
@@ -415,20 +447,19 @@ function _build_reinit_block(
             if cyl_cp !== nothing
                 new_blk = FFDBlockConfig(
                     blk.name, :control_points, 3, cyl_cp[2], cyl_cp[3],
-                    ncp_raw, degs, cf, cyl_cp[1], tz, tp, co
+                    ncp_raw, degs, cf, cyl_cp[1], bind
                 )
                 return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
             end
         end
         new_blk = FFDBlockConfig(
-            blk.name, :box, 3, bmin, bmax, ncp_raw, degs, cf, nothing, tz, tp, co
+            blk.name, :box, 3, bmin, bmax, ncp_raw, degs, cf, nothing, bind
         )
         return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
     else
         bmin, bmax = _compute_2d_default_bounds_from_surfaces(cfg, surfaces)
         new_blk = FFDBlockConfig(
-            blk.name, :meridional_2d, 2, bmin, bmax, ncp_raw, degs, cf, nothing, tz, tp,
-            false
+            blk.name, :meridional_2d, 2, bmin, bmax, ncp_raw, degs, cf, nothing, bind
         )
         return new_blk, NestedCouplingConfig(blk.name, parent_in, mode_in)
     end
@@ -528,7 +559,7 @@ function _insert_ffd_layer_block(
     nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:dim]
     return FFDBlockConfig(
         blk.name, :control_points, dim, nbmin, nbmax, new_ncp, degs, cf, new_arr,
-        copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+        blk.bind
     )
 end
 
@@ -616,7 +647,7 @@ function _delete_ffd_layer_block(
     nbmax = Float64[maximum(@view flat_n[d, :]) for d in 1:dim]
     return FFDBlockConfig(
         blk.name, :control_points, dim, nbmin, nbmax, new_ncp, degs, cf, new_arr,
-        copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+        blk.bind
     )
 end
 
@@ -635,9 +666,10 @@ function _mutate_ffd_config(
         existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
         bname = _opt_name(body, "ffd", existing)
         blk = FFDBlockConfig(
-            bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing
+            bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing,
+            _default_ffd_bind(cfg, 3)
         )
-        ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)], nothing)
+        ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)])
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -687,19 +719,17 @@ function _mutate_ffd_config(
             throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
         cp_arr = if kind === :control_points
             tmp_blk = FFDBlockConfig(
-                bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing
+                bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
+                FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] : String[])
             )
             flat = _block_base_cp_flat(tmp_blk)
             reshape(copy(flat), dim, ncp_raw...)
         else
             nothing
         end
-        tz = haskey(body, "target_zones") ?
-             String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
-             String[]
-        tp = haskey(body, "target_patches") ?
-             String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
-             String[]
+        bind = _parse_ffd_bind_payload(body, cfg, dim)
+        tz = bind.kind === :zones ? bind.targets : String[]
+        tp = bind.kind === :patches ? bind.targets : String[]
         has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
                         any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
         has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
@@ -716,15 +746,13 @@ function _mutate_ffd_config(
             end
         end
         new_blk = FFDBlockConfig(
-            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp,
-            _parse_container_only(get(body, "container_only", false), dim)
+            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
         )
         blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
         cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
-        turbo = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
         push!(blks, new_blk)
         push!(cpls, NestedCouplingConfig(bname, parent_name, mode))
-        ffd_cfg = FFDConfig(blks, cpls, turbo)
+        ffd_cfg = FFDConfig(blks, cpls)
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -774,16 +802,9 @@ function _mutate_ffd_config(
         reset_to_parametric = reset_box || (blk.kind === :control_points && !same_ncp)
         new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
         cp_arr = reset_to_parametric ? nothing : blk.control_points
-        tz = haskey(body, "target_zones") ?
-             String[String(x) for x in body["target_zones"] if !isempty(strip(String(x)))] :
-             copy(blk.target_zones)
-        tp = haskey(body, "target_patches") ?
-             String[String(x) for x in body["target_patches"] if !isempty(strip(String(x)))] :
-             copy(blk.target_patches)
-        co = haskey(body, "container_only") ?
-             _parse_container_only(body["container_only"], dim) : blk.container_only
+        bind = _parse_ffd_bind_payload(body, cfg, dim; fallback = blk.bind)
         blks[bidx] = FFDBlockConfig(
-            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp, co
+            new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
         )
         c_idx = findfirst(c -> c.block_name == old_name, cpls)
         old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -812,7 +833,7 @@ function _mutate_ffd_config(
                     ))
             end
         end
-        ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+        ffd_cfg = FFDConfig(blks, cpls)
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -833,7 +854,7 @@ function _mutate_ffd_config(
         span_idx = Int(get(body, "span_index", 1))
         t_val = Float64(get(body, "t", 0.5))
         blks[bidx] = _insert_ffd_layer_block(blks[bidx], axis, span_idx, t_val)
-        return FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        return FFDConfig(blks, copy(cfg.ffd.couplings))
     elseif action == "delete_layer"
         (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
             throw(ArgumentError("No active FFD block to edit."))
@@ -844,7 +865,7 @@ function _mutate_ffd_config(
         axis = Int(get(body, "axis", 1))
         layer_idx = Int(get(body, "layer_index", 2))
         blks[bidx] = _delete_ffd_layer_block(blks[bidx], axis, layer_idx)
-        return FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        return FFDConfig(blks, copy(cfg.ffd.couplings))
     elseif action == "set_baseline_cp"
         (cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
             throw(ArgumentError("No active FFD block to edit."))
@@ -871,9 +892,9 @@ function _mutate_ffd_config(
         blks[bidx] = FFDBlockConfig(
             blk.name, :control_points, dim, new_bmin, new_bmax,
             copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-            copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+            blk.bind
         )
-        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -897,7 +918,7 @@ function _mutate_ffd_config(
         same_ncp = new_blk.n_cp == blk.n_cp
         blks[bidx] = new_blk
         c_idx === nothing ? push!(cpls, updated_cpl) : (cpls[c_idx] = updated_cpl)
-        ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+        ffd_cfg = FFDConfig(blks, cpls)
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -939,9 +960,9 @@ function _mutate_ffd_config(
         blks[bidx] = FFDBlockConfig(
             blk.name, :control_points, dim, new_bmin, new_bmax,
             copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-            copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+            blk.bind
         )
-        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+        ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
@@ -980,8 +1001,7 @@ function _mutate_ffd_config(
             c -> !(c.block_name in to_remove) && !(c.parent_name in to_remove),
             cfg.ffd.couplings
         )
-        turbo_next = isempty(blks) ? nothing : cfg.ffd.turbomachinery
-        ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls, turbo_next)
+        ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls)
         validate_config(
             DeformationConfig(
             cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
@@ -1014,9 +1034,10 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
             bname = _opt_name(body, "ffd", existing)
             blk = FFDBlockConfig(
-                bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing
+                bname, :box, 3, bmin, bmax, ncp_raw, degs, [(0, 0), (0, 0), (0, 0)], nothing,
+                _default_ffd_bind(cfg, 3)
             )
-            ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)], nothing)
+            ffd_cfg = FFDConfig([blk], [NestedCouplingConfig(bname, "", :root)])
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
@@ -1064,21 +1085,17 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
             cp_arr = if kind === :control_points
                 tmp_blk = FFDBlockConfig(
-                    bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing
+                    bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
+                    FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] : String[])
                 )
                 flat = _block_base_cp_flat(tmp_blk)
                 reshape(copy(flat), dim, ncp_raw...)
             else
                 nothing
             end
-            tz = haskey(body, "target_zones") ?
-                 String[String(x)
-                        for x in body["target_zones"] if !isempty(strip(String(x)))] :
-                 String[]
-            tp = haskey(body, "target_patches") ?
-                 String[String(x)
-                        for x in body["target_patches"] if !isempty(strip(String(x)))] :
-                 String[]
+            bind = _parse_ffd_bind_payload(body, cfg, dim)
+            tz = bind.kind === :zones ? bind.targets : String[]
+            tp = bind.kind === :patches ? bind.targets : String[]
             has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
                             any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
             has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
@@ -1095,15 +1112,13 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 end
             end
             new_blk = FFDBlockConfig(
-                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp,
-                _parse_container_only(get(body, "container_only", false), dim)
+                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
             )
             blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
             cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
-            turbo = cfg.ffd === nothing ? nothing : cfg.ffd.turbomachinery
             push!(blks, new_blk)
             push!(cpls, NestedCouplingConfig(bname, parent_name, mode))
-            ffd_cfg = FFDConfig(blks, cpls, turbo)
+            ffd_cfg = FFDConfig(blks, cpls)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
@@ -1151,18 +1166,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             reset_to_parametric = reset_box || (blk.kind === :control_points && !same_ncp)
             new_kind = reset_to_parametric ? (dim == 2 ? :meridional_2d : :box) : blk.kind
             cp_arr = reset_to_parametric ? nothing : blk.control_points
-            tz = haskey(body, "target_zones") ?
-                 String[String(x)
-                        for x in body["target_zones"] if !isempty(strip(String(x)))] :
-                 copy(blk.target_zones)
-            tp = haskey(body, "target_patches") ?
-                 String[String(x)
-                        for x in body["target_patches"] if !isempty(strip(String(x)))] :
-                 copy(blk.target_patches)
-            co = haskey(body, "container_only") ?
-                 _parse_container_only(body["container_only"], dim) : blk.container_only
+            bind = _parse_ffd_bind_payload(body, cfg, dim; fallback = blk.bind)
             blks[bidx] = FFDBlockConfig(
-                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, tz, tp, co
+                new_name, new_kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
             )
             c_idx = findfirst(c -> c.block_name == old_name, cpls)
             old_cpl = c_idx === nothing ? NestedCouplingConfig(old_name, "", :root) :
@@ -1191,7 +1197,7 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                         ))
                 end
             end
-            ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, cpls)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 same_ncp ? cfg.design_variables : DesignVarConfig[],
@@ -1210,7 +1216,7 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             span_idx = Int(get(body, "span_index", 1))
             t_val = Float64(get(body, "t", 0.5))
             blks[bidx] = _insert_ffd_layer_block(blks[bidx], axis, span_idx, t_val)
-            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
@@ -1226,7 +1232,7 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             axis = Int(get(body, "axis", 1))
             layer_idx = Int(get(body, "layer_index", 2))
             blks[bidx] = _delete_ffd_layer_block(blks[bidx], axis, layer_idx)
-            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
@@ -1258,9 +1264,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             blks[bidx] = FFDBlockConfig(
                 blk.name, :control_points, dim, new_bmin, new_bmax,
                 copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-                copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+                blk.bind
             )
-            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
@@ -1282,7 +1288,7 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             same_ncp = new_blk.n_cp == blk.n_cp
             blks[bidx] = new_blk
             c_idx === nothing ? push!(cpls, updated_cpl) : (cpls[c_idx] = updated_cpl)
-            ffd_cfg = FFDConfig(blks, cpls, cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, cpls)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 same_ncp ? cfg.design_variables : DesignVarConfig[],
@@ -1322,9 +1328,9 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             blks[bidx] = FFDBlockConfig(
                 blk.name, :control_points, dim, new_bmin, new_bmax,
                 copy(blk.n_cp), copy(blk.degrees), copy(blk.clamped_faces), cp_arr,
-                copy(blk.target_zones), copy(blk.target_patches), blk.container_only
+                blk.bind
             )
-            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings), cfg.ffd.turbomachinery)
+            ffd_cfg = FFDConfig(blks, copy(cfg.ffd.couplings))
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
@@ -1361,96 +1367,12 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
                 c -> !(c.block_name in to_remove) && !(c.parent_name in to_remove),
                 cfg.ffd.couplings
             )
-            turbo_next = isempty(blks) ? nothing : cfg.ffd.turbomachinery
-            ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls, turbo_next)
+            ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
                 DesignVarConfig[], SurfaceConstraintConfig[], cfg.idwarp, cfg.constraints
             )
             return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
-        elseif action == "set_turbomachinery"
-            enabled = Bool(get(body, "enabled", true))
-            cfg.ffd === nothing &&
-                throw(ArgumentError("Create an FFD block before configuring turbomachinery."))
-            turbo = if !enabled
-                nothing
-            else
-                tc_val = haskey(body, "tip_clearance") &&
-                         body["tip_clearance"] !== nothing ?
-                         Float64(body["tip_clearance"]) : nothing
-                if tc_val !== nothing
-                    (isfinite(tc_val) && tc_val >= 0.0) ||
-                        throw(ArgumentError("`tip_clearance` must be finite and >= 0."))
-                end
-                tc_prof = haskey(body, "tip_clearance_profile") ?
-                          Float64[Float64(x) for x in body["tip_clearance_profile"]] :
-                          Float64[]
-                all(x -> isfinite(x) && x >= 0.0, tc_prof) ||
-                    throw(ArgumentError("`tip_clearance_profile` entries must be finite and >= 0."))
-                ew_p = haskey(body, "endwall_patches") ?
-                       String[String(x) for x in body["endwall_patches"]] : String[]
-                mp_p = haskey(body, "mixing_plane_patches") ?
-                       String[String(x) for x in body["mixing_plane_patches"]] : String[]
-                uv_raw = get(body, "mixing_plane_uv", Any[])
-                uv_mat = Matrix{Float64}(undef, 2, length(uv_raw))
-                for (j, row) in enumerate(uv_raw)
-                    length(row) == 2 ||
-                        throw(ArgumentError("Each `mixing_plane_uv` row must have 2 entries [u, v]."))
-                    u, v = Float64(row[1]), Float64(row[2])
-                    (isfinite(u) && isfinite(v) && 0.0 <= u <= 1.0 && 0.0 <= v <= 1.0) ||
-                        throw(ArgumentError("`mixing_plane_uv` entries must be finite and in [0, 1]."))
-                    uv_mat[1, j], uv_mat[2, j] = u, v
-                end
-                ht_p = haskey(body, "hub_tip_patches") ?
-                       String[String(x) for x in body["hub_tip_patches"]] : String[]
-                ht_c = haskey(body, "hub_tip_clearance") &&
-                       body["hub_tip_clearance"] !== nothing ?
-                       Float64(body["hub_tip_clearance"]) : nothing
-                if ht_c !== nothing
-                    (isfinite(ht_c) && ht_c >= 0.0) ||
-                        throw(ArgumentError("`hub_tip_clearance` must be finite and >= 0."))
-                end
-                st_p = haskey(body, "shroud_tip_patches") ?
-                       String[String(x) for x in body["shroud_tip_patches"]] : String[]
-                st_c = haskey(body, "shroud_tip_clearance") &&
-                       body["shroud_tip_clearance"] !== nothing ?
-                       Float64(body["shroud_tip_clearance"]) : nothing
-                if st_c !== nothing
-                    (isfinite(st_c) && st_c >= 0.0) ||
-                        throw(ArgumentError("`shroud_tip_clearance` must be finite and >= 0."))
-                end
-                tc_entries = TipClearanceConfig[]
-                if haskey(body, "tip_clearances") && body["tip_clearances"] !== nothing
-                    for raw_e in body["tip_clearances"]
-                        raw_e isa AbstractDict || continue
-                        ew_s = Symbol(lowercase(strip(String(get(raw_e, "endwall", "shroud")))))
-                        ew_s in (:hub, :shroud) ||
-                            throw(ArgumentError("`tip_clearances[].endwall` must be `hub` or `shroud`."))
-                        cl_v = Float64(get(raw_e, "clearance", 0.0))
-                        (isfinite(cl_v) && cl_v >= 0.0) ||
-                            throw(ArgumentError("`tip_clearances[].clearance` must be finite and >= 0."))
-                        p_l = String[String(x)
-                                     for x in get(raw_e, "patches", String[])
-                                     if !isempty(strip(String(x)))]
-                        push!(tc_entries, TipClearanceConfig(ew_s, cl_v, p_l))
-                    end
-                end
-                TurbomachineryConfig(
-                    tc_val, tc_prof, ew_p, uv_mat, mp_p,
-                    ht_p, ht_c, st_p, st_c, tc_entries
-                )
-            end
-            ffd_cfg = FFDConfig(copy(cfg.ffd.blocks), copy(cfg.ffd.couplings), turbo)
-            new_cfg = DeformationConfig(
-                cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,
-                cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
-            )
-            return _commit_validated_config!(
-                st, new_cfg;
-                preserve_alpha = true,
-                preserve_cp_deltas = true,
-                invalidate_volume = true
-            )
         elseif action == "delete"
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, nothing,

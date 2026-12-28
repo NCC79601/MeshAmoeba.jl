@@ -5,7 +5,7 @@ const _WORKFLOW_NODE_TYPES = Set{String}([
     "coordinate_system",
     "mesh_transform",
     "coordinate_transform",
-    "periodic_interfaces",
+    "boundary_conditions",
     "define_2d_ffd",
     "define_3d_ffd",
     "surface_projection",
@@ -35,7 +35,7 @@ function _default_node_phase(node_type::AbstractString)::String
     )
         return "3A"
     elseif node_type in (
-        "periodic_interfaces", "define_2d_ffd", "define_3d_ffd",
+        "boundary_conditions", "define_2d_ffd", "define_3d_ffd",
         "surface_projection", "define_reference"
     )
         return "3B"
@@ -348,7 +348,7 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
     mesh_tail = import_id
 
     patch_id = add_node!(
-        "patch_rename_1", "patch_rename", "Patch Rename", x, y_main;
+        "patch_rename_1", "patch_rename", "Patch Manager", x, y_main;
         msg = "$(sum(length(z.patches) for z in cfg.mesh.zones)) patch(es)",
         config_ref = "mesh.patches"
     )
@@ -376,19 +376,14 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
         x += dx
     end
 
-    has_per = any(
-        !(z.periodicity isa NoPeriodicity) || !isempty(z.symmetry_planes)
-    for z in cfg.mesh.zones
+    bc_id = add_node!(
+        "boundary_conditions_1", "boundary_conditions", "Boundary Conditions",
+        x, y_main; msg = "$(sum(length(z.patches) for z in cfg.mesh.zones)) patch(es)",
+        config_ref = "mesh.patches"
     )
-    if has_per
-        per_id = add_node!(
-            "periodic_interfaces_1", "periodic_interfaces", "Periodic / Symmetry",
-            x, y_main; msg = "configured", config_ref = "mesh.periodicity"
-        )
-        add_edge!(mesh_tail, "mesh-out", per_id, "mesh-in", "mesh")
-        mesh_tail = per_id
-        x += dx
-    end
+    add_edge!(mesh_tail, "mesh-out", bc_id, "mesh-in", "mesh")
+    mesh_tail = bc_id
+    x += dx
 
     ref_id = nothing
     if !isempty(cfg.ref_geom)
@@ -428,7 +423,7 @@ function synthesize_workflow_from_state(st::GUIState)::Dict{String, Any}
         end
         if !isempty(cfg.surface_constraints)
             proj_id = add_node!(
-                "surface_projection_1", "surface_projection", "Surface Constraints",
+                "surface_projection_1", "surface_projection", "Surface Projection",
                 x, y_main;
                 msg = "$(length(cfg.surface_constraints)) rule(s)",
                 config_ref = "surface_constraints"
