@@ -283,7 +283,7 @@ function _flowpath_session_jvp!(
             Duplicated(b_surf_res, db_surf_res),
             Duplicated(b_tree_res, db_tree_res),
             Const(has_3d_res), Const(has_2d_def),
-            Const(vol_idx), Const(threaded), Const(false)
+            Const(vol_idx), Const(threaded)
         )
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled
@@ -331,7 +331,7 @@ function _flowpath_session_jvp!(
                     Duplicated(b_surf_res, db_surf_res),
                     Duplicated(b_tree_res, db_tree_res),
                     Const(has_3d_res), Const(has_2d_def),
-                    Const(s_idx), Const(threaded), Const(false)
+                    Const(s_idx), Const(threaded)
                 )
                 X_surfs_w[iz] = Xs_out
                 dX_surfs_w[iz] = dXs_out
@@ -543,7 +543,7 @@ function _flowpath_session_vjp!(
                 end
                 xv_bar = XA_bar
             elseif has_ps
-                _evaluate_mesh_kernel!(
+                _evaluate_mesh_primal!(
                     X_out, Q_buf, plan, cp_def_2d, c_psi, Q_surf_res,
                     b_surf_res, b_tree_res, has_3d_res, has_2d_def,
                     vol_idx, threaded, threaded
@@ -582,7 +582,7 @@ function _flowpath_session_vjp!(
                 Duplicated(b_surf_res, db_surf_bar),
                 Duplicated(b_tree_res, db_tree_bar),
                 Const(has_3d_res), Const(has_2d_def),
-                Const(vol_idx), Const(threaded), Const(false)
+                Const(vol_idx), Const(threaded)
             )
         end
         if g_bar !== nothing && session.n_constraints > 0 && !need_ps_cs[iz]
@@ -603,7 +603,7 @@ function _flowpath_session_vjp!(
                 Duplicated(b_surf_res, db_surf_bar),
                 Duplicated(b_tree_res, db_tree_bar),
                 Const(has_3d_res), Const(has_2d_def),
-                Const(s_idx), Const(threaded), Const(false)
+                Const(s_idx), Const(threaded)
             )
         end
         if has_2d_def

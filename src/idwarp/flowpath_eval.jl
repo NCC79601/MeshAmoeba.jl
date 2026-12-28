@@ -85,7 +85,7 @@ end
     end
 end
 
-@inline function _eval_h_eff(
+function _eval_h_eff(
         plan::FlowpathPlan{T},
         cp_def_2d::Array{T, 3},
         u::T,
@@ -440,7 +440,7 @@ function update_flowpath_state!(
     return nothing
 end
 
-@inline function _flowpath_meridional_at(
+function _flowpath_meridional_at(
         plan::FlowpathPlan{T},
         cp_def_2d::Array{T, 3},
         u1::T,
@@ -489,7 +489,7 @@ end
     end
 end
 
-@inline function _flowpath_meridional_2d(
+function _flowpath_meridional_2d(
         plan::FlowpathPlan{T},
         cp_def_2d::Array{T, 3},
         v::Int,
@@ -556,8 +556,42 @@ function _flowpath_stage_a_range!(
     return nothing
 end
 
-# Positional AD-safe entry point shared verbatim by primal, Forward AD, and Reverse AD.
+# Serial positional AD-safe entry point shared verbatim by primal, Forward AD, and Reverse AD.
 function _evaluate_mesh_kernel!(
+        X_out::AbstractMatrix{T},
+        Q_res_buf::AbstractMatrix{T},
+        plan::FlowpathPlan{T},
+        cp_def_2d::Array{T, 3},
+        c_psi::Vector{T},
+        Q_surf_res::Matrix{T},
+        b_surf_res::Vector{SVector{3, T}},
+        b_tree_res::Vector{SVector{3, T}},
+        has_3d_res::Bool,
+        has_2d_def::Bool,
+        node_indices::AbstractVector{Int},
+        threaded::Bool
+)::Nothing where {T <: AbstractFloat}
+    n_sub = length(node_indices)
+    n_sub == 0 && return nothing
+    has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
+    if has_res
+        _eval_idwarp_tree_subset_kernel!(
+            Q_res_buf, plan.q_vol0, Q_surf_res,
+            plan.M_surf_eye, b_surf_res, plan.M_tree_eye, b_tree_res,
+            plan.idw_topo, node_indices, threaded, plan.idw_topo.n_chunks
+        )
+    end
+    phase = _eval_duct_phase_transport(plan.phase_transport, plan, cp_def_2d, has_2d_def)
+    _flowpath_stage_a_range!(
+        X_out, Q_res_buf, plan, cp_def_2d, c_psi, phase,
+        has_3d_res, has_2d_def,
+        node_indices, 1, n_sub
+    )
+    return nothing
+end
+
+# Threaded primal dispatcher; delegates to the serial AD kernel when single-threaded.
+function _evaluate_mesh_primal!(
         X_out::AbstractMatrix{T},
         Q_res_buf::AbstractMatrix{T},
         plan::FlowpathPlan{T},
@@ -574,6 +608,13 @@ function _evaluate_mesh_kernel!(
 )::Nothing where {T <: AbstractFloat}
     n_sub = length(node_indices)
     n_sub == 0 && return nothing
+    if !stage_a_threaded || Threads.nthreads() <= 1 || n_sub < 256
+        return _evaluate_mesh_kernel!(
+            X_out, Q_res_buf, plan, cp_def_2d, c_psi,
+            Q_surf_res, b_surf_res, b_tree_res,
+            has_3d_res, has_2d_def, node_indices, threaded
+        )
+    end
     has_res = has_3d_res && plan.has_blade && plan.idw_topo !== nothing
     if has_res
         _eval_idwarp_tree_subset_kernel!(
@@ -583,20 +624,12 @@ function _evaluate_mesh_kernel!(
         )
     end
     phase = _eval_duct_phase_transport(plan.phase_transport, plan, cp_def_2d, has_2d_def)
-    if stage_a_threaded && Threads.nthreads() > 1 && n_sub >= 256
-        nc = min(Threads.nthreads(), n_sub)
-        Threads.@threads :static for c in 1:nc
-            _flowpath_stage_a_range!(
-                X_out, Q_res_buf, plan, cp_def_2d, c_psi, phase,
-                has_3d_res, has_2d_def,
-                node_indices, div((c - 1) * n_sub, nc) + 1, div(c * n_sub, nc)
-            )
-        end
-    else
+    nc = min(Threads.nthreads(), n_sub)
+    Threads.@threads :static for c in 1:nc
         _flowpath_stage_a_range!(
             X_out, Q_res_buf, plan, cp_def_2d, c_psi, phase,
             has_3d_res, has_2d_def,
-            node_indices, 1, n_sub
+            node_indices, div((c - 1) * n_sub, nc) + 1, div(c * n_sub, nc)
         )
     end
     return nothing
@@ -635,7 +668,7 @@ function evaluate_mesh!(
     end
     Q_res_buf = (state.has_3d_res && plan.has_blade && plan.idw_topo !== nothing) ?
                 Matrix{T}(undef, 3, n_sub) : Matrix{T}(undef, 3, 0)
-    return _evaluate_mesh_kernel!(
+    return _evaluate_mesh_primal!(
         X_out, Q_res_buf, plan, state.cp_def_2d, state.c_psi,
         state.Q_surf_res, state.b_surf_res, state.b_tree_res,
         state.has_3d_res, state.has_2d_def, node_indices, threaded, stage_a_threaded

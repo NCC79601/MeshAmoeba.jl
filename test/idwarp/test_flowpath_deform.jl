@@ -207,6 +207,11 @@ end
         x_prev = Matrix{Float64}(undef, 3, length(sub_idx))
         evaluate_mesh!(x_prev, plan, state, sub_idx; threaded = false)
         @test maximum(abs.(x_prev .- x_vol[:, sub_idx])) == 0.0
+        x_thr = copy(x0)
+        evaluate_mesh!(
+            x_thr, plan, state, 1:size(x0, 2); threaded = true, stage_a_threaded = true
+        )
+        @test x_thr == x_vol
     end
 
     @testset "Enzyme AD rules for _pushup_single! and subset IDWarp kernel" begin
@@ -401,7 +406,7 @@ end
                 Duplicated(copy(st0.Q_surf_res), copy(dQs)),
                 Duplicated(copy(st0.b_surf_res), copy(dbs)),
                 Duplicated(copy(st0.b_tree_res), copy(dbt)),
-                Const(use_3d), Const(true), Const(idx), Const(false), Const(false)
+                Const(use_3d), Const(true), Const(idx), Const(false)
             )
             h_fd = 1.0e-6
             stp = FlowpathState(plan)
@@ -440,7 +445,7 @@ end
                 Duplicated(copy(st0.Q_surf_res), bar_Qs),
                 Duplicated(copy(st0.b_surf_res), bar_bs),
                 Duplicated(copy(st0.b_tree_res), bar_bt),
-                Const(use_3d), Const(true), Const(idx), Const(false), Const(false)
+                Const(use_3d), Const(true), Const(idx), Const(false)
             )
             lhs_t = dot(X_bar, dX_out)
             rhs_t = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
@@ -537,7 +542,7 @@ end
             Duplicated(copy(st.Q_surf_res), copy(dQs)),
             Duplicated(copy(st.b_surf_res), copy(dbs)),
             Duplicated(copy(st.b_tree_res), copy(dbt)),
-            Const(true), Const(true), Const(idx), Const(false), Const(false)
+            Const(true), Const(true), Const(idx), Const(false)
         )
         h_fd = 1.0e-6
         stp = FlowpathState(plan)
@@ -572,7 +577,7 @@ end
             Duplicated(copy(st.Q_surf_res), bar_Qs),
             Duplicated(copy(st.b_surf_res), bar_bs),
             Duplicated(copy(st.b_tree_res), bar_bt),
-            Const(true), Const(true), Const(idx), Const(false), Const(false)
+            Const(true), Const(true), Const(idx), Const(false)
         )
         lhs = dot(X_bar, dX_out)
         rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
@@ -923,7 +928,7 @@ end
             Duplicated(copy(st_c.b_surf_res), copy(dbs)),
             Duplicated(copy(st_c.b_tree_res), copy(dbt)),
             Const(true), Const(true),
-            Const(vol_idx), Const(false), Const(false)
+            Const(vol_idx), Const(false)
         )
         eps_fd = 1.0e-7
         Xp = similar(coords)
@@ -933,12 +938,12 @@ end
         MeshAmoeba._evaluate_mesh_kernel!(
             Xp, Qp, plan_cut, cp_def .+ eps_fd .* dcp2, st_c.c_psi .+ eps_fd .* dc_psi,
             st_c.Q_surf_res .+ eps_fd .* dQs, st_c.b_surf_res .+ eps_fd .* dbs,
-            st_c.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false, false
+            st_c.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false
         )
         MeshAmoeba._evaluate_mesh_kernel!(
             Xm, Qm, plan_cut, cp_def .- eps_fd .* dcp2, st_c.c_psi .- eps_fd .* dc_psi,
             st_c.Q_surf_res .- eps_fd .* dQs, st_c.b_surf_res .- eps_fd .* dbs,
-            st_c.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false, false
+            st_c.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false
         )
         dX_fd = (Xp .- Xm) ./ (2 * eps_fd)
         @test norm(dX_fwd .- dX_fd) / max(norm(dX_fd), 1.0e-12) < 1.0e-6
@@ -960,7 +965,7 @@ end
             Duplicated(copy(st_c.b_surf_res), bar_bs),
             Duplicated(copy(st_c.b_tree_res), bar_bt),
             Const(true), Const(true),
-            Const(vol_idx), Const(false), Const(false)
+            Const(vol_idx), Const(false)
         )
         lhs = dot(X_bar, dX_fwd)
         rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
@@ -1059,7 +1064,7 @@ end
             Duplicated(copy(st_f.b_surf_res), copy(dbs)),
             Duplicated(copy(st_f.b_tree_res), copy(dbt)),
             Const(true), Const(true),
-            Const(vol_idx), Const(false), Const(false)
+            Const(vol_idx), Const(false)
         )
         eps_fd = 1.0e-7
         Xp = similar(x0)
@@ -1069,12 +1074,12 @@ end
         MeshAmoeba._evaluate_mesh_kernel!(
             Xp, Qp, plan_fix, cp_def .+ eps_fd .* dcp2, st_f.c_psi .+ eps_fd .* dc_psi,
             st_f.Q_surf_res .+ eps_fd .* dQs, st_f.b_surf_res .+ eps_fd .* dbs,
-            st_f.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false, false
+            st_f.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false
         )
         MeshAmoeba._evaluate_mesh_kernel!(
             Xm, Qm, plan_fix, cp_def .- eps_fd .* dcp2, st_f.c_psi .- eps_fd .* dc_psi,
             st_f.Q_surf_res .- eps_fd .* dQs, st_f.b_surf_res .- eps_fd .* dbs,
-            st_f.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false, false
+            st_f.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false
         )
         dX_fd = (Xp .- Xm) ./ (2 * eps_fd)
         @test norm(dX_fwd .- dX_fd) / max(norm(dX_fd), 1.0e-12) < 1.0e-6
@@ -1096,7 +1101,7 @@ end
             Duplicated(copy(st_f.b_surf_res), bar_bs),
             Duplicated(copy(st_f.b_tree_res), bar_bt),
             Const(true), Const(true),
-            Const(vol_idx), Const(false), Const(false)
+            Const(vol_idx), Const(false)
         )
         lhs = dot(X_bar, dX_fwd)
         rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +

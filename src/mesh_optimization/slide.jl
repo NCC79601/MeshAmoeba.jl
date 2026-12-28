@@ -45,7 +45,7 @@ struct MeridionalSlideSurface{T <: AbstractFloat} <: AbstractSlideSurface{T}
 end
 
 # Exact 1D clamped B-spline value, 1st, and 2nd derivatives via ders_basis_funs!.
-@inline function _mo_eval_1d_d012(
+function _mo_eval_1d_d012(
         cps::Vector{T}, deg::Int, knots::Vector{T}, s::T
 )::NTuple{3, T} where {T <: AbstractFloat}
     sc = clamp(s, zero(T), one(T))
@@ -66,7 +66,7 @@ end
 end
 
 # Exact meridional point (z, r) and 1st/2nd derivatives wrt parameter u at fixed h0.
-@inline function _mo_eval_meridional_d012(
+function _mo_eval_meridional_d012(
         surf::MeridionalSlideSurface{T},
         cp_def_2d::AbstractArray{T, 3},
         u::T,

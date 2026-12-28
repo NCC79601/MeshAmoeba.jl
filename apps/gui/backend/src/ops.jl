@@ -386,7 +386,7 @@ function _eval_surface_fast_unlocked!(
                 state = sm.flowpath_states[iz]
                 if state.has_2d_def
                     q_empty = Matrix{Float64}(undef, 3, 0)
-                    MeshAmoeba._evaluate_mesh_kernel!(
+                    MeshAmoeba._evaluate_mesh_primal!(
                         sc.verts, q_empty, plan, state.cp_def_2d, state.c_psi,
                         state.Q_surf_res, state.b_surf_res, state.b_tree_res,
                         false, true, sc.vol_indices,

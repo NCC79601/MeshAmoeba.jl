@@ -84,7 +84,7 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     phase_transport::_DuctPhaseTransport{T}
 end
 
-@inline function _exact_gap_h_at_u(
+function _exact_gap_h_at_u(
         cp_2d::Array{T, 3},
         degs_2d::NTuple{2, Int},
         knots_2d::NTuple{2, Vector{T}},
@@ -203,7 +203,7 @@ end
     return T(2) * T(pi) * (term_a + term_b)
 end
 
-@inline function _eval_1d_bspline_val_deriv(
+function _eval_1d_bspline_val_deriv(
         cps::Vector{T}, deg::Int, knots::Vector{T}, u::T
 )::Tuple{T, T} where {T <: AbstractFloat}
     n = length(cps)
