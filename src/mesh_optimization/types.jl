@@ -633,7 +633,11 @@ function build_post_smoothing_plan(
             (fa == 0 && fb == 0 && fc == 0 && fd == 0) && continue
             push!(cor_list_v, (ga, gb, gc, gd))
             push!(cor_s, one(T))
-            push!(cor_tau0, min(t_sj, max(T(0.5) * sj0, T(1.0e-6))))
+            # Cap activation on unstructured Tet4/Penta6 corners so healthy thin cells
+            # do not drown out true inversions; Hex8 keeps the configured t_sj margin.
+            tau_cap = (ct == CGNS_TETRA_4 || ct == CGNS_PENTA_6) ?
+                      min(t_sj, T(0.02)) : t_sj
+            push!(cor_tau0, min(tau_cap, max(T(0.5) * sj0, T(1.0e-6))))
             push!(cor_eps_sq, eps_sq)
         end
     end

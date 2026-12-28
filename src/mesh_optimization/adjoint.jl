@@ -84,7 +84,7 @@ function _mo_grad_det_active_wrt_XA!(
         tau0 = plan.cor_tau0[c]
         s = one(T) - tau / tau0
         s > zero(T) || continue
-        dphi = -w_det * s * s / tau0
+        _, dphi, _ = _mo_barrier_eval_s(s, tau0, w_det)
         da = plan.v2dof[ga]
         db = plan.v2dof[gb]
         dc = plan.v2dof[gc]
@@ -287,7 +287,7 @@ function _mo_grad_full_wrt_active!(
             tau0 = plan.cor_tau0[c]
             s = one(T) - tau / tau0
             s > zero(T) || continue
-            dphi = -w_det * s * s / tau0
+            _, dphi, _ = _mo_barrier_eval_s(s, tau0, w_det)
             gX[ga] += dphi * gt[1]
             gX[gb] += dphi * gt[2]
             gX[gc] += dphi * gt[3]

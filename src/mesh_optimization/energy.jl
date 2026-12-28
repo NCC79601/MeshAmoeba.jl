@@ -427,6 +427,30 @@ end
     return tau, (-(gb + gc + gd), gb, gc, gd), e1, e2, e3
 end
 
+# C² determinant barrier on s = 1 - tau / tau0 with quadratic tail for s > 1 (tau < 0)
+# and stiffness normalization by (min(tau0, tau_ref) / tau_ref)² (tau_ref = 0.10).
+# Returns (E_c, dE_dtau, d2E_dtau2). Matches the original cubic identically on Hex8 (tau0 = 0.10, tau >= 0).
+@inline function _mo_barrier_eval_s(
+        s::T, tau0::T, w_det::T
+)::Tuple{T, T, T} where {T <: AbstractFloat}
+    s <= zero(T) && return (zero(T), zero(T), zero(T))
+    tau_ref = T(0.10)
+    r = min(tau0 / tau_ref, one(T))
+    w_eff = w_det * (r * r)
+    if s <= one(T)
+        f = (s * s * s) / T(3)
+        df_dq = -(s * s)
+        d2f_dq2 = T(2) * s
+    else
+        sm1 = s - one(T)
+        f = one(T) / T(3) + sm1 + sm1 * sm1
+        df_dq = one(T) - T(2) * s
+        d2f_dq2 = T(2)
+    end
+    inv_t = one(T) / tau0
+    return (w_eff * f, w_eff * df_dq * inv_t, w_eff * d2f_dq2 * (inv_t * inv_t))
+end
+
 function _mo_eval_energy_grad!(
         g::Vector{SVector{3, T}},
         X_buf::Matrix{T},
@@ -473,8 +497,8 @@ function _mo_eval_energy_grad!(
             s = one(T) - tau / tau0
             s > zero(T) || continue
             n_act += 1
-            E_det += (w_det / T(3)) * s * s * s
-            dphi = -w_det * s * s / tau0
+            Ec, dphi, _ = _mo_barrier_eval_s(s, tau0, w_det)
+            E_det += Ec
             for (gv, gvec) in ((ga, gt[1]), (gb, gt[2]), (gc, gt[3]), (gd, gt[4]))
                 df = plan.v2dof[gv]
                 df > 0 && (g[df] += plan.v_rot[gv]' * (dphi * gvec))
@@ -535,8 +559,8 @@ function _mo_eval_energy_grad_slide!(
                     s = one(T) - tau / tau0
                     s > zero(T) || continue
                     loc_n += 1
-                    loc_E += (w_det / T(3)) * s * s * s
-                    dphi = -w_det * s * s / tau0
+                    Ec, dphi, _ = _mo_barrier_eval_s(s, tau0, w_det)
+                    loc_E += Ec
                     push!(lg, (ga, dphi * gt[1]))
                     push!(lg, (gb, dphi * gt[2]))
                     push!(lg, (gc, dphi * gt[3]))
@@ -565,8 +589,8 @@ function _mo_eval_energy_grad_slide!(
                 s = one(T) - tau / tau0
                 s > zero(T) || continue
                 n_act += 1
-                E_tot += (w_det / T(3)) * s * s * s
-                dphi = -w_det * s * s / tau0
+                Ec, dphi, _ = _mo_barrier_eval_s(s, tau0, w_det)
+                E_tot += Ec
                 gX[ga] += dphi * gt[1]
                 gX[gb] += dphi * gt[2]
                 gX[gc] += dphi * gt[3]
@@ -686,10 +710,10 @@ const _MO_CORNER_PAIRS = (
 )
 
 @inline function _mo_corner_exact_K(
-        ac::_MOActiveCorners{T}, idx::Int, w_det::T, s::T, tau0::T
+        ac::_MOActiveCorners{T}, idx::Int, dphi::T
 ) where {T <: AbstractFloat}
     z33 = zero(SMatrix{3, 3, T, 9})
-    f2 = (-w_det * s * s / tau0) * ac.sc_over_den[idx]
+    f2 = dphi * ac.sc_over_den[idx]
     k23 = f2 * _mo_skew(-ac.e3[idx])
     k24 = f2 * _mo_skew(ac.e2[idx])
     k34 = f2 * _mo_skew(-ac.e1[idx])
@@ -722,12 +746,12 @@ function _mo_assemble_precond_blocks!(
             c = ac.c_idx[idx]
             s = ac.s[idx]
             tau0 = plan.cor_tau0[c]
-            d2phi = T(2) * w_det * s / (tau0 * tau0)
+            _, dphi, d2phi = _mo_barrier_eval_s(s, tau0, w_det)
             gvs = (plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c])
             gt = ac.g_tau[idx]
             Js = ntuple(a -> _mo_node_frame(plan, slide, gvs[a]), 4)
             gr = ntuple(a -> Js[a]' * gt[a], 4)
-            K = exact ? _mo_corner_exact_K(ac, idx, w_det, s, tau0) : nothing
+            K = exact ? _mo_corner_exact_K(ac, idx, dphi) : nothing
             for k in 1:10
                 sl_idx = plan.cor_slots[k, c]
                 sl_idx == 0 && continue
@@ -813,12 +837,12 @@ function _mo_collect_extra_face_diags(
         c = ac.c_idx[idx]
         s = ac.s[idx]
         tau0 = plan.cor_tau0[c]
-        d2phi = T(2) * w_det * s / (tau0 * tau0)
+        _, dphi, d2phi = _mo_barrier_eval_s(s, tau0, w_det)
         gvs = (plan.cor_v[1, c], plan.cor_v[2, c], plan.cor_v[3, c], plan.cor_v[4, c])
         gt = ac.g_tau[idx]
         Js = ntuple(a -> _mo_node_frame(plan, slide, gvs[a]), 4)
         gr = ntuple(a -> Js[a]' * gt[a], 4)
-        K = exact ? _mo_corner_exact_K(ac, idx, w_det, s, tau0) : nothing
+        K = exact ? _mo_corner_exact_K(ac, idx, dphi) : nothing
         for k in 1:10
             plan.cor_slots[k, c] != 0 && continue
             a, b = _MO_CORNER_PAIRS[k]

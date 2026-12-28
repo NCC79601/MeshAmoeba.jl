@@ -197,8 +197,6 @@ end
 # ---------------------------------------------------------------------------
 # Shared 3x3 block Cholesky IC(0) kernels (used by serial P=1 and RAS P>=2)
 # ---------------------------------------------------------------------------
-const _MO_IC0_SHIFTS = (0.0, 1.0e-8, 1.0e-6, 1.0e-4, 1.0e-3, 1.0e-2, 5.0e-2, 0.15, 0.2, 1.0)
-
 struct _MOBlockIC0{T <: AbstractFloat}
     L::Vector{SMatrix{3, 3, T, 9}}
     n::Int
@@ -253,31 +251,68 @@ end
         r1[1], r2[1], r3[1], r1[2], r2[2], r3[2], r1[3], r2[3], r3[3])
 end
 
-function _mo_factor_csr_ic0!(
+@inline function _mo_chol3_guarded(
+        A::SMatrix{3, 3, T, 9}, d0::SMatrix{3, 3, T, 9}
+)::Tuple{SMatrix{3, 3, T, 9}, Bool} where {T}
+    eps_d = T(1.0e-12)
+    f1 = eps_d * max(d0[1, 1], T(1.0e-30))
+    f2 = eps_d * max(d0[2, 2], T(1.0e-30))
+    f3 = eps_d * max(d0[3, 3], T(1.0e-30))
+    a11 = A[1, 1]
+    a11 > f1 || return (zero(SMatrix{3, 3, T, 9}), false)
+    l11 = sqrt(a11)
+    l21 = A[2, 1] / l11
+    l31 = A[3, 1] / l11
+    d22 = A[2, 2] - l21 * l21
+    d22 > f2 || return (zero(SMatrix{3, 3, T, 9}), false)
+    l22 = sqrt(d22)
+    l32 = (A[3, 2] - l31 * l21) / l22
+    d33 = A[3, 3] - l31 * l31 - l32 * l32
+    d33 > f3 || return (zero(SMatrix{3, 3, T, 9}), false)
+    return (
+        SMatrix{3, 3, T, 9}(
+            l11, l21, l31, zero(T), l22, l32, zero(T), zero(T), sqrt(d33)
+        ),
+        true
+    )
+end
+
+# Single-pass local-pivot-regularized 3x3 block IC(0). When a local Schur pivot drops
+# below a per-entry anisotropic floor relative to its unfactored diagonal `d0`, that
+# single column falls back to block-Jacobi (`chol3(d0)`) with zeroed off-diagonals so
+# healthy rows remain unshifted. Returns the regularized column fraction in [0, 1].
+function _mo_factor_csr_with_shift!(
         L_out::Vector{SMatrix{3, 3, T, 9}},
         n::Int,
         cp::Vector{Int},
         rv::Vector{Int},
         blk::Vector{SMatrix{3, 3, T, 9}},
-        shift::T
-)::Bool where {T <: AbstractFloat}
+        ::T
+)::T where {T <: AbstractFloat}
     copyto!(L_out, blk)
+    z3 = zero(SMatrix{3, 3, T, 9})
     id3 = SMatrix{3, 3, T, 9}(I)
-    if shift > zero(T)
-        @inbounds for j in 1:n
-            p0 = cp[j]
-            d = L_out[p0]
-            sc = max(d[1, 1], d[2, 2], d[3, 3], T(1.0e-30))
-            L_out[p0] = d + (shift * sc) * id3
-        end
-    end
     pos = zeros(Int, n)
+    n_reg = 0
     @inbounds for j in 1:n
         p0 = cp[j]
         p1 = cp[j + 1] - 1
+        d0 = T(0.5) * (blk[p0] + adjoint(blk[p0]))
         dj = T(0.5) * (L_out[p0] + adjoint(L_out[p0]))
-        Lj, ok = _mo_chol3(dj)
-        ok || return false
+        Lj, ok = _mo_chol3_guarded(dj, d0)
+        if !ok
+            n_reg += 1
+            Lj, ok0 = _mo_chol3(d0)
+            if !ok0
+                sc = max(abs(d0[1, 1]), abs(d0[2, 2]), abs(d0[3, 3]), one(T))
+                Lj = sqrt(sc) * id3
+            end
+            L_out[p0] = Lj
+            for p in (p0 + 1):p1
+                L_out[p] = z3
+            end
+            continue
+        end
         L_out[p0] = Lj
         for p in (p0 + 1):p1
             L_out[p] = _mo_rmul_inv_lt3(L_out[p], Lj)
@@ -295,37 +330,7 @@ function _mo_factor_csr_ic0!(
             pos[rv[p]] = 0
         end
     end
-    return true
-end
-
-function _mo_factor_csr_with_shift!(
-        L_out::Vector{SMatrix{3, 3, T, 9}},
-        n::Int,
-        cp::Vector{Int},
-        rv::Vector{Int},
-        blk::Vector{SMatrix{3, 3, T, 9}},
-        hint_shift::T
-)::T where {T <: AbstractFloat}
-    if hint_shift > zero(T)
-        _mo_factor_csr_ic0!(L_out, n, cp, rv, blk, hint_shift) && return hint_shift
-    end
-    for sh in _MO_IC0_SHIFTS
-        tsh = T(sh)
-        (hint_shift > zero(T) && tsh <= hint_shift) && continue
-        _mo_factor_csr_ic0!(L_out, n, cp, rv, blk, tsh) && return tsh
-    end
-    @inbounds for j in 1:n
-        p0 = cp[j]
-        d = T(0.5) * (blk[p0] + adjoint(blk[p0]))
-        Lj, ok = _mo_chol3(d)
-        L_out[p0] = ok ? Lj :
-                    sqrt(max(abs(d[1, 1]), abs(d[2, 2]), abs(d[3, 3]), one(T))) *
-                    SMatrix{3, 3, T, 9}(I)
-        for q in (p0 + 1):(cp[j + 1] - 1)
-            L_out[q] = zero(SMatrix{3, 3, T, 9})
-        end
-    end
-    return T(-1.0)
+    return T(n_reg) / T(max(n, 1))
 end
 
 @inline function _mo_ldiv_csr_ic0!(

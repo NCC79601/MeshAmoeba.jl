@@ -263,8 +263,7 @@ function _mo_newton_stage!(
         ac = _mo_build_active_corners(X_buf, stage, plan)
         n_act = length(ac.c_idx)
         t_asm += T((time_ns() - ts) * 1.0e-9)
-        want_exact = !isempty(ac.c_idx) &&
-                     (grel <= T(1.0e-3) || (grel <= T(1.0e-2) && last_stp < T(0.25)))
+        want_exact = !isempty(ac.c_idx) && (grel <= T(1.0e-3))
         P_in = isempty(ac.c_idx) ? P_base : P_cur
         gtp, hit_neg, n_cg, last_cg, damp, ic0_shift, P_cur, last_ac, last_damp,
         reuse_cnt, _, ta, tf, tsp, tso = _mo_newton_step_dir!(
@@ -384,8 +383,7 @@ function _mo_newton_stage_slide!(
         n_act = length(ac.c_idx)
         _mo_assemble_L_slide_blocks!(sl, stage, plan)
         t_asm += T((time_ns() - ts) * 1.0e-9)
-        want_exact = (w_det <= zero(T)) || (grel <= T(1.0e-3)) ||
-                     (grel <= T(1.0e-2) && last_stp < T(0.25))
+        want_exact = (w_det <= zero(T)) || (grel <= T(1.0e-3))
         gtp, hit_neg, n_cg, last_cg, damp, ic0_shift, P_cur, last_ac, last_damp,
         reuse_cnt, has_fac, ta, tf, tsp, tso = _mo_newton_step_dir!(
             p, rhs, g, H_blocks, H_exact, sl.L_slide_blocks, ac, plan, ras, kw, P_cur,
@@ -577,9 +575,11 @@ function _post_smooth_solve_fixed_stats!(
         )
         if n_act > 0
             H_blocks = Vector{SMatrix{3, 3, T, 9}}(undef, length(plan.csr_rowval))
-            stages = (n_act > 200 && w_det > T(10)) ?
-                     ((T(1.0), max(gtol, T(1.0e-3)), 20),
-                (T(10.0), max(gtol, T(1.0e-4)), 25),
+            ac_w = _mo_build_active_corners(X_out, stage, plan)
+            has_neg = any(x -> x > one(T), ac_w.s)
+            stages = (w_det > T(10) && (has_neg || n_act > 2000)) ?
+                     ((T(1.0), max(gtol, T(1.0e-2)), 15),
+                (T(10.0), max(gtol, T(1.0e-2)), 15),
                 (w_det, gtol, opts.max_newton_iter)) :
                      ((w_det, gtol, opts.max_newton_iter),)
             for (wd_s, gt_s, mn_s) in stages
@@ -668,9 +668,11 @@ function _post_smooth_solve_slide!(
         )
         n_act_last = n_act
         if n_act > 0 || n_act0 > 0
-            stages = (n_act > 200 && w_det > T(10)) ?
-                     ((T(1.0), max(gtol, T(1.0e-3)), 20, 100),
-                (T(10.0), max(gtol, T(1.0e-4)), 25, 100),
+            ac_w = _mo_build_active_corners(X_out, stage, plan)
+            has_neg = any(x -> x > one(T), ac_w.s)
+            stages = (w_det > T(10) && (has_neg || n_act > 2000)) ?
+                     ((T(1.0), max(gtol, T(1.0e-2)), 15, 100),
+                (T(10.0), max(gtol, T(1.0e-2)), 15, 100),
                 (w_det, gtol, opts.max_newton_iter, 300)) :
                      ((w_det, gtol, opts.max_newton_iter, 300),)
             for (wd_s, gt_s, mn_s, mc_s) in stages

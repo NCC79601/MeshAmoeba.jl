@@ -1688,4 +1688,38 @@ end
         @test isempty(p_fp_excl.bl_refs)
         @test isempty(p_fp_excl.bl_edges)
     end
+
+    @testset "C2 Determinant Barrier Helper Continuity & Scaling" begin
+        w = 100.0
+        for tau0 in (0.10, 0.02, 0.002)
+            # C0/C1/C2 continuity at s = 0 (tau = tau0)
+            e_m, g_m, h_m = MeshAmoeba._mo_barrier_eval_s(-1.0e-8, tau0, w)
+            e_p, g_p, h_p = MeshAmoeba._mo_barrier_eval_s(1.0e-8, tau0, w)
+            @test e_m == 0.0 && g_m == 0.0 && h_m == 0.0
+            @test abs(e_p) < 1.0e-18 && abs(g_p) < 1.0e-12 && abs(h_p) < 1.0e-3
+
+            # C0/C1/C2 continuity at s = 1 (tau = 0)
+            e_l, g_l, h_l = MeshAmoeba._mo_barrier_eval_s(1.0 - 1.0e-7, tau0, w)
+            e_r, g_r, h_r = MeshAmoeba._mo_barrier_eval_s(1.0 + 1.0e-7, tau0, w)
+            @test isapprox(e_l, e_r; rtol = 1.0e-6)
+            @test isapprox(g_l, g_r; rtol = 1.0e-6)
+            @test isapprox(h_l, h_r; rtol = 1.0e-6)
+
+            # Constant curvature at tau = 0 independent of tau0: 2 * w / tau_ref^2 = 20_000
+            _, _, h_zero = MeshAmoeba._mo_barrier_eval_s(1.0, tau0, w)
+            @test isapprox(h_zero, 2.0 * w / (0.10^2); rtol = 1.0e-12)
+
+            # Finite-difference checks on both cubic (q > 0) and quadratic tail (q < 0)
+            for s in (0.35, 1.8)
+                tau = tau0 * (1.0 - s)
+                dt = 1.0e-6 * tau0
+                e0, g0, h0 = MeshAmoeba._mo_barrier_eval_s(s, tau0, w)
+                ep, gp, _ = MeshAmoeba._mo_barrier_eval_s(1.0 - (tau + dt) / tau0, tau0, w)
+                em, gm, _ = MeshAmoeba._mo_barrier_eval_s(1.0 - (tau - dt) / tau0, tau0, w)
+                @test isapprox(g0, (ep - em) / (2.0 * dt); rtol = 1.0e-6)
+                @test isapprox(h0, (gp - gm) / (2.0 * dt); rtol = 1.0e-6)
+                @test e0 > 0.0 && g0 < 0.0 && h0 > 0.0
+            end
+        end
+    end
 end

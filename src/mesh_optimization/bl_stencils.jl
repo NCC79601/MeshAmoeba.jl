@@ -251,7 +251,8 @@ function _mo_build_marched_bl!(
     end
 
     curtain_out = Tuple{
-        NTuple{4, Int}, Int, Int, NTuple{4, Int}, NTuple{4, Int}, NTuple{4, T}}[]
+        NTuple{4, Int}, Int, Int, NTuple{4, Int}, NTuple{4, Int},
+        NTuple{4, T}, NTuple{4, T}}[]
     if !isempty(stacks)
         edge_to_fixed_refs = Dict{Tuple{Int, Int}, Vector{Int}}()
         for (n_e, r_idx, wv, _, e0, is_fx) in cols
@@ -280,6 +281,9 @@ function _mo_build_marched_bl!(
                 ek0 = va0 < vb0 ? (va0, vb0) : (vb0, va0)
                 ris = get(edge_to_fixed_refs, ek0, Int[])
                 isempty(ris) && continue
+                H_a = max(z_chain[a, nl + 1], T(1.0e-12))
+                H_b = max(z_chain[b, nl + 1], T(1.0e-12))
+                H_fv = (H_a, H_b, H_b, H_a)
                 for k in 1:nl
                     e_k = sc[k]
                     fv = (lns[k][a], lns[k][b], lns[k + 1][b], lns[k + 1][a])
@@ -291,7 +295,7 @@ function _mo_build_marched_bl!(
                     for ri in ris
                         if !((fk, ri) in seen_out)
                             push!(seen_out, (fk, ri))
-                            push!(curtain_out, (fk, ri, e_out, wv_o, ov_o, z_fv))
+                            push!(curtain_out, (fk, ri, e_out, wv_o, ov_o, z_fv, H_fv))
                         end
                     end
                 end
@@ -319,7 +323,7 @@ function _mo_build_marched_bl!(
             end
             push!(topo_depths, d_m)
         end
-        for (_, _, e0, _, ov0, _) in curtain_out
+        for (_, _, e0, _, ov0, _, _) in curtain_out
             ce = e0
             co = ov0
             d_m = 1
@@ -488,11 +492,13 @@ function _mo_build_marched_bl!(
         end
     end
 
-    # Pass 4: Outward harmonic continuation across the virtual gap curtain:
-    # lambda(x, z) = 0.5 + atan(x, z) / pi, s_eff = 1 - lambda * (1 - s_g4).
+    # Pass 4: Outward harmonic continuation across the virtual gap curtain with a local
+    # vertical smoothstep taper to zero at the sliding wall:
+    # lam(x, z, H) = (1 - smoothstep3(z / H)) * (0.5 + atan(x, z) / pi),
+    # s_eff = 1 - lam * (1 - s_g4).
     # Inward marching into the gap stack is intentionally omitted because negative x
     # drives lambda -> 0 (s_eff -> 1), injecting raw sheared Stage-1 edges onto the rim.
-    @inbounds for (_, r_idx, e0, wv0, ov0, z_fv) in curtain_out
+    @inbounds for (_, r_idx, e0, wv0, ov0, z_fv, H_fv) in curtain_out
         bf = bl_refs[r_idx]
         n0 = SVector{3, T}(bf.Q0_t[3, 1], bf.Q0_t[3, 2], bf.Q0_t[3, 3])
         ce = e0
@@ -514,12 +520,17 @@ function _mo_build_marched_bl!(
             end
             for k in 1:4
                 gw, gl = cw[k], co[k]
+                # Exclude tangential edges lying wholly on a sliding wall so the imprint loop
+                # stays symmetric with the gap interior under E_core.
+                (gw in slide_wall_v && gl in slide_wall_v) && continue
                 ek = gw < gl ? (gw, gl) : (gl, gw)
                 push!(claimed_edges, ek)
                 (raw_v2f[gw] == 0 && raw_v2f[gl] == 0) && continue
                 x_mid = T(0.5) * (x_cum[k] + x_next[k])
                 z_mid = max(z_fv[k], zero(T))
-                lam = T(0.5) + atan(x_mid, z_mid) / T(pi)
+                tau_z = clamp(z_mid / max(H_fv[k], T(1.0e-12)), zero(T), one(T))
+                w_z = one(T) - _mo_smoothstep3(tau_z)
+                lam = w_z * (T(0.5) + atan(x_mid, z_mid) / T(pi))
                 s_eff = one(T) - lam * (one(T) - s_g4)
                 edge_wsum[ek] = get(edge_wsum, ek, zero(T)) + one(T)
                 e0_v = _mo_get_pt(X0, gl) - _mo_get_pt(X0, gw)
