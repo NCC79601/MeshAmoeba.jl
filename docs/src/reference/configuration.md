@@ -8,27 +8,29 @@ workflows.
 
 ## Top-Level Sections
 
-- `metadata`: `name`, `description`, `schema_version` (`>= 1`).
+- `metadata`: `name`, `description`, `schema_version` (strictly `2`, matching
+  `CURRENT_CONFIG_SCHEMA_VERSION`; deformation sidecar state files use
+  `CURRENT_STATE_SCHEMA_VERSION = 1`).
 - `mesh`:
   - `coordinate_system`: `"cartesian"` (default) or `"cylindrical"` (`origin`, `axis`).
   - `reader`: `"cgns"` with `path` and `unit` (`"m"`, `"cm"`, `"mm"`, `"in"`).
   - Single-zone (`mesh.patches`) or multi-zone (`mesh.zones`) definitions, where each zone
-    specifies per-patch roles (`moving`, `fixed`, `free`, `periodic`, `symmetry`), optional
-    `cgns_patch` aliasing, `periodicity` (`none`, `rotational`, `translational`), and
-    `symmetry_planes`.
+    specifies per-patch orthogonal `kind` (`wall`, `boundary`, `symmetry`, `periodic`,
+    `internal`, and in cylindrical coordinates `hub`, `shroud`, `mixing_plane`) and `motion`
+    (`deform`, `fixed`, `slide`, `free`), optional `cgns_patch` / `cgns_patches` /
+    `cgns_atoms` selectors, `periodicity` (`none`, `rotational`, `translational`),
+    `symmetry_planes`, and optional cylindrical `clearances`.
 - `output`:
   - `directory`, `cgns_export` (`enabled`, `mode: "cgns_overwrite"`, `filename`), and
     `vtk_export` (`enabled`, `surface`, `volume`).
-- Optional parameterization sections (backward-compatible when omitted):
+- Optional parameterization sections (omitted when unused):
   - `ref_geom`: named non-AD reference geometry primitives (`point`, `axis`, `plane`, `curve`).
   - `ffd`: 2D/3D B-spline FFD blocks (`box`, `control_points`, `meridional_2d`) with
-    optional nested couplings (`root`, `param_space`, `physical_additive`) and `clamped_faces`.
-  - `turbomachinery`: `tip_clearance` / `tip_clearance_profile`, `endwall_patches`,
-    parametric `mixing_plane_uv` curves in `[0, 1]^2`, and `mixing_plane_patches`.
+    explicit non-empty `bind` (`zones`, `patches`, or `container: true`), optional nested
+    couplings (`root`, `param_space`, `physical_additive`), and `clamped_faces`.
   - `design_variables`: strictly ordered operator chain (`bare_cp`, `local_shift`,
     `section_twist`, `section_scale`, `rigid_axis_rotation`).
-  - `surface_constraints`: ordered constraints (`mirrored_cp`, `plane_projection`,
-    `endwall_projection`, `mixing_plane`).
+  - `surface_constraints`: ordered post-FFD constraints (`mirrored_cp`, `plane_projection`).
   - `idwarp`: inverse-distance weighted volume mesh deformation settings
     (`rotation_extractor`, `a_exp`, `b_exp`, `alpha`, `l_def_factor`, `leaf_size`,
     `error_tol`, `pushup_mode`, `n_chunks`, and optional `post_smoothing` variational
@@ -69,13 +71,16 @@ mesh:
   patches:
     engine_inlet:
       cgns_patch: Fluid.generictransport.EngineInl
-      role: free
+      kind: boundary
+      motion: free
     engine_outlet:
       cgns_patch: Fluid.generictransport.EngineOut
-      role: free
+      kind: boundary
+      motion: free
     symmetry:
       cgns_patch: Fluid.Enclosure.Symmetry
-      role: symmetry
+      kind: symmetry
+      motion: slide
   symmetry_planes:
     - name: y_symmetry
       origin: [0.0, 0.0, 0.0]
@@ -84,9 +89,30 @@ mesh:
         - symmetry
 ```
 
-## Optional FFD, Design Variables & Turbomachinery Schema
+## Optional FFD, Clearances & Design Variables Schema
 
 ```yaml
+mesh:
+  coordinate_system:
+    type: cylindrical
+    origin: [0.0, 0.0, 0.0]
+    axis: [0.0, 0.0, 1.0]
+  zones:
+    - name: rotor
+      cgns_zone: Rotor
+      reader: { type: cgns, path: meshes/rotor.cgns, unit: m }
+      patches:
+        blade:  { kind: wall, motion: deform }
+        hub:    { kind: hub, motion: slide }
+        shroud: { kind: shroud, motion: slide }
+        inlet:  { kind: mixing_plane, motion: slide }
+        outlet: { kind: mixing_plane, motion: slide }
+      clearances:
+        - endwall: shroud
+          patches: [blade]
+          mode: prescribed
+          clearance: 0.0005
+
 ref_geom:
   - name: hinge_axis
     type: axis
@@ -102,6 +128,8 @@ ffd:
       max: [0.06, 0.11]
       n_cp: [5, 4]
       clamped_faces: [[1, 1], [0, 0]]
+      bind:
+        zones: [rotor]
     - name: blade_box
       type: box
       dim: 3
@@ -110,15 +138,8 @@ ffd:
       n_cp: [4, 4, 3]
       parent: meridional
       nesting_mode: physical_additive
-
-turbomachinery:
-  tip_clearance: 0.0005
-  endwall_patches: [hub, shroud]
-  mixing_plane_uv:
-    - [0.5, 0.0]
-    - [0.5, 0.5]
-    - [0.5, 1.0]
-  mixing_plane_patches: [outlet]
+      bind:
+        patches: ["rotor:blade"]
 
 design_variables:
   - name: ngv_stagger
@@ -129,12 +150,11 @@ design_variables:
     bounds: [-2.0, 2.0]
 
 surface_constraints:
-  - name: ew_proj
-    type: endwall_projection
-    patches: [hub, shroud]
-  - name: mix_proj
-    type: mixing_plane
-    patches: [outlet]
+  - name: sym_plane
+    type: plane_projection
+    patches: [symmetry]
+    origin: [0.0, 0.0, 0.0]
+    normal: [0.0, 1.0, 0.0]
 
 idwarp:
   rotation_extractor: procrustes # or rodrigues

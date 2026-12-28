@@ -170,12 +170,15 @@ end
                         "name" => "Z2",
                         "reader" => Dict("type" => "cgns", "path" => p2),
                         "patches" => Dict(
-                            "Inlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
-                            "Outlet" => Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                            "Inlet" =>
+                                Dict("kind" => "mixing_plane", "motion" => "fixed"),
+                            "Outlet" =>
+                                Dict("kind" => "mixing_plane", "motion" => "fixed"),
                             "Hub" => Dict("kind" => "hub", "motion" => "fixed"),
                             "Shroud" => Dict("kind" => "shroud", "motion" => "fixed"),
                             "Blade2" => Dict("kind" => "wall", "motion" => "fixed"),
-                            "PerHigh" => Dict("kind" => "boundary", "motion" => "fixed")
+                            "PerHigh" =>
+                                Dict("kind" => "boundary", "motion" => "fixed")
                         )
                     )
                 )

@@ -80,7 +80,7 @@ function save_deformation_state(
     end
 
     payload = Dict{String, Any}(
-        "schema_version" => 1,
+        "schema_version" => CURRENT_STATE_SCHEMA_VERSION,
         "design_variables" => dv_dict,
         "ffd_cp_deltas" => cp_dict
     )
@@ -102,8 +102,12 @@ function load_deformation_state(path::AbstractString, session)
     raw = YAML.load_file(abs_path)
     raw isa AbstractDict ||
         throw(ConfigError("Expected a YAML mapping in deformation state file `$abs_path`."))
-    sv = get(raw, "schema_version", 1)
-    sv == 1 || throw(ConfigError("Unsupported deformation state schema_version: $sv."))
+    sv = get(raw, "schema_version", CURRENT_STATE_SCHEMA_VERSION)
+    sv == CURRENT_STATE_SCHEMA_VERSION || throw(
+        ConfigError(
+        "Unsupported deformation state `schema_version`: $sv (expected $CURRENT_STATE_SCHEMA_VERSION)."
+    )
+    )
 
     cfg = session.config
     alpha = zeros(Float64, session.n_dv)

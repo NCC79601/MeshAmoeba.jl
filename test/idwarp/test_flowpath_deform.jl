@@ -693,6 +693,7 @@ end
         )
         cp = copy(blk2.control_points)
         for j in axes(cp, 3), i in axes(cp, 2)
+
             u_f = (i - 1) / (size(cp, 2) - 1)
             v_f = (j - 1) / (size(cp, 3) - 1)
             cp[1, i, j] += 0.04 * sin(pi * u_f) * (0.5 + v_f)
@@ -744,18 +745,22 @@ end
         end
         hub_q = [(vid(i, j, 1), vid(i + 1, j, 1), vid(i + 1, j + 1, 1), vid(i, j + 1, 1))
                  for j in 1:(nt - 1) for i in 1:(nz - 1)]
-        shr_q = [(vid(i, j, nr), vid(i + 1, j, nr), vid(i + 1, j + 1, nr), vid(i, j + 1, nr))
+        shr_q = [(vid(i, j, nr), vid(i + 1, j, nr),
+                     vid(i + 1, j + 1, nr), vid(i, j + 1, nr))
                  for j in 1:(nt - 1) for i in 1:(nz - 1)]
         inl_q = [(vid(1, j, k), vid(1, j + 1, k), vid(1, j + 1, k + 1), vid(1, j, k + 1))
                  for k in 1:(nr - 1) for j in 1:(nt - 1)]
-        out_q = [(vid(nz, j, k), vid(nz, j + 1, k), vid(nz, j + 1, k + 1), vid(nz, j, k + 1))
+        out_q = [(vid(nz, j, k), vid(nz, j + 1, k),
+                     vid(nz, j + 1, k + 1), vid(nz, j, k + 1))
                  for k in 1:(nr - 1) for j in 1:(nt - 1)]
         pl_q = [(vid(i, 1, k), vid(i + 1, 1, k), vid(i + 1, 1, k + 1), vid(i, 1, k + 1))
                 for k in 1:(nr - 1) for i in 1:(nz - 1)]
-        ph_q = [(vid(i, nt, k), vid(i + 1, nt, k), vid(i + 1, nt, k + 1), vid(i, nt, k + 1))
+        ph_q = [(vid(i, nt, k), vid(i + 1, nt, k),
+                    vid(i + 1, nt, k + 1), vid(i, nt, k + 1))
                 for k in 1:(nr - 1) for i in 1:(nz - 1)]
         jb = div(nt + 1, 2)
-        bl_q = [(vid(i, jb, k), vid(i + 1, jb, k), vid(i + 1, jb, k + 1), vid(i, jb, k + 1))
+        bl_q = [(vid(i, jb, k), vid(i + 1, jb, k),
+                    vid(i + 1, jb, k + 1), vid(i, jb, k + 1))
                 for k in 1:(nr - 1) for i in 3:(nz - 3)]
         patches = Dict{String, BoundaryPatch}(
             "hub" => _qp("hub", hub_q),
@@ -824,6 +829,7 @@ end
         # Large radial expansion (~3.5x radius at exit) + 3D blade twist
         cp_def = copy(plan_cut.cp0_2d)
         for j in axes(cp_def, 3), i in 3:size(cp_def, 2)
+
             cp_def[2, i, j] += 0.55 * ((i - 2) / (size(cp_def, 2) - 2))
         end
         x_b = copy(plan_cut.X_blade0)
@@ -836,8 +842,10 @@ end
         end
         st_c = FlowpathState(plan_cut)
         st_n = FlowpathState(plan_nocut)
-        update_flowpath_state!(st_c, plan_cut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
-        update_flowpath_state!(st_n, plan_nocut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        update_flowpath_state!(
+            st_c, plan_cut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
+        update_flowpath_state!(
+            st_n, plan_nocut, cp_def, x_b; has_3d_res = true, has_2d_def = true)
         x_c = similar(coords)
         x_n = similar(coords)
         evaluate_mesh!(x_c, plan_cut, st_c, 1:n_pts; threaded = false)
@@ -850,6 +858,7 @@ end
         cp_p, sp_p = cos(dth_pitch), sin(dth_pitch)
         R_p = SMatrix{3, 3, Float64}(cp_p, sp_p, 0.0, -sp_p, cp_p, 0.0, 0.0, 0.0, 1.0)
         for i in (1, nz), k in 1:nr
+
             p_lo = SVector(x_c[1, vid(i, 1, k)], x_c[2, vid(i, 1, k)], x_c[3, vid(i, 1, k)])
             p_hi = SVector(x_c[1, vid(i, nt, k)], x_c[2, vid(i, nt, k)], x_c[3, vid(i, nt, k)])
             @test norm(p_hi - R_p * p_lo) < 1.0e-12
@@ -864,12 +873,18 @@ end
         function _max_quad_dev(M, quads)
             md = 0.0
             for q in quads, kk in 1:4
+
                 p0 = SVector(M[1, q[kk]], M[2, q[kk]], M[3, q[kk]])
-                p1 = SVector(M[1, q[mod1(kk + 1, 4)]], M[2, q[mod1(kk + 1, 4)]], M[3, q[mod1(kk + 1, 4)]])
-                p2 = SVector(M[1, q[mod1(kk - 1, 4)]], M[2, q[mod1(kk - 1, 4)]], M[3, q[mod1(kk - 1, 4)]])
+                p1 = SVector(M[1, q[mod1(kk + 1, 4)]], M[2, q[mod1(kk + 1, 4)]], M[3, q[mod1(
+                    kk +
+                    1, 4)]])
+                p2 = SVector(M[1, q[mod1(kk - 1, 4)]], M[2, q[mod1(kk - 1, 4)]], M[3, q[mod1(
+                    kk -
+                    1, 4)]])
                 e1 = p1 - p0
                 e2 = p2 - p0
-                md = max(md, abs(acosd(clamp(dot(e1 / norm(e1), e2 / norm(e2)), -1.0, 1.0)) - 90.0))
+                md = max(md, abs(acosd(clamp(dot(e1 / norm(e1), e2 / norm(e2)), -1.0, 1.0)) -
+                                 90.0))
             end
             return md
         end
@@ -883,6 +898,7 @@ end
         vol_idx = 1:n_pts
         dcp2 = zeros(size(cp_def))
         for j in axes(dcp2, 3), i in axes(dcp2, 2)
+
             dcp2[1, i, j] = 0.02 * sin(0.7 * i + 0.3 * j)
             dcp2[2, i, j] = 0.03 * cos(0.5 * i - 0.9 * j)
         end
@@ -910,8 +926,10 @@ end
             Const(vol_idx), Const(false), Const(false)
         )
         eps_fd = 1.0e-7
-        Xp = similar(coords); Xm = similar(coords)
-        Qp = Matrix{Float64}(undef, 3, n_pts); Qm = Matrix{Float64}(undef, 3, n_pts)
+        Xp = similar(coords)
+        Xm = similar(coords)
+        Qp = Matrix{Float64}(undef, 3, n_pts)
+        Qm = Matrix{Float64}(undef, 3, n_pts)
         MeshAmoeba._evaluate_mesh_kernel!(
             Xp, Qp, plan_cut, cp_def .+ eps_fd .* dcp2, st_c.c_psi .+ eps_fd .* dc_psi,
             st_c.Q_surf_res .+ eps_fd .* dQs, st_c.b_surf_res .+ eps_fd .* dbs,
@@ -941,6 +959,142 @@ end
             Duplicated(copy(st_c.Q_surf_res), bar_Qs),
             Duplicated(copy(st_c.b_surf_res), bar_bs),
             Duplicated(copy(st_c.b_tree_res), bar_bt),
+            Const(true), Const(true),
+            Const(vol_idx), Const(false), Const(false)
+        )
+        lhs = dot(X_bar, dX_fwd)
+        rhs = dot(bar_cp, dcp2) + dot(bar_cpsi, dc_psi) + dot(bar_Qs, dQs) +
+              sum(dot(bar_bs[i], dbs[i]) for i in eachindex(bar_bs); init = 0.0) +
+              sum(dot(bar_bt[i], dbt[i]) for i in eachindex(bar_bt); init = 0.0)
+        @test isapprox(lhs, rhs; rtol = 1.0e-10, atol = 1.0e-12)
+    end
+
+    @testset "io_fixed_verts Pins Swirl Strictly vs Sliding I/O + Enzyme AD" begin
+        zone, blade_v, hub_v, shr_v, inl_v, out_v, _ = _make_test_annulus_zone(;
+            nz = 7, nt = 5, nr = 5
+        )
+        x0 = zone.coords
+        n_pts = size(x0, 2)
+        blk2 = create_box_ffd(
+            "m2d", SVector(-0.05, 0.15), SVector(0.45, 0.45), (3, 2); degrees = (2, 1)
+        )
+        plan_slide = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18
+        )
+        plan_fix = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = Int[], outlet_verts = out_v,
+            io_fixed_verts = inl_v, n_blades = 18
+        )
+        @test all(v -> plan_fix.s_th[v] == 0.0, inl_v)
+        @test all(v -> plan_fix.s_th[v] == 1.0, blade_v)
+        @test all(==(1.0), plan_slide.s_th)
+
+        # Rigid blade twist induces nonzero swirl on sliding inlet but exact 0 on fixed inlet.
+        dth_tw = 0.06
+        x_b_rot = copy(plan_fix.X_blade0)
+        c, s = cos(dth_tw), sin(dth_tw)
+        for j in axes(x_b_rot, 2)
+            xb, yb = x_b_rot[1, j], x_b_rot[2, j]
+            x_b_rot[1, j] = c * xb - s * yb
+            x_b_rot[2, j] = s * xb + c * yb
+        end
+        st_s = FlowpathState(plan_slide)
+        st_f = FlowpathState(plan_fix)
+        update_flowpath_state!(
+            st_s, plan_slide, copy(plan_slide.cp0_2d), x_b_rot;
+            has_3d_res = true, has_2d_def = false
+        )
+        update_flowpath_state!(
+            st_f, plan_fix, copy(plan_fix.cp0_2d), x_b_rot;
+            has_3d_res = true, has_2d_def = false
+        )
+        x_s = similar(x0)
+        x_f = similar(x0)
+        evaluate_mesh!(x_s, plan_slide, st_s, 1:n_pts; threaded = false)
+        evaluate_mesh!(x_f, plan_fix, st_f, 1:n_pts; threaded = false)
+        max_dth_slide = maximum(
+            abs(rem2pi(atan(x_s[2, v], x_s[1, v]) - atan(x0[2, v], x0[1, v]), RoundNearest))
+        for v in inl_v
+        )
+        max_dth_fix = maximum(
+            abs(rem2pi(atan(x_f[2, v], x_f[1, v]) - atan(x0[2, v], x0[1, v]), RoundNearest))
+        for v in inl_v
+        )
+        @test max_dth_slide > 0.02
+        @test max_dth_fix < 1.0e-14
+
+        # Enzyme Forward & Reverse AD parity with non-empty io_fixed_verts.
+        vol_idx = 1:n_pts
+        cp_def = copy(plan_fix.cp0_2d)
+        dcp2 = zeros(size(cp_def))
+        for j in axes(dcp2, 3), i in axes(dcp2, 2)
+
+            dcp2[1, i, j] = 0.015 * sin(0.7 * i + 0.3 * j)
+            dcp2[2, i, j] = 0.02 * cos(0.5 * i - 0.9 * j)
+        end
+        dc_psi = [0.01 * sin(0.4 * i) for i in eachindex(st_f.c_psi)]
+        dQs = [0.004 * cos(0.3 * a + 0.2 * b) for a in 1:3, b in axes(st_f.Q_surf_res, 2)]
+        dbs = [SVector(0.002 * sin(0.5 * i), 0.003 * cos(0.4 * i), 0.001 * sin(0.7 * i))
+               for i in eachindex(st_f.b_surf_res)]
+        dbt = [SVector(0.001 * cos(0.3 * i), 0.002 * sin(0.2 * i), 0.001 * cos(0.6 * i))
+               for i in eachindex(st_f.b_tree_res)]
+        X_fwd = similar(x0)
+        dX_fwd = zeros(size(x0))
+        Q_buf = Matrix{Float64}(undef, 3, n_pts)
+        dQ_buf = zeros(3, n_pts)
+        Enzyme.autodiff(
+            Forward, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(X_fwd, dX_fwd),
+            Duplicated(Q_buf, dQ_buf),
+            Const(plan_fix),
+            Duplicated(copy(cp_def), copy(dcp2)),
+            Duplicated(copy(st_f.c_psi), copy(dc_psi)),
+            Duplicated(copy(st_f.Q_surf_res), copy(dQs)),
+            Duplicated(copy(st_f.b_surf_res), copy(dbs)),
+            Duplicated(copy(st_f.b_tree_res), copy(dbt)),
+            Const(true), Const(true),
+            Const(vol_idx), Const(false), Const(false)
+        )
+        eps_fd = 1.0e-7
+        Xp = similar(x0)
+        Xm = similar(x0)
+        Qp = Matrix{Float64}(undef, 3, n_pts)
+        Qm = Matrix{Float64}(undef, 3, n_pts)
+        MeshAmoeba._evaluate_mesh_kernel!(
+            Xp, Qp, plan_fix, cp_def .+ eps_fd .* dcp2, st_f.c_psi .+ eps_fd .* dc_psi,
+            st_f.Q_surf_res .+ eps_fd .* dQs, st_f.b_surf_res .+ eps_fd .* dbs,
+            st_f.b_tree_res .+ eps_fd .* dbt, true, true, vol_idx, false, false
+        )
+        MeshAmoeba._evaluate_mesh_kernel!(
+            Xm, Qm, plan_fix, cp_def .- eps_fd .* dcp2, st_f.c_psi .- eps_fd .* dc_psi,
+            st_f.Q_surf_res .- eps_fd .* dQs, st_f.b_surf_res .- eps_fd .* dbs,
+            st_f.b_tree_res .- eps_fd .* dbt, true, true, vol_idx, false, false
+        )
+        dX_fd = (Xp .- Xm) ./ (2 * eps_fd)
+        @test norm(dX_fwd .- dX_fd) / max(norm(dX_fd), 1.0e-12) < 1.0e-6
+
+        X_bar = [sin(0.13 * a + 0.29 * b) for a in 1:3, b in 1:n_pts]
+        bar_cp = zeros(size(cp_def))
+        bar_cpsi = zeros(size(st_f.c_psi))
+        bar_Qs = zeros(size(st_f.Q_surf_res))
+        bar_bs = zero.(st_f.b_surf_res)
+        bar_bt = zero.(st_f.b_tree_res)
+        Enzyme.autodiff(
+            Reverse, MeshAmoeba._evaluate_mesh_kernel!,
+            Duplicated(similar(x0), copy(X_bar)),
+            Duplicated(Matrix{Float64}(undef, 3, n_pts), zeros(3, n_pts)),
+            Const(plan_fix),
+            Duplicated(copy(cp_def), bar_cp),
+            Duplicated(copy(st_f.c_psi), bar_cpsi),
+            Duplicated(copy(st_f.Q_surf_res), bar_Qs),
+            Duplicated(copy(st_f.b_surf_res), bar_bs),
+            Duplicated(copy(st_f.b_tree_res), bar_bt),
             Const(true), Const(true),
             Const(vol_idx), Const(false), Const(false)
         )

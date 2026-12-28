@@ -48,7 +48,8 @@ function _build_duct_phase_transport(
     (n_blades <= 1 || isempty(periodic_patch_names) || isempty(io_set) ||
      isempty(blade_verts)) && return _empty_duct_phase_transport(T)
 
-    per_candidates = sort(String[pn for pn in periodic_patch_names if haskey(zone.patches, pn)])
+    per_candidates = sort(String[pn
+                                 for pn in periodic_patch_names if haskey(zone.patches, pn)])
     isempty(per_candidates) && return _empty_duct_phase_transport(T)
 
     per_v = Set{Int}(zone.patches[per_candidates[1]].face_nodes)

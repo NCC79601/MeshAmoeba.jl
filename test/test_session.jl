@@ -908,7 +908,6 @@ end
         @test sew.ffd_tree !== nothing
         @test sew.ffd_2d === nothing
         @test !isnothing(sew.pipeline.surf_map!.flowpath_plans[1])
-        @test isempty(sew.post_volume_constraints[1])
         deform!(sew, [0.5])
         x_ew = sew.mesh.zones[1].coords
         hub_nodes = unique(sew.mesh.zones[1].patches["hub"].face_nodes)
@@ -942,7 +941,6 @@ end
             replace(read(cfg_ew3d, String), "motion: fixed" => "motion: slide")
         )
         sew_free = build_session(cfg_ew_free; method = :tree, threaded = false)
-        @test isempty(sew_free.post_volume_constraints[1])
         @test !isnothing(sew_free.pipeline.surf_map!.flowpath_plans[1])
         deform!(sew_free, [0.3])
         xf = sew_free.mesh.zones[1].coords
@@ -1217,8 +1215,8 @@ end
                 hub: { kind: hub, motion: slide }
                 shroud: { kind: shroud, motion: slide }
                 blade: { kind: wall, motion: deform }
-                inlet: { kind: mixing_plane, motion: free }
-                outlet: { kind: mixing_plane, motion: free }
+                inlet: { kind: mixing_plane, motion: slide }
+                outlet: { kind: mixing_plane, motion: slide }
             ffd:
               blocks:
                 - name: merid

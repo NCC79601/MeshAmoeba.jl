@@ -1,4 +1,20 @@
 """
+    CURRENT_CONFIG_SCHEMA_VERSION
+
+Active configuration YAML schema version required by [`load_config`](@ref) and emitted by
+config serializers.
+"""
+const CURRENT_CONFIG_SCHEMA_VERSION = 2
+
+"""
+    CURRENT_STATE_SCHEMA_VERSION
+
+Active deformation-state sidecar YAML schema version emitted and validated by
+[`save_deformation_state`](@ref) and [`load_deformation_state`](@ref).
+"""
+const CURRENT_STATE_SCHEMA_VERSION = 1
+
+"""
     MetadataConfig(name::String, description::String, schema_version::Int)
 
 Case metadata parsed from the `metadata` YAML section.
@@ -13,7 +29,9 @@ function MetadataConfig(d::AbstractDict)
     return MetadataConfig(
         _optional_string(d, "name", "mesh_amoeba_case"),
         _optional_string(d, "description", ""),
-        _optional_int(d, "schema_version", 2, "metadata.schema_version")
+        _optional_int(
+            d, "schema_version", CURRENT_CONFIG_SCHEMA_VERSION, "metadata.schema_version"
+        )
     )
 end
 

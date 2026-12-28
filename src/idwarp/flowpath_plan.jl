@@ -79,6 +79,7 @@ struct FlowpathPlan{T <: AbstractFloat, G <: AbstractSymmetryGroup}
     M_tree_eye::Vector{SMatrix{3, 3, T, 9}}
     s_u::Vector{T}            # N_vol Const wall damping for axial residual
     s_h::Vector{T}            # N_vol Const wall damping for spanwise residual
+    s_th::Vector{T}           # N_vol Const wall damping for circumferential swirl on fixed I/O
     # Pure-metric duct conformal circumferential phase transport (Const)
     phase_transport::_DuctPhaseTransport{T}
 end
@@ -632,6 +633,7 @@ function build_flowpath_plan(
         shroud_verts::Vector{Int} = Int[],
         inlet_verts::Vector{Int} = Int[],
         outlet_verts::Vector{Int} = Int[],
+        io_fixed_verts::Vector{Int} = Int[],
         n_blades::Int = 0,
         idw_options::IDWarpOptions = IDWarpOptions(),
         periodic_patch_names::Vector{String} = String[],
@@ -831,7 +833,9 @@ function build_flowpath_plan(
 
     hub_set = Set{Int}(hub_verts)
     shr_set = Set{Int}(shroud_verts)
-    io_set = union(Set{Int}(inlet_verts), Set{Int}(outlet_verts))
+    io_slide_set = union(Set{Int}(inlet_verts), Set{Int}(outlet_verts))
+    io_fixed_set = Set{Int}(io_fixed_verts)
+    io_set = union(io_slide_set, io_fixed_set)
     bl_set = Set{Int}(blade_verts)
 
     # Tip / hub clearance detection on blade vertices
@@ -933,9 +937,10 @@ function build_flowpath_plan(
         (zero(T), T[])
     end
 
-    # Stage B blade-only condensed k-d tree + exact dual-wall damping scales s_u, s_h
+    # Stage B blade-only condensed k-d tree + exact dual-wall damping scales s_u, s_h, s_th
     s_u = ones(T, nv)
     s_h = ones(T, nv)
+    s_th = ones(T, nv)
     if !has_blade
         return FlowpathPlan{T, NoSymmetry{3}}(
             has_2d, false, is_bf, has_tip_gap, has_hub_gap, h_tip0, h_hub0,
@@ -946,8 +951,8 @@ function build_flowpath_plan(
             is_ext, ext_ax, ext_xi, ext_off, u_min, u_max, L_m, H_m, r_mean,
             psi_nu, psi_nh, psi_du, psi_dh, psi_ku, psi_kh, M_psi, psi_idx, psi_w,
             blade_verts, X_blade0, blade_on_ew, psi_b_idx, psi_b_w,
-            nothing, q_vol0, q_surf0, SMatrix{3, 3, T, 9}[], SMatrix{3, 3, T, 9}[], s_u, s_h,
-            _empty_duct_phase_transport(T)
+            nothing, q_vol0, q_surf0, SMatrix{3, 3, T, 9}[], SMatrix{3, 3, T, 9}[],
+            s_u, s_h, s_th, _empty_duct_phase_transport(T)
         )
     end
 
@@ -985,9 +990,21 @@ function build_flowpath_plan(
     a_e = topo_b.a_exp
     b_e = topo_b.b_exp
 
+    has_io_fixed = !isempty(io_fixed_set)
+    u_b_min = minimum(u0[v] for v in blade_verts)
+    u_b_max = maximum(u0[v] for v in blade_verts)
+    u_tol = T(1.0e-4) * max(u_max - u_min, T(1.0e-12))
+    has_lo_fix = has_io_fixed && any(v -> u0[v] < u_b_min - u_tol, io_fixed_set)
+    has_hi_fix = has_io_fixed && any(v -> u0[v] > u_b_max + u_tol, io_fixed_set)
+    if has_io_fixed && !has_lo_fix && !has_hi_fix
+        has_lo_fix = true
+        has_hi_fix = true
+    end
+
     Threads.@threads :static for v in 1:nv
         on_ew = (v in hub_set) || (v in shr_set)
         on_io = v in io_set
+        on_io_fix = has_io_fixed && (v in io_fixed_set)
         on_bl = v in bl_set
         if on_ew
             s_h[v] = zero(T)
@@ -999,7 +1016,14 @@ function build_flowpath_plan(
         elseif on_bl
             s_u[v] = one(T)
         end
-        if (!on_ew && !on_bl) || (!on_io && !on_bl)
+        if on_io_fix
+            s_th[v] = zero(T)
+        elseif on_bl
+            s_th[v] = one(T)
+        end
+        need_D = (!on_ew && !on_bl) || (!on_io && !on_bl) ||
+                 (has_io_fixed && !on_io_fix && !on_bl)
+        if need_D
             xq = SVector{3, T}(q_vol0[1, v], q_vol0[2, v], q_vol0[3, v])
             _, _, D_v = _eval_node_tree_fwd(
                 xq, M_surf_eye, z_surf, M_tree_eye, z_tree,
@@ -1011,17 +1035,26 @@ function build_flowpath_plan(
                        _flowpath_wall_integral(H_m * (one(T) - hc), L_def, alp, a_e, b_e)
                 s_h[v] = D_v > zero(T) ? (D_v / (D_v + w_ew)) : zero(T)
             end
+            uc = u0_hat[v]
             if !on_io && !on_bl
-                uc = u0_hat[v]
                 w_io = _flowpath_wall_integral(L_m * uc, L_def, alp, a_e, b_e) +
                        _flowpath_wall_integral(L_m * (one(T) - uc), L_def, alp, a_e, b_e)
                 s_u[v] = D_v > zero(T) ? (D_v / (D_v + w_io)) : zero(T)
+            end
+            if has_io_fixed && !on_io_fix && !on_bl
+                w_th = (has_lo_fix ?
+                        _flowpath_wall_integral(L_m * uc, L_def, alp, a_e, b_e) :
+                        zero(T)) +
+                       (has_hi_fix ?
+                        _flowpath_wall_integral(L_m * (one(T) - uc), L_def, alp, a_e, b_e) :
+                        zero(T))
+                s_th[v] = D_v > zero(T) ? (D_v / (D_v + w_th)) : zero(T)
             end
         end
     end
 
     phase_transport = _build_duct_phase_transport(
-        zone, n_blades, periodic_patch_names, io_set, blade_verts,
+        zone, n_blades, periodic_patch_names, io_slide_set, blade_verts,
         u0, h0, X_vol0, origin, e1, e2, e3
     )
 
@@ -1034,7 +1067,7 @@ function build_flowpath_plan(
         is_ext, ext_ax, ext_xi, ext_off, u_min, u_max, L_m, H_m, r_mean,
         psi_nu, psi_nh, psi_du, psi_dh, psi_ku, psi_kh, M_psi, psi_idx, psi_w,
         blade_verts, X_blade0, blade_on_ew, psi_b_idx, psi_b_w,
-        topo_b, q_vol0, q_surf0, M_surf_eye, M_tree_eye, s_u, s_h,
+        topo_b, q_vol0, q_surf0, M_surf_eye, M_tree_eye, s_u, s_h, s_th,
         phase_transport
     )
 end

@@ -29,7 +29,7 @@ mesh:
         inlet:
           cgns_patch: INBlock INFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         inlet_block_per_1:
           cgns_patch: INBlock PER1
           kind: periodic
@@ -71,7 +71,7 @@ mesh:
         outlet:
           cgns_patch: Passage OUTFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         periodic_1:
           cgns_patch: Passage PER1
           kind: periodic
@@ -143,11 +143,11 @@ mesh:
         inlet:
           cgns_patch: INFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         outlet:
           cgns_patch: OUTFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         periodic_1:
           cgns_patch: PER1
           kind: periodic
@@ -202,7 +202,7 @@ mesh:
         outlet:
           cgns_patch: OUTBlock OUTFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         outlet_block_per_1:
           cgns_patch: OUTBlock PER1
           kind: periodic
@@ -224,7 +224,7 @@ mesh:
         inlet:
           cgns_patch: Passage INFLOW
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         periodic_1:
           cgns_patch: Passage PER1
           kind: periodic

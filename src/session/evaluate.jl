@@ -252,37 +252,6 @@ function _split_session_dP!(
     return nothing
 end
 
-function _post_vol_zone!(
-        xv::Matrix{T}, pcs::Vector{EndwallProjectionConstraint{T}}
-)::Nothing where {T <: AbstractFloat}
-    @inbounds for c in pcs
-        apply_endwall_projection!(xv, c)
-    end
-    return nothing
-end
-
-"""
-    apply_session_post_volume!(X_vol, session, iz) -> nothing
-
-Apply any explicit post-IDWarp volume constraints to zone `iz` coordinates `X_vol`.
-"""
-function apply_session_post_volume!(
-        X_vol::AbstractMatrix{T},
-        session::DeformationSession{T},
-        iz::Int
-)::Nothing where {T <: AbstractFloat}
-    pcs = session.post_volume_constraints[iz]
-    isempty(pcs) && return nothing
-    if X_vol isa Matrix{T}
-        _post_vol_zone!(X_vol, pcs)
-    else
-        tmp = Matrix{T}(X_vol)
-        _post_vol_zone!(tmp, pcs)
-        copyto!(X_vol, tmp)
-    end
-    return nothing
-end
-
 function _build_zone_cp_def_2d(
         plan::FlowpathPlan{T}, sm, iz::Int, dP2::Matrix{T}
 )::Tuple{Array{T, 3}, Bool} where {T <: AbstractFloat}
@@ -386,7 +355,6 @@ function deform_session_composite!(
                 method = method, threaded = threaded
             )
         end
-        apply_session_post_volume!(X_vols[iz], session, iz)
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled
             XA_tmp = copy(X_vols[iz])
@@ -428,7 +396,6 @@ function deform!(session::DeformationSession, alpha::AbstractVector)::Deformable
     end
     deform!(X_vols, session.pipeline, alpha)
     for iz in eachindex(session.mesh.zones)
-        apply_session_post_volume!(X_vols[iz], session, iz)
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled
             XA_tmp = copy(X_vols[iz])
@@ -546,7 +513,6 @@ function eval_session_constraints!(
                 evaluate_mesh!(
                     X_vol, plan, state, 1:nv; threaded = session.pipeline.threaded
                 )
-                apply_session_post_volume!(X_vol, session, iz)
                 XA_tmp = copy(X_vol)
                 if ps_plan.slide_surf !== nothing && any(ps_plan.is_sliding)
                     _, _, st = _post_smooth_solve_slide!(
@@ -586,7 +552,6 @@ function eval_session_constraints!(
         X_vols = [copy(z.X_vol0) for z in session.pipeline.zones]
         deform!(X_vols, session.pipeline, a_vec)
         for iz in eachindex(session.pipeline.zones)
-            apply_session_post_volume!(X_vols[iz], session, iz)
             ps_plan = session.post_smoothing_plans[iz]
             if ps_plan !== nothing && session.post_smoothing_options.enabled
                 XA_tmp = copy(X_vols[iz])

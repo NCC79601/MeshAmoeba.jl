@@ -30,11 +30,11 @@ mesh:
         inlet:
           cgns_patch: R1Inlet
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         outlet:
           cgns_patch: R1Outlet
           kind: mixing_plane
-          motion: free
+          motion: slide
         periodic_high:
           cgns_patch: R1PeriodicHigh
           kind: periodic
@@ -70,11 +70,11 @@ mesh:
         inlet:
           cgns_patch: S1Inlet
           kind: mixing_plane
-          motion: free
+          motion: slide
         outlet:
           cgns_patch: S1Outlet
           kind: mixing_plane
-          motion: fixed
+          motion: slide
         periodic_high:
           cgns_patch: S1PeriodicHigh
           kind: periodic

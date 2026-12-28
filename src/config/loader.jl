@@ -134,8 +134,12 @@ end
 Validate all subsystems of `cfg`, throwing `ConfigError` on invalid settings.
 """
 function validate_config(cfg::DeformationConfig)
-    cfg.metadata.schema_version >= 1 ||
-        throw(ConfigError("`metadata.schema_version` must be >= 1."))
+    cfg.metadata.schema_version == CURRENT_CONFIG_SCHEMA_VERSION ||
+        throw(
+            ConfigError(
+            "Unsupported `metadata.schema_version`: $(cfg.metadata.schema_version). Schema v2 (`schema_version: $CURRENT_CONFIG_SCHEMA_VERSION`) is required; legacy v1 configs are not supported."
+        )
+        )
     validate_component(cfg.mesh, "mesh")
     validate_component(cfg.output, "output")
 
@@ -178,7 +182,8 @@ function validate_config(cfg::DeformationConfig)
             push!(known_patches, p.name)
             push!(known_patches, "$(z.name):$(p.name)")
             patch_by_qualified["$(z.name):$(p.name)"] = p
-            push!(get!(patch_matches_unqual, p.name, Tuple{String, PatchConfig}[]), (z.name, p))
+            push!(get!(patch_matches_unqual, p.name, Tuple{String, PatchConfig}[]), (
+                z.name, p))
         end
     end
 

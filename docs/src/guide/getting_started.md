@@ -43,7 +43,7 @@ design-variable chains, volume IDWarp options, and geometric constraints:
 metadata:
   name: wing_demo
   description: Minimal FFD + IDWarp + constraint session
-  schema_version: 1
+  schema_version: 2
 
 mesh:
   name: wing_domain
@@ -54,9 +54,11 @@ mesh:
     unit: m
   patches:
     wing:
-      role: moving
+      kind: wall
+      motion: deform
     farfield:
-      role: fixed
+      kind: boundary
+      motion: fixed
 
 output:
   directory: output/wing_demo
@@ -77,6 +79,8 @@ ffd:
       min: [-0.1, -0.1, -0.1]
       max: [1.1, 1.1, 0.2]
       n_cp: [4, 3, 2]
+      bind:
+        patches: [wing]
 
 design_variables:
   - name: wing_le_z

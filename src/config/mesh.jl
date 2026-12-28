@@ -128,13 +128,13 @@ const _VALID_PATCH_KINDS = (
 const _VALID_PATCH_MOTIONS = (:deform, :fixed, :slide, :free)
 const _ALLOWED_MOTIONS_BY_KIND = Dict{Symbol, Tuple{Vararg{Symbol}}}(
     :wall => (:deform, :fixed),
-    :boundary => (:fixed, :free, :deform),
+    :boundary => (:fixed, :slide, :free, :deform),
     :symmetry => (:slide, :fixed),
     :periodic => (:free,),
     :internal => (:free,),
     :hub => (:slide, :fixed),
     :shroud => (:slide, :fixed),
-    :mixing_plane => (:free, :fixed)
+    :mixing_plane => (:slide, :fixed)
 )
 const _DEFAULT_MOTION_BY_KIND = Dict{Symbol, Symbol}(
     :wall => :fixed,
@@ -144,8 +144,124 @@ const _DEFAULT_MOTION_BY_KIND = Dict{Symbol, Symbol}(
     :internal => :free,
     :hub => :slide,
     :shroud => :slide,
-    :mixing_plane => :free
+    :mixing_plane => :slide
 )
+const _PATCH_KIND_SCHEMA_INFO = (
+    (
+        value = :wall,
+        label = "Wall",
+        cylindrical_only = false,
+        description = "Physical solid surface such as a blade, wing, or body. Use `deform` for surfaces driven by a 3D FFD block, or `fixed` for stationary walls."
+    ),
+    (
+        value = :boundary,
+        label = "Boundary",
+        cylindrical_only = false,
+        description = "External inflow, outflow, or farfield boundary. In cylindrical coordinates use `slide` to glide azimuthally on its axisymmetric surface in Stage 1 (reducing artificial duct S-bends), or `fixed` to pin axial/swirl residuals (`du = 0, dtheta = 0`) and lock Stage-2 DOFs."
+    ),
+    (
+        value = :symmetry,
+        label = "Symmetry",
+        cylindrical_only = false,
+        description = "Planar symmetry boundary. Use `slide` to glide in-plane with symmetry preservation, or `fixed` to pin."
+    ),
+    (
+        value = :periodic,
+        label = "Periodic",
+        cylindrical_only = false,
+        description = "Matched periodic boundary paired with a partner patch and zone periodicity. Follows the interior deformation (`free`)."
+    ),
+    (
+        value = :internal,
+        label = "Internal",
+        cylindrical_only = false,
+        description = "Interior interface or non-boundary face zone excluded from outer surface anchoring (`free`)."
+    ),
+    (
+        value = :hub,
+        label = "Hub",
+        cylindrical_only = true,
+        description = "Axisymmetric inner endwall in cylindrical coordinates. Follows any bound 2D meridional FFD (and Stage-1 flowpath tangential motion); `slide` keeps endwall tangential sliding active in Stage 2 post-smoothing, whereas `fixed` locks Stage-2 DOFs (0-DOF in Stage 2)."
+    ),
+    (
+        value = :shroud,
+        label = "Shroud",
+        cylindrical_only = true,
+        description = "Axisymmetric outer endwall in cylindrical coordinates. Follows any bound 2D meridional FFD (and Stage-1 flowpath tangential motion); `slide` keeps endwall tangential sliding active in Stage 2 post-smoothing, whereas `fixed` locks Stage-2 DOFs (0-DOF in Stage 2)."
+    ),
+    (
+        value = :mixing_plane,
+        label = "Mixing Plane",
+        cylindrical_only = true,
+        description = "Axisymmetric rotor-stator interface in cylindrical coordinates. Follows any bound 2D meridional FFD; `slide` glides azimuthally in Stage 1 to reduce artificial duct S-bends and holds that station in Stage 2, whereas `fixed` pins Stage-1 swirl (`dtheta = 0`, no duct phase slide)."
+    )
+)
+const _PATCH_MOTION_SCHEMA_INFO = (
+    (
+        value = :deform,
+        label = "Deform (FFD)",
+        description = "Prescribed surface displacement driven directly by a bound 3D FFD block."
+    ),
+    (
+        value = :fixed,
+        label = "Fixed",
+        description = "Pins 3D displacement (`X = X0`) in Cartesian zones; on cylindrical flowpath zones, follows the 2D meridional `(z, r)` chart when active, pins axial/swirl residuals on `boundary`/`mixing_plane` (`du = 0, dtheta = 0`, which can induce an S-bend near swept blades), and locks Stage-2 DOFs."
+    ),
+    (
+        value = :slide,
+        label = "Slide",
+        description = "Stays on its axisymmetric or planar surface with tangential freedom (`hub`/`shroud` slide in Stage 1 & Stage 2; cylindrical `mixing_plane`/`boundary` slide azimuthally in Stage 1 to reduce artificial duct S-bends and hold that station in Stage 2)."
+    ),
+    (
+        value = :free,
+        label = "Free (Volume-Follow)",
+        description = "No direct boundary anchor; moves smoothly with the interior mesh deformation."
+    )
+)
+
+"""
+    patch_bc_schema(coord_sys::AbstractCoordinateSystem) -> Dict{String, Any}
+
+Return the single-source-of-truth boundary-condition metadata (`kinds`, `motions`,
+`allowed_motions`, and `default_motion`) filtered for `coord_sys`.
+"""
+function patch_bc_schema(coord_sys::AbstractCoordinateSystem)::Dict{String, Any}
+    is_cyl = coord_sys isa CylindricalCoordSystem
+    kinds = Dict{String, Any}[]
+    allowed_motions = Dict{String, Vector{String}}()
+    default_motion = Dict{String, String}()
+    for info in _PATCH_KIND_SCHEMA_INFO
+        (info.cylindrical_only && !is_cyl) && continue
+        k = info.value
+        kstr = string(k)
+        push!(
+            kinds,
+            Dict{String, Any}(
+                "value" => kstr,
+                "label" => info.label,
+                "description" => info.description,
+                "cylindrical_only" => info.cylindrical_only
+            )
+        )
+        m_list = Symbol[m
+                        for m in _ALLOWED_MOTIONS_BY_KIND[k]
+                        if !(k === :boundary && m === :slide && !is_cyl)]
+        allowed_motions[kstr] = String[string(m) for m in m_list]
+        default_motion[kstr] = string(_DEFAULT_MOTION_BY_KIND[k])
+    end
+    motions = Dict{String, Any}[Dict{String, Any}(
+                                    "value" => string(m.value),
+                                    "label" => m.label,
+                                    "description" => m.description
+                                ) for m in _PATCH_MOTION_SCHEMA_INFO]
+    return Dict{String, Any}(
+        "coordinate_system" => is_cyl ? "cylindrical" : "cartesian",
+        "kinds" => kinds,
+        "motions" => motions,
+        "allowed_motions" => allowed_motions,
+        "default_motion" => default_motion
+    )
+end
 const _VALID_PATCH_ENTRY_KEYS = Set{String}([
     "kind", "motion", "partner", "cgns_patch", "cgns_patches", "cgns_atoms"
 ])
@@ -228,7 +344,8 @@ function PatchConfig(
         name::String, cgns_patch::String, kind::Symbol, motion::Symbol, partner::String,
         cgns_patches::Vector{String}
 )
-    return PatchConfig(name, cgns_patch, kind, motion, partner, cgns_patches, PatchAtomSpec[])
+    return PatchConfig(
+        name, cgns_patch, kind, motion, partner, cgns_patches, PatchAtomSpec[])
 end
 
 function PatchConfig(
@@ -941,6 +1058,13 @@ function validate_component(mc::MeshConfig, ctx::AbstractString = "")
                     throw(
                         ConfigError(
                         "$(ctx).zones[$idx]: patch `$(p.name)` with kind `$(p.kind)` requires `mesh.coordinate_system.type: cylindrical`."
+                    )
+                    )
+                end
+                if p.kind === :boundary && p.motion === :slide
+                    throw(
+                        ConfigError(
+                        "$(ctx).zones[$idx]: patch `$(p.name)` with (`kind: boundary`, `motion: slide`) requires `mesh.coordinate_system.type: cylindrical`."
                     )
                     )
                 end

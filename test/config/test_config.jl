@@ -14,6 +14,83 @@ using StaticArrays: SVector
         @test "none" in available_names(AbstractPeriodicityConfig)
     end
 
+    @testset "Schema v2 Strict BC Matrix & patch_bc_schema" begin
+        # Schema v1 must be rejected with clear ConfigError
+        mktempdir() do dir
+            v1_path = joinpath(dir, "legacy_v1.yml")
+            write(
+                v1_path,
+                """
+                metadata:
+                  name: "legacy_case"
+                  schema_version: 1
+                mesh:
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    wing: { kind: "wall", motion: "deform" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(v1_path)
+        end
+
+        # (mixing_plane, free) and Cartesian (boundary, slide) must be rejected
+        mktempdir() do dir
+            bad_mp = joinpath(dir, "bad_mp.yml")
+            write(
+                bad_mp,
+                """
+                metadata: { name: "bad_mp", schema_version: 2 }
+                mesh:
+                  coordinate_system:
+                    type: cylindrical
+                    origin: [0.0, 0.0, 0.0]
+                    axis: [0.0, 0.0, 1.0]
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    inlet: { kind: "mixing_plane", motion: "free" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(bad_mp)
+
+            bad_cart_slide = joinpath(dir, "bad_cart_slide.yml")
+            write(
+                bad_cart_slide,
+                """
+                metadata: { name: "bad_cart_slide", schema_version: 2 }
+                mesh:
+                  reader: { type: "cgns", path: "dummy.cgns", unit: "m" }
+                  patches:
+                    inlet: { kind: "boundary", motion: "slide" }
+                output:
+                  directory: "out"
+                """
+            )
+            @test_throws ConfigError load_config(bad_cart_slide)
+        end
+
+        # patch_bc_schema single source of truth & centralized schema version constants
+        @test CURRENT_CONFIG_SCHEMA_VERSION == 2
+        @test CURRENT_STATE_SCHEMA_VERSION == 1
+        s_cart = patch_bc_schema(CartesianCoordSystem())
+        @test s_cart["coordinate_system"] == "cartesian"
+        @test !("slide" in s_cart["allowed_motions"]["boundary"])
+        @test s_cart["default_motion"]["wall"] == "fixed"
+        @test !haskey(s_cart["allowed_motions"], "mixing_plane")
+        s_cyl = patch_bc_schema(
+            CylindricalCoordSystem(SVector(0.0, 0.0, 0.0), SVector(0.0, 0.0, 1.0))
+        )
+        @test s_cyl["coordinate_system"] == "cylindrical"
+        @test "slide" in s_cyl["allowed_motions"]["boundary"]
+        @test s_cyl["allowed_motions"]["mixing_plane"] == ["slide", "fixed"]
+        @test s_cyl["default_motion"]["mixing_plane"] == "slide"
+        @test s_cyl["default_motion"]["hub"] == "slide"
+        @test s_cyl["default_motion"]["shroud"] == "slide"
+    end
+
     @testset "Single-Zone YAML Loading" begin
         mktempdir() do dir
             yml_path = joinpath(dir, "wing.yml")
@@ -23,7 +100,7 @@ using StaticArrays: SVector
                 metadata:
                   name: "crm_wing"
                   description: "Single-zone test"
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   reader:
                     type: "cgns"
@@ -780,11 +857,13 @@ using StaticArrays: SVector
             @test_throws ConfigError load_config(p_neg)
 
             p_role = joinpath(dir, "leg_role.yml")
-            write(p_role, replace(read(p, String), "kind: wall, motion: deform" => "ro" * "le: moving"))
+            write(p_role, replace(read(p, String), "kind: wall, motion: deform" =>
+                "ro" * "le: moving"))
             @test_throws ConfigError load_config(p_role)
 
             p_turbo = joinpath(dir, "leg_turbo.yml")
-            write(p_turbo, read(p, String) * "\nturbomachinery:\n  endwall_patches: [hub]\n")
+            write(p_turbo, read(p, String) *
+                           "\nturbomachinery:\n  endwall_patches: [hub]\n")
             @test_throws ConfigError load_config(p_turbo)
 
             p_cart = joinpath(dir, "bad_cart.yml")

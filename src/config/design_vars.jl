@@ -283,7 +283,5 @@ function build_planar_constraint(
     elseif cfg.kind == :plane_projection
         return PlaneProjectionConstraint(cfg.name, cfg.node_indices, plane)
     end
-    throw(
-        ConfigError("Constraint kind `:$(cfg.kind)` requires a turbomachinery curve constructor.")
-    )
+    throw(ConfigError("Unsupported surface constraint kind `:$(cfg.kind)`."))
 end

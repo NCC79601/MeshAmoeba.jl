@@ -176,7 +176,7 @@ end
                           motion: slide
                         inlet:
                           kind: mixing_plane
-                          motion: fixed
+                          motion: slide
                         shroud:
                           kind: shroud
                           motion: slide

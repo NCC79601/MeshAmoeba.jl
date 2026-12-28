@@ -535,13 +535,14 @@ function _flowpath_stage_a_range!(
         z1, r1 = _flowpath_meridional_at(
             plan, cp_def_2d, plan.u0[v] + du, plan.h0[v] + dh, v, has_2d_def, has_res
         )
-        dth = psi_v + dt_res
+        dth_raw = psi_v + dt_res
         if has_phase
             pe = plan.phase_transport.emb[v]
             if pe.idx > 0
-                dth += pe.a * phase[pe.idx] + pe.b * phase[pe.idx + 1]
+                dth_raw += pe.a * phase[pe.idx] + pe.b * phase[pe.idx + 1]
             end
         end
+        dth = plan.s_th[v] * dth_raw
         sd, cd = sincos(dth)
         c0 = plan.cos_th0[v]
         s0 = plan.sin_th0[v]

@@ -114,7 +114,10 @@ export AbstractMeshReader,
 
 # Configuration API and self-discovery traits
 export ConfigError,
+       CURRENT_CONFIG_SCHEMA_VERSION,
+       CURRENT_STATE_SCHEMA_VERSION,
        MetadataConfig,
+       patch_bc_schema,
        CGNSReader,
        CGNSOverwriteWriter,
        CartesianCoordSystem,
@@ -417,7 +420,6 @@ export DeformationSession,
        session_jvp!,
        session_vjp!,
        session_constraints_vjp!,
-       apply_session_post_volume!,
        deform_session_composite!,
        export_session
 

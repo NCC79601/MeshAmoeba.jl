@@ -41,11 +41,11 @@ mesh:
     inlet:
       cgns_patch: Passage.Inlet
       kind: mixing_plane
-      motion: fixed
+      motion: slide
     outlet:
       cgns_patch: Passage.Outlet
       kind: mixing_plane
-      motion: fixed
+      motion: slide
     periodic_high:
       cgns_patch: Passage.PeriodicHigh
       kind: periodic

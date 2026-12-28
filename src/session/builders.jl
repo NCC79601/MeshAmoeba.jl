@@ -381,11 +381,14 @@ function _classify_flowpath_patches(
     shr_pnames = String[p.name
                         for p in zc.patches
                         if p.kind === :shroud && haskey(zone.patches, p.name)]
-    io_pnames = String[p.name
-                       for p in zc.patches
-                       if (p.kind === :mixing_plane ||
-                           (p.kind === :boundary && p.motion === :fixed)) &&
-                              haskey(zone.patches, p.name)]
+    io_slide_pnames = String[p.name
+                             for p in zc.patches
+                             if (p.kind === :mixing_plane || p.kind === :boundary) &&
+                                    p.motion === :slide && haskey(zone.patches, p.name)]
+    io_fixed_pnames = String[p.name
+                             for p in zc.patches
+                             if (p.kind === :mixing_plane || p.kind === :boundary) &&
+                                    p.motion === :fixed && haskey(zone.patches, p.name)]
     collect_verts(pns) = begin
         vs = Set{Int}()
         for pn in pns
@@ -398,7 +401,8 @@ function _classify_flowpath_patches(
         collect_verts(blade_pnames),
         collect_verts(hub_pnames),
         collect_verts(shr_pnames),
-        collect_verts(io_pnames)
+        collect_verts(io_slide_pnames),
+        collect_verts(io_fixed_pnames)
     )
 end
 
@@ -503,7 +507,8 @@ function build_session(
         if cfg.mesh.coordinate_system isa CylindricalCoordSystem &&
            (b2_idx > 0 || has_endwalls || (n_blades > 0 && !isempty(mov_local)))
             cs_cyl = cfg.mesh.coordinate_system::CylindricalCoordSystem
-            blade_pnames, blade_v, hub_v, shr_v, io_v = _classify_flowpath_patches(zone, zc)
+            blade_pnames, blade_v, hub_v, shr_v, io_slide_v,
+            io_fixed_v = _classify_flowpath_patches(zone, zc)
             blk2_here = (ffd_2d === nothing || b2_idx == 0) ? nothing :
                         ffd_2d.nodes[b2_idx].block
             per_pnames = String[p.name for p in zc.patches if p.kind === :periodic]
@@ -514,8 +519,9 @@ function build_session(
                 blade_patch_names = blade_pnames,
                 hub_verts = hub_v,
                 shroud_verts = shr_v,
-                inlet_verts = io_v,
+                inlet_verts = io_slide_v,
                 outlet_verts = Int[],
+                io_fixed_verts = io_fixed_v,
                 n_blades = n_blades,
                 idw_options = iw_opts,
                 periodic_patch_names = per_pnames,
@@ -575,7 +581,6 @@ function build_session(
         end
     end
 
-    post_volume_constraints = [EndwallProjectionConstraint{Float64}[] for _ in 1:n_z]
     ps_opts = build_post_smoothing_options(cfg.idwarp)
     ps_plans = Vector{Union{Nothing, PostSmoothingPlan{Float64}}}(nothing, n_z)
     if ps_opts.enabled
@@ -704,7 +709,7 @@ function build_session(
     return DeformationSession(
         cfg, mesh, ref_reg, ffd_tree, dvs_tup, scs_tup, pipe, cset,
         c_zids, c_lmaps, zone_s2v, total_dv_params(dvs_tup), n_total_outputs(cset),
-        ffd_2d, post_volume_constraints, ps_plans, ps_opts
+        ffd_2d, ps_plans, ps_opts
     )
 end
 

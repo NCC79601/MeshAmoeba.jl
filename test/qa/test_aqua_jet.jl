@@ -56,7 +56,8 @@ using MeshAmoeba
         )
         rep_t = validate_zone_topology(zone; check_nonconformal = false)
         JET.@test_opt strip_internal_interface_patches(zone; report = rep_t)
-        JET.@test_opt source_patch_name(PatchConfig("blade", "Passage.Blade", :wall, :deform, ""))
+        JET.@test_opt source_patch_name(PatchConfig(
+            "blade", "Passage.Blade", :wall, :deform, ""))
 
         # Geometry hot kernels
         pts3 = [SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0), SVector(0.0, 1.0, 0.0)]

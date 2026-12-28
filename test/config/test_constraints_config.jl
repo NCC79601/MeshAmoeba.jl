@@ -306,7 +306,7 @@ using MeshAmoeba
                 """
                 metadata:
                   name: obs_path_test
-                  schema_version: 1
+                  schema_version: 2
                 mesh:
                   name: m1
                   cgns_zone: Z1
