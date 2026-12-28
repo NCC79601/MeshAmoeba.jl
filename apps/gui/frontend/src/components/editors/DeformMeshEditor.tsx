@@ -174,6 +174,7 @@ export interface DeformMeshEditorProps {
   onFetchSlice: () => void;
   onOpenStress: () => void;
   onSaveConfig: () => void;
+  onSaveConfigAs?: () => void;
   onSaveState?: () => void;
   onLoadState?: () => void;
   onExport: () => void;
@@ -576,12 +577,23 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         </MenuTrigger>
         <MenuPopover className="acrylic-popover">
           <MenuList>
+            {props.onSaveConfigAs && (
+              <MenuItem
+                icon={<Save16Regular />}
+                disabled={!hasZones || busy}
+                onClick={props.onSaveConfigAs}
+              >
+                Save YAML As...
+              </MenuItem>
+            )}
             <MenuItem
               icon={<Save16Regular />}
               disabled={!hasZones || busy}
               onClick={props.onSaveConfig}
             >
-              Save YAML
+              {app?.config_path
+                ? `Save YAML (${app.config_path.split(/[\\/]/).pop()})`
+                : "Save YAML"}
             </MenuItem>
             {props.onSaveState && (
               <MenuItem

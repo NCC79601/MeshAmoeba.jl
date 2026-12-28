@@ -2651,6 +2651,11 @@ export function App() {
           onFetchSlice={() => void handleFetchSlice()}
           onOpenStress={() => dispatch({ type: "SET_STRESS_OPEN", open: true })}
           onSaveConfig={() => void handleDirectSave()}
+          onSaveConfigAs={() => {
+            setPathPickerNote(null);
+            setModalPath(state.app?.config_path ?? "output/saved_config.yml");
+            setPathModal("save");
+          }}
           onSaveState={() => openPathModalFor("save_state", "output/deformation_state.yml")}
           onLoadState={() => openPathModalFor("load_state", "output/deformation_state.yml")}
           onExport={() => {

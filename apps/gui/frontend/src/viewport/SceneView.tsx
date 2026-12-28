@@ -2618,17 +2618,28 @@ export function SceneView(props: SceneViewProps) {
       const [matPlus, matMinus] = matrices;
       const targetZone = spec.zoneIndex;
       for (const entry of patchEntriesRef.current) {
-        // Skip hidden and ghosted patches so passages remain crisp without stacked alpha bands.
-        if (!entry.mesh.visible || !entry.pickable) continue;
+        // Respect explicit visibility while keeping wireframe/ghost surfaces eligible for ±1 pitch previews.
+        const vis = getPatchVisibility(
+          globalSurfaceMode,
+          surfaceModes,
+          entry.zoneIndex,
+          entry.patchName,
+          hiddenKeys
+        );
+        if (vis === "hidden") continue;
         if (targetZone !== undefined && entry.zoneIndex !== targetZone) continue;
         // Reuse entry.geometry so live deformation frames propagate without reallocating.
         const mPlus = new THREE.Mesh(entry.geometry, ghostMat);
         mPlus.matrixAutoUpdate = false;
         mPlus.matrix.copy(matPlus);
+        mPlus.matrixWorldNeedsUpdate = true;
+        mPlus.frustumCulled = false;
         mPlus.raycast = noopRaycast;
         const mMinus = new THREE.Mesh(entry.geometry, ghostMat);
         mMinus.matrixAutoUpdate = false;
         mMinus.matrix.copy(matMinus);
+        mMinus.matrixWorldNeedsUpdate = true;
+        mMinus.frustumCulled = false;
         mMinus.raycast = noopRaycast;
         group.add(mPlus, mMinus);
       }
@@ -2639,7 +2650,16 @@ export function SceneView(props: SceneViewProps) {
       }
       ghostMat.dispose();
     };
-  }, [periodicGhostPreview, surface, theme, globalSurfaceMode, surfaceModes, hiddenKeys, threeCtx]);
+  }, [
+    periodicGhostPreview,
+    surface,
+    theme,
+    globalSurfaceMode,
+    surfaceModes,
+    hiddenKeys,
+    renderMode,
+    threeCtx
+  ]);
 
   // Pick marker sphere position (constant screen-pixel scaling happens in renderLoop).
   useEffect(() => {
