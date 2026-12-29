@@ -203,6 +203,24 @@ function _select_zone_2d_block_idx(
     return 0
 end
 
+function _format_overflow_faces(faces::Vector{Tuple{Int, Int}})::String
+    labels = Dict(
+        (1, 1) => "-i", (1, 2) => "+i",
+        (2, 1) => "-j", (2, 2) => "+j",
+        (3, 1) => "-k", (3, 2) => "+k"
+    )
+    return isempty(faces) ? "none" : join([get(labels, f, string(f)) for f in faces], ", ")
+end
+
+function _is_ffd_ancestor(nodes, anc::Int, nid::Int)::Bool
+    cur = nodes[nid].parent_idx
+    while cur > 0
+        cur == anc && return true
+        cur = nodes[cur].parent_idx
+    end
+    return false
+end
+
 function _build_zone_3d_embeddings(
         ffd_tree::NestedFFDTree{3, Float64},
         X_surf0::Matrix{Float64},
@@ -215,7 +233,8 @@ function _build_zone_3d_embeddings(
     nb = length(nodes)
     pt_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
-    isempty(mov_local) && return (pt_embs, par_embs)
+    anc_embs = [Tuple{Int, FFDBlockEmbedding{3, Float64}}[] for _ in 1:nb]
+    isempty(mov_local) && return (pt_embs, par_embs, anc_embs)
 
     b3_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
     depths = _nested_3d_depths(ffd_tree)
@@ -231,19 +250,61 @@ function _build_zone_3d_embeddings(
         !isempty(vset) && (block_patch_sets[nid] = vset)
     end
 
+    cand_status = [Dict{Int, Symbol}() for _ in 1:nb]
+    cand_params = [Dict{Int, SVector{3, Float64}}() for _ in 1:nb]
+    cand_overflow = [Tuple{Int, Int}[] for _ in 1:nb]
+    cand_affine = fill(true, nb)
+    for nid in 1:nb
+        pset = block_patch_sets[nid]
+        pset === nothing && continue
+        cands = Int[si for si in mov_local if s2v[si] in pset]
+        isempty(cands) && continue
+        sts, prms, _, ovf, is_aff = classify_ffd_points(nodes[nid].block, X_surf0[:, cands])
+        cand_overflow[nid] = ovf
+        cand_affine[nid] = is_aff
+        for (k, si) in enumerate(cands)
+            cand_status[nid][si] = sts[k]
+            cand_params[nid][si] = SVector{3, Float64}(prms[1, k], prms[2, k], prms[3, k])
+        end
+    end
+
+    # Warn when incomparable sibling blocks both actively cover shared interface vertices.
+    for a in 1:nb, b in (a + 1):nb
+
+        (isempty(cand_status[a]) || isempty(cand_status[b])) && continue
+        (_is_ffd_ancestor(nodes, a, b) || _is_ffd_ancestor(nodes, b, a)) && continue
+        n_contested = 0
+        for (si, st_a) in cand_status[a]
+            if st_a === :inside && get(cand_status[b], si, :none) === :inside
+                n_contested += 1
+            end
+        end
+        if n_contested > 0
+            @warn("Incomparable FFD blocks `$(nodes[a].block.name)` and `$(nodes[b].block.name)` both actively contain $n_contested shared vertex/vertices in zone `$(zone.name)`; use clamped cuts or a shared parent to avoid interface conflict.")
+        end
+    end
+
     assigned = [Int[] for _ in 1:nb]
+    invalid_counts = zeros(Int, nb)
     for si in mov_local
-        vi = s2v[si]
         best_nid = 0
+        best_tier = -1
         best_depth = -1
         best_vol = Inf
         for nid in 1:nb
-            pset = block_patch_sets[nid]
-            pset === nothing && continue
-            vi in pset || continue
+            st = get(cand_status[nid], si, :none)
+            st === :none && continue
+            if st === :outside_invalid
+                invalid_counts[nid] += 1
+                continue
+            end
+            tier = st === :inside ? 2 : 1
             vol = boxes[nid][3]
-            if depths[nid] > best_depth || (depths[nid] == best_depth && vol < best_vol)
+            if tier > best_tier ||
+               (tier == best_tier &&
+                (depths[nid] > best_depth || (depths[nid] == best_depth && vol < best_vol)))
                 best_nid = nid
+                best_tier = tier
                 best_depth = depths[nid]
                 best_vol = vol
             end
@@ -251,24 +312,283 @@ function _build_zone_3d_embeddings(
         best_nid > 0 && push!(assigned[best_nid], si)
     end
 
+    if any(>(0), invalid_counts)
+        parts = String[]
+        for nid in 1:nb
+            invalid_counts[nid] == 0 && continue
+            detail = cand_affine[nid] ?
+                     "unclamped overflow faces: $(_format_overflow_faces(cand_overflow[nid]))" :
+                     "curved/non-separable cage exterior or unresolved inversion"
+            push!(
+                parts,
+                "block `$(nodes[nid].block.name)` ($(invalid_counts[nid]) invalid vertex/vertices; $detail)"
+            )
+        end
+        throw(
+            ConfigError(
+            "Zone `$(zone.name)` has bound surface vertices outside valid FFD domain: " *
+            join(parts, "; ") * "."
+        )
+        )
+    end
+
     for nid in 1:nb
         idxs = assigned[nid]
         isempty(idxs) && continue
+        n_pts = length(idxs)
+        params = Matrix{Float64}(undef, 3, n_pts)
+        active_mask = Vector{Bool}(undef, n_pts)
+        for (k, si) in enumerate(idxs)
+            xi = cand_params[nid][si]
+            params[1, k] = xi[1]
+            params[2, k] = xi[2]
+            params[3, k] = xi[3]
+            active_mask[k] = (cand_status[nid][si] === :inside)
+        end
+        W = _assemble_sparse_weights(nodes[nid].block, params; active_mask = active_mask)
+        pt_embs[nid] = FFDBlockEmbedding{3, Float64}(nodes[nid].block.name, idxs, params, W)
+
         Xm = X_surf0[:, idxs]
-        pt_embs[nid] = embed_points(
-            nodes[nid].block, Xm; point_indices = idxs, check_residual = false
+        anc = nodes[nid].parent_idx
+        while anc > 0
+            anc_sts, anc_prms, anc_res, _, _ = classify_ffd_points(nodes[anc].block, Xm)
+            n_out = count(!=(:inside), anc_sts)
+            if n_out > 0
+                max_r = maximum(anc_res)
+                throw(
+                    ConfigError(
+                    "Ancestor FFD block `$(nodes[anc].block.name)` must strictly contain all surface vertices assigned to child `$(nodes[nid].block.name)` in zone `$(zone.name)` ($n_out / $n_pts outside; max residual = $max_r)."
+                )
+                )
+            end
+            anc_W = _assemble_sparse_weights(nodes[anc].block, anc_prms)
+            anc_emb = FFDBlockEmbedding{3, Float64}(
+                nodes[anc].block.name, idxs, anc_prms, anc_W
+            )
+            push!(anc_embs[nid], (anc, anc_emb))
+            anc == nodes[nid].parent_idx && (par_embs[nid] = anc_emb)
+            anc = nodes[anc].parent_idx
+        end
+    end
+    return (pt_embs, par_embs, anc_embs)
+end
+
+function _zone_bbox_diag(zone::UnstructuredZone{Float64})::Float64
+    c = zone.coords
+    isempty(c) && return 1.0
+    bmin = MVector{3, Float64}(Inf, Inf, Inf)
+    bmax = MVector{3, Float64}(-Inf, -Inf, -Inf)
+    @inbounds for j in axes(c, 2), d in 1:3
+
+        v = c[d, j]
+        v < bmin[d] && (bmin[d] = v)
+        v > bmax[d] && (bmax[d] = v)
+    end
+    return norm(SVector{3, Float64}(bmax[1] - bmin[1], bmax[2] - bmin[2], bmax[3] -
+                                                                          bmin[3]))
+end
+
+function _resolve_zone_symmetry_planes(
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig
+)::Vector{SymmetryPlaneConfig}
+    !isempty(zc.symmetry_planes) && return zc.symmetry_planes
+    sym_patches = [p
+                   for p in zc.patches
+                   if p.kind === :symmetry && haskey(zone.patches, p.name)]
+    isempty(sym_patches) && return SymmetryPlaneConfig[]
+
+    L_bbox = max(_zone_bbox_diag(zone), 1.0)
+    plan_tol = 1.0e-5 * L_bbox
+    resolved = SymmetryPlaneConfig[]
+    for p in sym_patches
+        vids = sort!(unique(zone.patches[p.name].face_nodes))
+        length(vids) >= 3 || throw(
+            ConfigError(
+            "Symmetry patch `$(p.name)` in zone `$(zone.name)` has fewer than 3 unique vertices."
         )
-        pid = nodes[nid].parent_idx
-        if pid > 0
-            par_embs[nid] = embed_points(
-                nodes[pid].block, Xm; point_indices = idxs, check_residual = false
+        )
+        o = zero(SVector{3, Float64})
+        @inbounds for vi in vids
+            o += SVector{3, Float64}(zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi])
+        end
+        o /= length(vids)
+        cov = zeros(Float64, 3, 3)
+        @inbounds for vi in vids
+            dx = SVector{3, Float64}(
+                zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+            ) - o
+            for r in 1:3, col in 1:3
+
+                cov[r, col] += dx[r] * dx[col]
+            end
+        end
+        cov ./= length(vids)
+        ef = eigen(Symmetric(cov))
+        evals = ef.values
+        if evals[2] <= 1.0e-12 * max(evals[3], 1.0)
+            throw(
+                ConfigError(
+                "Symmetry patch `$(p.name)` in zone `$(zone.name)` is collinear or degenerate."
+            )
+            )
+        end
+        n = SVector{3, Float64}(ef.vectors[1, 1], ef.vectors[2, 1], ef.vectors[3, 1])
+        n = n / norm(n)
+        max_dev = 0.0
+        @inbounds for vi in vids
+            xv = SVector{3, Float64}(zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi])
+            dev = abs(dot(xv - o, n))
+            dev > max_dev && (max_dev = dev)
+        end
+        max_dev <= plan_tol || throw(
+            ConfigError(
+            "Symmetry patch `$(p.name)` in zone `$(zone.name)` is non-planar (max deviation = $max_dev > $plan_tol)."
+        )
+        )
+        # Snap near-canonical normals to exact unit axes and near-zero plane offsets to zero.
+        snapped = false
+        for d in 1:3
+            if 1.0 - abs(n[d]) < 1.0e-12
+                n = SVector{3, Float64}(d == 1 ? 1.0 : 0.0, d == 2 ? 1.0 : 0.0, d == 3 ?
+                                                                                1.0 : 0.0)
+                if abs(o[d]) < 1.0e-12 * L_bbox
+                    o = SVector{3, Float64}(
+                        d == 1 ? 0.0 : o[1],
+                        d == 2 ? 0.0 : o[2],
+                        d == 3 ? 0.0 : o[3]
+                    )
+                end
+                snapped = true
+                break
+            end
+        end
+        if !snapped
+            _, dom = findmax(abs.(n))
+            n[dom] < 0.0 && (n = -n)
+        end
+
+        merged = false
+        for (i, sp) in enumerate(resolved)
+            dp = abs(dot(sp.normal, n))
+            if dp > 1.0 - 1.0e-9
+                if abs(dot(o - sp.origin, sp.normal)) <= plan_tol
+                    new_ps = vcat(sp.patches, [p.name])
+                    resolved[i] = SymmetryPlaneConfig(sp.name, sp.origin, sp.normal, new_ps)
+                    merged = true
+                    break
+                else
+                    throw(
+                        ConfigError(
+                        "Symmetry patches `$(sp.patches[1])` and `$(p.name)` in zone `$(zone.name)` are parallel but non-coplanar."
+                    )
+                    )
+                end
+            elseif dp >= 1.0e-6
+                throw(
+                    ConfigError(
+                    "Symmetry patches `$(sp.patches[1])` and `$(p.name)` in zone `$(zone.name)` are not mutually orthogonal (|dot| = $dp)."
+                )
+                )
+            end
+        end
+        if !merged
+            for sp in resolved
+                n = n - dot(n, sp.normal) * sp.normal
+            end
+            nn_orth = norm(n)
+            nn_orth > 1.0e-12 || throw(
+                ConfigError(
+                "Symmetry patch `$(p.name)` in zone `$(zone.name)` became degenerate after orthogonalization."
+            )
+            )
+            n = n / nn_orth
+            max_dev_orth = 0.0
+            @inbounds for vi in vids
+                xv = SVector{3, Float64}(
+                    zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+                )
+                dev = abs(dot(xv - o, n))
+                dev > max_dev_orth && (max_dev_orth = dev)
+            end
+            max_dev_orth <= plan_tol || throw(
+                ConfigError(
+                "Symmetry patch `$(p.name)` in zone `$(zone.name)` violates planarity after orthogonalization (max deviation = $max_dev_orth > $plan_tol)."
+            )
+            )
+            length(resolved) < 3 || throw(
+                ConfigError(
+                "Zone `$(zone.name)` defines more than 3 mutually orthogonal symmetry planes."
+            )
+            )
+            push!(
+                resolved,
+                SymmetryPlaneConfig("auto_sym_$(length(resolved) + 1)", o, n, [p.name])
             )
         end
     end
-    return (pt_embs, par_embs)
+    return resolved
 end
 
-function _build_zone_symmetry(mc::MeshConfig, zc::MeshZoneConfig)
+function _build_zone_sym_projections(
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig,
+        sym_planes::Vector{SymmetryPlaneConfig},
+        v2s::Dict{Int, Int},
+        x_surf0::Matrix{Float64}
+)
+    surf_projs = Tuple{Vector{Int}, SVector{3, Float64}, Vector{Float64}}[]
+    vol_projs = Tuple{Vector{Int}, SVector{3, Float64}, Vector{Float64}}[]
+    isempty(sym_planes) && return (surf_projs, vol_projs)
+    L_bbox = max(_zone_bbox_diag(zone), 1.0)
+    plan_tol = 1.0e-5 * L_bbox
+    sym_kind_pnames = String[p.name
+                             for p in zc.patches
+                             if p.kind === :symmetry && haskey(zone.patches, p.name)]
+    for sp in sym_planes
+        n = sp.normal / norm(sp.normal)
+        vset = Set{Int}()
+        if !isempty(sp.patches)
+            for pn in sp.patches
+                haskey(zone.patches, pn) && union!(vset, zone.patches[pn].face_nodes)
+            end
+        else
+            for pn in sym_kind_pnames
+                for vi in zone.patches[pn].face_nodes
+                    xv = SVector{3, Float64}(
+                        zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+                    )
+                    abs(dot(xv - sp.origin, n)) <= plan_tol && push!(vset, vi)
+                end
+            end
+        end
+        isempty(vset) && continue
+        vol_idxs = sort!(collect(vset))
+        d0_vol = Float64[dot(
+                             SVector{3, Float64}(
+                                 zone.coords[1, vi], zone.coords[2, vi], zone.coords[3, vi]
+                             ),
+                             n
+                         ) for vi in vol_idxs]
+        push!(vol_projs, (vol_idxs, n, d0_vol))
+        surf_idxs = sort!(Int[v2s[vi] for vi in vol_idxs if haskey(v2s, vi)])
+        if !isempty(surf_idxs)
+            d0_surf = Float64[dot(
+                                  SVector{3, Float64}(
+                                      x_surf0[1, si], x_surf0[2, si], x_surf0[3, si]
+                                  ),
+                                  n
+                              ) for si in surf_idxs]
+            push!(surf_projs, (surf_idxs, n, d0_surf))
+        end
+    end
+    return (surf_projs, vol_projs)
+end
+
+function _build_zone_symmetry(
+        mc::MeshConfig, zc::MeshZoneConfig,
+        sym_planes::Vector{SymmetryPlaneConfig} = zc.symmetry_planes
+)
     per = if zc.periodicity isa RotationalPeriodicityConfig
         cs = mc.coordinate_system
         cs isa CylindricalCoordSystem ||
@@ -282,9 +602,9 @@ function _build_zone_symmetry(mc::MeshConfig, zc::MeshZoneConfig)
     else
         NoSymmetry{3}()
     end
-    isempty(zc.symmetry_planes) && return per
-    origins = SVector{3, Float64}[sp.origin for sp in zc.symmetry_planes]
-    normals = SVector{3, Float64}[sp.normal for sp in zc.symmetry_planes]
+    isempty(sym_planes) && return per
+    origins = SVector{3, Float64}[sp.origin for sp in sym_planes]
+    normals = SVector{3, Float64}[sp.normal for sp in sym_planes]
     refl = PlanarReflectionSymmetry(origins, normals)
     return per isa NoSymmetry ? refl : CompositeSymmetryGroup(refl, per)
 end
@@ -296,11 +616,16 @@ function _extract_zone_idwarp_surface(
     surf_patches = String[p.name
                           for p in zc.patches
                           if p.kind !== :internal && p.kind !== :periodic &&
+                                 !(p.kind === :symmetry && p.motion === :slide) &&
                                  (p.motion in (:deform, :fixed, :slide) ||
                                   p.kind === :mixing_plane) && haskey(zone.patches, p.name)]
     if isempty(surf_patches)
-        internal_set = Set{String}(p.name for p in zc.patches if p.kind === :internal)
-        surf_patches = sort!(String[k for k in keys(zone.patches) if !(k in internal_set)])
+        excluded = Set{String}(
+            p.name
+        for p in zc.patches
+        if p.kind === :internal || (p.kind === :symmetry && p.motion === :slide)
+        )
+        surf_patches = sort!(String[k for k in keys(zone.patches) if !(k in excluded)])
         isempty(surf_patches) && (surf_patches = sort!(collect(keys(zone.patches))))
     end
     node_set = Set{Int}()
@@ -352,19 +677,26 @@ function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
         iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor
 )
+    sym_planes = _resolve_zone_symmetry_planes(zone, zc)
     s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(zone, zc)
     n_s = size(x_surf0, 2)
     areas = zeros(Float64, n_s)
     normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), n_s)
     compute_surface_areas_and_normals!(areas, normals, x_surf0, tris, quads)
-    mirror_planes = Tuple((sp.origin, sp.normal) for sp in zc.symmetry_planes)
+    mirror_planes = Tuple((sp.origin, sp.normal) for sp in sym_planes)
     conn = build_rotation_connectivity(x_surf0, tris, quads; mirror_planes = mirror_planes)
-    sym = _build_zone_symmetry(mc, zc)
+    sym = _build_zone_symmetry(mc, zc, sym_planes)
     topo = build_idwarp_topology(
         x_surf0, areas, s2v, n_nodes(zone); options = iw_opts, symmetry = sym
     )
-    stage = ZoneDeformationStage(zone.coords, x_surf0, topo, conn, extractor)
-    return stage, s2v, v2s, mov_local
+    sym_surf_projs, sym_vol_projs = _build_zone_sym_projections(
+        zone, zc, sym_planes, v2s, x_surf0
+    )
+    stage = ZoneDeformationStage(
+        zone.coords, x_surf0, topo, conn, extractor,
+        zero_active_state(topo), sym_vol_projs
+    )
+    return stage, s2v, v2s, mov_local, sym_surf_projs
 end
 
 function _classify_flowpath_patches(
@@ -464,6 +796,10 @@ function build_session(
     zone_v2s = Vector{Dict{Int, Int}}(undef, n_z)
     zone_pt_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
     zone_par_embs = Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}}(undef, n_z)
+    zone_anc_embs = Vector{Vector{Vector{Tuple{Int, FFDBlockEmbedding{3, Float64}}}}}(undef, n_z)
+    zone_sym_surf_projs = Vector{
+        Vector{Tuple{Vector{Int}, SVector{3, Float64}, Vector{Float64}}}
+    }(undef, n_z)
     zone_embs_2d = Vector{Union{Nothing, FFDBlockEmbedding{2, Float64}}}(nothing, n_z)
     zone_2d_block_idx = fill(0, n_z)
     mov_locals = Vector{Vector{Int}}(undef, n_z)
@@ -474,22 +810,25 @@ function build_session(
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = mesh.zones[iz]
-        stage, s2v, v2s, mov_local = _build_zone_stage(
+        stage, s2v, v2s, mov_local, sym_surf_projs = _build_zone_stage(
             cfg.mesh, zc, zone, iw_opts, extractor
         )
         stages[iz] = stage
         zone_s2v[iz] = s2v
         zone_v2s[iz] = v2s
         mov_locals[iz] = mov_local
+        zone_sym_surf_projs[iz] = sym_surf_projs
         if ffd_tree !== nothing
-            pt_e, par_e = _build_zone_3d_embeddings(
+            pt_e, par_e, anc_e = _build_zone_3d_embeddings(
                 ffd_tree, stage.X_surf0, mov_local, cfg.ffd::FFDConfig, zone, s2v
             )
             zone_pt_embs[iz] = pt_e
             zone_par_embs[iz] = par_e
+            zone_anc_embs[iz] = anc_e
         else
             zone_pt_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
             zone_par_embs[iz] = Union{Nothing, FFDBlockEmbedding{3, Float64}}[]
+            zone_anc_embs[iz] = Vector{Tuple{Int, FFDBlockEmbedding{3, Float64}}}[]
         end
         b2_idx = _select_zone_2d_block_idx(cfg.ffd, ffd_2d, zone)
         zone_2d_block_idx[iz] = b2_idx
@@ -669,7 +1008,8 @@ function build_session(
         end
         _SessionSurfMap(
             has_ffd, P0_all, cp_offsets, n_cps, clamped, dvs_tup, scs_tup,
-            ffd_tree, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            ffd_tree, zone_pt_embs, zone_par_embs, zone_anc_embs, zone_sym_surf_projs,
+            ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, merid_parents_3d,
             child3d_par_embs_2d, has_2d_parent, zone_2d_block_idx, zone_3d_block_ids,
             flowpath_plans, flowpath_states, zone_blade_surf_locals, zone_s2v
@@ -684,7 +1024,8 @@ function build_session(
             NTuple{3, Int}[(node2.n_cp[1], node2.n_cp[2], 1)],
             NTuple{3, Tuple{Int, Int}}[(
                 node2.clamped_faces[1], node2.clamped_faces[2], (0, 0))],
-            dvs_tup, scs_tup, nothing, zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            dvs_tup, scs_tup, nothing, zone_pt_embs, zone_par_embs, zone_anc_embs,
+            zone_sym_surf_projs, ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, merid_parents_3d,
             child3d_par_embs_2d, has_2d_parent, zone_2d_block_idx, zone_3d_block_ids,
             flowpath_plans, flowpath_states, zone_blade_surf_locals, zone_s2v
@@ -693,7 +1034,8 @@ function build_session(
         _SessionSurfMap(
             false, zeros(Float64, 3, 0), Int[], NTuple{3, Int}[],
             NTuple{3, Tuple{Int, Int}}[], dvs_tup, scs_tup, ffd_tree,
-            zone_pt_embs, zone_par_embs, ffd_2d, zone_embs_2d,
+            zone_pt_embs, zone_par_embs, zone_anc_embs, zone_sym_surf_projs,
+            ffd_2d, zone_embs_2d,
             cfg.mesh.coordinate_system, mov_locals, merid_parents_3d,
             child3d_par_embs_2d, has_2d_parent, zone_2d_block_idx, zone_3d_block_ids,
             flowpath_plans, flowpath_states, zone_blade_surf_locals, zone_s2v

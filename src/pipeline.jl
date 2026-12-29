@@ -19,6 +19,7 @@ struct ZoneDeformationStage{
     conn::C
     extractor::E
     state::S
+    sym_vol_projs::Vector{Tuple{Vector{Int}, SVector{Dim, T}, Vector{T}}}
 
     function ZoneDeformationStage(
             X_vol0::AbstractMatrix{T},
@@ -26,7 +27,9 @@ struct ZoneDeformationStage{
             topo::IDWarpTopology{Dim, T, G},
             conn::C,
             extractor::E,
-            state::S = zero_active_state(topo)
+            state::S = zero_active_state(topo),
+            sym_vol_projs::Vector{Tuple{Vector{Int}, SVector{Dim, T}, Vector{T}}} = Tuple{
+                Vector{Int}, SVector{Dim, T}, Vector{T}}[]
     ) where {
             Dim,
             T <: AbstractFloat,
@@ -44,9 +47,30 @@ struct ZoneDeformationStage{
         size(X_surf0, 2) == size(topo.x_surf0, 2) ||
             throw(ArgumentError("`X_surf0` column count must match `topo.x_surf0`."))
         return new{Dim, T, G, C, E, S}(
-            Matrix{T}(X_vol0), Matrix{T}(X_surf0), topo, conn, extractor, state
+            Matrix{T}(X_vol0), Matrix{T}(X_surf0), topo, conn, extractor, state,
+            sym_vol_projs
         )
     end
+end
+
+function _apply_plane_displacement_projections!(
+        X::AbstractMatrix{T},
+        projs::Vector{Tuple{Vector{Int}, SVector{Dim, T}, Vector{T}}}
+) where {Dim, T <: AbstractFloat}
+    @inbounds for p in eachindex(projs)
+        idxs, n, d0 = projs[p]
+        for k in eachindex(idxs)
+            col = idxs[k]
+            dist = -d0[k]
+            for d in 1:Dim
+                dist += X[d, col] * n[d]
+            end
+            for d in 1:Dim
+                X[d, col] -= dist * n[d]
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -114,6 +138,7 @@ end
         X_vols[I], z.X_vol0, X_surfs[I], z.topo, z.conn, z.extractor, states[I];
         method = method, threaded = threaded
     )
+    _apply_plane_displacement_projections!(X_vols[I], z.sym_vol_projs)
     return _run_zone_volumes!(X_vols, X_surfs, zones, states, method, threaded, Val(I + 1))
 end
 @inline function _run_zone_volumes!(
@@ -184,6 +209,7 @@ function _zone_vol_wrap!(xv_out, xs_in, st_in, z_in, method_in, threaded_in)
         xv_out, z_in.X_vol0, xs_in, z_in.topo, z_in.conn, z_in.extractor, st_in;
         method = method_in, threaded = threaded_in
     )
+    _apply_plane_displacement_projections!(xv_out, z_in.sym_vol_projs)
     return nothing
 end
 
@@ -320,6 +346,7 @@ function deform!(
         X_vol, z.X_vol0, pipeline.X_surf_bufs[1], z.topo, z.conn, z.extractor, z.state;
         method = pipeline.method, threaded = pipeline.threaded
     )
+    _apply_plane_displacement_projections!(X_vol, z.sym_vol_projs)
     return nothing
 end
 

@@ -304,4 +304,114 @@ using MeshAmoeba
         # Parent-mapped base face displacement remains non-trivial under nonlinear parent.
         @test norm(Xc_nl[:, 1] - probe_pts[:, 1]) > 1.0e-3
     end
+
+    @testset "Core-2: Separable Box Classification, Clamped Cut, 3-Level Additive & AD" begin
+        # Separable box with non-Greville uniform CPs (n_cp = 5, degree = 3) must classify analytically.
+        blk = create_box_ffd(
+            "wing_cut", SVector(0.0, 0.0, 0.0), SVector(2.0, 1.0, 1.0), (5, 5, 4);
+            degrees = (3, 3, 3), clamped_faces = ((0, 0), (0, 2), (0, 0))
+        )
+        pts = [0.5 0.5 0.5 2.5;
+               0.5 1.0 1.25 0.5;
+               0.5 0.5 0.5 0.5]
+        statuses, params, res, ovf, is_aff = classify_ffd_points(blk, pts)
+        @test is_aff
+        @test statuses == [:inside, :inside, :outside_clamped_cut, :outside_invalid]
+        @test ovf == [(1, 2)]
+        @test res[1] < 1.0e-10
+        @test res[3] ≈ 0.25 atol = 1.0e-10
+        @test all(0.0 .<= params .<= 1.0)
+
+        # Curved cage exterior point must conservatively report :outside_invalid even with clamped face.
+        blk_curved = create_box_ffd(
+            "curved_cut", SVector(0.0, 0.0, 0.0), SVector(2.0, 1.0, 1.0), (4, 4, 4);
+            degrees = (3, 3, 3), clamped_faces = ((0, 0), (0, 2), (0, 0))
+        )
+        blk_curved.control_points[3, 2, 2, 2] += 0.12
+        st_c, _, _, _, is_aff_c = classify_ffd_points(
+            blk_curved, reshape([0.5, 1.25, 0.5], 3, 1)
+        )
+        @test !is_aff_c
+        @test st_c == [:outside_invalid]
+
+        # 2-level cap on :param_space.
+        b_a = create_box_ffd("A", SVector(-1.0, -1.0, -1.0), SVector(3.0, 3.0, 3.0), (
+            2, 2, 2))
+        b_b = create_box_ffd("B", SVector(-0.5, -0.5, -0.5), SVector(2.5, 2.5, 2.5), (
+            2, 2, 2))
+        b_c = create_box_ffd(
+            "C", SVector(0.0, 0.0, 0.0), SVector(2.0, 1.0, 1.0), (4, 4, 4);
+            clamped_faces = ((0, 0), (0, 2), (0, 0))
+        )
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [b_a, b_b, b_c], [0, 1, 2], [:root, :physical_additive, :param_space]
+        )
+        # Child under a :param_space parent (even :physical_additive) must be rejected.
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [b_a, b_b, b_c], [0, 1, 2], [:root, :param_space, :physical_additive]
+        )
+
+        # 3-level :physical_additive (A -> B -> C) with 0-nnz clamped-cut point inheriting u_A + u_B.
+        tree3 = build_nested_ffd_tree(
+            [b_a, b_b, b_c], [0, 1, 2], [:root, :physical_additive, :physical_additive]
+        )
+        X3 = [0.5 0.5;
+              0.4 1.3;
+              0.5 0.5]
+        st3, prm3, _, _, _ = classify_ffd_points(b_c, X3)
+        @test st3 == [:inside, :outside_clamped_cut]
+        W3 = MeshAmoeba._assemble_sparse_weights(b_c, prm3; active_mask = st3 .== :inside)
+        @test count(!iszero, view(W3, :, 2)) == 0
+        emb_c = FFDBlockEmbedding{3, Float64}("C", [1, 2], prm3, W3)
+        emb_a = embed_points(b_a, X3; point_indices = [1, 2])
+        emb_b = embed_points(b_b, X3; point_indices = [1, 2])
+        embs3 = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, nothing, emb_c]
+        pembs3 = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, nothing, emb_b]
+        anc3 = [
+            Tuple{Int, FFDBlockEmbedding{3, Float64}}[],
+            Tuple{Int, FFDBlockEmbedding{3, Float64}}[],
+            [(2, emb_b), (1, emb_a)]
+        ]
+        dP3 = [Float64[0.03 * nid + 0.01 * d + 0.002 * j
+                       for d in 1:3, j in 1:n_cp_total(n.block)]
+               for (nid, n) in enumerate(tree3.nodes)]
+        X_out3 = similar(X3)
+        ws3 = FFDWorkspace(tree3)
+        deform_nested_ffd!(X_out3, X3, tree3, embs3, pembs3, anc3, dP3, ws3)
+        dA = zeros(3, 2)
+        dB = zeros(3, 2)
+        dC = zeros(3, 2)
+        eval_ffd_displacement!(dA, dP3[1], emb_a)
+        eval_ffd_displacement!(dB, dP3[2], emb_b)
+        eval_ffd_displacement!(dC, ws3.clamped_deltas[3], emb_c)
+        @test norm(dC[:, 2]) == 0.0
+        @test norm(dA[:, 2]) > 0.01
+        @test norm(dB[:, 2]) > 0.01
+        @test X_out3[:, 1] ≈ X3[:, 1] + dA[:, 1] + dB[:, 1] + dC[:, 1] atol = 1.0e-13
+        @test X_out3[:, 2] ≈ X3[:, 2] + dA[:, 2] + dB[:, 2] atol = 1.0e-13
+
+        # Enzyme Forward & Reverse AD parity on 8-arg deform_nested_ffd!.
+        dP3_dir = [Float64[cos(0.4 * nid + 0.3 * j + d)
+                           for d in 1:3, j in 1:n_cp_total(n.block)]
+                   for (nid, n) in enumerate(tree3.nodes)]
+        X_fwd3 = zeros(size(X3))
+        ws3_fwd = FFDWorkspace(tree3)
+        Enzyme.autodiff(
+            Forward, deform_nested_ffd!,
+            Duplicated(X_out3, X_fwd3), Const(X3), Const(tree3),
+            Const(embs3), Const(pembs3), Const(anc3),
+            Duplicated(dP3, dP3_dir), Duplicated(ws3, ws3_fwd)
+        )
+        bX3 = [0.7 -0.3; 0.2 0.9; -0.5 0.4]
+        bP3 = [zeros(size(m)) for m in dP3]
+        ws3_rev = FFDWorkspace(tree3)
+        Enzyme.autodiff(
+            Reverse, deform_nested_ffd!,
+            Duplicated(X_out3, copy(bX3)), Const(X3), Const(tree3),
+            Const(embs3), Const(pembs3), Const(anc3),
+            Duplicated(dP3, bP3), Duplicated(ws3, ws3_rev)
+        )
+        rhs3 = sum(dot(bP3[i], dP3_dir[i]) for i in eachindex(dP3))
+        @test abs(dot(bX3, X_fwd3) - rhs3) < 1.0e-13
+    end
 end

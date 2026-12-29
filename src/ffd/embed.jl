@@ -214,17 +214,193 @@ function invert_ffd_point(
     return xi, res
 end
 
+function _detect_separable_parallelepiped(ffd::BSplineFFD{3, T}) where {T <: AbstractFloat}
+    P = ffd.control_points
+    nu, nv, nw = n_cp_per_axis(ffd)
+    p0 = SVector{3, T}(P[1, 1, 1, 1], P[2, 1, 1, 1], P[3, 1, 1, 1])
+    a1 = SVector{3, T}(P[1, nu, 1, 1], P[2, nu, 1, 1], P[3, nu, 1, 1]) - p0
+    a2 = SVector{3, T}(P[1, 1, nv, 1], P[2, 1, nv, 1], P[3, 1, nv, 1]) - p0
+    a3 = SVector{3, T}(P[1, 1, 1, nw], P[2, 1, 1, nw], P[3, 1, 1, nw]) - p0
+    n1, n2, n3 = norm(a1), norm(a2), norm(a3)
+    L_box = max(n1, n2, n3)
+    if L_box <= zero(T) || n1 <= zero(T) || n2 <= zero(T) || n3 <= zero(T)
+        return false, p0, SMatrix{3, 3, T, 9}(I), L_box
+    end
+    A = SMatrix{3, 3, T, 9}(
+        a1[1], a1[2], a1[3],
+        a2[1], a2[2], a2[3],
+        a3[1], a3[2], a3[3]
+    )
+    if abs(det(A)) <= T(1.0e-10) * n1 * n2 * n3
+        return false, p0, A, L_box
+    end
+    inv_a1 = one(T) / (n1 * n1)
+    inv_a2 = one(T) / (n2 * n2)
+    inv_a3 = one(T) / (n3 * n3)
+    alpha1 = Vector{T}(undef, nu)
+    alpha2 = Vector{T}(undef, nv)
+    alpha3 = Vector{T}(undef, nw)
+    @inbounds for i in 1:nu
+        d = SVector{3, T}(P[1, i, 1, 1], P[2, i, 1, 1], P[3, i, 1, 1]) - p0
+        alpha1[i] = dot(d, a1) * inv_a1
+    end
+    @inbounds for j in 1:nv
+        d = SVector{3, T}(P[1, 1, j, 1], P[2, 1, j, 1], P[3, 1, j, 1]) - p0
+        alpha2[j] = dot(d, a2) * inv_a2
+    end
+    @inbounds for k in 1:nw
+        d = SVector{3, T}(P[1, 1, 1, k], P[2, 1, 1, k], P[3, 1, 1, k]) - p0
+        alpha3[k] = dot(d, a3) * inv_a3
+    end
+    for i in 1:(nu - 1)
+        alpha1[i + 1] > alpha1[i] || return false, p0, A, L_box
+    end
+    for j in 1:(nv - 1)
+        alpha2[j + 1] > alpha2[j] || return false, p0, A, L_box
+    end
+    for k in 1:(nw - 1)
+        alpha3[k + 1] > alpha3[k] || return false, p0, A, L_box
+    end
+    tol_cp = T(1.0e-9) * max(L_box, one(T))
+    @inbounds for k in 1:nw, j in 1:nv, i in 1:nu
+        p_exp = p0 + alpha1[i] * a1 + alpha2[j] * a2 + alpha3[k] * a3
+        p_cur = SVector{3, T}(P[1, i, j, k], P[2, i, j, k], P[3, i, j, k])
+        if norm(p_cur - p_exp) > tol_cp
+            return false, p0, A, L_box
+        end
+    end
+    return true, p0, A, L_box
+end
+
+function _ffd_cp_bbox_diag(ffd::BSplineFFD{3, T})::T where {T <: AbstractFloat}
+    P = ffd.control_points
+    bmin = MVector{3, T}(typemax(T), typemax(T), typemax(T))
+    bmax = MVector{3, T}(typemin(T), typemin(T), typemin(T))
+    @inbounds for k in axes(P, 4), j in axes(P, 3), i in axes(P, 2), d in 1:3
+        v = P[d, i, j, k]
+        v < bmin[d] && (bmin[d] = v)
+        v > bmax[d] && (bmax[d] = v)
+    end
+    dx = bmax[1] - bmin[1]
+    dy = bmax[2] - bmin[2]
+    dz = bmax[3] - bmin[3]
+    return sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+"""
+    classify_ffd_points(ffd::BSplineFFD{3, T}, pts::AbstractMatrix{T}; tol=1e-12, max_iter=50)
+
+Classify each column of `pts` (`3 x n_pts`) relative to `ffd` as `:inside`,
+`:outside_clamped_cut`, or `:outside_invalid`.
+
+For separable monotone parallelepipeds (including every `create_box_ffd` lattice),
+exterior points are certified analytically against the six faces `(axis, side)` where
+`side == 1` is the lower face (`-`) and `side == 2` is the upper face (`+`); a point is
+`:outside_clamped_cut` iff every violated face has at least one clamped control-point layer.
+For curved B-spline cages, ambiguous exterior inverse iterates are conservatively reported
+as `:outside_invalid`.
+
+Returns `(statuses, params, residuals, overflow_faces, is_affine)`.
+"""
+function classify_ffd_points(
+        ffd::BSplineFFD{3, T},
+        pts::AbstractMatrix{T};
+        tol::Real = 1.0e-12,
+        max_iter::Int = 50
+) where {T <: AbstractFloat}
+    size(pts, 1) == 3 ||
+        throw(ArgumentError("Expected `pts` with 3 rows, got $(size(pts, 1))."))
+    n_pts = size(pts, 2)
+    statuses = Vector{Symbol}(undef, n_pts)
+    params = Matrix{T}(undef, 3, n_pts)
+    residuals = Vector{T}(undef, n_pts)
+    overflow_set = Set{Tuple{Int, Int}}()
+    n_pts == 0 && return (statuses, params, residuals, Tuple{Int, Int}[], true)
+
+    is_affine, p0, A, _ = _detect_separable_parallelepiped(ffd)
+    L_diag = max(_ffd_cp_bbox_diag(ffd), one(T))
+    res_tol = T(max(1.0e-6 * Float64(L_diag), 1.0e-9))
+    tol_s = T(1.0e-6)
+    seed_tree, seed_pts, seed_xis = _build_coarse_seed_tree(ffd)
+
+    if is_affine
+        A_inv = inv(A)
+        for p in 1:n_pts
+            pt = SVector{3, T}(pts[1, p], pts[2, p], pts[3, p])
+            s = A_inv * (pt - p0)
+            violated = Tuple{Int, Int}[]
+            @inbounds for d in 1:3
+                if s[d] < -tol_s
+                    push!(violated, (d, 1))
+                elseif s[d] > one(T) + tol_s
+                    push!(violated, (d, 2))
+                end
+            end
+            if isempty(violated)
+                xi, res = invert_ffd_point(
+                    ffd, pt;
+                    seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
+                    tol = tol, max_iter = max_iter
+                )
+                @inbounds for d in 1:3
+                    params[d, p] = xi[d]
+                end
+                residuals[p] = res
+                statuses[p] = res <= res_tol ? :inside : :outside_invalid
+            else
+                @inbounds for d in 1:3
+                    params[d, p] = clamp(s[d], zero(T), one(T))
+                end
+                s_cl = SVector{3, T}(
+                    clamp(s[1], zero(T), one(T)),
+                    clamp(s[2], zero(T), one(T)),
+                    clamp(s[3], zero(T), one(T))
+                )
+                residuals[p] = norm(A * (s - s_cl))
+                all_clamped = all(vs -> ffd.clamped_faces[vs[1]][vs[2]] >= 1, violated)
+                if all_clamped
+                    statuses[p] = :outside_clamped_cut
+                else
+                    statuses[p] = :outside_invalid
+                    for vs in violated
+                        ffd.clamped_faces[vs[1]][vs[2]] >= 1 || push!(overflow_set, vs)
+                    end
+                end
+            end
+        end
+    else
+        for p in 1:n_pts
+            pt = SVector{3, T}(pts[1, p], pts[2, p], pts[3, p])
+            xi, res = invert_ffd_point(
+                ffd, pt;
+                seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
+                tol = tol, max_iter = max_iter
+            )
+            @inbounds for d in 1:3
+                params[d, p] = xi[d]
+            end
+            residuals[p] = res
+            statuses[p] = res <= res_tol ? :inside : :outside_invalid
+        end
+    end
+    overflow_faces = sort!(collect(overflow_set))
+    return (statuses, params, residuals, overflow_faces, is_affine)
+end
+
 function _assemble_sparse_weights(
-        ffd::BSplineFFD{Dim, T}, params::Matrix{T}
+        ffd::BSplineFFD{Dim, T},
+        params::Matrix{T};
+        active_mask::Union{Nothing, AbstractVector{Bool}} = nothing
 )::SparseMatrixCSC{T, Int} where {Dim, T <: AbstractFloat}
     n_pts = size(params, 2)
     n_cp = n_cp_per_axis(ffd)
     degs = ffd.degrees
     nnz_per_pt = prod(ntuple(d -> degs[d] + 1, Val(Dim)))
+    n_active = active_mask === nothing ? n_pts : count(active_mask)
 
-    rows = Vector{Int}(undef, n_pts * nnz_per_pt)
-    cols = Vector{Int}(undef, n_pts * nnz_per_pt)
-    vals = Vector{T}(undef, n_pts * nnz_per_pt)
+    rows = Vector{Int}(undef, n_active * nnz_per_pt)
+    cols = Vector{Int}(undef, n_active * nnz_per_pt)
+    vals = Vector{T}(undef, n_active * nnz_per_pt)
 
     ptr = 0
     if Dim == 2
@@ -232,6 +408,7 @@ function _assemble_sparse_weights(
         Nv = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
         nu = n_cp[1]
         @inbounds for p in 1:n_pts
+            active_mask !== nothing && !active_mask[p] && continue
             u, v = params[1, p], params[2, p]
             su = find_span(n_cp[1], degs[1], u, ffd.knots[1])
             sv = find_span(n_cp[2], degs[2], v, ffd.knots[2])
@@ -255,6 +432,7 @@ function _assemble_sparse_weights(
         Nw = MVector{_MAX_BSPLINE_DEGREE + 1, T}(undef)
         nu, nv = n_cp[1], n_cp[2]
         @inbounds for p in 1:n_pts
+            active_mask !== nothing && !active_mask[p] && continue
             u, v, w = params[1, p], params[2, p], params[3, p]
             su = find_span(n_cp[1], degs[1], u, ffd.knots[1])
             sv = find_span(n_cp[2], degs[2], v, ffd.knots[2])
@@ -368,6 +546,14 @@ function build_nested_ffd_tree(
             mode in (:param_space, :physical_additive) || throw(
                 ArgumentError("Child block $i must have mode `:param_space` or `:physical_additive`, got `:$mode`.")
             )
+            if (mode == :param_space && parent_indices[pid] > 0) ||
+               nesting_modes[pid] == :param_space
+                throw(
+                    ArgumentError(
+                    "Invalid `:param_space` nesting for block `$(blocks[i].name)` under parent `$(blocks[pid].name)`; `:param_space` is limited to 2 levels with no grandchildren."
+                )
+                )
+            end
         end
         check_jacobian && validate_ffd_jacobian(blocks[i])
     end

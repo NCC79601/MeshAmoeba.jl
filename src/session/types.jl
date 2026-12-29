@@ -93,6 +93,8 @@ struct _SessionSurfMap{T <: AbstractFloat, D <: Tuple, S <: Tuple, F3, F2, CS}
     ffd_tree::F3
     zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
     zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    zone_anc_embs::Vector{Vector{Vector{Tuple{Int, FFDBlockEmbedding{3, T}}}}}
+    zone_sym_surf_projs::Vector{Vector{Tuple{Vector{Int}, SVector{3, T}, Vector{T}}}}
     ffd_2d::F2
     zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}}
     coord_sys::CS
@@ -117,6 +119,8 @@ struct _SessionGeomCore{T <: AbstractFloat, S <: Tuple, F3, F2, CS}
     ffd_tree::F3
     zone_pt_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
     zone_par_embs::Vector{Vector{Union{Nothing, FFDBlockEmbedding{3, T}}}}
+    zone_anc_embs::Vector{Vector{Vector{Tuple{Int, FFDBlockEmbedding{3, T}}}}}
+    zone_sym_surf_projs::Vector{Vector{Tuple{Vector{Int}, SVector{3, T}, Vector{T}}}}
     ffd_2d::F2
     zone_embs_2d::Vector{Union{Nothing, FFDBlockEmbedding{2, T}}}
     coord_sys::CS
@@ -136,7 +140,8 @@ const _SessionSurfGeom{T} = Union{_SessionSurfMap{T}, _SessionGeomCore{T}}
         typeof(sm.ffd_2d), typeof(sm.coord_sys)
     }(
         sm.cp_offsets, sm.n_cps, sm.clamped_faces, sm.surf_constraints,
-        sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.ffd_2d, sm.zone_embs_2d,
+        sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.zone_anc_embs,
+        sm.zone_sym_surf_projs, sm.ffd_2d, sm.zone_embs_2d,
         sm.coord_sys, sm.mov_locals, sm.meridional_parents_3d, sm.child3d_par_embs_2d,
         sm.has_2d_parent, sm.zone_2d_block_idx, sm.zone_3d_block_ids
     )

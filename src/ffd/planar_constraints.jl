@@ -4,7 +4,8 @@
 Planar symmetry constraint for control-point displacements `ΔP` across a plane
 `(origin, normal)`. Supports:
 - paired symmetric mirroring (`src_indices` reflected onto `mirror_indices`), which
-  enforces full `C¹` symmetry across the plane; and/or
+  enforces `C¹` symmetry across the plane when the baseline control lattice and knot
+  vector are symmetric about that plane; and/or
 - normal-component clamping (`clamped_indices` projected onto the plane tangent to set
   `ΔP · n = 0`), which enforces `C⁰` zero-normal-displacement while permitting tangential
   sliding.

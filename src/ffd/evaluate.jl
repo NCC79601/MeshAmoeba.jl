@@ -346,6 +346,107 @@ function deform_nested_ffd!(
     return nothing
 end
 
+@noinline function _throw_param_domain_error(
+        block_name::String, pidx::Int, axis::Int, val::T
+) where {T <: AbstractFloat}
+    throw(
+        DomainError(
+        val,
+        "`:param_space` composition for block `$block_name` left parent parameter domain [0, 1] at point $pidx (axis $axis)."
+    )
+    )
+end
+
+function deform_nested_ffd!(
+        X_out::Matrix{T},
+        X_0::Matrix{T},
+        tree::NestedFFDTree{Dim, T},
+        point_embeddings::AbstractVector{<:Union{Nothing, FFDBlockEmbedding{Dim, T}}},
+        parent_embeddings::AbstractVector{<:Union{Nothing, FFDBlockEmbedding{Dim, T}}},
+        ancestor_embeddings::AbstractVector{<:AbstractVector{Tuple{
+            Int, FFDBlockEmbedding{Dim, T}}}},
+        dP_blocks::AbstractVector{Matrix{T}},
+        ws::FFDWorkspace{T}
+) where {Dim, T <: AbstractFloat}
+    @inbounds for j in axes(X_0, 2), d in 1:Dim
+
+        X_out[d, j] = X_0[d, j]
+    end
+
+    tol_u = T(1.0e-6)
+    @inbounds for nid in tree.eval_order
+        node = tree.nodes[nid]
+        dP_src = dP_blocks[nid]
+        dP_cl = ws.clamped_deltas[nid]
+        dP_tot = ws.total_deltas[nid]
+        cp_def = ws.parent_cps[nid]
+        cp_base = node.base_cp_flat
+
+        for j in axes(dP_src, 2), d in 1:Dim
+
+            dP_cl[d, j] = dP_src[d, j]
+        end
+        apply_face_clamping_flat!(dP_cl, node.n_cp, node.clamped_faces)
+
+        for j in axes(dP_tot, 2), d in 1:Dim
+
+            val = dP_cl[d, j]
+            dP_tot[d, j] = val
+            cp_def[d, j] = cp_base[d, j] + val
+        end
+
+        emb = point_embeddings[nid]
+        emb === nothing && continue
+
+        pid = node.parent_idx
+        if pid == 0
+            eval_ffd_displacement!(X_out, dP_tot, emb)
+        elseif node.nesting_mode == :param_space
+            parent_emb = parent_embeddings[nid]
+            parent_emb === nothing && throw(
+                ArgumentError(
+                "`:param_space` block `$(node.block.name)` requires `parent_embeddings[$nid]` for exact composition."
+            )
+            )
+            pnode = tree.nodes[pid]
+            pcp_def = ws.parent_cps[pid]
+            pcp_base = pnode.base_cp_flat
+            p_ncp = pnode.n_cp
+            p_degs = pnode.degrees
+            p_knots = pnode.knots
+            pidx_vec = emb.point_indices
+            W_c = emb.weights
+            p_params = parent_emb.params
+            n_pts = length(pidx_vec)
+            for j in 1:n_pts
+                pidx = pidx_vec[j]
+                du = _eval_sparse_col(W_c, j, dP_cl, Val(Dim))
+                u0 = _load_param_col(p_params, j, Val(Dim))
+                u_new = u0 + du
+                for d in 1:Dim
+                    if u_new[d] < -tol_u || u_new[d] > one(T) + tol_u
+                        _throw_param_domain_error(node.block.name, pidx, d, u_new[d])
+                    end
+                end
+                p_new = _eval_flat_ffd(pcp_def, p_ncp, p_degs, p_knots, u_new)
+                p_ref = _eval_flat_ffd(pcp_base, p_ncp, p_degs, p_knots, u0)
+                for d in 1:Dim
+                    X_out[d, pidx] += p_new[d] - p_ref[d]
+                end
+            end
+        else
+            # :physical_additive: accumulate all ancestor displacements plus local child delta.
+            anc_list = ancestor_embeddings[nid]
+            for k in eachindex(anc_list)
+                anc_id, anc_emb = anc_list[k]
+                eval_ffd_displacement!(X_out, ws.total_deltas[anc_id], anc_emb)
+            end
+            eval_ffd_displacement!(X_out, dP_cl, emb)
+        end
+    end
+    return nothing
+end
+
 function deform_nested_ffd!(
         X_out::Matrix{T},
         X_0::Matrix{T},

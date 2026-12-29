@@ -1585,7 +1585,7 @@ end
                 - name: b3_i
                   type: box
                   dim: 3
-                  min: [-0.05, -0.3, 0.15]
+                  min: [-0.05, -0.3, -0.05]
                   max: [0.3, 0.3, 0.45]
                   n_cp: [2, 2, 2]
                   degrees: [1, 1, 1]
@@ -2002,6 +2002,444 @@ end
             a_bar = zeros(2)
             session_constraints_vjp!(a_bar, sess_ps, alpha, g_bar)
             @test isapprox(dot(g_bar, dg), dot(a_bar, da); rtol = 1.0e-7, atol = 1.0e-10)
+        end
+    end
+
+    function _write_hex_box_cgns(
+            path::AbstractString, ni::Int, nj::Int, nk::Int;
+            x0 = 0.0, x1 = 1.0, y0 = 0.0, y1 = 1.0, z0 = 0.0, z1 = 1.0,
+            patch_names = Dict(
+                :xmin => "far_x0", :xmax => "far_x1",
+                :ymin => "sym_plane", :ymax => "far_y",
+                :zmin => "body", :zmax => "far_z1"
+            ),
+            perturb_y = (_, _, _) -> 0.0
+    )
+        nv = ni * nj * nk
+        nc = (ni - 1) * (nj - 1) * (nk - 1)
+        vid(i, j, k) = (k - 1) * ni * nj + (j - 1) * ni + i
+        xs = Vector{Float64}(undef, nv)
+        ys = Vector{Float64}(undef, nv)
+        zs = Vector{Float64}(undef, nv)
+        for k in 1:nk, j in 1:nj, i in 1:ni
+            x = x0 + (x1 - x0) * (i - 1) / (ni - 1)
+            y = y0 + (y1 - y0) * (j - 1) / (nj - 1)
+            z = z0 + (z1 - z0) * (k - 1) / (nk - 1)
+            v = vid(i, j, k)
+            xs[v] = x
+            ys[v] = y + perturb_y(x, y, z)
+            zs[v] = z
+        end
+        hex_conn = Int32[]
+        for k in 1:(nk - 1), j in 1:(nj - 1), i in 1:(ni - 1)
+            append!(
+                hex_conn,
+                Int32[
+                    vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k),
+                    vid(i, j + 1, k), vid(i, j, k + 1), vid(i + 1, j, k + 1),
+                    vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)
+                ]
+            )
+        end
+        pdict = Dict(
+            patch_names[:zmin] => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                  for x in (vid(i, j, 1), vid(i, j + 1, 1),
+                vid(i + 1, j + 1, 1), vid(i + 1, j, 1))],
+            patch_names[:zmax] => Int32[x for j in 1:(nj - 1) for i in 1:(ni - 1)
+                  for x in (vid(i, j, nk), vid(i + 1, j, nk),
+                vid(i + 1, j + 1, nk), vid(i, j + 1, nk))],
+            patch_names[:ymin] => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                  for x in (vid(i, 1, k), vid(i + 1, 1, k),
+                vid(i + 1, 1, k + 1), vid(i, 1, k + 1))],
+            patch_names[:ymax] => Int32[x for k in 1:(nk - 1) for i in 1:(ni - 1)
+                  for x in (vid(i, nj, k), vid(i, nj, k + 1),
+                vid(i + 1, nj, k + 1), vid(i + 1, nj, k))],
+            patch_names[:xmin] => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                  for x in (vid(1, j, k), vid(1, j, k + 1),
+                vid(1, j + 1, k + 1), vid(1, j + 1, k))],
+            patch_names[:xmax] => Int32[x for k in 1:(nk - 1) for j in 1:(nj - 1)
+                  for x in (vid(ni, j, k), vid(ni, j + 1, k),
+                vid(ni, j + 1, k + 1), vid(ni, j, k + 1))]
+        )
+        h5open(path, "w") do f
+            attrs(f)["label"] = "CGNSLibraryVersion_t"
+            create_dataset(f, "CGNSLibraryVersion", Float32, (1,))[1] = 3.3f0
+            base = create_group(f, "Base")
+            attrs(base)["label"] = "CGNSBase_t"
+            attrs(base)["type"] = "I4"
+            create_dataset(base, " data", Int32, (2,))[:] = Int32[3, 3]
+            zone = create_group(base, "Z1")
+            attrs(zone)["label"] = "Zone_t"
+            create_dataset(zone, " data", Int32, (3, 1))[:, 1] = Int32[nv, nc, 0]
+            zt = create_group(zone, "ZoneType")
+            attrs(zt)["label"] = "ZoneType_t"
+            create_dataset(zt, " data", UInt8, (12,))[:] = Vector{UInt8}("Unstructured")
+            gc = create_group(zone, "GridCoordinates")
+            attrs(gc)["label"] = "GridCoordinates_t"
+            for (nm, vals) in (("CoordinateX", xs), ("CoordinateY", ys), (
+                "CoordinateZ", zs))
+                cg = create_group(gc, nm)
+                attrs(cg)["label"] = "DataArray_t"
+                create_dataset(cg, " data", Float64, (nv,))[:] = vals
+            end
+            es = create_group(zone, "HexElements")
+            attrs(es)["label"] = "Elements_t"
+            create_dataset(es, " data", Int32, (2,))[:] = Int32[17, 0]
+            er = create_group(es, "ElementRange")
+            create_dataset(er, " data", Int32, (2,))[:] = Int32[1, nc]
+            ec = create_group(es, "ElementConnectivity")
+            create_dataset(ec, " data", Int32, (length(hex_conn),))[:] = hex_conn
+            zbc = create_group(zone, "ZoneBC")
+            attrs(zbc)["label"] = "ZoneBC_t"
+            fid = Int32(nc + 1)
+            for (pname, conn) in sort!(collect(pdict); by = first)
+                nf = length(conn) ÷ 4
+                ps = create_group(zone, "Sec_$pname")
+                attrs(ps)["label"] = "Elements_t"
+                create_dataset(ps, " data", Int32, (2,))[:] = Int32[7, 0]
+                per = create_group(ps, "ElementRange")
+                create_dataset(per, " data", Int32, (2,))[:] = Int32[fid, fid + nf - 1]
+                pec = create_group(ps, "ElementConnectivity")
+                create_dataset(pec, " data", Int32, (length(conn),))[:] = conn
+                bc = create_group(zbc, pname)
+                attrs(bc)["label"] = "BC_t"
+                create_dataset(bc, " data", UInt8, (6,))[:] = Vector{UInt8}("BCWall")
+                pl = create_group(bc, "PointList")
+                create_dataset(pl, " data", Int32, (1, nf))[1, :] = Int32[fid:(fid + nf - 1)...]
+                gl = create_group(bc, "GridLocation")
+                create_dataset(gl, " data", UInt8, (10,))[:] = Vector{UInt8}("FaceCenter")
+                fid += Int32(nf)
+            end
+        end
+        return path
+    end
+    @testset "Core-1: Auto Planar Symmetry Inference, Slide Exclusion & AD" begin
+        mktempdir() do tmp
+            mesh_path = joinpath(tmp, "sym_box.cgns")
+            _write_hex_box_cgns(
+                mesh_path, 4, 4, 4;
+                x0 = 0.0, x1 = 1.0, y0 = 0.0, y1 = 1.0, z0 = 0.0, z1 = 1.0,
+                patch_names = Dict(
+                    :ymin => "sym_plane", :ymax => "far_y",
+                    :xmin => "far_x0", :xmax => "far_x1",
+                    :zmin => "body", :zmax => "far_z1"
+                )
+            )
+            cfg_sym = joinpath(tmp, "auto_sym.yml")
+            write(
+                cfg_sym,
+                """
+                metadata: { name: auto_sym, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: sym_box.cgns, unit: m }
+                  patches:
+                    sym_plane: { kind: symmetry, motion: slide }
+                    body: { kind: wall, motion: deform }
+                    far_x0: { kind: boundary, motion: fixed }
+                    far_x1: { kind: boundary, motion: fixed }
+                    far_y: { kind: boundary, motion: fixed }
+                    far_z1: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: b0
+                      type: box
+                      dim: 3
+                      min: [-0.2, -0.2, -0.2]
+                      max: [1.2, 1.2, 1.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: [body] }
+                design_variables:
+                  - name: dv_y
+                    type: local_shift
+                    target_indices: [1, 2, 3, 4]
+                    axis: [0.0, 1.0, 0.0]
+                    scale: 1.0
+                  - name: dv_z
+                    type: local_shift
+                    target_indices: [1, 2, 3, 4]
+                    axis: [0.0, 0.0, 1.0]
+                    scale: 1.0
+                """
+            )
+            sess = build_session(load_config(cfg_sym); method = :tree, threaded = false)
+            stage = sess.pipeline.zones[1]
+            @test stage.topo.symmetry isa PlanarReflectionSymmetry
+            @test !isempty(stage.sym_vol_projs)
+            # Interior symmetry vertices must NOT be pinned in IDWarp surface x_surf0.
+            sym_v = Set(sess.mesh.zones[1].patches["sym_plane"].face_nodes)
+            body_v = Set(sess.mesh.zones[1].patches["body"].face_nodes)
+            far_v = union(
+                Set(sess.mesh.zones[1].patches["far_x0"].face_nodes),
+                Set(sess.mesh.zones[1].patches["far_x1"].face_nodes),
+                Set(sess.mesh.zones[1].patches["far_y"].face_nodes),
+                Set(sess.mesh.zones[1].patches["far_z1"].face_nodes)
+            )
+            interior_sym = setdiff(sym_v, union(body_v, far_v))
+            @test !isempty(interior_sym)
+            @test all(v -> !(v in Set(sess.zone_s2v[1])), interior_sym)
+
+            # Deform with y-displacement on body -> symmetry plane stays y == 0 exactly.
+            alpha = [0.06, 0.04]
+            deform!(sess, alpha)
+            X_def = sess.mesh.zones[1].coords
+            @test maximum(abs(X_def[2, v]) for v in sym_v) < 1.0e-14
+            # Interior symmetry nodes slide freely along z under body motion.
+            @test maximum(abs(X_def[3, v] - stage.X_vol0[3, v]) for v in interior_sym) >
+                  1.0e-4
+
+            # Forward JVP vs FD and Reverse VJP vs JVP at both alpha = 0 and alpha != 0.
+            for a_test in ([0.0, 0.0], [0.05, -0.03])
+                da = [0.7, -1.1]
+                dX_jvp = [zeros(size(stage.X_vol0))]
+                dg = Float64[]
+                session_jvp!(dX_jvp, dg, sess, a_test, da)
+                h = 1.0e-6
+                Xp = [copy(stage.X_vol0)]
+                Xm = [copy(stage.X_vol0)]
+                deform!(Xp, sess.pipeline, a_test .+ h .* da)
+                deform!(Xm, sess.pipeline, a_test .- h .* da)
+                dX_fd = (Xp[1] .- Xm[1]) ./ (2h)
+                @test norm(dX_jvp[1] .- dX_fd) / max(norm(dX_fd), 1.0) < 1.0e-6
+
+                Xv_bar = [sin.(0.13 .* (1:3) .+ 0.29 .* (1:size(stage.X_vol0, 2))')]
+                a_bar = zeros(2)
+                deform_vjp!(a_bar, sess.pipeline, a_test, Xv_bar)
+                @test isapprox(dot(Xv_bar[1], dX_jvp[1]), dot(a_bar, da);
+                    rtol = 1.0e-10, atol = 1.0e-12)
+            end
+
+            # Non-planar symmetry patch must be rejected with ConfigError.
+            bad_mesh = joinpath(tmp, "nonplanar_sym.cgns")
+            _write_hex_box_cgns(
+                bad_mesh, 4, 4, 4;
+                x0 = 0.0, x1 = 1.0, y0 = 0.0, y1 = 1.0, z0 = 0.0, z1 = 1.0,
+                patch_names = Dict(
+                    :ymin => "sym_plane", :ymax => "far_y",
+                    :xmin => "far_x0", :xmax => "far_x1",
+                    :zmin => "body", :zmax => "far_z1"
+                ),
+                perturb_y = (x, y, z) -> (abs(y) < 1e-12 ? 0.05 * x * (1.0 - x) : 0.0)
+            )
+            cfg_bad = joinpath(tmp, "bad_sym.yml")
+            write(cfg_bad, replace(read(cfg_sym, String), "sym_box.cgns" => "nonplanar_sym.cgns"))
+            @test_throws ConfigError build_session(load_config(cfg_bad); method = :tree, threaded = false)
+        end
+    end
+
+    @testset "Core-2: Session Clamped Sub-Patch Cut, Strict Ancestors & Container Transition" begin
+        mktempdir() do tmp
+            mesh_path = joinpath(tmp, "cut_box.cgns")
+            _write_hex_box_cgns(
+                mesh_path, 5, 5, 3;
+                x0 = 0.0, x1 = 1.0, y0 = 0.0, y1 = 1.0, z0 = 0.0, z1 = 1.0,
+                patch_names = Dict(
+                    :zmin => "wing", :zmax => "far_top",
+                    :xmin => "far_x0", :xmax => "far_x1",
+                    :ymin => "far_y0", :ymax => "far_y1"
+                )
+            )
+            # 1) Unclamped overflow must throw ConfigError.
+            cfg_ovf = joinpath(tmp, "ovf.yml")
+            write(
+                cfg_ovf,
+                """
+                metadata: { name: ovf, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cut_box.cgns, unit: m }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    far_top: { kind: boundary, motion: fixed }
+                    far_x0: { kind: boundary, motion: fixed }
+                    far_x1: { kind: boundary, motion: fixed }
+                    far_y0: { kind: boundary, motion: fixed }
+                    far_y1: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: child_bad
+                      type: box
+                      dim: 3
+                      min: [-0.1, -0.1, -0.1]
+                      max: [1.1, 0.6, 1.1]
+                      n_cp: [2, 3, 2]
+                      degrees: [1, 2, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind: { patches: [wing] }
+                """
+            )
+            @test_throws ConfigError build_session(load_config(cfg_ovf); method = :tree, threaded = false)
+
+            # 1b) Unclamped child cut must NOT be silently shadowed by an enclosing sibling/parent binding the same patch.
+            cfg_shadow = joinpath(tmp, "ovf_shadow.yml")
+            write(
+                cfg_shadow,
+                """
+                metadata: { name: ovf_shadow, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cut_box.cgns, unit: m }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    far_top: { kind: boundary, motion: fixed }
+                    far_x0: { kind: boundary, motion: fixed }
+                    far_x1: { kind: boundary, motion: fixed }
+                    far_y0: { kind: boundary, motion: fixed }
+                    far_y1: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: parent_all
+                      type: box
+                      dim: 3
+                      min: [-0.2, -0.2, -0.2]
+                      max: [1.2, 1.2, 1.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: [wing] }
+                    - name: child_bad
+                      type: box
+                      dim: 3
+                      parent: parent_all
+                      nesting_mode: physical_additive
+                      min: [-0.1, -0.1, -0.1]
+                      max: [1.1, 0.6, 1.1]
+                      n_cp: [2, 3, 2]
+                      degrees: [1, 2, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind: { patches: [wing] }
+                """
+            )
+            @test_throws ConfigError build_session(load_config(cfg_shadow); method = :tree, threaded = false)
+
+            # 2) Strict ancestor containment failure must throw ConfigError.
+            cfg_anc_bad = joinpath(tmp, "anc_bad.yml")
+            write(
+                cfg_anc_bad,
+                """
+                metadata: { name: anc_bad, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cut_box.cgns, unit: m }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    far_top: { kind: boundary, motion: fixed }
+                    far_x0: { kind: boundary, motion: fixed }
+                    far_x1: { kind: boundary, motion: fixed }
+                    far_y0: { kind: boundary, motion: fixed }
+                    far_y1: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: parent_small
+                      type: box
+                      dim: 3
+                      min: [-0.1, -0.1, -0.1]
+                      max: [1.1, 0.65, 1.1]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: child_cut
+                      type: box
+                      dim: 3
+                      parent: parent_small
+                      nesting_mode: physical_additive
+                      min: [-0.1, -0.1, -0.1]
+                      max: [1.1, 0.6, 1.1]
+                      n_cp: [2, 4, 2]
+                      degrees: [1, 3, 1]
+                      clamped_faces: [[0, 0], [0, 2], [0, 0]]
+                      bind: { patches: [wing] }
+                """
+            )
+            @test_throws ConfigError build_session(load_config(cfg_anc_bad); method = :tree, threaded = false)
+
+            # 3) 3-level :physical_additive (container -> mid_container -> clamped-cut child).
+            cfg_ok = joinpath(tmp, "ok3.yml")
+            write(
+                cfg_ok,
+                """
+                metadata: { name: ok3, schema_version: 2 }
+                mesh:
+                  name: z1
+                  cgns_zone: Z1
+                  reader: { type: cgns, path: cut_box.cgns, unit: m }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    far_top: { kind: boundary, motion: fixed }
+                    far_x0: { kind: boundary, motion: fixed }
+                    far_x1: { kind: boundary, motion: fixed }
+                    far_y0: { kind: boundary, motion: fixed }
+                    far_y1: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: root_c
+                      type: box
+                      dim: 3
+                      min: [-0.2, -0.2, -0.2]
+                      max: [1.2, 1.2, 1.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: mid_c
+                      type: box
+                      dim: 3
+                      parent: root_c
+                      nesting_mode: physical_additive
+                      min: [-0.15, -0.15, -0.15]
+                      max: [1.15, 1.15, 1.15]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: child_cut
+                      type: box
+                      dim: 3
+                      parent: mid_c
+                      nesting_mode: physical_additive
+                      min: [-0.1, -0.1, -0.1]
+                      max: [1.1, 0.6, 1.1]
+                      n_cp: [2, 4, 2]
+                      degrees: [1, 3, 1]
+                      clamped_faces: [[0, 0], [0, 2], [0, 0]]
+                      bind: { patches: [wing] }
+                design_variables:
+                  - name: root_dz
+                    type: local_shift
+                    target_indices: [1, 2, 3, 4, 5, 6, 7, 8]
+                    axis: [0.0, 0.0, 1.0]
+                    scale: 1.0
+                  - name: mid_dz
+                    type: local_shift
+                    target_indices: [9, 10, 11, 12, 13, 14, 15, 16]
+                    axis: [0.0, 0.0, 1.0]
+                    scale: 1.0
+                """
+            )
+            sess_ok = build_session(load_config(cfg_ok); method = :tree, threaded = false)
+            sm_ok = sess_ok.pipeline.surf_map!
+            @test sm_ok.zone_pt_embs[1][1] === nothing
+            @test sm_ok.zone_pt_embs[1][2] === nothing
+            @test sm_ok.zone_pt_embs[1][3] !== nothing
+            @test length(sm_ok.zone_anc_embs[1][3]) == 2
+            deform!(sess_ok, [0.02, 0.03])
+            # Cut-outside interior wing vertices (y = 0.75) inherit BOTH root_dz and mid_dz!
+            wv = sess_ok.mesh.zones[1].patches["wing"].face_nodes
+            X_ok = sess_ok.mesh.zones[1].coords
+            X0_ok = sess_ok.pipeline.zones[1].X_vol0
+            far_set = union(
+                Set(sess_ok.mesh.zones[1].patches["far_x0"].face_nodes),
+                Set(sess_ok.mesh.zones[1].patches["far_x1"].face_nodes),
+                Set(sess_ok.mesh.zones[1].patches["far_y0"].face_nodes),
+                Set(sess_ok.mesh.zones[1].patches["far_y1"].face_nodes)
+            )
+            out_verts = [v for v in wv if X0_ok[2, v] > 0.65 && !(v in far_set)]
+            @test !isempty(out_verts)
+            for v in out_verts
+                @test X_ok[3, v] - X0_ok[3, v] ≈ 0.05 atol = 1.0e-12
+            end
         end
     end
 end
