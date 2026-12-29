@@ -287,8 +287,15 @@ function _ffd_cp_bbox_diag(ffd::BSplineFFD{3, T})::T where {T <: AbstractFloat}
     return sqrt(dx * dx + dy * dy + dz * dz)
 end
 
+@inline function _is_on_param_boundary(xi::SVector{3, T})::Bool where {T <: AbstractFloat}
+    eps_b = T(1.0e-9)
+    return xi[1] <= eps_b || xi[1] >= one(T) - eps_b ||
+           xi[2] <= eps_b || xi[2] >= one(T) - eps_b ||
+           xi[3] <= eps_b || xi[3] >= one(T) - eps_b
+end
+
 """
-    classify_ffd_points(ffd::BSplineFFD{3, T}, pts::AbstractMatrix{T}; tol=1e-12, max_iter=50)
+    classify_ffd_points(ffd::BSplineFFD{3, T}, pts::AbstractMatrix{T}; tol=1e-12, max_iter=50, curved_boundary_tol=0.01)
 
 Classify each column of `pts` (`3 x n_pts`) relative to `ffd` as `:inside`,
 `:outside_clamped_cut`, or `:outside_invalid`.
@@ -297,8 +304,11 @@ For separable monotone parallelepipeds (including every `create_box_ffd` lattice
 exterior points are certified analytically against the six faces `(axis, side)` where
 `side == 1` is the lower face (`-`) and `side == 2` is the upper face (`+`); a point is
 `:outside_clamped_cut` iff every violated face has at least one clamped control-point layer.
-For curved B-spline cages, ambiguous exterior inverse iterates are conservatively reported
-as `:outside_invalid`.
+For curved B-spline cages, quadratic/cubic boundary faces can bow slightly inward relative
+to the control-point convex hull; points whose inverse iterate converges cleanly onto a
+parameter boundary face (`xi[d] ∈ {0, 1}`) with residual `<= curved_boundary_tol * L_diag`
+are accepted as `:inside`, while interior stalls and larger exterior excursions remain
+`:outside_invalid`. Pass `curved_boundary_tol = 0.0` to enforce strict interior enclosure.
 
 Returns `(statuses, params, residuals, overflow_faces, is_affine)`.
 """
@@ -306,7 +316,8 @@ function classify_ffd_points(
         ffd::BSplineFFD{3, T},
         pts::AbstractMatrix{T};
         tol::Real = 1.0e-12,
-        max_iter::Int = 50
+        max_iter::Int = 50,
+        curved_boundary_tol::Real = 0.01
 ) where {T <: AbstractFloat}
     size(pts, 1) == 3 ||
         throw(ArgumentError("Expected `pts` with 3 rows, got $(size(pts, 1))."))
@@ -318,8 +329,11 @@ function classify_ffd_points(
     n_pts == 0 && return (statuses, params, residuals, Tuple{Int, Int}[], true)
 
     is_affine, p0, A, _ = _detect_separable_parallelepiped(ffd)
-    L_diag = max(_ffd_cp_bbox_diag(ffd), one(T))
-    res_tol = T(max(1.0e-6 * Float64(L_diag), 1.0e-9))
+    raw_diag = _ffd_cp_bbox_diag(ffd)
+    res_tol = T(max(1.0e-6 * Float64(raw_diag), 1.0e-9))
+    curved_tol = curved_boundary_tol > 0 ?
+                 T(max(Float64(curved_boundary_tol) * Float64(raw_diag), Float64(res_tol))) :
+                 res_tol
     tol_s = T(1.0e-6)
     seed_tree, seed_pts, seed_xis = _build_coarse_seed_tree(ffd)
 
@@ -380,7 +394,12 @@ function classify_ffd_points(
                 params[d, p] = xi[d]
             end
             residuals[p] = res
-            statuses[p] = res <= res_tol ? :inside : :outside_invalid
+            if res <= res_tol ||
+               (curved_boundary_tol > 0 && res <= curved_tol && _is_on_param_boundary(xi))
+                statuses[p] = :inside
+            else
+                statuses[p] = :outside_invalid
+            end
         end
     end
     overflow_faces = sort!(collect(overflow_set))

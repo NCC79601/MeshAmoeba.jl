@@ -259,7 +259,25 @@ function _build_zone_3d_embeddings(
         pset === nothing && continue
         cands = Int[si for si in mov_local if s2v[si] in pset]
         isempty(cands) && continue
-        sts, prms, _, ovf, is_aff = classify_ffd_points(nodes[nid].block, X_surf0[:, cands])
+        sts, prms, res_vec, ovf, is_aff = classify_ffd_points(
+            nodes[nid].block, X_surf0[:, cands]
+        )
+        if !is_aff
+            raw_diag = _ffd_cp_bbox_diag(nodes[nid].block)
+            res_tol = max(1.0e-6 * raw_diag, 1.0e-9)
+            n_bow = 0
+            max_bow_res = 0.0
+            for k in eachindex(sts)
+                if sts[k] === :inside && res_vec[k] > res_tol
+                    n_bow += 1
+                    res_vec[k] > max_bow_res && (max_bow_res = res_vec[k])
+                end
+            end
+            if n_bow > 0
+                pct = round(100.0 * max_bow_res / max(raw_diag, eps()); sigdigits = 3)
+                @warn("Curved FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` accepted $n_bow bound surface vertex/vertices via boundary-face projection within curved-cage bowing tolerance (max residual = $(round(max_bow_res; sigdigits=4)), $pct% of cage diagonal). Consider padding baseline control points slightly if full interior enclosure is desired.")
+            end
+        end
         cand_overflow[nid] = ovf
         cand_affine[nid] = is_aff
         for (k, si) in enumerate(cands)

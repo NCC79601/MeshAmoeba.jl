@@ -2442,4 +2442,75 @@ end
             end
         end
     end
+
+    @testset "Curved FFD boundary bowing warning vs gross exterior ConfigError" begin
+        mktempdir() do tmp
+            cgns_path = _write_synth_hex_cgns(joinpath(tmp, "cyl_bow_sess.cgns"), "Z1", 0.0)
+            # Build a slightly bowed curved 3x3x3 cage covering [0,1]^3 except z=1 face bowed slightly inward at center.
+            function _write_curved_cfg(filename::String, z_gap::Float64)
+                p = joinpath(tmp, filename)
+                io = IOBuffer()
+                for k in 1:3, j in 1:3, i in 1:3
+                    x = (i - 1) * 0.55 - 0.05
+                    y = (j - 1) * 0.55 - 0.05
+                    z = (k - 1) * (0.52 - 0.5 * z_gap) - 0.04
+                    if k == 2
+                        x += 0.02 * (j - 2)
+                    end
+                    println(io, "                        - [$x, $y, $z]")
+                end
+                cp_yaml = String(take!(io))
+                write(
+                    p,
+                    """
+                    metadata:
+                      name: curved_bow_test
+                      schema_version: 2
+                    mesh:
+                      name: z1
+                      cgns_zone: Z1
+                      reader: {type: cgns, path: cyl_bow_sess.cgns, unit: m}
+                      patches:
+                        bottom: {kind: wall, motion: fixed}
+                        top: {kind: wall, motion: deform}
+                        front: {kind: boundary, motion: free}
+                        back: {kind: boundary, motion: free}
+                        left: {kind: boundary, motion: free}
+                        right: {kind: boundary, motion: free}
+                    output:
+                      directory: out
+                      cgns_export: {enabled: false, mode: cgns_overwrite, filename: out.cgns}
+                      vtk_export: {enabled: false, surface: false, volume: false}
+                    ffd:
+                      blocks:
+                        - name: curved_top
+                          type: control_points
+                          dim: 3
+                          n_cp: [3, 3, 3]
+                          degrees: [2, 2, 2]
+                          clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                          control_points:
+                    $cp_yaml
+                          bind: {patches: [top]}
+                    """
+                )
+                return p
+            end
+
+            # Small gap (0.005 m vs diag ~1.9 m = 0.26%) warns and succeeds cleanly.
+            cfg_warn = _write_curved_cfg("curved_warn.yml", 0.005)
+            sess_warn = @test_logs (:warn, r"curved-cage bowing tolerance") build_session(
+                load_config(cfg_warn); method = :tree, threaded = false
+            )
+            X_vols = [copy(sess_warn.pipeline.zones[1].X_vol0)]
+            deform_session_composite!(X_vols, sess_warn, Float64[])
+            @test all(isfinite, X_vols[1])
+
+            # Gross exterior (0.10 m outside top face, ~5.3% diag) still throws ConfigError.
+            cfg_err = _write_curved_cfg("curved_err.yml", 0.10)
+            @test_throws ConfigError build_session(
+                load_config(cfg_err); method = :tree, threaded = false
+            )
+        end
+    end
 end

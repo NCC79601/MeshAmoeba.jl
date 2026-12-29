@@ -975,7 +975,7 @@ function build_flowpath_plan(
         l_def_factor = idw_options.l_def_factor,
         leaf_size = idw_options.leaf_size,
         error_tol = idw_options.error_tol,
-        pushup_mode = :area_weighted
+        pushup_mode = idw_options.pushup_mode
     )
     topo_b = build_idwarp_topology(
         q_surf0, areas_b, blade_verts, nv; options = opts_b, symmetry = sym_b

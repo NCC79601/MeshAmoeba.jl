@@ -414,4 +414,61 @@ using MeshAmoeba
         rhs3 = sum(dot(bP3[i], dP3_dir[i]) for i in eachindex(dP3))
         @test abs(dot(bX3, X_fwd3) - rhs3) < 1.0e-13
     end
+
+    @testset "Curved-cage boundary bowing tolerance vs strict affine exterior" begin
+        # Build a right-handed curved cylindrical sector (degree 2 along theta).
+        ni, nj, nk = 2, 2, 3
+        degs = (1, 1, 2)
+        knots = (
+            clamped_uniform_knots(ni, degs[1]),
+            clamped_uniform_knots(nj, degs[2]),
+            clamped_uniform_knots(nk, degs[3])
+        )
+        cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
+        z_vals = (0.0, 0.05)
+        r_vals = (0.09, 0.12)
+        t_vals = (-0.25, 0.0, 0.25)
+        for k in 1:nk, j in 1:nj, i in 1:ni
+            zv = z_vals[i]
+            rv = r_vals[j]
+            tv = t_vals[k]
+            cp[1, i, j, k] = zv
+            cp[2, i, j, k] = rv * cos(tv)
+            cp[3, i, j, k] = rv * sin(tv)
+        end
+        blk_cyl = BSplineFFD{3, Float64}(
+            "cyl_bow", degs, knots, cp, ((0, 0), (0, 0), (0, 0)))
+        raw_diag = MeshAmoeba._ffd_cp_bbox_diag(blk_cyl)
+        @test raw_diag < 0.1
+
+        # Exact surface point on the theta=0 (k=0) face? No, push slightly outside the bowed k=1 face.
+        p_face = eval_bspline_volume(cp, 0.5, 0.5, 0.0, degs, knots)
+        p_in = eval_bspline_volume(cp, 0.5, 0.5, 0.1, degs, knots)
+        n_out = (p_face - p_in) / norm(p_face - p_in)
+        p_bow = p_face + (0.003 * raw_diag) * n_out
+        p_far = p_face + (0.03 * raw_diag) * n_out
+        pts = hcat(p_face, p_bow, p_far)
+
+        st_def, _, res_def, _, is_aff = classify_ffd_points(blk_cyl, pts)
+        @test !is_aff
+        @test st_def == [:inside, :inside, :outside_invalid]
+        @test res_def[2] > 1.0e-6 * raw_diag
+        @test res_def[2] <= 0.01 * raw_diag
+
+        st_strict, _, _, _, _ = classify_ffd_points(
+            blk_cyl, pts; curved_boundary_tol = 0.0
+        )
+        @test st_strict == [:inside, :outside_invalid, :outside_invalid]
+
+        # Affine box with identical 0.3% unclamped exterior protrusion must stay strictly invalid.
+        blk_aff = create_box_ffd(
+            "aff_strict", SVector(0.0, 0.0, 0.0), SVector(0.05, 0.05, 0.05), (2, 2, 2)
+        )
+        aff_diag = MeshAmoeba._ffd_cp_bbox_diag(blk_aff)
+        p_aff_out = reshape([0.025, 0.025, 0.05 + 0.003 * aff_diag], 3, 1)
+        st_aff, _, _, ovf_aff, is_aff2 = classify_ffd_points(blk_aff, p_aff_out)
+        @test is_aff2
+        @test st_aff == [:outside_invalid]
+        @test ovf_aff == [(3, 2)]
+    end
 end
