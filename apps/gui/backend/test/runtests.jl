@@ -3166,6 +3166,66 @@ end
                                 if b["name"] == "cyl_child_3d"])
                 @test length(cyl_blk["cp_coords0"]) == 8
 
+                # Curved 3x3x3 cylindrical sector init strictly encloses target points (curved_boundary_tol = 0.0)
+                let
+                    zc_cyl = MeshAmoeba.MeshZoneConfig(
+                        "z", "Z", MeshAmoeba.CGNSReader(), "a.cgns", 1.0,
+                        MeshAmoeba.PatchConfig[], MeshAmoeba.NoPeriodicity(),
+                        MeshAmoeba.SymmetryPlaneConfig[], MeshAmoeba.ZoneClearanceConfig[]
+                    )
+                    cfg_t = MeshAmoeba.DeformationConfig(
+                        MeshAmoeba.MetadataConfig("cyl_test", "", 2),
+                        MeshAmoeba.MeshConfig(
+                            MeshAmoeba.CylindricalCoordSystem(
+                                [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]
+                            ),
+                            [zc_cyl]
+                        ),
+                        MeshAmoeba.OutputConfig(
+                            "out", false, MeshAmoeba.CGNSOverwriteWriter(),
+                            "o.cgns", false, false, false
+                        )
+                    )
+                    pts_list = Vector{Float64}[]
+                    for zi in range(0.0, 0.05; length = 4),
+                        ri in range(0.08, 0.12; length = 4),
+                        ti in range(-0.35, 0.35; length = 6)
+                        push!(pts_list, [ri * cos(ti), ri * sin(ti), zi])
+                    end
+                    verts = reduce(hcat, pts_list)
+                    tris = Matrix{Int}(undef, 3, div(size(verts, 2), 3))
+                    for f in axes(tris, 2)
+                        tris[:, f] .= (3 * f - 2, 3 * f - 1, 3 * f)
+                    end
+                    sc_cyl = MeshAmoebaGUI.SurfaceZoneCache(
+                        "z", verts, copy(verts), tris, zeros(Int, 2, 0),
+                        collect(1:size(verts, 2)), collect(1:size(verts, 2)),
+                        [Dict{String, Any}(
+                            "name" => "blade", "kind" => "wall",
+                            "motion" => "deform", "tri_start" => 0,
+                            "tri_count" => size(tris, 2)
+                        )]
+                    )
+                    res_cyl = MeshAmoebaGUI._init_cylindrical_sector_cp(
+                        cfg_t, [sc_cyl], [3, 3, 3], ["z"], ["blade"]
+                    )
+                    @test res_cyl !== nothing
+                    cp_c, _, _ = res_cyl
+                    degs_c = (2, 2, 2)
+                    knots_c = (
+                        MeshAmoeba.clamped_uniform_knots(3, 2),
+                        MeshAmoeba.clamped_uniform_knots(3, 2),
+                        MeshAmoeba.clamped_uniform_knots(3, 2)
+                    )
+                    blk_c = MeshAmoeba.BSplineFFD{3, Float64}(
+                        "test_cyl_init", degs_c, knots_c, cp_c, ((0, 0), (0, 0), (0, 0))
+                    )
+                    sts_c = MeshAmoeba.classify_ffd_points(
+                        blk_c, verts; curved_boundary_tol = 0.0
+                    )[1]
+                    @test all(==(:inside), sts_c)
+                end
+
                 # Upstream update marks downstream deform node outdated
                 r_u2 = HTTP.post("$base/api/node/f3_a/update",
                     ["Content-Type" => "application/json"], "{}")

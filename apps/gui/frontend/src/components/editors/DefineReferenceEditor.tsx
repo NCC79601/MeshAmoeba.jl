@@ -24,6 +24,7 @@ import type {
 } from "../../api/types";
 import { SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentNumberInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface DefineReferenceEditorProps {
@@ -403,14 +404,12 @@ export function DefineReferenceEditor(props: DefineReferenceEditorProps) {
                         {(["X", "Y", "Z"] as const).map((ax, i) => (
                           <div key={ax} className="vec3-cell">
                             <span className="vec3-axis">{ax}</span>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              step="0.01"
-                              value={origin[i]}
-                              onChange={(e) => {
+                            <FluentNumberInput
+                              ariaLabel={`Origin ${ax}`}
+                              value={parseFloat(origin[i]) || 0}
+                              onChange={(v) => {
                                 const next: [string, string, string] = [...origin];
-                                next[i] = e.target.value;
+                                next[i] = String(v);
                                 setOrigin(next);
                               }}
                             />
@@ -428,14 +427,12 @@ export function DefineReferenceEditor(props: DefineReferenceEditorProps) {
                           {(["X", "Y", "Z"] as const).map((ax, i) => (
                             <div key={ax} className="vec3-cell">
                               <span className="vec3-axis">{ax}</span>
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.01"
-                                value={vector[i]}
-                                onChange={(e) => {
+                              <FluentNumberInput
+                                ariaLabel={`Vector ${ax}`}
+                                value={parseFloat(vector[i]) || 0}
+                                onChange={(v) => {
                                   const next: [string, string, string] = [...vector];
-                                  next[i] = e.target.value;
+                                  next[i] = String(v);
                                   setVector(next);
                                 }}
                               />
@@ -482,18 +479,16 @@ export function DefineReferenceEditor(props: DefineReferenceEditorProps) {
                           {idx + 1}
                         </span>
                         {[0, 1, 2].map((c) => (
-                          <input
+                          <FluentNumberInput
                             key={c}
-                            className="cad-input"
-                            type="number"
-                            step="0.01"
-                            value={pt[c]}
-                            onChange={(e) =>
+                            ariaLabel={`Curve point ${idx + 1} ${["X", "Y", "Z"][c]}`}
+                            value={parseFloat(pt[c]) || 0}
+                            onChange={(v) =>
                               setCurvePoints((prev) =>
                                 prev.map((row, rIdx) => {
                                   if (rIdx !== idx) return row;
                                   const next: [string, string, string] = [...row];
-                                  next[c] = e.target.value;
+                                  next[c] = String(v);
                                   return next;
                                 })
                               )

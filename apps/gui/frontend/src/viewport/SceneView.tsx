@@ -445,7 +445,7 @@ export function SceneView(props: SceneViewProps) {
     isCurvilinearParamSpace = false,
     selectedCpIndices,
     gizmoTransformMode = "translate",
-    selectionBoxMode = "local",
+    selectionBoxMode = "aabb",
     show2dFfdIn3d = false,
     ffd2dPreviews,
     brushSelect = true,

@@ -12,6 +12,7 @@ import {
 import { Play16Filled } from "@fluentui/react-icons";
 import type { StressSample } from "../api/types";
 import { FluentDropdown } from "./FloatingMicaCard";
+import { FluentNumberInput } from "./FluentInputs";
 
 const METHOD_OPTIONS = [
   { value: "lhs", label: "LHS" },
@@ -92,17 +93,14 @@ export function StressPanel(props: StressPanelProps) {
             >
               <label className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 Samples
-                <input
-                  className="cad-input"
-                  style={{ width: 60 }}
-                  type="number"
+                <FluentNumberInput
+                  ariaLabel="Samples"
+                  style={{ width: 64 }}
+                  integer
                   min={1}
                   max={200}
                   value={nSamples}
-                  onChange={(e) => {
-                    const v = parseInt(e.target.value, 10);
-                    setNSamples(Number.isNaN(v) ? 1 : Math.max(1, v));
-                  }}
+                  onChange={setNSamples}
                 />
               </label>
 
@@ -119,30 +117,22 @@ export function StressPanel(props: StressPanelProps) {
 
               <label className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 Scale
-                <input
-                  className="cad-input"
-                  style={{ width: 64 }}
-                  type="number"
-                  step="0.1"
+                <FluentNumberInput
+                  ariaLabel="Scale"
+                  style={{ width: 68 }}
                   value={scale}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    setScale(Number.isNaN(v) ? 1.0 : v);
-                  }}
+                  onChange={setScale}
                 />
               </label>
 
               <label className="field-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 Seed
-                <input
-                  className="cad-input"
-                  style={{ width: 64 }}
-                  type="number"
+                <FluentNumberInput
+                  ariaLabel="Seed"
+                  style={{ width: 68 }}
+                  integer
                   value={seed}
-                  onChange={(e) => {
-                    const v = parseInt(e.target.value, 10);
-                    setSeed(Number.isNaN(v) ? 0 : v);
-                  }}
+                  onChange={setSeed}
                 />
               </label>
 

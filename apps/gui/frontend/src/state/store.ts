@@ -193,7 +193,7 @@ export const initialStoreState: GuiStoreState = {
   maxNegativeCells: 200,
   stageStateByTab: {},
   stageSurfaceByTab: {},
-  selectionBoxMode: "local",
+  selectionBoxMode: "aabb",
   show2dFfdIn3d: true,
   showFeatureEdges: true,
   meridionalSliceThetaDeg: 90,

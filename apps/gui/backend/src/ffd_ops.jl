@@ -117,10 +117,14 @@ function _init_cylindrical_sector_cp(
     zs = Float64[]
     rs = Float64[]
     ts = Float64[]
+    pts_x = Float64[]
+    pts_y = Float64[]
+    pts_z = Float64[]
     for (iz, zc) in enumerate(cfg.mesh.zones)
         iz <= length(surfaces) || continue
         (!isempty(tz_set) && !(zc.name in tz_set)) && continue
         sc = surfaces[iz]
+        seen = falses(size(sc.verts0, 2))
         for pm in sc.patches
             pname = String(pm["name"])
             pkind = String(get(pm, "kind", ""))
@@ -136,15 +140,19 @@ function _init_cylindrical_sector_cp(
             for f in (ts_i + 1):(ts_i + tc_i), k in 1:3
 
                 vid = sc.tris[k, f]
-                d = SVector{3, Float64}(
-                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
-                ) - origin
+                seen[vid] && continue
+                seen[vid] = true
+                px, py, pz = sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                d = SVector{3, Float64}(px, py, pz) - origin
                 z = dot(d, e3)
                 c1 = dot(d, e1)
                 c2 = dot(d, e2)
                 push!(zs, z)
                 push!(rs, hypot(c1, c2))
                 push!(ts, atan(c2, c1))
+                push!(pts_x, px)
+                push!(pts_y, py)
+                push!(pts_z, pz)
             end
         end
     end
@@ -155,60 +163,104 @@ function _init_cylindrical_sector_cp(
             (!isempty(tz_set) && !(zc.name in tz_set)) && continue
             sc = surfaces[iz]
             for vid in axes(sc.verts0, 2)
-                d = SVector{3, Float64}(
-                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
-                ) - origin
+                px, py, pz = sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                d = SVector{3, Float64}(px, py, pz) - origin
                 z = dot(d, e3)
                 c1 = dot(d, e1)
                 c2 = dot(d, e2)
                 push!(zs, z)
                 push!(rs, hypot(c1, c2))
                 push!(ts, atan(c2, c1))
+                push!(pts_x, px)
+                push!(pts_y, py)
+                push!(pts_z, pz)
             end
         end
     end
     isempty(zs) && return nothing
     t_mean = atan(sum(sin.(ts)) / length(ts), sum(cos.(ts)) / length(ts))
     t_uw = Float64[t_mean + atan(sin(t - t_mean), cos(t - t_mean)) for t in ts]
-    z0, z1 = minimum(zs), maximum(zs)
-    r0, r1 = minimum(rs), maximum(rs)
-    t0, t1 = minimum(t_uw), maximum(t_uw)
+    z0_raw, z1_raw = minimum(zs), maximum(zs)
+    r0_raw, r1_raw = minimum(rs), maximum(rs)
+    t0_raw, t1_raw = minimum(t_uw), maximum(t_uw)
     # Full-360° clouds cannot be represented as a single injective cylindrical sector.
-    (r1 > 1.0e-5 && (t1 - t0) < 1.8 * π) || return nothing
-    dz = max(z1 - z0, 1.0e-4)
-    dr = max(r1 - r0, 1.0e-4)
-    dt = max(t1 - t0, 1.0e-3)
-    z0 -= 0.05 * dz
-    z1 += 0.05 * dz
-    r0 = max(1.0e-4 * r1, r0 - 0.05 * dr)
-    r1 += 0.05 * dr
-    t0 -= 0.05 * dt
-    t1 += 0.05 * dt
+    (r1_raw > 1.0e-5 && (t1_raw - t0_raw) < 1.8 * π) || return nothing
+    dz = max(z1_raw - z0_raw, 1.0e-4)
+    dr = max(r1_raw - r0_raw, 1.0e-4)
+    dt = max(t1_raw - t0_raw, 1.0e-3)
+    n_pts = length(pts_x)
+    target_pts = Matrix{Float64}(undef, 3, n_pts)
+    @inbounds for p in 1:n_pts
+        target_pts[1, p] = pts_x[p]
+        target_pts[2, p] = pts_y[p]
+        target_pts[3, p] = pts_z[p]
+    end
     ni, nj, nk = ncp[1], ncp[2], ncp[3]
-    cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
-    x_min = fill(Inf, 3)
-    x_max = fill(-Inf, 3)
-    for k in 1:nk, j in 1:nj, i in 1:ni
-        tz_f = (i - 1) / max(1, ni - 1)
-        tr_f = (j - 1) / max(1, nj - 1)
-        tt_f = (k - 1) / max(1, nk - 1)
-        zv = z0 + tz_f * (z1 - z0)
-        rv = r0 + tr_f * (r1 - r0)
-        tv = t0 + tt_f * (t1 - t0)
-        p = origin + zv * e3 + rv * (cos(tv) * e1 + sin(tv) * e2)
-        for d in 1:3
-            cp[d, i, j, k] = p[d]
-            p[d] < x_min[d] && (x_min[d] = p[d])
-            p[d] > x_max[d] && (x_max[d] = p[d])
+    degs = (min(3, max(1, ni - 1)), min(3, max(1, nj - 1)), min(3, max(1, nk - 1)))
+    knots = (
+        MeshAmoeba.clamped_uniform_knots(ni, degs[1]),
+        MeshAmoeba.clamped_uniform_knots(nj, degs[2]),
+        MeshAmoeba.clamped_uniform_knots(nk, degs[3])
+    )
+    can_check = ni >= 2 && nj >= 2 && nk >= 2
+    cp_best = nothing
+    xmin_best = fill(Inf, 3)
+    xmax_best = fill(-Inf, 3)
+    # Try progressively wider padding so curved B-spline faces strictly enclose target vertices.
+    for pad in (0.08, 0.12, 0.18)
+        z0 = z0_raw - pad * dz
+        z1 = z1_raw + pad * dz
+        r0 = max(1.0e-4 * r1_raw, r0_raw - pad * dr)
+        r1 = r1_raw + pad * dr
+        t0 = t0_raw - pad * dt
+        t1 = t1_raw + pad * dt
+        if (t1 - t0) >= 1.8 * π
+            cp_best === nothing || break
+            half_cap = 0.89 * π
+            t_mid = 0.5 * (t0_raw + t1_raw)
+            t0 = t_mid - half_cap
+            t1 = t_mid + half_cap
+        end
+        cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
+        x_min = fill(Inf, 3)
+        x_max = fill(-Inf, 3)
+        for k in 1:nk, j in 1:nj, i in 1:ni
+            tz_f = (i - 1) / max(1, ni - 1)
+            tr_f = (j - 1) / max(1, nj - 1)
+            tt_f = (k - 1) / max(1, nk - 1)
+            zv = z0 + tz_f * (z1 - z0)
+            rv = r0 + tr_f * (r1 - r0)
+            tv = t0 + tt_f * (t1 - t0)
+            p = origin + zv * e3 + rv * (cos(tv) * e1 + sin(tv) * e2)
+            for d in 1:3
+                cp[d, i, j, k] = p[d]
+                p[d] < x_min[d] && (x_min[d] = p[d])
+                p[d] > x_max[d] && (x_max[d] = p[d])
+            end
+        end
+        cp_best = cp
+        xmin_best = x_min
+        xmax_best = x_max
+        if can_check
+            tmp_blk = MeshAmoeba.BSplineFFD{3, Float64}(
+                "tmp_cyl_sector", degs, knots, cp, ((0, 0), (0, 0), (0, 0))
+            )
+            sts = MeshAmoeba.classify_ffd_points(
+                tmp_blk, target_pts; curved_boundary_tol = 0.0
+            )[1]
+            all(==(:inside), sts) && break
+        else
+            break
         end
     end
+    cp_best === nothing && return nothing
     for d in 1:3
-        if !(x_max[d] > x_min[d])
-            x_min[d] = bmin_fb[d]
-            x_max[d] = bmax_fb[d]
+        if !(xmax_best[d] > xmin_best[d])
+            xmin_best[d] = bmin_fb[d]
+            xmax_best[d] = bmax_fb[d]
         end
     end
-    return (cp, x_min, x_max)
+    return (cp_best, xmin_best, xmax_best)
 end
 
 function _compute_ffd_default_bounds_from_surfaces(

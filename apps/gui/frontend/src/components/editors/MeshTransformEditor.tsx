@@ -16,6 +16,7 @@ import type {
 } from "../../api/types";
 import { SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail } from "../FloatingMicaCard";
+import { finiteOr, FluentNumberInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface MeshTransformEditorProps {
@@ -272,15 +273,15 @@ export function MeshTransformEditor(props: MeshTransformEditorProps) {
                     <div className="vec3-grid">
                       <div className="vec3-cell">
                         <span className="vec3-axis">X</span>
-                        <input className="cad-input" type="number" step="0.01" value={tx} onChange={(e) => setTx(e.target.value)} />
+                        <FluentNumberInput ariaLabel="Translate X" value={parseFloat(tx) || 0} onChange={(v) => setTx(String(v))} />
                       </div>
                       <div className="vec3-cell">
                         <span className="vec3-axis">Y</span>
-                        <input className="cad-input" type="number" step="0.01" value={ty} onChange={(e) => setTy(e.target.value)} />
+                        <FluentNumberInput ariaLabel="Translate Y" value={parseFloat(ty) || 0} onChange={(v) => setTy(String(v))} />
                       </div>
                       <div className="vec3-cell">
                         <span className="vec3-axis">Z</span>
-                        <input className="cad-input" type="number" step="0.01" value={tz} onChange={(e) => setTz(e.target.value)} />
+                        <FluentNumberInput ariaLabel="Translate Z" value={parseFloat(tz) || 0} onChange={(v) => setTz(String(v))} />
                       </div>
                     </div>
                   </div>
@@ -293,15 +294,15 @@ export function MeshTransformEditor(props: MeshTransformEditorProps) {
                       <div className="vec3-grid">
                         <div className="vec3-cell">
                           <span className="vec3-axis">X</span>
-                          <input className="cad-input" type="number" step="0.01" value={ox} onChange={(e) => setOx(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate origin X" value={parseFloat(ox) || 0} onChange={(v) => setOx(String(v))} />
                         </div>
                         <div className="vec3-cell">
                           <span className="vec3-axis">Y</span>
-                          <input className="cad-input" type="number" step="0.01" value={oy} onChange={(e) => setOy(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate origin Y" value={parseFloat(oy) || 0} onChange={(v) => setOy(String(v))} />
                         </div>
                         <div className="vec3-cell">
                           <span className="vec3-axis">Z</span>
-                          <input className="cad-input" type="number" step="0.01" value={oz} onChange={(e) => setOz(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate origin Z" value={parseFloat(oz) || 0} onChange={(v) => setOz(String(v))} />
                         </div>
                       </div>
                     </div>
@@ -317,27 +318,25 @@ export function MeshTransformEditor(props: MeshTransformEditorProps) {
                       <div className="vec3-grid">
                         <div className="vec3-cell">
                           <span className="vec3-axis">X</span>
-                          <input className="cad-input" type="number" step="0.1" value={ax} onChange={(e) => setAx(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate axis X" value={parseFloat(ax) || 0} onChange={(v) => setAx(String(v))} />
                         </div>
                         <div className="vec3-cell">
                           <span className="vec3-axis">Y</span>
-                          <input className="cad-input" type="number" step="0.1" value={ay} onChange={(e) => setAy(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate axis Y" value={parseFloat(ay) || 0} onChange={(v) => setAy(String(v))} />
                         </div>
                         <div className="vec3-cell">
                           <span className="vec3-axis">Z</span>
-                          <input className="cad-input" type="number" step="0.1" value={az} onChange={(e) => setAz(e.target.value)} />
+                          <FluentNumberInput ariaLabel="Rotate axis Z" value={parseFloat(az) || 0} onChange={(v) => setAz(String(v))} />
                         </div>
                       </div>
                     </div>
                     <div className="field-row">
                       <span className="field-label">Angle (deg)</span>
-                      <input
-                        className="cad-input"
+                      <FluentNumberInput
+                        ariaLabel="Rotate angle"
                         style={{ width: 96 }}
-                        type="number"
-                        step="1"
-                        value={angleDeg}
-                        onChange={(e) => setAngleDeg(e.target.value)}
+                        value={parseFloat(angleDeg) || 0}
+                        onChange={(v) => setAngleDeg(String(v))}
                       />
                     </div>
                   </>
@@ -352,14 +351,13 @@ export function MeshTransformEditor(props: MeshTransformEditorProps) {
                     {uniformScale ? (
                       <div className="field-row">
                         <span className="field-label">Factor</span>
-                        <input
-                          className="cad-input"
+                        <FluentNumberInput
+                          ariaLabel="Scale factor"
                           style={{ width: 96 }}
-                          type="number"
-                          step="0.05"
-                          min="0.0001"
-                          value={sx}
-                          onChange={(e) => setSx(e.target.value)}
+                          min={0.0001}
+                          positive
+                          value={finiteOr(sx, 1)}
+                          onChange={(v) => setSx(String(v))}
                         />
                       </div>
                     ) : (
@@ -368,15 +366,15 @@ export function MeshTransformEditor(props: MeshTransformEditorProps) {
                         <div className="vec3-grid">
                           <div className="vec3-cell">
                             <span className="vec3-axis">X</span>
-                            <input className="cad-input" type="number" step="0.05" min="0.0001" value={sx} onChange={(e) => setSx(e.target.value)} />
+                            <FluentNumberInput ariaLabel="Scale X" min={0.0001} positive value={finiteOr(sx, 1)} onChange={(v) => setSx(String(v))} />
                           </div>
                           <div className="vec3-cell">
                             <span className="vec3-axis">Y</span>
-                            <input className="cad-input" type="number" step="0.05" min="0.0001" value={sy} onChange={(e) => setSy(e.target.value)} />
+                            <FluentNumberInput ariaLabel="Scale Y" min={0.0001} positive value={finiteOr(sy, 1)} onChange={(v) => setSy(String(v))} />
                           </div>
                           <div className="vec3-cell">
                             <span className="vec3-axis">Z</span>
-                            <input className="cad-input" type="number" step="0.05" min="0.0001" value={sz} onChange={(e) => setSz(e.target.value)} />
+                            <FluentNumberInput ariaLabel="Scale Z" min={0.0001} positive value={finiteOr(sz, 1)} onChange={(v) => setSz(String(v))} />
                           </div>
                         </div>
                       </div>

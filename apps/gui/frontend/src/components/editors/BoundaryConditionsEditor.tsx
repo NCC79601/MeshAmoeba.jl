@@ -18,6 +18,7 @@ import {
   QuestionCircle16Regular
 } from "@fluentui/react-icons";
 import { api } from "../../api/client";
+import { FluentNumberInput } from "../FluentInputs";
 import type {
   AppStatePayload,
   Mag2SurfaceBundle,
@@ -884,14 +885,12 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
                           {(["X", "Y", "Z"] as const).map((lbl, i) => (
                             <div key={lbl} className="vec3-cell">
                               <span className="vec3-axis">{lbl}</span>
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.01"
-                                value={pitchVec[i]}
-                                onChange={(e) => {
+                              <FluentNumberInput
+                                ariaLabel={`Pitch ${lbl}`}
+                                value={parseFloat(pitchVec[i]) || 0}
+                                onChange={(v) => {
                                   const next = [...pitchVec] as [string, string, string];
-                                  next[i] = e.target.value;
+                                  next[i] = String(v);
                                   setPitchVec(next);
                                 }}
                               />
@@ -959,14 +958,12 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
                           {(["Ox", "Oy", "Oz"] as const).map((lbl, i) => (
                             <div key={lbl} className="vec3-cell">
                               <span className="vec3-axis">{lbl}</span>
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.01"
-                                value={newSymOrigin[i]}
-                                onChange={(e) => {
+                              <FluentNumberInput
+                                ariaLabel={`Symmetry origin ${lbl}`}
+                                value={parseFloat(newSymOrigin[i]) || 0}
+                                onChange={(v) => {
                                   const next = [...newSymOrigin] as [string, string, string];
-                                  next[i] = e.target.value;
+                                  next[i] = String(v);
                                   setNewSymOrigin(next);
                                 }}
                               />
@@ -977,14 +974,12 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
                           {(["Nx", "Ny", "Nz"] as const).map((lbl, i) => (
                             <div key={lbl} className="vec3-cell">
                               <span className="vec3-axis">{lbl}</span>
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.1"
-                                value={newSymNormal[i]}
-                                onChange={(e) => {
+                              <FluentNumberInput
+                                ariaLabel={`Symmetry normal ${lbl}`}
+                                value={parseFloat(newSymNormal[i]) || 0}
+                                onChange={(v) => {
                                   const next = [...newSymNormal] as [string, string, string];
-                                  next[i] = e.target.value;
+                                  next[i] = String(v);
                                   setNewSymNormal(next);
                                 }}
                               />

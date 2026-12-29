@@ -50,6 +50,7 @@ import { classifyAffineBoxVertices } from "../../viewport/coverage";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentNumberInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface Define3DFfdEditorProps {
@@ -427,7 +428,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const clampCpStatusMap = useMemo(() => {
     if (!activeBlock || activeBlock.dim !== 3) return undefined;
-    return computeClampedCpStatusMap(activeBlock.n_cp, parsedEditClamp);
+    return computeClampedCpStatusMap(
+      activeBlock.n_cp as [number, number, number],
+      parsedEditClamp
+    );
   }, [activeBlock, parsedEditClamp]);
 
   const clampAllLayersWarning = useMemo(
@@ -469,8 +473,8 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       }
       if (!anyBound) continue;
       const res = classifyAffineBoxVertices(
-        activeBlock.cp_coords0,
-        activeBlock.n_cp,
+        activeBlock.cp_coords0 as Vec3[],
+        activeBlock.n_cp as [number, number, number],
         parsedEditClamp,
         z.positions,
         mask
@@ -643,6 +647,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         renderMode={props.renderMode}
         showMeasureTool={false}
         showGizmoTool={blocks3d.length > 0}
+        showGizmoFrameToggle={blocks3d.length > 0}
+        selectionBoxMode={props.selectionBoxMode}
+        onSelectionBoxModeChange={props.onSelectionBoxModeChange}
         showFfdToggle={blocks3d.length > 0}
         showFfd={props.showFfd}
         onToolMode={props.onToolMode}
@@ -1048,14 +1055,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                     {label}
                                   </span>
                                   {([0, 1] as const).map((side) => (
-                                    <input
+                                    <div
                                       key={`${label}-${side}`}
-                                      className="cad-input"
-                                      type="number"
-                                      min={0}
-                                      max={maxL}
-                                      value={editClamp[ax][side]}
-                                      aria-label={`${label}${side === 0 ? "-" : "+"} clamped layers`}
+                                      style={{ minWidth: 0 }}
                                       onMouseEnter={() =>
                                         setHoveredClampFace({
                                           axis: ax,
@@ -1072,23 +1074,36 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                         })
                                       }
                                       onBlur={() => setHoveredClampFace(null)}
-                                      onChange={(e) => {
-                                        const next: [[string, string], [string, string], [string, string]] = [
-                                          [...editClamp[0]] as [string, string],
-                                          [...editClamp[1]] as [string, string],
-                                          [...editClamp[2]] as [string, string]
-                                        ];
-                                        next[ax][side] = e.target.value;
-                                        setEditClamp(next);
-                                        const v = clampInt(parseInt(e.target.value, 10), 0, maxL);
-                                        if (v > editDeg[ax] && v <= Math.min(3, editNcp[ax] - 1)) {
-                                          const nextDeg: [number, number, number] = [...editDeg];
-                                          nextDeg[ax] = v;
-                                          setEditDeg(nextDeg);
-                                        }
-                                        setHoveredClampFace({ axis: ax, side, layers: v });
-                                      }}
-                                    />
+                                    >
+                                      <SpinButton
+                                        size="small"
+                                        style={{ width: "100%", minWidth: 0 }}
+                                        min={0}
+                                        max={maxL}
+                                        value={clampInt(parseInt(editClamp[ax][side], 10), 0, maxL)}
+                                        aria-label={`${label}${side === 0 ? "-" : "+"} clamped layers`}
+                                        onChange={(_, d) => {
+                                          const rawVal =
+                                            d.value !== undefined && d.value !== null
+                                              ? d.value
+                                              : parseInt(d.displayValue ?? "0", 10);
+                                          const v = clampInt(rawVal, 0, maxL);
+                                          const next: [[string, string], [string, string], [string, string]] = [
+                                            [...editClamp[0]] as [string, string],
+                                            [...editClamp[1]] as [string, string],
+                                            [...editClamp[2]] as [string, string]
+                                          ];
+                                          next[ax][side] = String(v);
+                                          setEditClamp(next);
+                                          if (v > editDeg[ax] && v <= Math.min(3, editNcp[ax] - 1)) {
+                                            const nextDeg: [number, number, number] = [...editDeg];
+                                            nextDeg[ax] = v;
+                                            setEditDeg(nextDeg);
+                                          }
+                                          setHoveredClampFace({ axis: ax, side, layers: v });
+                                        }}
+                                      />
+                                    </div>
                                   ))}
                                 </div>
                               );
@@ -1406,7 +1421,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
               </div>
 
               <div className="field-row" style={{ marginBottom: 8 }}>
-                <span className="field-label">Scale Box Frame</span>
+                <span className="field-label">Gizmo Frame</span>
                 <div
                   style={{
                     display: "inline-flex",
@@ -1447,14 +1462,12 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                     {(["X", "Y", "Z"] as const).map((ax, i) => (
                       <div key={ax} className="vec3-cell">
                         <span className="vec3-axis">{ax}</span>
-                        <input
-                          className="cad-input"
-                          type="number"
-                          step="0.01"
-                          value={cpDraft[i]}
-                          onChange={(e) => {
+                        <FluentNumberInput
+                          ariaLabel={`CP ${ax}`}
+                          value={parseFloat(cpDraft[i]) || 0}
+                          onChange={(v) => {
                             const next: [string, string, string] = [...cpDraft];
-                            next[i] = e.target.value;
+                            next[i] = String(v);
                             setCpDraft(next);
                           }}
                         />

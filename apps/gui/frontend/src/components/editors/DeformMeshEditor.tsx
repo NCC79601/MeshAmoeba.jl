@@ -26,6 +26,7 @@ import {
   Save16Regular
 } from "@fluentui/react-icons";
 import { api } from "../../api/client";
+import { FluentNumberInput } from "../FluentInputs";
 import type {
   AppStatePayload,
   ConstraintTelemetry,
@@ -91,6 +92,7 @@ export interface DeformMeshEditorProps {
   activeFfdBlockIndex: number;
   selectedCpIndices: number[];
   selectionBoxMode: "aabb" | "local";
+  onSelectionBoxModeChange: (mode: "aabb" | "local") => void;
   show2dFfdIn3d: boolean;
   soloActiveFfd: boolean;
   showFfd: boolean;
@@ -217,7 +219,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     onToggleSoloActiveFfd,
     soloActiveFfd
   } = props;
-  const [slicePosDraft, setSlicePosDraft] = useState<string>(String(slice.position));
   const [maxNegDraft, setMaxNegDraft] = useState<string>(String(props.maxNegativeCells));
   const [showPeriodicGhost, setShowPeriodicGhost] = useState(false);
   const [runningVolume, setRunningVolume] = useState(false);
@@ -352,7 +353,10 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   );
   const deformCpStatusMap = useMemo(() => {
     if (!activeBlock || activeBlock.dim !== 3) return undefined;
-    return computeClampedCpStatusMap(activeBlock.n_cp, activeBlock.clamped_faces);
+    return computeClampedCpStatusMap(
+      activeBlock.n_cp as [number, number, number],
+      activeBlock.clamped_faces
+    );
   }, [activeBlock]);
   const cylindricalFrame = useMemo(() => {
     const cs = app?.coordinate_system;
@@ -423,7 +427,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   );
 
   useEffect(() => {
-    setSlicePosDraft(String(slice.position));
   }, [slice.position]);
 
   useEffect(() => {
@@ -590,6 +593,9 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         showPickTools={true}
         showMeasureTool={false}
         showGizmoTool={hasFfd}
+        showGizmoFrameToggle={hasFfd && activeBlock?.dim !== 2}
+        selectionBoxMode={props.selectionBoxMode}
+        onSelectionBoxModeChange={props.onSelectionBoxModeChange}
         showFfdToggle={hasFfd}
         showFfd={props.showFfd}
         showSliceToggle={hasZones}
@@ -1193,29 +1199,11 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                 </div>
                 <div className="field-row">
                   <span className="field-label">Slice Position</span>
-                  <input
-                    className="cad-input"
+                  <FluentNumberInput
+                    ariaLabel="Slice Position"
                     style={{ width: 96 }}
-                    type="text"
-                    inputMode="decimal"
-                    value={slicePosDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setSlicePosDraft(raw);
-                      const parsed = parseFloat(raw);
-                      if (Number.isFinite(parsed)) {
-                        props.onSliceChange({ position: parsed });
-                      }
-                    }}
-                    onBlur={() => {
-                      const parsed = parseFloat(slicePosDraft);
-                      if (Number.isFinite(parsed)) {
-                        props.onSliceChange({ position: parsed });
-                        setSlicePosDraft(String(parsed));
-                      } else {
-                        setSlicePosDraft(String(slice.position));
-                      }
-                    }}
+                    value={slice.position}
+                    onChange={(v) => props.onSliceChange({ position: v })}
                   />
                 </div>
                 <Button

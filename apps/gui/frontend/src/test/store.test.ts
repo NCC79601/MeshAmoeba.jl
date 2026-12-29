@@ -937,6 +937,9 @@ describe("Round 10 view state, patch palette, preserveActiveTab, and group trans
       payload: sampleApp
     });
     expect(st.stageStateByTab["node:n1"]).toBe(sampleApp);
+    expect(initialStoreState.selectionBoxMode).toBe("aabb");
+    st = guiReducer(st, { type: "SET_SELECTION_BOX_MODE", mode: "local" });
+    expect(st.selectionBoxMode).toBe("local");
     st = guiReducer(st, { type: "SET_SELECTION_BOX_MODE", mode: "aabb" });
     expect(st.selectionBoxMode).toBe("aabb");
     st = guiReducer(st, { type: "SET_SHOW_2D_FFD_IN_3D", show: false });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type {
@@ -15,7 +15,7 @@ import {
   sample3DBlockBoundaryCurves,
   type MeridionalFrame
 } from "./bsplineEval";
-import { clampedLayerCpIndices0, clampFaceLabel, type ClampFaceSpec } from "./clampUtils";
+import { clampedLayerCpIndices0, clampFaceLabel } from "./clampUtils";
 import { computeSelectionFrame, type FrameAxes } from "./selectionFrame";
 
 export interface TrackballLikeControls {
@@ -490,31 +490,6 @@ interface BoxBasis {
   max: Vec3;
 }
 
-function computeLocalAxes(coords: Vec3[], nCp: [number, number, number]): [THREE.Vector3, THREE.Vector3, THREE.Vector3] {
-  const [nu, nv, nw] = nCp;
-  const a0 = coords[0];
-  const vx = nu >= 2 && coords[1] && a0
-    ? new THREE.Vector3(coords[1][0] - a0[0], coords[1][1] - a0[1], coords[1][2] - a0[2])
-    : new THREE.Vector3(1, 0, 0);
-  const vy = nv >= 2 && coords[nu] && a0
-    ? new THREE.Vector3(coords[nu][0] - a0[0], coords[nu][1] - a0[1], coords[nu][2] - a0[2])
-    : new THREE.Vector3(0, 1, 0);
-  const vz = nw >= 2 && coords[nu * nv] && a0
-    ? new THREE.Vector3(coords[nu * nv][0] - a0[0], coords[nu * nv][1] - a0[1], coords[nu * nv][2] - a0[2])
-    : new THREE.Vector3(0, 0, 1);
-
-  if (vx.lengthSq() < 1e-12) vx.set(1, 0, 0);
-  else vx.normalize();
-  vy.addScaledVector(vx, -vy.dot(vx));
-  if (vy.lengthSq() < 1e-12) {
-    const ref = Math.abs(vx.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    vy.crossVectors(ref, vx);
-  }
-  vy.normalize();
-  vz.crossVectors(vx, vy).normalize();
-  return [vx, vy, vz];
-}
-
 function computeSelectionBox(
   selectedCoords: THREE.Vector3[],
   mode: "aabb" | "local",
@@ -595,7 +570,7 @@ export function FFDGizmo({
   showBsplineOutline = true,
   gizmoActive,
   ffdEditMode,
-  selectionBoxMode = "local",
+  selectionBoxMode = "aabb",
   cylindricalFrame = null,
   meridionalSliceThetaDeg = 90,
   isCurvilinearParamSpace = false,
@@ -2418,7 +2393,19 @@ export function FFDGizmo({
     layerEditMode
   ]);
 
-  // UI-7: Render temporary I-/I+/J-/J+/K-/K+ face labels & hovered clamped-face/layer highlight.
+  const [domTheme, setDomTheme] = useState<string>(() =>
+    typeof document !== "undefined" ? document.documentElement.dataset.theme ?? "light" : "light"
+  );
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const obs = new MutationObserver(() => {
+      setDomTheme(document.documentElement.dataset.theme ?? "light");
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, []);
+
+  // UI-7: Render a sleek corner I/J/K lattice triad and hover-only Fluent acrylic face pill.
   useEffect(() => {
     if (!scene) return;
     if (!clampOverlayGroupRef.current) {
@@ -2442,67 +2429,165 @@ export function FFDGizmo({
       };
     }
 
+    const isDark = domTheme === "dark";
+    const axisColors = isDark
+      ? ["#f87171", "#4ade80", "#60a5fa"]
+      : ["#dc2626", "#16a34a", "#2563eb"];
+    const axisHexes = isDark
+      ? [0xf87171, 0x4ade80, 0x60a5fa]
+      : [0xdc2626, 0x16a34a, 0x2563eb];
     const [nu, nv, nw] = activeBlock.n_cp;
     const at = (i: number, j: number, k: number): Vec3 => coords[i + nu * (j + nv * k)];
 
-    if (showClampFaceLabels) {
-      const axisColors = ["#ef4444", "#22c55e", "#3b82f6"];
-      const faces: ClampFaceSpec[] = [
-        { axis: 0, side: 0 }, { axis: 0, side: 1 },
-        { axis: 1, side: 0 }, { axis: 1, side: 1 },
-        { axis: 2, side: 0 }, { axis: 2, side: 1 }
+    const safeNormalize = (dx: number, dy: number, dz: number, fb: Vec3): THREE.Vector3 => {
+      const len = Math.hypot(dx, dy, dz);
+      if (len > 1e-12) return new THREE.Vector3(dx / len, dy / len, dz / len);
+      return new THREE.Vector3(fb[0], fb[1], fb[2]);
+    };
+
+    const makeTriadLabelSprite = (letter: string, color: string): THREE.Sprite => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 64, 64);
+        ctx.font = '600 38px "Segoe UI", system-ui, -apple-system, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.shadowColor = isDark ? "rgba(0, 0, 0, 0.85)" : "rgba(255, 255, 255, 0.92)";
+        ctx.shadowBlur = 5;
+        ctx.fillStyle = color;
+        ctx.fillText(letter, 32, 34);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      const smat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(smat);
+      sprite.renderOrder = 33;
+      sprite.userData = { disposeTexture: tex };
+      sprite.raycast = () => undefined;
+      return sprite;
+    };
+
+    const makeFacePillSprite = (label: string, accent: string): THREE.Sprite => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 112;
+      canvas.height = 52;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 112, 52);
+        const x = 4;
+        const y = 4;
+        const w = 104;
+        const h = 44;
+        const r = 22;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, w, h, r);
+        } else {
+          ctx.moveTo(x + r, y);
+          ctx.lineTo(x + w - r, y);
+          ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+          ctx.lineTo(x + w, y + h - r);
+          ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+          ctx.lineTo(x + r, y + h);
+          ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+          ctx.lineTo(x, y + r);
+          ctx.quadraticCurveTo(x, y, x + r, y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = isDark ? "rgba(24, 28, 36, 0.88)" : "rgba(255, 255, 255, 0.90)";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = accent;
+        ctx.stroke();
+
+        // Colored axis indicator dot on left
+        ctx.beginPath();
+        ctx.arc(28, 26, 6, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+
+        // Crisp label text
+        ctx.fillStyle = isDark ? "#f8fafc" : "#111827";
+        ctx.font = '600 24px "Segoe UI", system-ui, -apple-system, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, 66, 27);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      const smat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(smat);
+      sprite.renderOrder = 34;
+      sprite.userData = { disposeTexture: tex };
+      sprite.raycast = () => undefined;
+      return sprite;
+    };
+
+    const triadItems: Array<{
+      line: THREE.Line;
+      dir: THREE.Vector3;
+      label: THREE.Sprite;
+    }> = [];
+    const cp0Raw = at(0, 0, 0);
+    const cp0Vec = new THREE.Vector3(cp0Raw[0], cp0Raw[1], cp0Raw[2]);
+    let triadOffsetDir = new THREE.Vector3(0, 0, 0);
+
+    if (showClampFaceLabels && cp0Raw) {
+      const pI = nu > 1 ? at(1, 0, 0) : cp0Raw;
+      const pJ = nv > 1 ? at(0, 1, 0) : cp0Raw;
+      const pK = nw > 1 ? at(0, 0, 1) : cp0Raw;
+      const dirs = [
+        safeNormalize(pI[0] - cp0Raw[0], pI[1] - cp0Raw[1], pI[2] - cp0Raw[2], [1, 0, 0]),
+        safeNormalize(pJ[0] - cp0Raw[0], pJ[1] - cp0Raw[1], pJ[2] - cp0Raw[2], [0, 1, 0]),
+        safeNormalize(pK[0] - cp0Raw[0], pK[1] - cp0Raw[1], pK[2] - cp0Raw[2], [0, 0, 1])
       ];
-      let diag = 0;
-      const b0 = coords[0];
-      const b1 = coords[coords.length - 1];
-      if (b0 && b1) diag = Math.hypot(b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]);
-      const labelScale = Math.max(0.02, diag * 0.085);
-      for (const f of faces) {
-        const idxs = clampedLayerCpIndices0(activeBlock.n_cp, f, 1);
-        if (idxs.length === 0) continue;
-        let cx = 0;
-        let cy = 0;
-        let cz = 0;
-        for (const id of idxs) {
-          const p = coords[id];
-          if (!p) continue;
-          cx += p[0];
-          cy += p[1];
-          cz += p[2];
-        }
-        cx /= idxs.length;
-        cy /= idxs.length;
-        cz /= idxs.length;
-        const canvas = document.createElement("canvas");
-        canvas.width = 96;
-        canvas.height = 48;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
-          ctx.fillRect(6, 6, 84, 36);
-          ctx.strokeStyle = axisColors[f.axis];
-          ctx.lineWidth = 4;
-          ctx.strokeRect(6, 6, 84, 36);
-          ctx.fillStyle = "#f8fafc";
-          ctx.font = "bold 24px sans-serif";
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText(clampFaceLabel(f.axis, f.side), 48, 25);
-        }
-        const tex = new THREE.CanvasTexture(canvas);
-        const smat = new THREE.SpriteMaterial({ map: tex, depthTest: false, depthWrite: false });
-        const sprite = new THREE.Sprite(smat);
-        sprite.position.set(cx, cy, cz);
-        sprite.scale.set(labelScale * 1.6, labelScale * 0.8, 1);
-        sprite.renderOrder = 32;
-        sprite.userData = { disposeTexture: tex };
-        sprite.raycast = () => undefined;
-        overlay.add(sprite);
+      triadOffsetDir = dirs[0].clone().add(dirs[1]).add(dirs[2]);
+      const letters = ["I", "J", "K"];
+      for (let ax = 0; ax < 3; ax += 1) {
+        const lg = new THREE.BufferGeometry();
+        lg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+        const lm = new THREE.LineBasicMaterial({
+          color: axisHexes[ax],
+          transparent: true,
+          opacity: 0.88,
+          depthTest: false,
+          depthWrite: false
+        });
+        const line = new THREE.Line(lg, lm);
+        line.frustumCulled = false;
+        line.renderOrder = 30;
+        line.raycast = () => undefined;
+        overlay.add(line);
+        const label = makeTriadLabelSprite(letters[ax], axisColors[ax]);
+        overlay.add(label);
+        triadItems.push({ line, dir: dirs[ax], label });
       }
     }
 
+    let hoverPill: {
+      sprite: THREE.Sprite;
+      faceCentroid: THREE.Vector3;
+      outwardDir: THREE.Vector3;
+    } | null = null;
+    const haloMeshes: THREE.Mesh[] = [];
+
     if (hoveredClampFace) {
-      const axisHex = [0xef4444, 0x22c55e, 0x3b82f6][hoveredClampFace.axis];
+      const axisHex = axisHexes[hoveredClampFace.axis];
+      const axisColor = axisColors[hoveredClampFace.axis];
       const f = hoveredClampFace;
       const layerSet = new Set(clampedLayerCpIndices0(activeBlock.n_cp, f, f.layers));
       const quadVerts: number[] = [];
@@ -2538,7 +2623,7 @@ export function FFDGizmo({
         const qm = new THREE.MeshBasicMaterial({
           color: axisHex,
           transparent: true,
-          opacity: 0.24,
+          opacity: 0.22,
           side: THREE.DoubleSide,
           depthWrite: false
         });
@@ -2547,32 +2632,104 @@ export function FFDGizmo({
         qmesh.raycast = () => undefined;
         overlay.add(qmesh);
       }
-      const spheres = spheresRef.current;
+
       const ringGeo = new THREE.SphereGeometry(1, 10, 10);
       const ringMat = new THREE.MeshBasicMaterial({
         color: axisHex,
         transparent: true,
-        opacity: 0.65,
+        opacity: 0.62,
         depthTest: false,
         depthWrite: false
       });
-      const hPx = domElement?.clientHeight || 1;
       for (const idx0 of layerSet) {
         const p = coords[idx0];
         if (!p) continue;
         const m = new THREE.Mesh(ringGeo, ringMat);
         m.position.set(p[0], p[1], p[2]);
-        const rWorld = camera ? computeWorldPerPx(camera, m.position, hPx) * 11 : 0.01;
-        m.scale.setScalar(Math.max(1e-5, rWorld));
         m.renderOrder = 31;
         m.raycast = () => undefined;
         overlay.add(m);
+        haloMeshes.push(m);
       }
-      // Subtle emphasis on the underlying spheres is already handled by cpStatusMap.
-      void spheres;
+
+      // Compute orientation-independent outward pill anchor from face centroid - block centroid.
+      const faceIdxs = clampedLayerCpIndices0(activeBlock.n_cp, f, 1);
+      if (faceIdxs.length > 0) {
+        const fc = new THREE.Vector3();
+        for (const id of faceIdxs) {
+          const p = coords[id];
+          if (p) fc.set(fc.x + p[0], fc.y + p[1], fc.z + p[2]);
+        }
+        fc.divideScalar(faceIdxs.length);
+        const bc = new THREE.Vector3();
+        for (const p of coords) {
+          if (p) bc.set(bc.x + p[0], bc.y + p[1], bc.z + p[2]);
+        }
+        bc.divideScalar(coords.length);
+        const outDir = safeNormalize(
+          fc.x - bc.x,
+          fc.y - bc.y,
+          fc.z - bc.z,
+          [f.axis === 0 ? (f.side === 0 ? -1 : 1) : 0, f.axis === 1 ? (f.side === 0 ? -1 : 1) : 0, f.axis === 2 ? (f.side === 0 ? -1 : 1) : 0]
+        );
+        const pillSprite = makeFacePillSprite(clampFaceLabel(f.axis, f.side), axisColor);
+        overlay.add(pillSprite);
+        hoverPill = { sprite: pillSprite, faceCentroid: fc, outwardDir: outDir };
+      }
+    }
+
+    const updateOverlayScales = () => {
+      const hPx = domElement?.clientHeight || 1;
+      if (triadItems.length > 0) {
+        const wpp = camera ? computeWorldPerPx(camera, cp0Vec, hPx) : 0.002;
+        const shaftLen = Math.max(1e-5, wpp * 30);
+        const oX = cp0Vec.x - 0.22 * shaftLen * triadOffsetDir.x;
+        const oY = cp0Vec.y - 0.22 * shaftLen * triadOffsetDir.y;
+        const oZ = cp0Vec.z - 0.22 * shaftLen * triadOffsetDir.z;
+        const labelOff = shaftLen + Math.max(1e-5, wpp * 10);
+        const labelSize = Math.max(1e-5, wpp * 18);
+        for (const item of triadItems) {
+          const posAttr = item.line.geometry.getAttribute("position") as THREE.BufferAttribute;
+          const arr = posAttr.array as Float32Array;
+          arr[0] = oX;
+          arr[1] = oY;
+          arr[2] = oZ;
+          arr[3] = oX + shaftLen * item.dir.x;
+          arr[4] = oY + shaftLen * item.dir.y;
+          arr[5] = oZ + shaftLen * item.dir.z;
+          posAttr.needsUpdate = true;
+          item.label.position.set(
+            oX + labelOff * item.dir.x,
+            oY + labelOff * item.dir.y,
+            oZ + labelOff * item.dir.z
+          );
+          item.label.scale.set(labelSize, labelSize, 1);
+        }
+      }
+      for (const m of haloMeshes) {
+        const rWorld = camera ? computeWorldPerPx(camera, m.position, hPx) * 10 : 0.01;
+        m.scale.setScalar(Math.max(1e-5, rWorld));
+      }
+      if (hoverPill) {
+        const wpp = camera ? computeWorldPerPx(camera, hoverPill.faceCentroid, hPx) : 0.002;
+        const offset = Math.max(1e-5, wpp * 20);
+        hoverPill.sprite.position.set(
+          hoverPill.faceCentroid.x + offset * hoverPill.outwardDir.x,
+          hoverPill.faceCentroid.y + offset * hoverPill.outwardDir.y,
+          hoverPill.faceCentroid.z + offset * hoverPill.outwardDir.z
+        );
+        hoverPill.sprite.scale.set(Math.max(1e-5, wpp * 44), Math.max(1e-5, wpp * 20), 1);
+      }
+    };
+
+    updateOverlayScales();
+    const prSet = preRenderCallbacksRef.current;
+    if (prSet && (triadItems.length > 0 || haloMeshes.length > 0 || hoverPill !== null)) {
+      prSet.add(updateOverlayScales);
     }
 
     return () => {
+      if (prSet) prSet.delete(updateOverlayScales);
       disposeGroupDeep(overlay);
     };
   }, [
@@ -2585,7 +2742,8 @@ export function FFDGizmo({
     activeLiveCoords,
     ffdEditMode,
     showClampFaceLabels,
-    hoveredClampFace
+    hoveredClampFace,
+    domTheme
   ]);
 
   useEffect(() => {
