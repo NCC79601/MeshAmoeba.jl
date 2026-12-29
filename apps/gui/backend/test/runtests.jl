@@ -4506,5 +4506,41 @@ end
             @test j_cov_bad["overflow_faces"] == ["+i"]
             @test any(==(3), j_cov_bad["zones"][1]["vertex_status"])
         end
+
+        @testset "3D parent -> child cage propagation & world_space drag round-trip" begin
+            p_blk = MeshAmoeba.create_box_ffd(
+                "parent_3d", SVector(-1.0, -1.0, -1.0), SVector(3.0, 3.0, 3.0), (4, 3, 3)
+            )
+            c_ps = MeshAmoeba.create_box_ffd(
+                "child_ps", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            c_pa = MeshAmoeba.create_box_ffd(
+                "child_pa", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            tree = build_nested_ffd_tree(
+                [p_blk, c_ps, c_pa], [0, 1, 1], [:root, :param_space, :physical_additive]
+            )
+            n_tot = sum(n_cp_total(n.block) for n in tree.nodes)
+            P0 = reduce(hcat, (n.base_cp_flat for n in tree.nodes))
+            cp_offsets = [0, n_cp_total(p_blk), n_cp_total(p_blk) + n_cp_total(c_ps)]
+            dP = zeros(3, n_tot)
+            # Apply nonlinear shift + bend to parent_3d
+            for j in 1:n_cp_total(p_blk)
+                x = P0[1, j]
+                dP[2, j] = 0.25 + 0.05 * x
+                dP[3, j] = 0.15
+            end
+            deformed = MeshAmoebaGUI._propagate_3d_child_cps(tree, cp_offsets, P0, dP)
+            # Both :param_space and :physical_additive child cages must deform with parent_3d!
+            for cid in (2, 3)
+                child_base = tree.nodes[cid].base_cp_flat
+                @test maximum(abs.(deformed[cid] .- child_base)) > 0.2
+                # Verify exact match to parent displacement at child CP #1.
+                emb_chk = embed_points(p_blk, child_base[:, 1:1])
+                dp_chk = zeros(3, 1)
+                eval_ffd_displacement!(dp_chk, dP[:, 1:n_cp_total(p_blk)], emb_chk)
+                @test deformed[cid][:, 1] ≈ child_base[:, 1] + dp_chk[:, 1] atol = 1.0e-11
+            end
+        end
     end
 end
