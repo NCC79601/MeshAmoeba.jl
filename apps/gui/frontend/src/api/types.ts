@@ -691,6 +691,24 @@ export type WsClientMessage =
   | { type: "preview_scale"; seq: number; scale: number; run_preview?: boolean }
   | { type: "reset"; seq: number };
 
+export interface FfdCoverageZone {
+  zone_index: number;
+  vertex_status: number[];
+}
+
+export interface FfdCoverageResponse {
+  ok: true;
+  block_name: string;
+  is_affine: boolean;
+  counts: {
+    inside: number;
+    outside_clamped: number;
+    outside_invalid: number;
+  };
+  overflow_faces: string[];
+  zones: FfdCoverageZone[];
+}
+
 export interface SceneViewProps {
   theme: ThemeMode;
   surface: Mag2SurfaceBundle | null;
@@ -785,4 +803,15 @@ export interface SceneViewProps {
   layerEditMode?: "none" | "insert" | "delete";
   onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
   onDeleteLayer?: (axis: number, layerIndex: number) => void;
+  hoveredClampFace?: { axis: 0 | 1 | 2; side: 0 | 1; layers: number } | null;
+  showClampFaceLabels?: boolean;
+  coverageOverlay?: {
+    enabled: boolean;
+    stale?: boolean;
+    zones: Record<number, Uint8Array | number[]>;
+  } | null;
+  gridPlane?: "xy" | "xz" | "yz" | "off";
+  navInputMode?: "auto" | "mouse" | "trackpad";
+  onFitVisibleTrigger?: number;
+  onHomeViewTrigger?: number;
 }

@@ -53,6 +53,7 @@ import type {
 } from "../../api/types";
 import { derivePreviewSyncStatus } from "../../state/store";
 import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { computeClampedCpStatusMap } from "../../viewport/clampUtils";
 import { SceneView } from "../../viewport/SceneView";
 import { ConfigSectionEditor, normalizePostSmoothing } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
@@ -349,6 +350,10 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     () => ffdBlocks.find((b) => b.index === props.activeFfdBlockIndex) ?? ffdBlocks[0] ?? null,
     [ffdBlocks, props.activeFfdBlockIndex]
   );
+  const deformCpStatusMap = useMemo(() => {
+    if (!activeBlock || activeBlock.dim !== 3) return undefined;
+    return computeClampedCpStatusMap(activeBlock.n_cp, activeBlock.clamped_faces);
+  }, [activeBlock]);
   const cylindricalFrame = useMemo(() => {
     const cs = app?.coordinate_system;
     if (!cs || cs.type !== "cylindrical") return null;
@@ -635,6 +640,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode={props.ffdEditMode}
+          cpStatusMap={deformCpStatusMap}
           showFfd={props.showFfd}
           showObstacles={props.showObstacles}
           globalSurfaceMode={props.globalSurfaceMode}

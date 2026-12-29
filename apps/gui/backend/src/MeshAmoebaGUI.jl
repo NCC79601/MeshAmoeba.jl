@@ -44,6 +44,7 @@ export GUIState,
        update_node!,
        update_all_nodes!,
        reset_node!,
+       compute_ffd_coverage,
        handle_http_request,
        launch_gui
 

@@ -160,7 +160,8 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
             end
             tmp_sm = MeshAmoeba._SessionSurfMap(
                 true, P0_all, cp_offsets, n_cps, clamped, sm.dvs, sm.surf_constraints,
-                sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.ffd_2d,
+                sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.zone_anc_embs,
+                sm.zone_sym_surf_projs, sm.ffd_2d,
                 sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
                 sm.meridional_parents_3d, sm.child3d_par_embs_2d, sm.has_2d_parent,
                 sm.zone_2d_block_idx, sm.zone_3d_block_ids,
@@ -258,6 +259,9 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 end
             end
             for iz in eachindex(X_surfs)
+                MeshAmoeba._apply_plane_displacement_projections!(
+                    X_surfs[iz], eval_sm.zone_sym_surf_projs[iz]
+                )
                 copyto!(X_surfs_mid[iz], X_surfs[iz])
             end
         end

@@ -2,6 +2,7 @@ import { parseMag1Frame, parseMag2Surface, parseMag3Obstacle } from "./protocol"
 import type {
   ApiResponse,
   AppStatePayload,
+  FfdCoverageResponse,
   FlowpathResponse,
   Mag1Frame,
   Mag2SurfaceBundle,
@@ -42,6 +43,12 @@ async function jsonRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  fetchFfdCoverage: (blockIndex: number, nodeId?: string) => {
+    const qs = new URLSearchParams({ block_index: String(blockIndex) });
+    if (nodeId) qs.set("node_id", nodeId);
+    return jsonRequest<FfdCoverageResponse>(`/api/ffd/coverage?${qs.toString()}`);
+  },
+
   health: () => jsonRequest<{ status: string }>("/api/health"),
   state: () => jsonRequest<AppStatePayload>("/api/state"),
 

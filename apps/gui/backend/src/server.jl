@@ -398,6 +398,10 @@ function _route_api(
             )
         end
         return _json_resp(200, handle_ref_geom!(st, body), origin)
+    elseif method == "GET" && path == "/api/ffd/coverage"
+        bidx = parse(Int, get(query, "block_index", "1"))
+        nid_q = strip(get(query, "node_id", ""))
+        return _json_resp(200, compute_ffd_coverage(st, bidx; node_id = nid_q), origin)
     elseif method == "POST" && path == "/api/ffd"
         if haskey(body, "node_id") && body["node_id"] !== nothing &&
            !isempty(String(body["node_id"]))

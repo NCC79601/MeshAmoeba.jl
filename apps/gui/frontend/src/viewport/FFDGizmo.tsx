@@ -15,6 +15,8 @@ import {
   sample3DBlockBoundaryCurves,
   type MeridionalFrame
 } from "./bsplineEval";
+import { clampedLayerCpIndices0, clampFaceLabel, type ClampFaceSpec } from "./clampUtils";
+import { computeSelectionFrame, type FrameAxes } from "./selectionFrame";
 
 export interface TrackballLikeControls {
   enabled: boolean;
@@ -61,6 +63,8 @@ export interface FFDGizmoProps {
   layerEditMode?: "none" | "insert" | "delete";
   onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
   onDeleteLayer?: (axis: number, layerIndex: number) => void;
+  hoveredClampFace?: { axis: 0 | 1 | 2; side: 0 | 1; layers: number } | null;
+  showClampFaceLabels?: boolean;
 }
 
 const CP_RADIUS_PX = 7.0;
@@ -515,11 +519,15 @@ function computeSelectionBox(
   selectedCoords: THREE.Vector3[],
   mode: "aabb" | "local",
   allCoords: Vec3[],
-  nCp: [number, number, number]
+  nCp: [number, number, number],
+  selectedIndices: number[],
+  frozenFrame?: FrameAxes | null
 ): BoxBasis {
-  const axes: [THREE.Vector3, THREE.Vector3, THREE.Vector3] =
+  const axes: FrameAxes =
     mode === "local"
-      ? computeLocalAxes(allCoords, nCp)
+      ? frozenFrame
+        ? [frozenFrame[0].clone(), frozenFrame[1].clone(), frozenFrame[2].clone()]
+        : computeSelectionFrame(allCoords, nCp, selectedIndices)
       : [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
   const origin = new THREE.Vector3(0, 0, 0);
   for (const p of selectedCoords) origin.add(p);
@@ -607,7 +615,9 @@ export function FFDGizmo({
   preRenderCallbacks,
   layerEditMode = "none",
   onInsertLayer,
-  onDeleteLayer
+  onDeleteLayer,
+  hoveredClampFace = null,
+  showClampFaceLabels = false
 }: FFDGizmoProps) {
   const meridionalFrame = useMemo<MeridionalFrame>(() => {
     const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
@@ -711,6 +721,10 @@ export function FFDGizmo({
   const targetRef = useRef<THREE.Object3D | null>(null);
   const isDraggingRef = useRef<boolean>(false);
   const dragChangedRef = useRef<boolean>(false);
+  const frozenLocalFrameRef = useRef<FrameAxes | null>(null);
+  const cpStatusMapRef = useRef<Record<number, CpDofStatus> | undefined>(cpStatusMap);
+  cpStatusMapRef.current = cpStatusMap;
+  const clampOverlayGroupRef = useRef<THREE.Group | null>(null);
 
   const cpCoordsRef = useRef<Vec3[]>(activeLiveCoords);
   cpCoordsRef.current = activeLiveCoords;
@@ -1171,6 +1185,9 @@ export function FFDGizmo({
           : selectedRef.current !== null && scratch[selectedRef.current - 1]
             ? [selectedRef.current]
             : [];
+      if (editModeRef.current === "deform" && cpStatusMapRef.current) {
+        activeIndices = activeIndices.filter((idx1) => cpStatusMapRef.current?.[idx1] !== "clamped");
+      }
       if (activeIndices.length === 0) {
         dragStateRef.current = null;
         return;
@@ -1242,8 +1259,12 @@ export function FFDGizmo({
         dragCoordsScratchRef.current.length === (curFfd?.cp_coords0.length ?? 0)
           ? dragCoordsScratchRef.current
           : cpCoordsRef.current;
-      const idxs =
+      const rawIdxs =
         multi.length > 1 ? multi : selectedRef.current !== null ? [selectedRef.current] : [];
+      const idxs =
+        editModeRef.current === "deform" && cpStatusMapRef.current
+          ? rawIdxs.filter((idx1) => cpStatusMapRef.current?.[idx1] !== "clamped")
+          : rawIdxs;
       if (idxs.length > 0) {
         const c = new THREE.Vector3();
         let n = 0;
@@ -1266,6 +1287,9 @@ export function FFDGizmo({
               new THREE.Vector3(...mf.normal)
             );
             target.quaternion.setFromRotationMatrix(mMat);
+          } else if (boxModeRef.current === "local" && frozenLocalFrameRef.current) {
+            const [eu, ev, ew] = frozenLocalFrameRef.current;
+            target.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(eu, ev, ew));
           } else {
             target.rotation.set(0, 0, 0);
           }
@@ -1280,6 +1304,11 @@ export function FFDGizmo({
             tcRotate.setSpace("local");
             tcRotate.showX = false;
             tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else if (boxModeRef.current === "local") {
+            tcRotate.setSpace("local");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
             tcRotate.showZ = true;
           } else {
             tcRotate.setSpace("world");
@@ -1643,6 +1672,10 @@ export function FFDGizmo({
             camera.getWorldDirection(camDir);
             const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, hitPt);
             let scaleIds = selectedMultiRef.current.filter((i1) => Boolean(scratch[i1 - 1]));
+            if (editModeRef.current === "deform" && cpStatusMapRef.current) {
+              scaleIds = scaleIds.filter((i1) => cpStatusMapRef.current?.[i1] !== "clamped");
+            }
+            if (scaleIds.length === 0) return;
             const positions = scaleIds.map((i1) => ({
               cp_index: i1,
               position: [scratch[i1 - 1][0], scratch[i1 - 1][1], scratch[i1 - 1][2]] as Vec3
@@ -2173,8 +2206,23 @@ export function FFDGizmo({
       disposeGroupDeep(selBoxGroup);
       scaleHandleMeshesRef.current = [];
       if (visible && validMulti.length > 1) {
+        if (!isDraggingRef.current && !activeIs2d && selectionBoxMode === "local") {
+          frozenLocalFrameRef.current = computeSelectionFrame(
+            coords,
+            activeBlock.n_cp,
+            validMulti,
+            frozenLocalFrameRef.current
+          );
+        }
         const selPts = validMulti.map((idx1) => new THREE.Vector3(...coords[idx1 - 1]));
-        const box = computeSelectionBox(selPts, selectionBoxMode, coords, activeBlock.n_cp);
+        const box = computeSelectionBox(
+          selPts,
+          selectionBoxMode,
+          coords,
+          activeBlock.n_cp,
+          validMulti,
+          isDraggingRef.current ? frozenLocalFrameRef.current : frozenLocalFrameRef.current
+        );
         const boxMat = new THREE.LineBasicMaterial({
           color: 0x06b6d4,
           transparent: true,
@@ -2253,12 +2301,16 @@ export function FFDGizmo({
     const rotHelper = rotHelperRef.current;
     const target = targetRef.current;
     if (tcMove && tcRotate && moveHelper && rotHelper && target) {
-      const idxs =
+      const rawIdxs =
         validMulti.length > 1
           ? validMulti
           : selectedCpIndex !== null && coords[selectedCpIndex - 1]
             ? [selectedCpIndex]
             : [];
+      const idxs =
+        ffdEditMode === "deform" && cpStatusMap
+          ? rawIdxs.filter((idx1) => cpStatusMap[idx1] !== "clamped")
+          : rawIdxs;
       if (visible && gizmoActive && idxs.length > 0) {
         showXYPlaneRef.current = !activeIs2d || idxs.length > 1;
         if (!isDraggingRef.current) {
@@ -2280,7 +2332,21 @@ export function FFDGizmo({
             target.quaternion.setFromRotationMatrix(mMat);
             tcMove.setSpace("local");
             tcMove.showZ = false;
+          } else if (selectionBoxMode === "local") {
+            const lf = computeSelectionFrame(
+              coords,
+              activeBlock.n_cp,
+              idxs,
+              frozenLocalFrameRef.current
+            );
+            frozenLocalFrameRef.current = lf;
+            target.quaternion.setFromRotationMatrix(
+              new THREE.Matrix4().makeBasis(lf[0], lf[1], lf[2])
+            );
+            tcMove.setSpace("local");
+            tcMove.showZ = true;
           } else {
+            frozenLocalFrameRef.current = null;
             target.quaternion.identity();
             tcMove.setSpace("world");
             tcMove.showZ = true;
@@ -2295,6 +2361,11 @@ export function FFDGizmo({
             tcRotate.setSpace("local");
             tcRotate.showX = false;
             tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else if (selectionBoxMode === "local") {
+            tcRotate.setSpace("local");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
             tcRotate.showZ = true;
           } else {
             tcRotate.setSpace("world");
@@ -2346,6 +2417,186 @@ export function FFDGizmo({
     selectedCpIndices,
     layerEditMode
   ]);
+
+  // UI-7: Render temporary I-/I+/J-/J+/K-/K+ face labels & hovered clamped-face/layer highlight.
+  useEffect(() => {
+    if (!scene) return;
+    if (!clampOverlayGroupRef.current) {
+      const g = new THREE.Group();
+      g.name = "ffd_clamp_overlay_group";
+      clampOverlayGroupRef.current = g;
+      scene.add(g);
+    }
+    const overlay = clampOverlayGroupRef.current;
+    disposeGroupDeep(overlay);
+
+    const coords =
+      activeBlock && !activeIs2d
+        ? ffdEditMode === "baseline"
+          ? activeBlock.cp_coords0
+          : activeLiveCoords
+        : [];
+    if (!visible || !activeBlock || activeIs2d || coords.length === 0) {
+      return () => {
+        disposeGroupDeep(overlay);
+      };
+    }
+
+    const [nu, nv, nw] = activeBlock.n_cp;
+    const at = (i: number, j: number, k: number): Vec3 => coords[i + nu * (j + nv * k)];
+
+    if (showClampFaceLabels) {
+      const axisColors = ["#ef4444", "#22c55e", "#3b82f6"];
+      const faces: ClampFaceSpec[] = [
+        { axis: 0, side: 0 }, { axis: 0, side: 1 },
+        { axis: 1, side: 0 }, { axis: 1, side: 1 },
+        { axis: 2, side: 0 }, { axis: 2, side: 1 }
+      ];
+      let diag = 0;
+      const b0 = coords[0];
+      const b1 = coords[coords.length - 1];
+      if (b0 && b1) diag = Math.hypot(b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]);
+      const labelScale = Math.max(0.02, diag * 0.085);
+      for (const f of faces) {
+        const idxs = clampedLayerCpIndices0(activeBlock.n_cp, f, 1);
+        if (idxs.length === 0) continue;
+        let cx = 0;
+        let cy = 0;
+        let cz = 0;
+        for (const id of idxs) {
+          const p = coords[id];
+          if (!p) continue;
+          cx += p[0];
+          cy += p[1];
+          cz += p[2];
+        }
+        cx /= idxs.length;
+        cy /= idxs.length;
+        cz /= idxs.length;
+        const canvas = document.createElement("canvas");
+        canvas.width = 96;
+        canvas.height = 48;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+          ctx.fillRect(6, 6, 84, 36);
+          ctx.strokeStyle = axisColors[f.axis];
+          ctx.lineWidth = 4;
+          ctx.strokeRect(6, 6, 84, 36);
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "bold 24px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(clampFaceLabel(f.axis, f.side), 48, 25);
+        }
+        const tex = new THREE.CanvasTexture(canvas);
+        const smat = new THREE.SpriteMaterial({ map: tex, depthTest: false, depthWrite: false });
+        const sprite = new THREE.Sprite(smat);
+        sprite.position.set(cx, cy, cz);
+        sprite.scale.set(labelScale * 1.6, labelScale * 0.8, 1);
+        sprite.renderOrder = 32;
+        sprite.userData = { disposeTexture: tex };
+        sprite.raycast = () => undefined;
+        overlay.add(sprite);
+      }
+    }
+
+    if (hoveredClampFace) {
+      const axisHex = [0xef4444, 0x22c55e, 0x3b82f6][hoveredClampFace.axis];
+      const f = hoveredClampFace;
+      const layerSet = new Set(clampedLayerCpIndices0(activeBlock.n_cp, f, f.layers));
+      const quadVerts: number[] = [];
+      const pushQuad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3) => {
+        quadVerts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+        quadVerts.push(a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+      };
+      if (f.axis === 0) {
+        const i = f.side === 0 ? 0 : nu - 1;
+        for (let k = 0; k < nw - 1; k += 1) {
+          for (let j = 0; j < nv - 1; j += 1) {
+            pushQuad(at(i, j, k), at(i, j + 1, k), at(i, j + 1, k + 1), at(i, j, k + 1));
+          }
+        }
+      } else if (f.axis === 1) {
+        const j = f.side === 0 ? 0 : nv - 1;
+        for (let k = 0; k < nw - 1; k += 1) {
+          for (let i = 0; i < nu - 1; i += 1) {
+            pushQuad(at(i, j, k), at(i + 1, j, k), at(i + 1, j, k + 1), at(i, j, k + 1));
+          }
+        }
+      } else {
+        const k = f.side === 0 ? 0 : nw - 1;
+        for (let j = 0; j < nv - 1; j += 1) {
+          for (let i = 0; i < nu - 1; i += 1) {
+            pushQuad(at(i, j, k), at(i + 1, j, k), at(i + 1, j + 1, k), at(i, j + 1, k));
+          }
+        }
+      }
+      if (quadVerts.length > 0) {
+        const qg = new THREE.BufferGeometry();
+        qg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(quadVerts), 3));
+        const qm = new THREE.MeshBasicMaterial({
+          color: axisHex,
+          transparent: true,
+          opacity: 0.24,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        });
+        const qmesh = new THREE.Mesh(qg, qm);
+        qmesh.renderOrder = 22;
+        qmesh.raycast = () => undefined;
+        overlay.add(qmesh);
+      }
+      const spheres = spheresRef.current;
+      const ringGeo = new THREE.SphereGeometry(1, 10, 10);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: axisHex,
+        transparent: true,
+        opacity: 0.65,
+        depthTest: false,
+        depthWrite: false
+      });
+      const hPx = domElement?.clientHeight || 1;
+      for (const idx0 of layerSet) {
+        const p = coords[idx0];
+        if (!p) continue;
+        const m = new THREE.Mesh(ringGeo, ringMat);
+        m.position.set(p[0], p[1], p[2]);
+        const rWorld = camera ? computeWorldPerPx(camera, m.position, hPx) * 11 : 0.01;
+        m.scale.setScalar(Math.max(1e-5, rWorld));
+        m.renderOrder = 31;
+        m.raycast = () => undefined;
+        overlay.add(m);
+      }
+      // Subtle emphasis on the underlying spheres is already handled by cpStatusMap.
+      void spheres;
+    }
+
+    return () => {
+      disposeGroupDeep(overlay);
+    };
+  }, [
+    scene,
+    camera,
+    domElement,
+    visible,
+    activeBlock,
+    activeIs2d,
+    activeLiveCoords,
+    ffdEditMode,
+    showClampFaceLabels,
+    hoveredClampFace
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (clampOverlayGroupRef.current && scene) {
+        disposeGroupDeep(clampOverlayGroupRef.current);
+        scene.remove(clampOverlayGroupRef.current);
+        clampOverlayGroupRef.current = null;
+      }
+    };
+  }, [scene]);
 
   return null;
 }

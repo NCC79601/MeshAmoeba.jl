@@ -14,7 +14,8 @@ import {
   Add16Regular,
   ArrowSync16Regular,
   Cursor16Regular,
-  Delete16Regular
+  Delete16Regular,
+  QuestionCircle16Regular
 } from "@fluentui/react-icons";
 import { api } from "../../api/client";
 import type {
@@ -654,10 +655,19 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
 
                 {activeTab === "patches" && activeZone && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div className="hint-text">
-                      Assign orthogonal <strong>kind</strong> and <strong>motion</strong> (served
-                      from the backend schema). Changing <em>kind</em> resets <em>motion</em> to its
-                      default.
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <div className="hint-text" style={{ flex: 1 }}>
+                        Assign orthogonal <strong>kind</strong> and <strong>motion</strong>.
+                      </div>
+                      <Tooltip
+                        content="Changing kind resets motion to its default. See Boundary Guide below for full descriptions."
+                        relationship="label"
+                      >
+                        <QuestionCircle16Regular
+                          style={{ opacity: 0.72, flexShrink: 0, cursor: "help" }}
+                          aria-label="Boundary condition help"
+                        />
+                      </Tooltip>
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 380, overflowY: "auto" }}>
                       {activeZone.patches.map((p) => {
@@ -672,8 +682,6 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
                           value: m,
                           label: motionMetaMap.get(m)?.label ?? m
                         }));
-                        const kindTip = kindDescMap.get(p.kind) ?? p.kind;
-                        const motionTip = motionMetaMap.get(p.motion)?.description ?? p.motion;
                         const isSel = selectedPatchName === p.name;
                         const isPeriodic = p.kind === "periodic";
                         return (
@@ -694,60 +702,76 @@ export function BoundaryConditionsEditor(props: BoundaryConditionsEditorProps) {
                               )}
                             </div>
                             <div style={{ display: "flex", gap: 4 }}>
-                              <Tooltip content={kindTip} relationship="description">
-                                <div style={{ flex: 1, minWidth: 0 }}>
-                                  <FluentDropdown
-                                    ariaLabel={`Kind for ${p.name}`}
-                                    style={{ width: "100%", minWidth: 0 }}
-                                    value={p.kind}
-                                    options={kindOptions}
-                                    disabled={busy || isPeriodic || kindOptions.length === 0}
-                                    onChange={(v) => {
-                                      const nextKind = v as PatchKind;
-                                      if (nextKind === "periodic") {
-                                        setActiveTab("periodicity");
-                                        return;
-                                      }
-                                      const nextMotion =
-                                        bcSchema?.default_motion[nextKind] ??
-                                        bcSchema?.allowed_motions[nextKind]?.[0] ??
-                                        "fixed";
-                                      void props.onPatchAction({
-                                        zone_index: activeZone.zone_index,
-                                        action: "set_bc",
-                                        patch_names: [p.name],
-                                        kind: nextKind,
-                                        motion: nextMotion
-                                      });
-                                    }}
-                                  />
-                                </div>
-                              </Tooltip>
-                              <Tooltip content={motionTip} relationship="description">
-                                <div style={{ flex: 1, minWidth: 0 }}>
-                                  <FluentDropdown
-                                    ariaLabel={`Motion for ${p.name}`}
-                                    style={{ width: "100%", minWidth: 0 }}
-                                    value={p.motion}
-                                    options={motionOpts}
-                                    disabled={busy || allowedMotions.length <= 1}
-                                    onChange={(v) => {
-                                      void props.onPatchAction({
-                                        zone_index: activeZone.zone_index,
-                                        action: "set_bc",
-                                        patch_names: [p.name],
-                                        kind: p.kind,
-                                        motion: v
-                                      });
-                                    }}
-                                  />
-                                </div>
-                              </Tooltip>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <FluentDropdown
+                                  ariaLabel={`Kind for ${p.name}`}
+                                  style={{ width: "100%", minWidth: 0 }}
+                                  value={p.kind}
+                                  options={kindOptions}
+                                  disabled={busy || isPeriodic || kindOptions.length === 0}
+                                  onChange={(v) => {
+                                    const nextKind = v as PatchKind;
+                                    if (nextKind === "periodic") {
+                                      setActiveTab("periodicity");
+                                      return;
+                                    }
+                                    const nextMotion =
+                                      bcSchema?.default_motion[nextKind] ??
+                                      bcSchema?.allowed_motions[nextKind]?.[0] ??
+                                      "fixed";
+                                    void props.onPatchAction({
+                                      zone_index: activeZone.zone_index,
+                                      action: "set_bc",
+                                      patch_names: [p.name],
+                                      kind: nextKind,
+                                      motion: nextMotion
+                                    });
+                                  }}
+                                />
+                              </div>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <FluentDropdown
+                                  ariaLabel={`Motion for ${p.name}`}
+                                  style={{ width: "100%", minWidth: 0 }}
+                                  value={p.motion}
+                                  options={motionOpts}
+                                  disabled={busy || allowedMotions.length <= 1}
+                                  onChange={(v) => {
+                                    void props.onPatchAction({
+                                      zone_index: activeZone.zone_index,
+                                      action: "set_bc",
+                                      patch_names: [p.name],
+                                      kind: p.kind,
+                                      motion: v
+                                    });
+                                  }}
+                                />
+                              </div>
                             </div>
                           </div>
                         );
                       })}
                     </div>
+                    {selectedPatchName && (() => {
+                      const selPatch = activeZone.patches.find((x) => x.name === selectedPatchName);
+                      if (!selPatch) return null;
+                      const kDesc = kindDescMap.get(selPatch.kind) ?? selPatch.kind;
+                      const mDesc = motionMetaMap.get(selPatch.motion)?.description ?? selPatch.motion;
+                      return (
+                        <div
+                          className="hint-text"
+                          style={{
+                            fontSize: 10.5,
+                            lineHeight: 1.35,
+                            padding: "4px 6px",
+                            borderRadius: 4,
+                            background: "var(--colorNeutralBackground3)"
+                          }}
+                        >
+                          <strong>{selPatch.name}</strong>: {kDesc} · {mDesc}
+                        </div>
+                      );
+                    })()}
                     {bcSchema && (
                       <details
                         style={{

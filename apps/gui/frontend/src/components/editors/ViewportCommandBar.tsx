@@ -160,15 +160,19 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           }}
         />
 
-        <Tooltip content="Fit View" relationship="label" positioning="below">
+        <Tooltip content="Fit Visible (F)" relationship="label" positioning="below">
           <Button
             size="small"
             appearance="subtle"
-            aria-label="Fit View"
+            aria-label="Fit Visible"
             icon={<FullScreenMaximize16Regular />}
-            onClick={props.onFitView}
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "fit_visible" } })
+              )
+            }
           >
-            {compact ? null : "Fit View"}
+            {compact ? null : "Fit Visible"}
           </Button>
         </Tooltip>
 
