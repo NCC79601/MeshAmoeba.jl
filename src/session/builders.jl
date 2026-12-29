@@ -691,6 +691,74 @@ function _extract_zone_idwarp_surface(
     return s2v, v2s, x_surf0, tris, quads, mov_local
 end
 
+"""
+    _normalize_outer_boundary_areas!(areas, zone, zc, s2v, mov_local)
+
+Rescale surface vertex area weights on detached fixed outer `:boundary` patches so their
+combined area does not exceed the total area of the remaining (body) surface patches
+(Luke et al., 2012, §4.1). Only patches with `kind === :boundary`, `motion === :fixed`,
+and zero vertex overlap with any `motion === :deform` patch are classified as outer
+boundaries, leaving inflow/outflow patches adjacent to deforming walls untouched (even
+along pinned seam vertices). One-sided clamping (`a_outer > a_body > 0`) never inflates a
+small detached boundary.
+"""
+function _normalize_outer_boundary_areas!(
+        areas::Vector{Float64},
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig,
+        s2v::Vector{Int},
+        mov_local::Vector{Int}
+)::Nothing
+    isempty(mov_local) && return nothing
+    deform_vol_set = Set{Int}()
+    for p in zc.patches
+        if p.motion === :deform && haskey(zone.patches, p.name)
+            union!(deform_vol_set, zone.patches[p.name].face_nodes)
+        end
+    end
+    isempty(deform_vol_set) && return nothing
+    outer_patches = Set{String}()
+    outer_vol_set = Set{Int}()
+    for p in zc.patches
+        (p.kind === :boundary && p.motion === :fixed && haskey(zone.patches, p.name)) ||
+            continue
+        pnodes = zone.patches[p.name].face_nodes
+        any(v -> v in deform_vol_set, pnodes) && continue
+        push!(outer_patches, p.name)
+        union!(outer_vol_set, pnodes)
+    end
+    isempty(outer_patches) && return nothing
+
+    non_outer_vol_set = Set{Int}()
+    for p in zc.patches
+        haskey(zone.patches, p.name) || continue
+        (p.kind === :internal || p.kind === :periodic ||
+         (p.kind === :symmetry && p.motion === :slide)) && continue
+        (p.name in outer_patches) && continue
+        union!(non_outer_vol_set, zone.patches[p.name].face_nodes)
+    end
+
+    outer_mask = falses(length(s2v))
+    a_outer = 0.0
+    a_body = 0.0
+    @inbounds for s in eachindex(s2v)
+        vi = s2v[s]
+        if (vi in outer_vol_set) && !(vi in non_outer_vol_set)
+            outer_mask[s] = true
+            a_outer += areas[s]
+        else
+            a_body += areas[s]
+        end
+    end
+    if a_outer > a_body > 0.0
+        scale = a_body / a_outer
+        @inbounds for s in eachindex(s2v)
+            outer_mask[s] && (areas[s] *= scale)
+        end
+    end
+    return nothing
+end
+
 function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
         iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor
@@ -701,6 +769,7 @@ function _build_zone_stage(
     areas = zeros(Float64, n_s)
     normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), n_s)
     compute_surface_areas_and_normals!(areas, normals, x_surf0, tris, quads)
+    _normalize_outer_boundary_areas!(areas, zone, zc, s2v, mov_local)
     mirror_planes = Tuple((sp.origin, sp.normal) for sp in sym_planes)
     conn = build_rotation_connectivity(x_surf0, tris, quads; mirror_planes = mirror_planes)
     sym = _build_zone_symmetry(mc, zc, sym_planes)

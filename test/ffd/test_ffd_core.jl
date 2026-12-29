@@ -471,4 +471,95 @@ using MeshAmoeba
         @test st_aff == [:outside_invalid]
         @test ovf_aff == [(3, 2)]
     end
+
+    @testset "3D->3D :param_space exact physical identity & cross-derivative AD" begin
+        # Non-Greville uniform cubic parent: F_base(u) is strongly nonlinear in u!
+        p_ng = create_box_ffd(
+            "p_non_greville", SVector(0.0, 0.0, 0.0), SVector(4.0, 3.0, 2.0), (5, 5, 5);
+            degrees = (3, 3, 3)
+        )
+        c_ng = create_box_ffd(
+            "c_phys", SVector(0.8, 0.6, 0.4), SVector(3.2, 2.4, 1.6), (4, 4, 4);
+            degrees = (3, 3, 3), clamped_faces = ((1, 0), (0, 0), (0, 0))
+        )
+        tree_ng = build_nested_ffd_tree([p_ng, c_ng], [0, 1], [:root, :param_space])
+        ws_ng = FFDWorkspace(tree_ng)
+        pts = [1.2 2.0 2.8;
+               0.9 1.5 2.1;
+               0.7 1.0 1.3]
+        emb_c = embed_points(c_ng, pts; point_indices = [1, 2, 3])
+        emb_p = embed_points(p_ng, pts; point_indices = [1, 2, 3])
+        embs_ng = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, emb_c]
+        pembs_ng = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, emb_p]
+
+        # 1) With dP_parent == 0, physical displacement MUST equal W_c * dP_child_cl EXACTLY.
+        dP_p0 = zeros(Float64, 3, n_cp_total(p_ng))
+        dP_c1 = Float64[0.05 * sin(0.4 * j + d) for d in 1:3, j in 1:n_cp_total(c_ng)]
+        dP_c1_cl = copy(dP_c1)
+        apply_face_clamping_flat!(dP_c1_cl, n_cp_per_axis(c_ng), c_ng.clamped_faces)
+        dX_expected = zeros(3, 3)
+        eval_ffd_displacement!(dX_expected, dP_c1_cl, emb_c)
+        X_out = similar(pts)
+        deform_nested_ffd!(X_out, pts, tree_ng, embs_ng, pembs_ng, [dP_p0, dP_c1], ws_ng)
+        @test maximum(abs, X_out .- (pts .+ dX_expected)) < 1.0e-12
+
+        # 2) Critical cross-derivative AD test at (dP_parent != 0, dP_child == 0)!
+        dP_p1 = Float64[0.12 * cos(0.3 * j + 1.1 * d)
+                        for d in 1:3, j in 1:n_cp_total(p_ng)]
+        dP_c0 = zeros(Float64, 3, n_cp_total(c_ng))
+        dP_val = [dP_p1, dP_c0]
+        dP_dir = [
+            zeros(Float64, size(dP_p1)),
+            Float64[sin(0.6 * j + 0.7 * d) for d in 1:3, j in 1:n_cp_total(c_ng)]
+        ]
+        X_fwd = zeros(size(pts))
+        ws_fwd = FFDWorkspace(tree_ng)
+        Enzyme.autodiff(
+            Forward, deform_nested_ffd!,
+            Duplicated(X_out, X_fwd), Const(pts), Const(tree_ng),
+            Const(embs_ng), Const(pembs_ng),
+            Duplicated(dP_val, dP_dir), Duplicated(ws_ng, ws_fwd)
+        )
+        h = 1.0e-6
+        Xp = similar(pts)
+        Xm = similar(pts)
+        deform_nested_ffd!(
+            Xp, pts, tree_ng, embs_ng, pembs_ng,
+            [dP_p1, h .* dP_dir[2]], ws_ng
+        )
+        deform_nested_ffd!(
+            Xm, pts, tree_ng, embs_ng, pembs_ng,
+            [dP_p1, -h .* dP_dir[2]], ws_ng
+        )
+        @test norm(X_fwd .- (Xp .- Xm) ./ (2h)) < 1.0e-9
+
+        # Reverse mode parity against Forward mode on the exact same cross-derivative!
+        bX = [0.4 -0.7 0.2; 0.5 0.1 -0.6; -0.3 0.8 0.3]
+        bP = [zeros(size(m)) for m in dP_val]
+        ws_rev = FFDWorkspace(tree_ng)
+        Enzyme.autodiff(
+            Reverse, deform_nested_ffd!,
+            Duplicated(X_out, copy(bX)), Const(pts), Const(tree_ng),
+            Const(embs_ng), Const(pembs_ng),
+            Duplicated(dP_val, bP), Duplicated(ws_ng, ws_rev)
+        )
+        @test abs(dot(bX, X_fwd) - dot(bP[2], dP_dir[2])) < 1.0e-12
+
+        # 3) Boundary-face convergence & large-scale residual scaling in _invert_parent_baseline.
+        p_mm = create_box_ffd(
+            "p_mm", SVector(0.0, 0.0, 0.0), SVector(4.0e3, 3.0e3, 2.0e3), (5, 5, 5);
+            degrees = (3, 3, 3)
+        )
+        pn_mm = MeshAmoeba.build_nested_ffd_tree([p_mm], [0], [:root]).nodes[1]
+        u_bnd_true = SVector{3, Float64}(0.0, 0.35, 0.6)
+        x_bnd = MeshAmoeba._eval_flat_ffd(
+            pn_mm.base_cp_flat, pn_mm.n_cp, pn_mm.degrees, pn_mm.knots, u_bnd_true
+        )
+        u_bnd_seed = SVector{3, Float64}(0.05, 0.4, 0.55)
+        u_bnd_got = MeshAmoeba._invert_parent_baseline(
+            pn_mm.base_cp_flat, pn_mm.n_cp, pn_mm.degrees, pn_mm.knots,
+            x_bnd, u_bnd_seed, 1.0e-6, "p_mm", 1
+        )
+        @test norm(u_bnd_got - u_bnd_true) < 1.0e-10
+    end
 end

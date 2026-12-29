@@ -2513,4 +2513,47 @@ end
             )
         end
     end
+
+    @testset "Outer-boundary area normalization (Luke 2012 §4.1)" begin
+        # Detached fixed :boundary patch with huge area scales down to match body area;
+        # fixed :boundary patch touching a :deform patch is left untouched.
+        coords = [0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0 10.0 20.0 20.0 10.0;
+                  0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0 10.0 10.0 20.0 20.0;
+                  0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0]
+        body_patch = BoundaryPatch("body", UInt8[CGNS_QUAD_4], [1, 2, 3, 4], [1, 5])
+        touch_patch = BoundaryPatch("touch", UInt8[CGNS_QUAD_4], [1, 2, 6, 5], [1, 5])
+        far_patch = BoundaryPatch("farfield", UInt8[CGNS_QUAD_4], [9, 10, 11, 12], [1, 5])
+        zone = UnstructuredZone(
+            "z_norm", coords, UInt8[], Int[], Int[1],
+            Dict("body" => body_patch, "touch" => touch_patch, "farfield" => far_patch)
+        )
+        zc = MeshAmoeba.MeshZoneConfig(
+            "z_norm", "Z", MeshAmoeba.CGNSReader(), "dummy.cgns", 1.0,
+            [
+                MeshAmoeba.PatchConfig("body", "body", :wall, :deform),
+                MeshAmoeba.PatchConfig("touch", "touch", :boundary, :fixed),
+                MeshAmoeba.PatchConfig("farfield", "farfield", :boundary, :fixed)
+            ],
+            MeshAmoeba.NoPeriodicity(),
+            MeshAmoeba.SymmetryPlaneConfig[],
+            MeshAmoeba.ZoneClearanceConfig[]
+        )
+        s2v, _, x_surf0, tris, quads, mov_local = MeshAmoeba._extract_zone_idwarp_surface(
+            zone, zc
+        )
+        areas = zeros(Float64, size(x_surf0, 2))
+        normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), size(x_surf0, 2))
+        MeshAmoeba.compute_surface_areas_and_normals!(areas, normals, x_surf0, tris, quads)
+        areas_orig = copy(areas)
+        MeshAmoeba._normalize_outer_boundary_areas!(areas, zone, zc, s2v, mov_local)
+
+        far_set = Set([9, 10, 11, 12])
+        is_far = [v in far_set for v in s2v]
+        a_far_orig = sum(areas_orig[is_far])
+        a_body_orig = sum(areas_orig[.!is_far])
+        @test a_far_orig > 10.0 * a_body_orig
+        @test sum(areas[is_far]) ≈ a_body_orig atol = 1.0e-12
+        # Body and touching fixed patch vertex areas remain exact bit-for-bit.
+        @test areas[.!is_far] == areas_orig[.!is_far]
+    end
 end
