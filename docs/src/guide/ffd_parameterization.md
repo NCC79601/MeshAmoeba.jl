@@ -46,7 +46,7 @@ ffd = create_box_ffd(
 )
 ```
 
-## Nested FFD Continuity: `param_space` vs `physical_additive`
+## Nested FFD Continuity: `param_space`, `physical_additive`, and `rigid_translate`
 
 Multi-scale geometries (for example, a wing mounted on a fuselage or a blade inside a
 meridional passage) are organized in a `NestedFFDTree{Dim, T}` evaluated in topological
@@ -56,15 +56,19 @@ Each `NestedFFDNode` declares a `nesting_mode`:
 | Mode | Formula for Surface Point $j$ | Continuity & Trade-offs |
 | :--- | :--- | :--- |
 | `:root` | $\Delta X_j = \sum_k W_{k,j}\, \Delta P^{\mathrm{cl}}_k$ | Top-level block; no parent coupling. |
-| `:param_space` | $\Delta X_j = S_p(\mathbf{u}_0 + \Delta \mathbf{u}_j;\, P_{p0} + \Delta P^{\mathrm{tot}}_p) - S_p(\mathbf{u}_0;\, P_{p0})$ | Exact functional composition; prevents resampling tears across clamped boundaries under nonlinear parent deformation. |
+| `:param_space` | $X_{\mathrm{out},j} = X_{0,j} + \Delta X_{c,j} + \Delta F_p(F_{p,0}^{-1}(F_{p,0}(\mathbf{u}_0) + \Delta X_{c,j});\, \Delta P^{\mathrm{tot}}_p)$ | Exact physical-space diffeomorphism composition (limited to 2 levels); preserves exact identity at $\Delta P_p = 0$ (including non-Greville/curved parents) and $C^0/C^1$ continuity across clamped child-parent boundaries. |
 | `:physical_additive` | $\Delta X_j = \sum_k W^{\mathrm{child}}_{k,j}\, \Delta P^{\mathrm{cl}}_k + \sum_m W^{\mathrm{parent}}_{m,j}\, \Delta P^{\mathrm{tot}}_{p,m}$ | Superposition in physical space; cheaper online, exact when the parent acts as an affine or mild deformation. |
+| `:rigid_translate` | $X_{\mathrm{out},j} = X_{0,j} + \Delta F_p(\mathbf{u}_c;\, \Delta P^{\mathrm{tot}}_p) + \sum_k W^{\mathrm{child}}_{k,j}\, \Delta P^{\mathrm{cl}}_k$ | Uniform rigid translation evaluated at the child's parametric center $c_0 = F_{c,0}(0.5, \dots)$ (2-level `:root` parent, same-dimension 3D-to-3D, zero `clamped_faces`); avoids shearing rigid sub-assemblies such as engine nacelles. |
 
-In `:param_space` mode, the child displacement represents a parametric shift
-$\Delta \mathbf{u}_j = \sum_k W^{\mathrm{child}}_{k,j}\, \Delta P^{\mathrm{cl}}_k$, and
-`deform_nested_ffd!` requires `parent_embeddings[nid]` so every child surface point is
-evaluated directly inside the deformed parent block rather than re-interpolating child
-control points through the parent basis. Both nested modes preserve bit-exact
-zero-deformation identity when $\Delta P = 0$.
+In `:param_space` mode, the child displacement
+$\Delta X_{c,j} = \sum_k W^{\mathrm{child}}_{k,j}\, \Delta P^{\mathrm{cl}}_k$ is composed in
+physical length units via implicit baseline parent inversion (`_invert_parent_baseline`) with
+exact implicit-function-theorem rules for forward and reverse AD, and `deform_nested_ffd!`
+requires `parent_embeddings[nid]`. In `:rigid_translate` mode, only the single anchor $c_0$
+is embedded into the parent block (`child_in_parent`), so child surface vertices may extend
+outside the parent domain. For partial-coverage 3D blocks, `bind.free_exterior` marks a
+subset of `bind.patches` whose uncovered vertices remain free to follow volume deformation.
+All modes preserve bit-exact zero-deformation identity when $\Delta P = 0$.
 
 ## Ordered Design Variables (Non-Commuting 3D Transforms)
 
