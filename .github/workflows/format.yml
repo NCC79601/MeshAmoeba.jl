@@ -1,0 +1,58 @@
+name: Format Check
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'scripts/**'
+      - 'examples/**'
+      - 'apps/gui/backend/src/**'
+      - 'apps/gui/backend/bin/**'
+      - 'apps/gui/backend/test/**'
+      - '.JuliaFormatter.toml'
+      - '.github/workflows/format.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'scripts/**'
+      - 'examples/**'
+      - 'apps/gui/backend/src/**'
+      - 'apps/gui/backend/bin/**'
+      - 'apps/gui/backend/test/**'
+      - '.JuliaFormatter.toml'
+      - '.github/workflows/format.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: format-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  format:
+    name: Format Check (SciMLStyle)
+    runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.13'
+      - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-depot-fmt-1.13
+      - name: Check JuliaFormatter (SciMLStyle)
+        run: |
+          julia --project=scripts/formatter -e '
+            using Pkg
+            Pkg.instantiate()
+            using JuliaFormatter
+            ok = format(["src", "test", "scripts", "examples", "apps/gui/backend/src", "apps/gui/backend/bin", "apps/gui/backend/test"]; overwrite = false)
+            ok || error("Formatting check failed. Run JuliaFormatter with SciMLStyle.")
+          '
