@@ -294,6 +294,159 @@ end
            xi[3] <= eps_b || xi[3] >= one(T) - eps_b
 end
 
+@inline function _col_vec3(J::SMatrix{3, 3, T, 9}, d::Int)::SVector{3, T} where {T}
+    return SVector{3, T}(J[1, d], J[2, d], J[3, d])
+end
+
+@inline function _solve_free_gn_step(
+        J::SMatrix{3, 3, T, 9},
+        g::SVector{3, T},
+        active_codes::SVector{3, Int},
+        mu_s::T
+)::SVector{3, T} where {T <: AbstractFloat}
+    f1 = active_codes[1] == 0
+    f2 = active_codes[2] == 0
+    f3 = active_codes[3] == 0
+    nf = Int(f1) + Int(f2) + Int(f3)
+    if nf == 1
+        a = f1 ? 1 : (f2 ? 2 : 3)
+        ja = _col_vec3(J, a)
+        da = -g[a] / (dot(ja, ja) + mu_s)
+        return SVector{3, T}(f1 ? da : zero(T), f2 ? da : zero(T), f3 ? da : zero(T))
+    elseif nf == 2
+        a = f1 ? 1 : 2
+        b = f3 ? 3 : 2
+        ja = _col_vec3(J, a)
+        jb = _col_vec3(J, b)
+        h11 = dot(ja, ja) + mu_s
+        h12 = dot(ja, jb)
+        h22 = dot(jb, jb) + mu_s
+        H = SMatrix{2, 2, T, 4}(h11, h12, h12, h22)
+        sol = H \ SVector{2, T}(-g[a], -g[b])
+        d1 = a == 1 ? sol[1] : zero(T)
+        d2 = a == 2 ? sol[1] : (b == 2 ? sol[2] : zero(T))
+        d3 = b == 3 ? sol[2] : zero(T)
+        return SVector{3, T}(d1, d2, d3)
+    elseif nf == 3
+        H = transpose(J) * J + mu_s * SMatrix{3, 3, T, 9}(I)
+        return H \ (-g)
+    end
+    return zero(SVector{3, T})
+end
+
+@inline function _classify_kkt_active(
+        xi::SVector{3, T},
+        J::SMatrix{3, 3, T, 9},
+        r::SVector{3, T},
+        res::T,
+        eps_b::T,
+        g_tol::T,
+        kkt_tol::T
+)::Tuple{SVector{3, Int}, Bool, Bool} where {T <: AbstractFloat}
+    g = transpose(J) * r
+    c1 = 0
+    c2 = 0
+    c3 = 0
+    free_conv = true
+    kkt_ok = true
+    @inbounds for d in 1:3
+        s_d = max(norm(_col_vec3(J, d)) * res, floatmin(T))
+        xd = xi[d]
+        gd = g[d]
+        if xd <= eps_b && gd > g_tol * s_d
+            d == 1 && (c1 = -1)
+            d == 2 && (c2 = -1)
+            d == 3 && (c3 = -1)
+        elseif xd >= one(T) - eps_b && gd < -g_tol * s_d
+            d == 1 && (c1 = 1)
+            d == 2 && (c2 = 1)
+            d == 3 && (c3 = 1)
+        else
+            if abs(gd) > g_tol * s_d
+                free_conv = false
+            end
+            if xd <= eps_b && gd < -kkt_tol * s_d
+                kkt_ok = false
+            elseif xd >= one(T) - eps_b && gd > kkt_tol * s_d
+                kkt_ok = false
+            elseif xd > eps_b && xd < one(T) - eps_b && abs(gd) > kkt_tol * s_d
+                kkt_ok = false
+            end
+        end
+    end
+    return SVector{3, Int}(c1, c2, c3), free_conv, kkt_ok
+end
+
+"""
+    _polish_box_constrained_projection(ffd, pt, xi0; max_iter = 15)
+
+Run zero-allocation projected active-set Gauss-Newton polishing to minimize
+`0.5 * ||F(u) - pt||^2` over `u ∈ [0, 1]^3` starting from `xi0`. Ensures swept, tapered,
+and curved B-spline cages converge to exact KKT boundary stationarity where unconstrained
+3D Newton steps stall against oblique clamped faces.
+
+Returns `(xi, res, kkt_ok, active_codes)` where `active_codes[d]` is `-1` (lower face),
+`+1` (upper face), or `0` (free).
+"""
+function _polish_box_constrained_projection(
+        ffd::BSplineFFD{3, T},
+        pt::SVector{3, T},
+        xi0::SVector{3, T};
+        max_iter::Int = 15
+)::Tuple{SVector{3, T}, T, Bool, SVector{3, Int}} where {T <: AbstractFloat}
+    eps_b = T(1.0e-9)
+    g_tol = T(1.0e-4)
+    kkt_tol = T(1.0e-3)
+    xi = SVector{3, T}(
+        clamp(xi0[1], zero(T), one(T)),
+        clamp(xi0[2], zero(T), one(T)),
+        clamp(xi0[3], zero(T), one(T))
+    )
+    mu = T(1.0e-8)
+    for _ in 1:max_iter
+        p, J = _eval_ffd_val_and_jac(ffd, xi)
+        r = p - pt
+        res = norm(r)
+        active_codes, free_conv, _ = _classify_kkt_active(
+            xi, J, r, res, eps_b, g_tol, kkt_tol
+        )
+        free_conv && break
+        g = transpose(J) * r
+        j_scale = max(sum(abs2, J) / T(3), floatmin(T))
+        du = _solve_free_gn_step(J, g, active_codes, mu * j_scale)
+        step = one(T)
+        accepted = false
+        xi_best = xi
+        for _ in 1:10
+            xi_t = SVector{3, T}(
+                clamp(xi[1] + step * du[1], zero(T), one(T)),
+                clamp(xi[2] + step * du[2], zero(T), one(T)),
+                clamp(xi[3] + step * du[3], zero(T), one(T))
+            )
+            p_t = _eval_ffd_val(ffd, xi_t)
+            if norm(p_t - pt) < res
+                xi_best = xi_t
+                accepted = true
+                break
+            end
+            step *= T(0.5)
+        end
+        if accepted
+            xi = xi_best
+            mu = max(mu * T(0.2), T(1.0e-12))
+        elseif mu >= T(1.0e6)
+            break
+        else
+            mu *= T(10)
+        end
+    end
+    p, J = _eval_ffd_val_and_jac(ffd, xi)
+    r = p - pt
+    res = norm(r)
+    active_codes, _, kkt_ok = _classify_kkt_active(xi, J, r, res, eps_b, g_tol, kkt_tol)
+    return xi, res, kkt_ok, active_codes
+end
+
 """
     classify_ffd_points(ffd::BSplineFFD{3, T}, pts::AbstractMatrix{T}; tol=1e-12, max_iter=50, curved_boundary_tol=0.01)
 
@@ -390,15 +543,47 @@ function classify_ffd_points(
                 seed_tree = seed_tree, seed_pts = seed_pts, seed_xis = seed_xis,
                 tol = tol, max_iter = max_iter
             )
+            if res <= res_tol
+                @inbounds for d in 1:3
+                    params[d, p] = xi[d]
+                end
+                residuals[p] = res
+                statuses[p] = :inside
+                continue
+            end
+            xi, res, kkt_ok, active_codes = _polish_box_constrained_projection(ffd, pt, xi)
             @inbounds for d in 1:3
                 params[d, p] = xi[d]
             end
             residuals[p] = res
-            if res <= res_tol ||
-               (curved_boundary_tol > 0 && res <= curved_tol && _is_on_param_boundary(xi))
+            if res <= res_tol
+                statuses[p] = :inside
+                continue
+            end
+            has_viol = false
+            all_clamped = true
+            @inbounds for d in 1:3
+                ac = active_codes[d]
+                ac == 0 && continue
+                has_viol = true
+                side = ac < 0 ? 1 : 2
+                if ffd.clamped_faces[d][side] < 1
+                    all_clamped = false
+                end
+            end
+            if kkt_ok && has_viol && all_clamped
+                statuses[p] = :outside_clamped_cut
+            elseif curved_boundary_tol > 0 && res <= curved_tol &&
+                   _is_on_param_boundary(xi)
                 statuses[p] = :inside
             else
                 statuses[p] = :outside_invalid
+                @inbounds for d in 1:3
+                    ac = active_codes[d]
+                    ac == 0 && continue
+                    side = ac < 0 ? 1 : 2
+                    ffd.clamped_faces[d][side] >= 1 || push!(overflow_set, (d, side))
+                end
             end
         end
     end

@@ -334,9 +334,13 @@ function _build_zone_3d_embeddings(
         parts = String[]
         for nid in 1:nb
             invalid_counts[nid] == 0 && continue
-            detail = cand_affine[nid] ?
-                     "unclamped overflow faces: $(_format_overflow_faces(cand_overflow[nid]))" :
-                     "curved/non-separable cage exterior or unresolved inversion"
+            detail = if !isempty(cand_overflow[nid])
+                "unclamped overflow faces: $(_format_overflow_faces(cand_overflow[nid]))"
+            elseif cand_affine[nid]
+                "unresolved inversion"
+            else
+                "curved/non-separable cage exterior or unresolved inversion"
+            end
             push!(
                 parts,
                 "block `$(nodes[nid].block.name)` ($(invalid_counts[nid]) invalid vertex/vertices; $detail)"

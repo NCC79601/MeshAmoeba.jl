@@ -322,17 +322,46 @@ using MeshAmoeba
         @test res[3] ≈ 0.25 atol = 1.0e-10
         @test all(0.0 .<= params .<= 1.0)
 
-        # Curved cage exterior point must conservatively report :outside_invalid even with clamped face.
+        # Curved cage exterior points use KKT active-set clamped-cut certification:
+        # +j is clamped (cut allowed), +i is unclamped (rejected with exact overflow face).
         blk_curved = create_box_ffd(
             "curved_cut", SVector(0.0, 0.0, 0.0), SVector(2.0, 1.0, 1.0), (4, 4, 4);
             degrees = (3, 3, 3), clamped_faces = ((0, 0), (0, 2), (0, 0))
         )
         blk_curved.control_points[3, 2, 2, 2] += 0.12
-        st_c, _, _, _, is_aff_c = classify_ffd_points(
-            blk_curved, reshape([0.5, 1.25, 0.5], 3, 1)
+        st_c, _, _, ovf_c, is_aff_c = classify_ffd_points(
+            blk_curved, [0.5 2.5; 1.25 0.5; 0.5 0.5]
         )
         @test !is_aff_c
-        @test st_c == [:outside_invalid]
+        @test st_c == [:outside_clamped_cut, :outside_invalid]
+        @test ovf_c == [(1, 2)]
+
+        # Swept + tapered trapezoidal cage (oblique J+ clamped root face):
+        # active-set KKT polish certifies root cuts where unconstrained 3D Newton stalls.
+        blk_swept = create_box_ffd(
+            "swept_tail", SVector(0.0, 0.0, 0.0), SVector(1.0, 1.0, 0.4), (3, 4, 2);
+            degrees = (2, 3, 1), clamped_faces = ((0, 0), (0, 2), (0, 0))
+        )
+        nu_s, nv_s, nw_s = n_cp_per_axis(blk_swept)
+        for k in 1:nw_s, j in 1:nv_s, i in 1:nu_s
+            u = (i - 1) / (nu_s - 1)
+            v = (j - 1) / (nv_s - 1)
+            w = (k - 1) / (nw_s - 1)
+            # Sweep aft and taper chord toward tip (v = 0); root is at v = 1 (y = 1).
+            x_le = 0.55 * (1.0 - v)
+            chord = 0.90 - 0.45 * (1.0 - v)
+            blk_swept.control_points[1, i, j, k] = x_le + chord * u
+            blk_swept.control_points[2, i, j, k] = v
+            blk_swept.control_points[3, i, j, k] = 0.05 + 0.25 * w
+        end
+        # Point 1: interior; Point 2: past clamped J+ root (y > 1); Point 3: past unclamped -i LE; Point 4: past unclamped +k.
+        pts_sw = [0.55 0.45 -0.35 0.55;
+                  0.50 1.18 0.50 0.50;
+                  0.175 0.175 0.175 0.60]
+        st_sw, _, _, ovf_sw, is_aff_sw = classify_ffd_points(blk_swept, pts_sw)
+        @test !is_aff_sw
+        @test st_sw == [:inside, :outside_clamped_cut, :outside_invalid, :outside_invalid]
+        @test ovf_sw == [(1, 1), (3, 2)]
 
         # 2-level cap on :param_space.
         b_a = create_box_ffd("A", SVector(-1.0, -1.0, -1.0), SVector(3.0, 3.0, 3.0), (
