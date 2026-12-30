@@ -670,4 +670,157 @@ using MeshAmoeba
         @test sts_strict[1] === :outside_invalid
         @test sts_strict[2] === :outside_invalid
     end
+
+    @testset "Nested FFD :rigid_translate, exact SE(3), 0-alloc, AD & guards" begin
+        p_rt = create_box_ffd(
+            "p_rt", SVector(0.0, 0.0, 0.0), SVector(4.0, 2.0, 2.0), (4, 3, 3);
+            degrees = (3, 2, 2)
+        )
+        c_rt = create_box_ffd(
+            "c_rt", SVector(1.0, 0.4, 0.5), SVector(2.2, 1.4, 1.5), (3, 2, 2);
+            degrees = (2, 1, 1)
+        )
+        # Error guards: non-zero clamped_faces, 3-level cap, center outside parent.
+        c_clamped = create_box_ffd(
+            "c_clamped", SVector(1.0, 0.4, 0.5), SVector(2.2, 1.4, 1.5), (3, 2, 2);
+            degrees = (2, 1, 1), clamped_faces = ((1, 0), (0, 0), (0, 0))
+        )
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [p_rt, c_clamped], [0, 1], [:root, :rigid_translate]
+        )
+        c_mid = create_box_ffd(
+            "c_mid", SVector(0.5, 0.2, 0.2), SVector(3.0, 1.8, 1.8), (2, 2, 2);
+            degrees = (1, 1, 1)
+        )
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [p_rt, c_mid, c_rt], [0, 1, 2], [:root, :physical_additive, :rigid_translate]
+        )
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [p_rt, c_rt, c_mid], [0, 1, 2], [:root, :rigid_translate, :physical_additive]
+        )
+        c_out = create_box_ffd(
+            "c_out", SVector(5.0, 0.4, 0.5), SVector(6.0, 1.4, 1.5), (2, 2, 2);
+            degrees = (1, 1, 1)
+        )
+        @test_throws ArgumentError build_nested_ffd_tree(
+            [p_rt, c_out], [0, 1], [:root, :rigid_translate]
+        )
+
+        # Build valid 2-level :rigid_translate tree (reuses child_in_parent for 1-col center).
+        tree_rt = build_nested_ffd_tree([p_rt, c_rt], [0, 1], [:root, :rigid_translate])
+        @test tree_rt.nodes[2].child_in_parent !== nothing
+        @test size(tree_rt.nodes[2].child_in_parent.params) == (3, 1)
+
+        # Test points inside c_rt.
+        X0 = hcat(
+            [1.1, 0.5, 0.6],
+            [2.0, 1.2, 1.3],
+            [1.6, 0.9, 1.0],
+            [1.3, 1.3, 0.7]
+        )
+        emb_c = embed_points(c_rt, X0)
+        embs = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, emb_c]
+        pembs = Union{Nothing, FFDBlockEmbedding{3, Float64}}[nothing, nothing]
+        ancs = [
+            Tuple{Int, FFDBlockEmbedding{3, Float64}}[],
+            Tuple{Int, FFDBlockEmbedding{3, Float64}}[]
+        ]
+        ws = FFDWorkspace(tree_rt)
+
+        # Strong nonlinear shear/bend on parent; zero local delta on child -> pure rigid shift!
+        cp_p = flat_control_points(p_rt)
+        dP_p = zeros(3, size(cp_p, 2))
+        for j in axes(cp_p, 2)
+            x, y, z = cp_p[1, j], cp_p[2, j], cp_p[3, j]
+            dP_p[1, j] = 0.08 * y + 0.03 * x^2
+            dP_p[2, j] = 0.12 * sin(0.6 * x) - 0.05 * z
+            dP_p[3, j] = 0.15 * (x / 4.0)^2 + 0.04 * y * z
+        end
+        dP_c0 = zeros(3, n_cp_total(c_rt))
+        X_out6 = zeros(size(X0))
+        X_out7 = zeros(size(X0))
+        X_out8 = zeros(size(X0))
+        deform_nested_ffd!(X_out6, X0, tree_rt, embs, [dP_p, dP_c0], ws)
+        deform_nested_ffd!(X_out7, X0, tree_rt, embs, pembs, [dP_p, dP_c0], ws)
+        deform_nested_ffd!(X_out8, X0, tree_rt, embs, pembs, ancs, [dP_p, dP_c0], ws)
+
+        @test X_out6 == X_out7
+        @test X_out7 == X_out8
+        # Verify exact uniform translation (all pairwise distances and displacements identical).
+        shifts = X_out7 .- X0
+        t_ref = shifts[:, 1]
+        @test maximum(abs.(shifts .- t_ref)) < 1.0e-13
+        c0_emb = tree_rt.nodes[2].child_in_parent
+        t_chk = zeros(3, 1)
+        eval_ffd_displacement!(t_chk, dP_p, c0_emb)
+        @test maximum(abs.(t_ref .- t_chk[:, 1])) < 1.0e-13
+        @test norm(t_ref) > 0.05
+
+        # Zero allocation check for 6-arg, 7-arg, and 8-arg overloads.
+        dPs = [dP_p, dP_c0]
+        deform_nested_ffd!(X_out6, X0, tree_rt, embs, dPs, ws)
+        deform_nested_ffd!(X_out7, X0, tree_rt, embs, pembs, dPs, ws)
+        deform_nested_ffd!(X_out8, X0, tree_rt, embs, pembs, ancs, dPs, ws)
+        @test (@allocated deform_nested_ffd!(X_out6, X0, tree_rt, embs, dPs, ws)) == 0
+        @test (@allocated deform_nested_ffd!(X_out7, X0, tree_rt, embs, pembs, dPs, ws)) ==
+              0
+        @test (@allocated deform_nested_ffd!(
+            X_out8, X0, tree_rt, embs, pembs, ancs, dPs, ws
+        )) == 0
+
+        # Exact SE(3) when combining parent :rigid_translate with child LocalShiftDV + RigidAxisRotationDV.
+        cp_c = flat_control_points(c_rt)
+        c0_pt = MeshAmoeba._eval_flat_ffd(
+            cp_c, n_cp_per_axis(c_rt), c_rt.degrees, c_rt.knots, SVector(0.5, 0.5, 0.5)
+        )
+        all_idx = collect(1:n_cp_total(c_rt))
+        dv_shift = LocalShiftDV("shift", all_idx, SVector(1.0, 0.0, 0.0); scale = 0.25)
+        dv_rot = RigidAxisRotationDV(
+            "rot", all_idx, c0_pt, SVector(0.0, 0.0, 1.0); scale = 0.35
+        )
+        P_se3_c = zeros(3, n_cp_total(c_rt))
+        apply_design_variables!(P_se3_c, cp_c, [dv_shift, dv_rot], [0.6, -0.4])
+        dP_se3 = [copy(dP_p), P_se3_c .- cp_c]
+        X_se3 = zeros(size(X0))
+        deform_nested_ffd!(X_se3, X0, tree_rt, embs, pembs, dP_se3, ws)
+        # Pairwise distances stay invariant to machine precision under SE(3)!
+        for i in axes(X0, 2), j in (i + 1):size(X0, 2)
+
+            @test norm(X_se3[:, i] - X_se3[:, j]) ≈ norm(X0[:, i] - X0[:, j]) atol = 1.0e-12
+        end
+
+        # Enzyme Forward & Reverse AD parity vs central finite differences.
+        d_dP = [0.3 .* sin.(cp_p), 0.2 .* cos.(cp_c)]
+        dX_fwd = zeros(size(X0))
+        Enzyme.autodiff(
+            Forward, deform_nested_ffd!,
+            Duplicated(X_out7, dX_fwd), Const(X0), Const(tree_rt),
+            Const(embs), Const(pembs), Duplicated(dP_se3, d_dP), Duplicated(ws, FFDWorkspace(tree_rt))
+        )
+        h = 1.0e-6
+        Xp = zeros(size(X0))
+        Xm = zeros(size(X0))
+        deform_nested_ffd!(
+            Xp, X0, tree_rt, embs, pembs,
+            [dP_se3[1] .+ h .* d_dP[1], dP_se3[2] .+ h .* d_dP[2]], ws
+        )
+        deform_nested_ffd!(
+            Xm, X0, tree_rt, embs, pembs,
+            [dP_se3[1] .- h .* d_dP[1], dP_se3[2] .- h .* d_dP[2]], ws
+        )
+        fd = (Xp .- Xm) ./ (2h)
+        @test norm(dX_fwd .- fd) / max(norm(fd), 1.0e-12) < 1.0e-6
+
+        X_bar = [0.1 * (i + j) for i in 1:3, j in axes(X0, 2)]
+        dP_bar = [zeros(size(dP_se3[1])), zeros(size(dP_se3[2]))]
+        Enzyme.autodiff(
+            Reverse, deform_nested_ffd!,
+            Duplicated(copy(X_out7), copy(X_bar)), Const(X0), Const(tree_rt),
+            Const(embs), Const(pembs), Duplicated(dP_se3, dP_bar),
+            Duplicated(ws, FFDWorkspace(tree_rt))
+        )
+        lhs = dot(X_bar, dX_fwd)
+        rhs = dot(dP_bar[1], d_dP[1]) + dot(dP_bar[2], d_dP[2])
+        @test isapprox(lhs, rhs; rtol = 1.0e-10)
+    end
 end

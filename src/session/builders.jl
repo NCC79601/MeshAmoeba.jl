@@ -90,6 +90,11 @@ function _build_ffd_trees_from_config(ffd_cfg::Union{Nothing, FFDConfig})
             )
             pdim, pidx = name_to_slot[c.parent_name]
             if pdim == 2 && cdim == 3
+                c.mode === :rigid_translate && throw(
+                    ConfigError(
+                    "Cross-dimension 2D meridional -> 3D FFD coupling does not support `nesting_mode: rigid_translate` (block `$(c.block_name)`)."
+                )
+                )
                 merid_parents_3d[cidx] = pidx
                 parents_3d[cidx] = 0
                 modes_3d[cidx] = :root
@@ -499,26 +504,28 @@ function _build_zone_3d_embeddings(
         W = _assemble_sparse_weights(nodes[nid].block, params; active_mask = active_mask)
         pt_embs[nid] = FFDBlockEmbedding{3, Float64}(nodes[nid].block.name, idxs, params, W)
 
-        Xm = X_surf0[:, idxs]
-        anc = nodes[nid].parent_idx
-        while anc > 0
-            anc_sts, anc_prms, anc_res, _, _ = classify_ffd_points(nodes[anc].block, Xm)
-            n_out = count(!=(:inside), anc_sts)
-            if n_out > 0
-                max_r = maximum(anc_res)
-                throw(
-                    ConfigError(
-                    "Ancestor FFD block `$(nodes[anc].block.name)` must strictly contain all surface vertices assigned to child `$(nodes[nid].block.name)` in zone `$(zone.name)` ($n_out / $n_pts outside; max residual = $max_r)."
+        if nodes[nid].nesting_mode !== :rigid_translate
+            Xm = X_surf0[:, idxs]
+            anc = nodes[nid].parent_idx
+            while anc > 0
+                anc_sts, anc_prms, anc_res, _, _ = classify_ffd_points(nodes[anc].block, Xm)
+                n_out = count(!=(:inside), anc_sts)
+                if n_out > 0
+                    max_r = maximum(anc_res)
+                    throw(
+                        ConfigError(
+                        "Ancestor FFD block `$(nodes[anc].block.name)` must strictly contain all surface vertices assigned to child `$(nodes[nid].block.name)` in zone `$(zone.name)` ($n_out / $n_pts outside; max residual = $max_r)."
+                    )
+                    )
+                end
+                anc_W = _assemble_sparse_weights(nodes[anc].block, anc_prms)
+                anc_emb = FFDBlockEmbedding{3, Float64}(
+                    nodes[anc].block.name, idxs, anc_prms, anc_W
                 )
-                )
+                push!(anc_embs[nid], (anc, anc_emb))
+                anc == nodes[nid].parent_idx && (par_embs[nid] = anc_emb)
+                anc = nodes[anc].parent_idx
             end
-            anc_W = _assemble_sparse_weights(nodes[anc].block, anc_prms)
-            anc_emb = FFDBlockEmbedding{3, Float64}(
-                nodes[anc].block.name, idxs, anc_prms, anc_W
-            )
-            push!(anc_embs[nid], (anc, anc_emb))
-            anc == nodes[nid].parent_idx && (par_embs[nid] = anc_emb)
-            anc = nodes[anc].parent_idx
         end
     end
     return (pt_embs, par_embs, anc_embs)

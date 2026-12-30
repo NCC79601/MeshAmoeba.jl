@@ -98,8 +98,9 @@ end
     NestedCouplingConfig
 
 Immutable configuration linking a child FFD block to a parent block via `:root`,
-`:param_space`, or `:physical_additive`. Supports both same-dimension hierarchies and
-cross-dimension 2D meridional (`dim = 2`) to 3D (`dim = 3`) parent couplings.
+`:param_space`, `:physical_additive`, or `:rigid_translate`. Supports both
+same-dimension hierarchies and cross-dimension 2D meridional (`dim = 2`) to 3D (`dim = 3`)
+parent couplings (for `:param_space` and `:physical_additive`).
 """
 struct NestedCouplingConfig
     block_name::String
@@ -123,7 +124,9 @@ const _VALID_FFD_BLOCK_KEYS = Set([
     "control_points", "parent", "nesting_mode", "bind"
 ])
 const _VALID_BIND_KEYS = Set(["zones", "patches", "container", "free_exterior"])
-const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
+const _VALID_COUPLING_MODES = Set([
+    :root, :param_space, :physical_additive, :rigid_translate
+])
 
 function _reject_unknown_keys(d::AbstractDict, allowed::Set{String}, ctx::AbstractString)
     for k in keys(d)
@@ -378,9 +381,16 @@ function _parse_ffd_block(item::AbstractDict, ctx::AbstractString)
     mode = Symbol(lowercase(_optional_string(item, "nesting_mode", string(default_mode))))
     mode in _VALID_COUPLING_MODES ||
         throw(ConfigError("Invalid `nesting_mode`: `:$mode` in `$ctx`."))
-    if isempty(parent_name) && mode == :param_space
+    if isempty(parent_name) && mode in (:param_space, :rigid_translate)
         throw(
-            ConfigError("Block `$name` with `nesting_mode: param_space` requires `parent`.")
+            ConfigError("Block `$name` with `nesting_mode: $mode` requires `parent`.")
+        )
+    end
+    if mode == :rigid_translate && any(p -> p[1] != 0 || p[2] != 0, clamped)
+        throw(
+            ConfigError(
+            "Block `$name` with `nesting_mode: rigid_translate` cannot specify non-zero `clamped_faces`; use `bind.free_exterior` for transition patches."
+        )
         )
     end
 

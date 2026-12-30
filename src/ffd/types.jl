@@ -150,7 +150,8 @@ end
     NestedFFDNode{Dim, T<:AbstractFloat}
 
 Single node inside a [`NestedFFDTree`](@ref). `nesting_mode` is `:root`, `:param_space`,
-or `:physical_additive`.
+`:physical_additive`, or `:rigid_translate`. For `:rigid_translate`, `child_in_parent`
+stores the 1-column embedding of the child block's parametric center `F_{c,0}(0.5, ...)`.
 """
 struct NestedFFDNode{Dim, T <: AbstractFloat}
     block::BSplineFFD{Dim, T}

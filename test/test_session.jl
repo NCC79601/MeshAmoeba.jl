@@ -2558,7 +2558,12 @@ end
     end
 
     @testset "Per-patch free_exterior bridging, multi-block seam, AD & guards" begin
-        ell_path = abspath("examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns")
+        ell_path = normpath(
+            joinpath(
+            @__DIR__, "..", "examples", "SimpleEllipsoid", "meshes",
+            "SimpleEllipsoid_mesh.cgns"
+        )
+        )
         tmp_dir = mktempdir()
         try
             # Read baseline coords to pick clean half-box cut coordinates.
@@ -2747,6 +2752,114 @@ end
             res_tol_c = max(1.0e-6 * MeshAmoeba._ffd_cp_bbox_diag(blk_c), 1.0e-9)
             @test !is_aff_c
             @test maximum(res_c) <= res_tol_c
+        finally
+            rm(tmp_dir; recursive = true, force = true)
+        end
+    end
+
+    @testset "2-block :rigid_translate session with exterior vertices, free_exterior & AD" begin
+        ell_path = normpath(
+            joinpath(
+            @__DIR__, "..", "examples", "SimpleEllipsoid", "meshes",
+            "SimpleEllipsoid_mesh.cgns"
+        )
+        )
+        tmp_dir = mktempdir()
+        try
+            m0 = read_mesh(CGNSReader(), ell_path)
+            e_verts = unique(m0.zones[1].patches["ELLIPSOID_2D"].face_nodes)
+            z_vals = m0.zones[1].coords[3, e_verts]
+            z_lo, z_hi = minimum(z_vals), maximum(z_vals)
+            # Parent container covers [-2,2]^2 x [z_lo-0.5, z_mid], child center is inside
+            # while child vertices intentionally extend above z_mid (relaxed containment!).
+            z_mid = z_lo + 0.45 * (z_hi - z_lo)
+            yml = """
+            metadata:
+              schema_version: 2
+              name: "ell_rigid_translate"
+            mesh:
+              name: "SimpleEllipsoid_mesh"
+              cgns_zone: "SimpleEllipsoid_mesh"
+              coordinate_system: { type: cartesian }
+              reader: { type: cgns, path: "$(ell_path)", unit: m }
+              patches:
+                ellipsoid:
+                  cgns_patch: "ELLIPSOID_2D"
+                  kind: wall
+                  motion: deform
+                farfield:
+                  cgns_patch: "FARFIELD_2D"
+                  kind: boundary
+                  motion: fixed
+            ffd:
+              blocks:
+                - name: "parent_c"
+                  type: "box"
+                  dim: 3
+                  min: [-2.0, -2.0, $(z_lo - 0.5)]
+                  max: [2.0, 2.0, $(z_mid)]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+                  bind: { container: true }
+                - name: "child_rt"
+                  type: "box"
+                  dim: 3
+                  parent: "parent_c"
+                  nesting_mode: "rigid_translate"
+                  min: [-2.0, -2.0, $(z_lo - 0.2)]
+                  max: [2.0, 2.0, $(z_mid + 0.35 * (z_hi - z_lo))]
+                  n_cp: [2, 2, 2]
+                  degrees: [1, 1, 1]
+                  clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                  bind:
+                    patches: ["ellipsoid"]
+                    free_exterior: ["ellipsoid"]
+            design_variables:
+              - name: "parent_skew"
+                type: "local_shift"
+                target_indices: [5, 6, 7, 8]
+                axis: [1.0, 0.0, 0.0]
+                scale: 1.0
+            """
+            p_yml = joinpath(tmp_dir, "rt_sess.yml")
+            write(p_yml, yml)
+            sess = build_session(p_yml)
+            @test sess.ffd_tree.nodes[2].nesting_mode === :rigid_translate
+            sm = sess.pipeline.surf_map!
+            @test isempty(sm.zone_anc_embs[1][2])
+            @test sm.zone_par_embs[1][2] === nothing
+
+            alpha0 = [0.04]
+            deform!(sess, alpha0)
+            # Every vertex bound to child_rt moves by the exact same uniform shift!
+            idxs_c = sm.zone_pt_embs[1][2].point_indices
+            @test !isempty(idxs_c)
+            s2v = sess.zone_s2v[1]
+            vids_c = s2v[idxs_c]
+            disp_c = sess.mesh.zones[1].coords[:, vids_c] .-
+                     sess.pipeline.zones[1].X_vol0[:, vids_c]
+            t_ref = disp_c[:, 1]
+            @test maximum(abs.(disp_c .- t_ref)) < 1.0e-12
+            @test abs(t_ref[1]) > 1.0e-3
+            @test all(q -> q.n_inverted == 0, compute_mesh_quality(sess.mesh))
+
+            # Enzyme Forward & Reverse AD parity vs central finite differences.
+            dalpha = [1.0]
+            dX_fwd = [zeros(size(sess.mesh.zones[1].coords))]
+            dg_fwd = zeros(sess.n_constraints)
+            session_jvp!(dX_fwd, dg_fwd, sess, alpha0, dalpha)
+            h = 1.0e-6
+            deform!(sess, alpha0 .+ h .* dalpha)
+            Xp = copy(sess.mesh.zones[1].coords)
+            deform!(sess, alpha0 .- h .* dalpha)
+            Xm = copy(sess.mesh.zones[1].coords)
+            fd_col = (Xp .- Xm) ./ (2h)
+            @test norm(dX_fwd[1] .- fd_col) / max(norm(fd_col), 1.0e-12) < 1.0e-6
+
+            X_bar = [sin.(0.11 .* (1:3) .+ 0.05 .* transpose(1:size(Xp, 2)))]
+            abar = zeros(sess.n_dv)
+            session_vjp!(abar, sess, alpha0, X_bar, zeros(sess.n_constraints))
+            @test isapprox(dot(X_bar[1], dX_fwd[1]), dot(abar, dalpha); rtol = 1.0e-9)
         finally
             rm(tmp_dir; recursive = true, force = true)
         end

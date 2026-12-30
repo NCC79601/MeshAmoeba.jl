@@ -1062,6 +1062,195 @@ using StaticArrays: SVector
                 """
             )
             @test_throws ConfigError load_config(p_fe_cnt)
+
+            # nesting_mode: rigid_translate round-trip & strict validation guards
+            p_rt = joinpath(dir, "rigid_translate_ok.yml")
+            write(
+                p_rt,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    nacelle: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "parent_root"
+                      type: "box"
+                      dim: 3
+                      min: [-2.0, -2.0, -2.0]
+                      max: [2.0, 2.0, 2.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: "child_rigid"
+                      type: "box"
+                      dim: 3
+                      parent: "parent_root"
+                      nesting_mode: "rigid_translate"
+                      min: [-0.5, -0.5, -0.5]
+                      max: [0.5, 0.5, 0.5]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind:
+                        patches: ["nacelle"]
+                        free_exterior: ["nacelle"]
+                """
+            )
+            cfg_rt = load_config(p_rt)
+            @test cfg_rt.ffd.couplings[2] ==
+                  NestedCouplingConfig("child_rigid", "parent_root", :rigid_translate)
+            ser_rt = joinpath(dir, "rigid_translate_rt.yml")
+            save_config(ser_rt, cfg_rt)
+            cfg_rt2 = load_config(ser_rt)
+            @test cfg_rt2.ffd.couplings[2] ==
+                  NestedCouplingConfig("child_rigid", "parent_root", :rigid_translate)
+
+            # Reject root :rigid_translate
+            p_rt_root = joinpath(dir, "rt_root.yml")
+            write(
+                p_rt_root,
+                replace(
+                    read(p_rt, String),
+                    "parent: \"parent_root\"\n      nesting_mode: \"rigid_translate\"" => "nesting_mode: \"rigid_translate\""
+                )
+            )
+            @test_throws ConfigError load_config(p_rt_root)
+
+            # Reject non-zero clamped_faces on :rigid_translate
+            p_rt_clamp = joinpath(dir, "rt_clamp.yml")
+            write(
+                p_rt_clamp,
+                replace(
+                    read(p_rt, String),
+                    "clamped_faces: [[0, 0], [0, 0], [0, 0]]" => "clamped_faces: [[1, 0], [0, 0], [0, 0]]"
+                )
+            )
+            @test_throws ConfigError load_config(p_rt_clamp)
+
+            # Reject cross-dimension 2D -> 3D :rigid_translate
+            p_rt_2d = joinpath(dir, "rt_2d.yml")
+            write(
+                p_rt_2d,
+                """
+                mesh:
+                  name: "Z1"
+                  coordinate_system: { type: cylindrical, origin: [0,0,0], axis: [0,0,1] }
+                  reader: { type: cgns, path: "stage.cgns" }
+                  patches:
+                    blade: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "m2d"
+                      type: "meridional_2d"
+                      dim: 2
+                      min: [0.0, 0.1]
+                      max: [1.0, 0.5]
+                      n_cp: [2, 2]
+                      bind: { zones: ["Z1"] }
+                    - name: "c3d"
+                      type: "box"
+                      dim: 3
+                      parent: "m2d"
+                      nesting_mode: "rigid_translate"
+                      min: [-0.2, -0.2, -0.2]
+                      max: [0.2, 0.2, 0.2]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["blade"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_rt_2d)
+
+            # Reject :rigid_translate under non-root parent
+            p_rt_nonroot = joinpath(dir, "rt_nonroot.yml")
+            write(
+                p_rt_nonroot,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    nacelle: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "p0"
+                      type: "box"
+                      dim: 3
+                      min: [-2.0, -2.0, -2.0]
+                      max: [2.0, 2.0, 2.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: "p1"
+                      type: "box"
+                      dim: 3
+                      parent: "p0"
+                      nesting_mode: "physical_additive"
+                      min: [-1.0, -1.0, -1.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: "c2"
+                      type: "box"
+                      dim: 3
+                      parent: "p1"
+                      nesting_mode: "rigid_translate"
+                      min: [-0.5, -0.5, -0.5]
+                      max: [0.5, 0.5, 0.5]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["nacelle"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_rt_nonroot)
+
+            # Reject grandchildren under a :rigid_translate parent
+            p_rt_grand = joinpath(dir, "rt_grand.yml")
+            write(
+                p_rt_grand,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    nacelle: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "p0"
+                      type: "box"
+                      dim: 3
+                      min: [-2.0, -2.0, -2.0]
+                      max: [2.0, 2.0, 2.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: "c1"
+                      type: "box"
+                      dim: 3
+                      parent: "p0"
+                      nesting_mode: "rigid_translate"
+                      min: [-1.0, -1.0, -1.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true }
+                    - name: "g2"
+                      type: "box"
+                      dim: 3
+                      parent: "c1"
+                      nesting_mode: "physical_additive"
+                      min: [-0.5, -0.5, -0.5]
+                      max: [0.5, 0.5, 0.5]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["nacelle"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_rt_grand)
         end
     end
 end

@@ -797,14 +797,22 @@ function build_nested_ffd_tree(
                 ArgumentError("Root block $i must have mode `:root` or `:physical_additive`, got `:$mode`.")
             )
         else
-            mode in (:param_space, :physical_additive) || throw(
-                ArgumentError("Child block $i must have mode `:param_space` or `:physical_additive`, got `:$mode`.")
+            mode in (:param_space, :physical_additive, :rigid_translate) || throw(
+                ArgumentError("Child block $i must have mode `:param_space`, `:physical_additive`, or `:rigid_translate`, got `:$mode`.")
             )
-            if (mode == :param_space && parent_indices[pid] > 0) ||
-               nesting_modes[pid] == :param_space
+            if (mode in (:param_space, :rigid_translate) && parent_indices[pid] > 0) ||
+               nesting_modes[pid] in (:param_space, :rigid_translate)
                 throw(
                     ArgumentError(
-                    "Invalid `:param_space` nesting for block `$(blocks[i].name)` under parent `$(blocks[pid].name)`; `:param_space` is limited to 2 levels with no grandchildren."
+                    "Invalid `:$mode` nesting for block `$(blocks[i].name)` under parent `$(blocks[pid].name)`; `:param_space` and `:rigid_translate` are limited to 2 levels with no grandchildren."
+                )
+                )
+            end
+            if mode == :rigid_translate &&
+               any(p -> p[1] != 0 || p[2] != 0, blocks[i].clamped_faces)
+                throw(
+                    ArgumentError(
+                    "Block `$(blocks[i].name)` with mode `:rigid_translate` cannot specify non-zero `clamped_faces`."
                 )
                 )
             end
@@ -838,6 +846,17 @@ function build_nested_ffd_tree(
             embed_points(
                 blocks[pid], flat_control_points(blocks[i]); tol = tol, max_iter = max_iter
             )
+        elseif pid > 0 && mode == :rigid_translate
+            cp_flat = flat_control_points(blocks[i])
+            xi_c = SVector{Dim, T}(ntuple(_ -> T(0.5), Val(Dim)))
+            c0_vec = _eval_flat_ffd(
+                cp_flat, n_cp_per_axis(blocks[i]), blocks[i].degrees, blocks[i].knots, xi_c
+            )
+            c0_mat = Matrix{T}(undef, Dim, 1)
+            @inbounds for d in 1:Dim
+                c0_mat[d, 1] = c0_vec[d]
+            end
+            embed_points(blocks[pid], c0_mat; tol = tol, max_iter = max_iter)
         else
             nothing
         end

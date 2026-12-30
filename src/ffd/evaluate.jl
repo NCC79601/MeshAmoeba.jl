@@ -549,6 +549,25 @@ end
     return nothing
 end
 
+@inline function _eval_rigid_translate_child!(
+        X_out::Matrix{T},
+        dP_parent_tot::Matrix{T},
+        anchor_emb::FFDBlockEmbedding{Dim, T},
+        emb::FFDBlockEmbedding{Dim, T},
+        dP_child_cl::Matrix{T}
+) where {Dim, T <: AbstractFloat}
+    t_p = _eval_sparse_col(anchor_emb.weights, 1, dP_parent_tot, Val(Dim))
+    pidx_vec = emb.point_indices
+    @inbounds for j in eachindex(pidx_vec)
+        pidx = pidx_vec[j]
+        for d in 1:Dim
+            X_out[d, pidx] += t_p[d]
+        end
+    end
+    eval_ffd_displacement!(X_out, dP_child_cl, emb)
+    return nothing
+end
+
 """
     deform_nested_ffd!(X_out, X_0, tree, point_embeddings, parent_embeddings, dP_blocks, ws)
     deform_nested_ffd!(X_out, X_0, tree, point_embeddings, dP_blocks, ws)
@@ -568,11 +587,13 @@ of block `nid`'s surface points directly inside its parent block `tree.nodes[nid
     parent deformations.
   - `:physical_additive`: accumulates `eval(dP_clamped[nid], point_embeddings[nid])`
     plus all ancestor displacements.
+  - `:rigid_translate`: adds the uniform parent translation evaluated at the child's
+    parametric center (`node.child_in_parent`) plus `eval(dP_clamped[nid], point_embeddings[nid])`.
 
-The 6-argument form is provided for `:root`-only trees and throws `ArgumentError` if any
-non-`:root` node has embedded points without `parent_embeddings`. All forms are
-zero-allocation, preserve bit-exact zero-deformation identity, and support Enzyme
-Forward/Reverse automatic differentiation.
+The 6-argument form is provided for `:root` and `:rigid_translate`-only trees and throws
+`ArgumentError` if any `:param_space` or `:physical_additive` child node has embedded points
+without `parent_embeddings`. All forms are zero-allocation, preserve bit-exact
+zero-deformation identity, and support Enzyme Forward/Reverse automatic differentiation.
 """
 function deform_nested_ffd!(
         X_out::Matrix{T},
@@ -626,6 +647,16 @@ function deform_nested_ffd!(
             _eval_param_space_child!(
                 X_out, tree.nodes[pid], ws.total_deltas[pid],
                 emb, parent_emb, dP_cl, node.block.name, tol_u
+            )
+        elseif node.nesting_mode == :rigid_translate
+            anchor_emb = node.child_in_parent
+            anchor_emb === nothing && throw(
+                ArgumentError(
+                "`:rigid_translate` block `$(node.block.name)` is missing its parent center embedding `child_in_parent`."
+            )
+            )
+            _eval_rigid_translate_child!(
+                X_out, ws.total_deltas[pid], anchor_emb, emb, dP_cl
             )
         else
             # :physical_additive child: add child displacement and direct parent displacement.
@@ -694,6 +725,16 @@ function deform_nested_ffd!(
                 X_out, tree.nodes[pid], ws.total_deltas[pid],
                 emb, parent_emb, dP_cl, node.block.name, tol_u
             )
+        elseif node.nesting_mode == :rigid_translate
+            anchor_emb = node.child_in_parent
+            anchor_emb === nothing && throw(
+                ArgumentError(
+                "`:rigid_translate` block `$(node.block.name)` is missing its parent center embedding `child_in_parent`."
+            )
+            )
+            _eval_rigid_translate_child!(
+                X_out, ws.total_deltas[pid], anchor_emb, emb, dP_cl
+            )
         else
             # :physical_additive: accumulate all ancestor displacements plus local child delta.
             anc_list = ancestor_embeddings[nid]
@@ -717,7 +758,8 @@ function deform_nested_ffd!(
 ) where {Dim, T <: AbstractFloat}
     for nid in tree.eval_order
         node = tree.nodes[nid]
-        if node.parent_idx > 0 && point_embeddings[nid] !== nothing
+        if node.parent_idx > 0 && node.nesting_mode !== :rigid_translate &&
+           point_embeddings[nid] !== nothing
             throw(
                 ArgumentError(
                 "Block `$(node.block.name)` (mode `:$(node.nesting_mode)`) has a parent and embedded points; pass `parent_embeddings` using the 7-argument `deform_nested_ffd!` method."
@@ -749,7 +791,19 @@ function deform_nested_ffd!(
         end
 
         emb = point_embeddings[nid]
-        if emb !== nothing
+        emb === nothing && continue
+        pid = node.parent_idx
+        if pid > 0 && node.nesting_mode == :rigid_translate
+            anchor_emb = node.child_in_parent
+            anchor_emb === nothing && throw(
+                ArgumentError(
+                "`:rigid_translate` block `$(node.block.name)` is missing its parent center embedding `child_in_parent`."
+            )
+            )
+            _eval_rigid_translate_child!(
+                X_out, ws.total_deltas[pid], anchor_emb, emb, dP_cl
+            )
+        else
             eval_ffd_displacement!(X_out, dP_tot, emb)
         end
     end
