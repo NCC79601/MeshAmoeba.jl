@@ -194,6 +194,11 @@ function validate_config(cfg::DeformationConfig)
                 b.dim == 2 || throw(
                     ConfigError("FFD block `$(b.name)`: `bind.zones` requires `dim: 2`.")
                 )
+                isempty(b.bind.free_exterior) || throw(
+                    ConfigError(
+                    "FFD block `$(b.name)`: `bind.free_exterior` is only valid with `bind.patches`."
+                )
+                )
                 isempty(b.bind.targets) && throw(
                     ConfigError("FFD block `$(b.name)`: `bind.zones` must not be empty.")
                 )
@@ -247,12 +252,90 @@ function validate_config(cfg::DeformationConfig)
                     )
                     )
                 end
+                if !isempty(b.bind.free_exterior)
+                    all(s -> !isempty(strip(s)), b.bind.free_exterior) || throw(
+                        ConfigError(
+                        "FFD block `$(b.name)`: `bind.free_exterior` contains an empty entry."
+                    )
+                    )
+                    length(unique(b.bind.free_exterior)) == length(b.bind.free_exterior) ||
+                        throw(
+                            ConfigError(
+                            "FFD block `$(b.name)`: `bind.free_exterior` contains duplicate entries."
+                        )
+                        )
+                    t_set = Set{String}(b.bind.targets)
+                    for spec in b.bind.free_exterior
+                        spec in t_set || throw(
+                            ConfigError(
+                            "FFD block `$(b.name)`: `bind.free_exterior` entry `$spec` must also appear in `bind.patches`."
+                        )
+                        )
+                    end
+                end
             elseif b.bind.kind === :container
                 b.dim == 3 || throw(
                     ConfigError("FFD block `$(b.name)`: `bind.container` requires `dim: 3`.")
                 )
+                isempty(b.bind.free_exterior) || throw(
+                    ConfigError(
+                    "FFD block `$(b.name)`: `bind.free_exterior` is only valid with `bind.patches`."
+                )
+                )
             else
                 throw(ConfigError("FFD block `$(b.name)`: invalid bind kind `:$(b.bind.kind)`."))
+            end
+        end
+
+        blk_by_name = Dict{String, FFDBlockConfig}(b.name => b for b in cfg.ffd.blocks)
+        cpl_by_name = Dict{String, NestedCouplingConfig}(
+            c.block_name => c for c in cfg.ffd.couplings
+        )
+        for c in cfg.ffd.couplings
+            c.mode in _VALID_COUPLING_MODES || throw(
+                ConfigError(
+                "FFD coupling for `$(c.block_name)` has invalid `nesting_mode`: `:$(c.mode)`."
+            )
+            )
+            child_blk = get(blk_by_name, c.block_name, nothing)
+            if c.mode === :rigid_translate
+                isempty(c.parent_name) && throw(
+                    ConfigError(
+                    "FFD block `$(c.block_name)` with `nesting_mode: rigid_translate` requires `parent`."
+                )
+                )
+                parent_blk = get(blk_by_name, c.parent_name, nothing)
+                (child_blk !== nothing && parent_blk !== nothing) || throw(
+                    ConfigError(
+                    "FFD block `$(c.block_name)` references unknown parent `$(c.parent_name)`."
+                )
+                )
+                (child_blk.dim == 3 && parent_blk.dim == 3) || throw(
+                    ConfigError(
+                    "FFD block `$(c.block_name)` with `nesting_mode: rigid_translate` requires same-dimension 3D-to-3D coupling (got dim $(parent_blk.dim) -> $(child_blk.dim))."
+                )
+                )
+                any(p -> p[1] != 0 || p[2] != 0, child_blk.clamped_faces) && throw(
+                    ConfigError(
+                    "FFD block `$(c.block_name)` with `nesting_mode: rigid_translate` cannot specify non-zero `clamped_faces`; use `bind.free_exterior` for transition patches."
+                )
+                )
+                pc = get(cpl_by_name, c.parent_name, nothing)
+                (pc === nothing || isempty(pc.parent_name)) || throw(
+                    ConfigError(
+                    "Invalid `:rigid_translate` nesting for block `$(c.block_name)` under non-root parent `$(c.parent_name)`; `:rigid_translate` is limited to 2 levels with a `:root` parent."
+                )
+                )
+            end
+            if !isempty(c.parent_name)
+                pc = get(cpl_by_name, c.parent_name, nothing)
+                if pc !== nothing && pc.mode === :rigid_translate
+                    throw(
+                        ConfigError(
+                        "Invalid nesting for block `$(c.block_name)` under `:rigid_translate` parent `$(c.parent_name)`; `:rigid_translate` blocks cannot have child blocks."
+                    )
+                    )
+                end
             end
         end
     end

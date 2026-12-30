@@ -481,11 +481,51 @@ export function ContextMenu(props: ContextMenuProps) {
         {props.onFitView && (
           <MenuItem
             icon={<FullScreenMaximize16Regular />}
-            onClick={() => act(() => props.onFitView?.())}
+            onClick={() =>
+              act(() => window.dispatchEvent(new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "fit_visible" } })))
+            }
           >
-            Fit View
+            Fit Visible (F)
           </MenuItem>
         )}
+        <MenuItem
+          icon={<ArrowResetRegular />}
+          onClick={() =>
+            act(() => window.dispatchEvent(new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "home_view" } })))
+          }
+        >
+          Home View
+        </MenuItem>
+        <MenuItem
+          icon={<FullScreenMaximize16Regular />}
+          onClick={() =>
+            act(() => window.dispatchEvent(new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "zoom_to_box" } })))
+          }
+        >
+          Zoom to Box
+        </MenuItem>
+        <MenuItem
+          icon={<Target16Regular />}
+          onClick={() =>
+            act(() =>
+              window.dispatchEvent(
+                new CustomEvent("mesh-amoeba-viewport-cmd", {
+                  detail: { type: "set_pivot_at_cursor", clientX: menu.x, clientY: menu.y }
+                })
+              )
+            )
+          }
+        >
+          Set Center of Rotation Here
+        </MenuItem>
+        <MenuItem
+          icon={<ArrowResetRegular />}
+          onClick={() =>
+            act(() => window.dispatchEvent(new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "reset_pivot" } })))
+          }
+        >
+          Reset Center of Rotation
+        </MenuItem>
         <MenuDivider />
         {!isReadOnly && (
           <>

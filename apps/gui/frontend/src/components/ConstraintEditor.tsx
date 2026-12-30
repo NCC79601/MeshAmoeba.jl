@@ -17,6 +17,7 @@ import type {
   Vec3
 } from "../api/types";
 import { FluentDropdown } from "./FloatingMicaCard";
+import { finiteOr, FluentNumberInput, FluentTextInput } from "./FluentInputs";
 
 export interface ConstraintEditorProps {
   app: AppStatePayload;
@@ -403,12 +404,12 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
           {!editingName && (
             <div className="field-row">
               <span className="field-label">Name</span>
-              <input
-                className="cad-input"
+              <FluentTextInput
+                ariaLabel="Constraint Name"
                 style={{ width: 152 }}
                 placeholder="Auto (e.g. con_1)"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={setName}
               />
             </div>
           )}
@@ -454,12 +455,11 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                 <div className="field-row">
                   <span className="field-label">KS Rho / Sense</span>
                   <div style={{ display: "flex", gap: 4, width: 152 }}>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="5"
-                      value={ksRho}
-                      onChange={(e) => setKsRho(e.target.value)}
+                    <FluentNumberInput
+                      ariaLabel="KS Rho"
+                      positive
+                      value={finiteOr(ksRho, 50)}
+                      onChange={(v) => setKsRho(String(v))}
                     />
                     <FluentDropdown
                       ariaLabel="KS Sense"
@@ -482,14 +482,12 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                   checked={hasMin}
                   onChange={(_, d) => setHasMin(Boolean(d.checked))}
                 />
-                <input
-                  className="cad-input"
+                <FluentNumberInput
+                  ariaLabel="Min value"
                   style={{ width: 135 }}
-                  type="number"
-                  step="0.01"
                   disabled={!hasMin}
-                  value={minVal}
-                  onChange={(e) => setMinVal(e.target.value)}
+                  value={parseFloat(minVal) || 0}
+                  onChange={(v) => setMinVal(String(v))}
                 />
               </div>
               <div className="field-row">
@@ -498,14 +496,12 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                   checked={hasMax}
                   onChange={(_, d) => setHasMax(Boolean(d.checked))}
                 />
-                <input
-                  className="cad-input"
+                <FluentNumberInput
+                  ariaLabel="Max value"
                   style={{ width: 135 }}
-                  type="number"
-                  step="0.01"
                   disabled={!hasMax}
-                  value={maxVal}
-                  onChange={(e) => setMaxVal(e.target.value)}
+                  value={parseFloat(maxVal) || 0}
+                  onChange={(v) => setMaxVal(String(v))}
                 />
               </div>
             </>
@@ -514,11 +510,11 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               <div className="field-stack">
                 <span className="field-label">Obstacle STL File</span>
                 <div className="path-row">
-                  <input
-                    className="cad-input"
+                  <FluentTextInput
+                    ariaLabel="Obstacle STL File"
                     placeholder="path/to/obstacle.stl"
                     value={obsFile}
-                    onChange={(e) => setObsFile(e.target.value)}
+                    onChange={setObsFile}
                   />
                   <Button
                     size="small"
@@ -575,32 +571,28 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               ) : (
                 <div className="field-row">
                   <span className="field-label">Obstacle Scale</span>
-                  <input
-                    className="cad-input"
+                  <FluentNumberInput
+                    ariaLabel="Obstacle Scale"
                     style={{ width: 152 }}
-                    type="number"
-                    step="0.01"
-                    value={obsScale}
-                    onChange={(e) => setObsScale(e.target.value)}
+                    positive
+                    value={finiteOr(obsScale, 1)}
+                    onChange={(v) => setObsScale(String(v))}
                   />
                 </div>
               )}
               <div className="field-row">
                 <span className="field-label">Min Clearance / KS Rho</span>
                 <div style={{ display: "flex", gap: 4, width: 152 }}>
-                  <input
-                    className="cad-input"
-                    type="number"
-                    step="0.001"
-                    value={minClearance}
-                    onChange={(e) => setMinClearance(e.target.value)}
+                  <FluentNumberInput
+                    ariaLabel="Min Clearance"
+                    value={parseFloat(minClearance) || 0}
+                    onChange={(v) => setMinClearance(String(v))}
                   />
-                  <input
-                    className="cad-input"
-                    type="number"
-                    step="5"
-                    value={ksRho}
-                    onChange={(e) => setKsRho(e.target.value)}
+                  <FluentNumberInput
+                    ariaLabel="Obstacle KS Rho"
+                    positive
+                    value={finiteOr(ksRho, 50)}
+                    onChange={(v) => setKsRho(String(v))}
                   />
                 </div>
               </div>
@@ -644,14 +636,12 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.1"
-                      value={projDir[i]}
-                      onChange={(e) => {
+                    <FluentNumberInput
+                      ariaLabel={`Projection direction ${lbl}`}
+                      value={parseFloat(projDir[i]) || 0}
+                      onChange={(v) => {
                         const next = [...projDir] as [string, string, string];
-                        next[i] = e.target.value;
+                        next[i] = String(v);
                         setProjDir(next);
                       }}
                     />
@@ -664,12 +654,12 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
           {needsGrid && (
             <div className="field-row">
               <span className="field-label">Grid Samples</span>
-              <input
-                className="cad-input"
+              <FluentTextInput
+                ariaLabel="Grid Samples"
                 style={{ width: 152 }}
                 placeholder="e.g. 5 or 4, 4"
                 value={gridSamples}
-                onChange={(e) => setGridSamples(e.target.value)}
+                onChange={setGridSamples}
               />
             </div>
           )}
@@ -734,18 +724,16 @@ export function ConstraintEditor(props: ConstraintEditorProps) {
               {points.map((pt, idx) => (
                 <div key={idx} style={{ display: "flex", gap: 3, alignItems: "center", marginBottom: 3 }}>
                   {[0, 1, 2].map((axisIdx) => (
-                    <input
+                    <FluentNumberInput
                       key={axisIdx}
-                      className="cad-input"
-                      type="number"
-                      step="0.01"
-                      value={pt[axisIdx]}
-                      onChange={(e) =>
+                      ariaLabel={`Point ${idx + 1} ${["X", "Y", "Z"][axisIdx]}`}
+                      value={parseFloat(pt[axisIdx]) || 0}
+                      onChange={(v) =>
                         setPoints((prev) =>
                           prev.map((row, rIdx) => {
                             if (rIdx !== idx) return row;
                             const next = [...row] as [string, string, string];
-                            next[axisIdx] = e.target.value;
+                            next[axisIdx] = String(v);
                             return next;
                           })
                         )

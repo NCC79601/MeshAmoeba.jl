@@ -28,11 +28,22 @@ jobs:
   build:
     name: Documenter.jl HTML & Deploy
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
     steps:
       - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
+      - id: setup-julia
+        uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
+      - id: week
+        name: Compute ISO week cache bucket
+        run: echo "value=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache docs Manifest.toml (weekly)
+        uses: actions/cache@v5
+        with:
+          path: docs/Manifest.toml
+          key: manifest-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-julia.outputs.julia-version }}-docs-${{ steps.week.outputs.value }}-${{ hashFiles('Project.toml', 'docs/Project.toml') }}
       - uses: julia-actions/cache@v3
         with:
           cache-name: julia-depot-docs-1.13
@@ -41,9 +52,5 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
         run: |
-          julia --project=docs -e '
-            using Pkg
-            Pkg.develop(PackageSpec(path = pwd()))
-            Pkg.instantiate()
-          '
+          julia --project=docs -e 'using Pkg; Pkg.instantiate()'
           julia --project=docs docs/make.jl

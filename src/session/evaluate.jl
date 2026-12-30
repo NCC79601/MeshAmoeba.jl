@@ -159,7 +159,7 @@ function _apply_session_cp_and_surface!(
                 X_base = copy(X_surfs[iz])
                 deform_nested_ffd!(
                     X_surfs[iz], X_base, tree, pt_embs, sm.zone_par_embs[iz],
-                    dP_blocks, ws
+                    sm.zone_anc_embs[iz], dP_blocks, ws
                 )
             end
         end
@@ -188,6 +188,9 @@ function _apply_session_cp_and_surface!(
             ffd2d_cp[2, i, j] = Te(base_cp2[2, i, j]) + dP_2d[2, col]
         end
         _apply_surf_constraints_tuple!(X_surfs[1], sm.surf_constraints, ffd2d_cp)
+    end
+    @inbounds for iz in eachindex(sm.zone_sym_surf_projs)
+        _apply_plane_displacement_projections!(X_surfs[iz], sm.zone_sym_surf_projs[iz])
     end
     return dP
 end
@@ -354,6 +357,7 @@ function deform_session_composite!(
                 stage.topo, stage.conn, stage.extractor, stage.state;
                 method = method, threaded = threaded
             )
+            _apply_plane_displacement_projections!(X_vols[iz], stage.sym_vol_projs)
         end
         ps_plan = session.post_smoothing_plans[iz]
         if ps_plan !== nothing && session.post_smoothing_options.enabled

@@ -15,6 +15,7 @@ import type {
 } from "../../api/types";
 import { SceneView } from "../../viewport/SceneView";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentNumberInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface CoordinateSystemEditorProps {
@@ -196,14 +197,12 @@ export function CoordinateSystemEditor(props: CoordinateSystemEditorProps) {
                         {(["X", "Y", "Z"] as const).map((ax, i) => (
                           <div key={ax} className="vec3-cell">
                             <span className="vec3-axis">{ax}</span>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              step="0.01"
-                              value={originDraft[i]}
-                              onChange={(e) => {
+                            <FluentNumberInput
+                              ariaLabel={`Origin ${ax}`}
+                              value={parseFloat(originDraft[i]) || 0}
+                              onChange={(v) => {
                                 const next: [string, string, string] = [...originDraft];
-                                next[i] = e.target.value;
+                                next[i] = String(v);
                                 setOriginDraft(next);
                               }}
                             />
@@ -231,14 +230,12 @@ export function CoordinateSystemEditor(props: CoordinateSystemEditorProps) {
                         {(["X", "Y", "Z"] as const).map((ax, i) => (
                           <div key={ax} className="vec3-cell">
                             <span className="vec3-axis">{ax}</span>
-                            <input
-                              className="cad-input"
-                              type="number"
-                              step="0.01"
-                              value={axisDraft[i]}
-                              onChange={(e) => {
+                            <FluentNumberInput
+                              ariaLabel={`Axis ${ax}`}
+                              value={parseFloat(axisDraft[i]) || 0}
+                              onChange={(v) => {
                                 const next: [string, string, string] = [...axisDraft];
-                                next[i] = e.target.value;
+                                next[i] = String(v);
                                 setAxisDraft(next);
                               }}
                             />

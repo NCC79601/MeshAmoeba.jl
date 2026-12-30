@@ -44,6 +44,7 @@ import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewp
 import { SceneView } from "../../viewport/SceneView";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentNumberInput } from "../FluentInputs";
 import { MeridionalPlaneBar } from "./MeridionalPlaneBar";
 
 export interface Define2DFfdEditorProps {
@@ -630,40 +631,40 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                     <div className="field-row">
                       <span className="field-label">Control Points (z, r)</span>
                       <div className="path-row" style={{ width: 132 }}>
-                        <input
-                          className="cad-input"
-                          type="number"
+                        <FluentNumberInput
+                          ariaLabel="New 2D n_cp z"
+                          integer
                           min={2}
-                          value={newNcp[0]}
-                          onChange={(e) => setNewNcp([e.target.value, newNcp[1]])}
+                          value={parseInt(newNcp[0], 10) || 2}
+                          onChange={(v) => setNewNcp([String(v), newNcp[1]])}
                         />
-                        <input
-                          className="cad-input"
-                          type="number"
+                        <FluentNumberInput
+                          ariaLabel="New 2D n_cp r"
+                          integer
                           min={2}
-                          value={newNcp[1]}
-                          onChange={(e) => setNewNcp([newNcp[0], e.target.value])}
+                          value={parseInt(newNcp[1], 10) || 2}
+                          onChange={(v) => setNewNcp([newNcp[0], String(v)])}
                         />
                       </div>
                     </div>
                     <div className="field-row">
                       <span className="field-label">Degrees (z, r)</span>
                       <div className="path-row" style={{ width: 132 }}>
-                        <input
-                          className="cad-input"
-                          type="number"
+                        <FluentNumberInput
+                          ariaLabel="New 2D degree z"
+                          integer
                           min={1}
                           max={3}
-                          value={newDeg[0]}
-                          onChange={(e) => setNewDeg([e.target.value, newDeg[1]])}
+                          value={parseInt(newDeg[0], 10) || 1}
+                          onChange={(v) => setNewDeg([String(v), newDeg[1]])}
                         />
-                        <input
-                          className="cad-input"
-                          type="number"
+                        <FluentNumberInput
+                          ariaLabel="New 2D degree r"
+                          integer
                           min={1}
                           max={3}
-                          value={newDeg[1]}
-                          onChange={(e) => setNewDeg([newDeg[0], e.target.value])}
+                          value={parseInt(newDeg[1], 10) || 1}
+                          onChange={(v) => setNewDeg([newDeg[0], String(v)])}
                         />
                       </div>
                     </div>
@@ -753,62 +754,62 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                         <div className="field-row">
                           <span className="field-label">Control Points (z, r)</span>
                           <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D n_cp z"
+                              integer
                               min={2}
-                              value={editNcp[0]}
-                              onChange={(e) => setEditNcp([e.target.value, editNcp[1]])}
+                              value={parseInt(editNcp[0], 10) || 2}
+                              onChange={(v) => setEditNcp([String(v), editNcp[1]])}
                             />
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D n_cp r"
+                              integer
                               min={2}
-                              value={editNcp[1]}
-                              onChange={(e) => setEditNcp([editNcp[0], e.target.value])}
+                              value={parseInt(editNcp[1], 10) || 2}
+                              onChange={(v) => setEditNcp([editNcp[0], String(v)])}
                             />
                           </div>
                         </div>
                         <div className="field-row">
                           <span className="field-label">Degrees (z, r)</span>
                           <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D degree z"
+                              integer
                               min={1}
                               max={3}
-                              value={editDeg[0]}
-                              onChange={(e) => setEditDeg([e.target.value, editDeg[1]])}
+                              value={parseInt(editDeg[0], 10) || 1}
+                              onChange={(v) => setEditDeg([String(v), editDeg[1]])}
                             />
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D degree r"
+                              integer
                               min={1}
                               max={3}
-                              value={editDeg[1]}
-                              onChange={(e) => setEditDeg([editDeg[0], e.target.value])}
+                              value={parseInt(editDeg[1], 10) || 1}
+                              onChange={(v) => setEditDeg([editDeg[0], String(v)])}
                             />
                           </div>
                         </div>
                         <div className="field-row">
                           <span className="field-label">Clamped z (- / +)</span>
                           <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D clamped z-"
+                              integer
                               min={0}
-                              value={editClamp[0][0]}
-                              onChange={(e) =>
-                                setEditClamp([[e.target.value, editClamp[0][1]], editClamp[1]])
+                              value={parseInt(editClamp[0][0], 10) || 0}
+                              onChange={(v) =>
+                                setEditClamp([[String(v), editClamp[0][1]], editClamp[1]])
                               }
                             />
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D clamped z+"
+                              integer
                               min={0}
-                              value={editClamp[0][1]}
-                              onChange={(e) =>
-                                setEditClamp([[editClamp[0][0], e.target.value], editClamp[1]])
+                              value={parseInt(editClamp[0][1], 10) || 0}
+                              onChange={(v) =>
+                                setEditClamp([[editClamp[0][0], String(v)], editClamp[1]])
                               }
                             />
                           </div>
@@ -816,22 +817,22 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                         <div className="field-row">
                           <span className="field-label">Clamped r (- / +)</span>
                           <div className="path-row" style={{ width: 132 }}>
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D clamped r-"
+                              integer
                               min={0}
-                              value={editClamp[1][0]}
-                              onChange={(e) =>
-                                setEditClamp([editClamp[0], [e.target.value, editClamp[1][1]]])
+                              value={parseInt(editClamp[1][0], 10) || 0}
+                              onChange={(v) =>
+                                setEditClamp([editClamp[0], [String(v), editClamp[1][1]]])
                               }
                             />
-                            <input
-                              className="cad-input"
-                              type="number"
+                            <FluentNumberInput
+                              ariaLabel="2D clamped r+"
+                              integer
                               min={0}
-                              value={editClamp[1][1]}
-                              onChange={(e) =>
-                                setEditClamp([editClamp[0], [editClamp[1][0], e.target.value]])
+                              value={parseInt(editClamp[1][1], 10) || 0}
+                              onChange={(v) =>
+                                setEditClamp([editClamp[0], [editClamp[1][0], String(v)]])
                               }
                             />
                           </div>
@@ -928,19 +929,15 @@ export function Define2DFfdEditor(props: Define2DFfdEditorProps) {
                           <div className="field-row" style={{ marginBottom: 0 }}>
                             <span className="field-label">CP #{selectedCp} (z, r)</span>
                             <div className="path-row" style={{ width: 184 }}>
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.01"
-                                value={zDraft}
-                                onChange={(e) => setZDraft(e.target.value)}
+                              <FluentNumberInput
+                                ariaLabel="2D CP z"
+                                value={parseFloat(zDraft) || 0}
+                                onChange={(v) => setZDraft(String(v))}
                               />
-                              <input
-                                className="cad-input"
-                                type="number"
-                                step="0.01"
-                                value={rDraft}
-                                onChange={(e) => setRDraft(e.target.value)}
+                              <FluentNumberInput
+                                ariaLabel="2D CP r"
+                                value={parseFloat(rDraft) || 0}
+                                onChange={(v) => setRDraft(String(v))}
                               />
                               <Button
                                 size="small"

@@ -20,6 +20,7 @@ import type {
 import { SceneView } from "../../viewport/SceneView";
 import { DesignVarEditor } from "../DesignVarEditor";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentTextInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface DefineDesignVariablesEditorProps {
@@ -500,29 +501,29 @@ export function DefineDesignVariablesEditor(props: DefineDesignVariablesEditorPr
                     <div className="vec3-grid" style={{ marginBottom: 6 }}>
                       <div className="vec3-cell">
                         <span className="vec3-axis">i</span>
-                        <input
-                          className="cad-input"
+                        <FluentTextInput
+                          ariaLabel="i range"
                           placeholder={`1..${activeBlock.n_cp[0]}`}
                           value={iRange}
-                          onChange={(e) => setIRange(e.target.value)}
+                          onChange={setIRange}
                         />
                       </div>
                       <div className="vec3-cell">
                         <span className="vec3-axis">j</span>
-                        <input
-                          className="cad-input"
+                        <FluentTextInput
+                          ariaLabel="j range"
                           placeholder={`1..${activeBlock.n_cp[1]}`}
                           value={jRange}
-                          onChange={(e) => setJRange(e.target.value)}
+                          onChange={setJRange}
                         />
                       </div>
                       <div className="vec3-cell">
                         <span className="vec3-axis">k</span>
-                        <input
-                          className="cad-input"
+                        <FluentTextInput
+                          ariaLabel="k range"
                           placeholder={`1..${activeBlock.n_cp[2]}`}
                           value={kRange}
-                          onChange={(e) => setKRange(e.target.value)}
+                          onChange={setKRange}
                         />
                       </div>
                     </div>

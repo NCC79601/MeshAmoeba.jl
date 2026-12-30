@@ -5,6 +5,7 @@ import {
   Cube16Regular,
   Cursor16Regular,
   FullScreenMaximize16Regular,
+  Globe16Regular,
   Grid16Regular,
   LayerRegular,
   Ruler16Regular,
@@ -21,6 +22,9 @@ export interface ViewportCommandBarProps {
   showPickTools?: boolean;
   showMeasureTool?: boolean;
   showGizmoTool?: boolean;
+  showGizmoFrameToggle?: boolean;
+  selectionBoxMode?: "aabb" | "local";
+  onSelectionBoxModeChange?: (mode: "aabb" | "local") => void;
   showFfdToggle?: boolean;
   showFfd?: boolean;
   showSliceToggle?: boolean;
@@ -48,6 +52,9 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
     showPickTools = false,
     showMeasureTool = true,
     showGizmoTool = false,
+    showGizmoFrameToggle = false,
+    selectionBoxMode = "aabb",
+    onSelectionBoxModeChange,
     showFfdToggle = false,
     showFfd = true,
     showSliceToggle = false,
@@ -142,6 +149,31 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           </Tooltip>
         )}
 
+        {showGizmoTool && showGizmoFrameToggle && onSelectionBoxModeChange && (
+          <Tooltip
+            content={
+              selectionBoxMode === "local"
+                ? "Gizmo Frame: Local (follows FFD lattice). Click to lock to World X/Y/Z."
+                : "Gizmo Frame: World (fixed X/Y/Z). Click to align with local FFD lattice."
+            }
+            relationship="label"
+            positioning="below"
+          >
+            <ToggleButton
+              size="small"
+              appearance="subtle"
+              aria-label="Gizmo Frame"
+              checked={selectionBoxMode === "local"}
+              icon={selectionBoxMode === "local" ? <Cube16Regular /> : <Globe16Regular />}
+              onClick={() =>
+                onSelectionBoxModeChange(selectionBoxMode === "local" ? "aabb" : "local")
+              }
+            >
+              {selectionBoxMode === "local" ? "Local" : "World"}
+            </ToggleButton>
+          </Tooltip>
+        )}
+
         <span className="menubar-divider" />
 
         <FluentDropdown
@@ -160,15 +192,19 @@ export function ViewportCommandBar(props: ViewportCommandBarProps) {
           }}
         />
 
-        <Tooltip content="Fit View" relationship="label" positioning="below">
+        <Tooltip content="Fit Visible (F)" relationship="label" positioning="below">
           <Button
             size="small"
             appearance="subtle"
-            aria-label="Fit View"
+            aria-label="Fit Visible"
             icon={<FullScreenMaximize16Regular />}
-            onClick={props.onFitView}
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("mesh-amoeba-viewport-cmd", { detail: { type: "fit_visible" } })
+              )
+            }
           >
-            {compact ? null : "Fit View"}
+            {compact ? null : "Fit Visible"}
           </Button>
         </Tooltip>
 

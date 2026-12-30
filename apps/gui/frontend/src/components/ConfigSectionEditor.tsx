@@ -11,6 +11,7 @@ import type {
   SymmetryPlaneInfo
 } from "../api/types";
 import { FluentDropdown } from "./FloatingMicaCard";
+import { FluentNumberInput, FluentTextInput } from "./FluentInputs";
 
 export interface ConfigSectionEditorProps {
   app: AppStatePayload;
@@ -50,16 +51,6 @@ const PUSHUP_MODE_OPTIONS = [
   { value: "area_weighted", label: "Area-Weighted" },
   { value: "unweighted", label: "Unweighted" }
 ];
-
-function num(raw: string, fallback: number): number {
-  const n = parseFloat(raw);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function intNum(raw: string, fallback: number, minVal = 1): number {
-  const n = parseInt(raw, 10);
-  return Number.isNaN(n) ? fallback : Math.max(minVal, n);
-}
 
 export const DEFAULT_POST_SMOOTHING: PostSmoothingInfo = {
   enabled: false,
@@ -124,24 +115,23 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
   const [metaDesc, setMetaDesc] = useState("");
 
   const [csType, setCsType] = useState<"cartesian" | "cylindrical">("cartesian");
-  const [csOrigin, setCsOrigin] = useState<[string, string, string]>(["0", "0", "0"]);
-  const [csAxis, setCsAxis] = useState<[string, string, string]>(["0", "0", "1"]);
+  const [csOrigin, setCsOrigin] = useState<[number, number, number]>([0, 0, 0]);
+  const [csAxis, setCsAxis] = useState<[number, number, number]>([0, 0, 1]);
 
   const [perZoneIdx, setPerZoneIdx] = useState(1);
   const [perType, setPerType] = useState<"none" | "rotational" | "translational">("none");
-  const [perNBlades, setPerNBlades] = useState("1");
-  const [perWinPeriods, setPerWinPeriods] = useState("1");
-  const [perPitch, setPerPitch] = useState<[string, string, string]>(["0", "1", "0"]);
+  const [perNBlades, setPerNBlades] = useState(1);
+  const [perWinPeriods, setPerWinPeriods] = useState(1);
+  const [perPitch, setPerPitch] = useState<[number, number, number]>([0, 1, 0]);
 
   const [symZoneIdx, setSymZoneIdx] = useState(1);
   const [symPlanes, setSymPlanes] = useState<SymmetryPlaneInfo[]>([]);
   const [newSymName, setNewSymName] = useState("sym_1");
-  const [newSymOrigin, setNewSymOrigin] = useState<[string, string, string]>(["0", "0", "0"]);
-  const [newSymNormal, setNewSymNormal] = useState<[string, string, string]>(["0", "1", "0"]);
+  const [newSymOrigin, setNewSymOrigin] = useState<[number, number, number]>([0, 0, 0]);
+  const [newSymNormal, setNewSymNormal] = useState<[number, number, number]>([0, 1, 0]);
   const [newSymPatches, setNewSymPatches] = useState("");
 
   const [iw, setIw] = useState<IDWarpInfo>(DEFAULT_IDWARP);
-  const [gradTolDraft, setGradTolDraft] = useState(String(DEFAULT_POST_SMOOTHING.grad_tol));
 
   const [outDir, setOutDir] = useState("output");
   const [outCgns, setOutCgns] = useState(true);
@@ -156,8 +146,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
 
     const cs = app.coordinate_system;
     setCsType(cs?.type ?? "cartesian");
-    setCsOrigin(cs ? [String(cs.origin[0]), String(cs.origin[1]), String(cs.origin[2])] : ["0", "0", "0"]);
-    setCsAxis(cs ? [String(cs.axis[0]), String(cs.axis[1]), String(cs.axis[2])] : ["0", "0", "1"]);
+    setCsOrigin(cs ? [cs.origin[0], cs.origin[1], cs.origin[2]] : [0, 0, 0]);
+    setCsAxis(cs ? [cs.axis[0], cs.axis[1], cs.axis[2]] : [0, 0, 1]);
 
     const nextPs = normalizePostSmoothing(app.idwarp?.post_smoothing);
     setIw(
@@ -165,7 +155,6 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         ? { ...app.idwarp, post_smoothing: nextPs }
         : { ...DEFAULT_IDWARP, post_smoothing: nextPs }
     );
-    setGradTolDraft(String(nextPs.grad_tol));
 
     if (app.output) {
       setOutDir(app.output.directory);
@@ -196,10 +185,10 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
     if (pz) {
       const p: PeriodicityInfo = pz.periodicity ?? { type: "none" };
       setPerType(p.type);
-      setPerNBlades(String(p.n_blades ?? 1));
-      setPerWinPeriods(String(p.window_periods ?? 1));
+      setPerNBlades(p.n_blades ?? 1);
+      setPerWinPeriods(p.window_periods ?? 1);
       const pv = p.pitch_vector ?? [0, 1, 0];
-      setPerPitch([String(pv[0]), String(pv[1]), String(pv[2])]);
+      setPerPitch([pv[0], pv[1], pv[2]]);
     }
     const sz = app.zones.find((z) => z.zone_index === activeSymZone);
     if (sz) {
@@ -226,11 +215,11 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         </div>
         <div className="field-stack">
           <span className="field-label">Case Name</span>
-          <input className="cad-input" value={metaName} onChange={(e) => setMetaName(e.target.value)} />
+          <FluentTextInput ariaLabel="Case Name" value={metaName} onChange={setMetaName} />
         </div>
         <div className="field-stack">
           <span className="field-label">Description</span>
-          <input className="cad-input" value={metaDesc} onChange={(e) => setMetaDesc(e.target.value)} />
+          <FluentTextInput ariaLabel="Description" value={metaDesc} onChange={setMetaDesc} />
         </div>
         <Button
           size="small"
@@ -274,14 +263,12 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.01"
+                    <FluentNumberInput
+                      ariaLabel={`Origin ${lbl}`}
                       value={csOrigin[i]}
-                      onChange={(e) => {
-                        const next = [...csOrigin] as [string, string, string];
-                        next[i] = e.target.value;
+                      onChange={(v) => {
+                        const next = [...csOrigin] as [number, number, number];
+                        next[i] = v;
                         setCsOrigin(next);
                       }}
                     />
@@ -295,14 +282,12 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.1"
+                    <FluentNumberInput
+                      ariaLabel={`Axis ${lbl}`}
                       value={csAxis[i]}
-                      onChange={(e) => {
-                        const next = [...csAxis] as [string, string, string];
-                        next[i] = e.target.value;
+                      onChange={(v) => {
+                        const next = [...csAxis] as [number, number, number];
+                        next[i] = v;
                         setCsAxis(next);
                       }}
                     />
@@ -322,8 +307,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
               section: "coordinate_system",
               data: {
                 type: csType,
-                origin: [num(csOrigin[0], 0), num(csOrigin[1], 0), num(csOrigin[2], 0)],
-                axis: [num(csAxis[0], 0), num(csAxis[1], 0), num(csAxis[2], 1)]
+                origin: [...csOrigin],
+                axis: [...csAxis]
               }
             })
           }
@@ -364,24 +349,24 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           <>
             <div className="field-row">
               <span className="field-label">Blades (n_blades)</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
+                ariaLabel="Blades"
                 style={{ width: 96 }}
-                type="number"
+                integer
                 min={1}
                 value={perNBlades}
-                onChange={(e) => setPerNBlades(e.target.value)}
+                onChange={setPerNBlades}
               />
             </div>
             <div className="field-row">
               <span className="field-label">Window Periods</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
+                ariaLabel="Window Periods"
                 style={{ width: 96 }}
-                type="number"
+                integer
                 min={1}
                 value={perWinPeriods}
-                onChange={(e) => setPerWinPeriods(e.target.value)}
+                onChange={setPerWinPeriods}
               />
             </div>
           </>
@@ -393,14 +378,12 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
               {(["X", "Y", "Z"] as const).map((lbl, i) => (
                 <div key={lbl} className="vec3-cell">
                   <span className="vec3-axis">{lbl}</span>
-                  <input
-                    className="cad-input"
-                    type="number"
-                    step="0.01"
+                  <FluentNumberInput
+                    ariaLabel={`Pitch ${lbl}`}
                     value={perPitch[i]}
-                    onChange={(e) => {
-                      const next = [...perPitch] as [string, string, string];
-                      next[i] = e.target.value;
+                    onChange={(v) => {
+                      const next = [...perPitch] as [number, number, number];
+                      next[i] = v;
                       setPerPitch(next);
                     }}
                   />
@@ -422,14 +405,14 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
                 perType === "rotational"
                   ? {
                       type: "rotational",
-                      n_blades: intNum(perNBlades, 1, 1),
-                      window_periods: intNum(perWinPeriods, 1, 1)
+                      n_blades: perNBlades,
+                      window_periods: perWinPeriods
                     }
                   : perType === "translational"
                     ? {
                         type: "translational",
-                        pitch_vector: [num(perPitch[0], 0), num(perPitch[1], 1), num(perPitch[2], 0)],
-                        window_periods: intNum(perWinPeriods, 1, 1)
+                        pitch_vector: [...perPitch],
+                        window_periods: perWinPeriods
                       }
                     : { type: "none" }
             })
@@ -500,11 +483,11 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         <div className="insp-subtitle">Add Symmetry Plane</div>
         <div className="field-row">
           <span className="field-label">Name</span>
-          <input
-            className="cad-input"
+          <FluentTextInput
+            ariaLabel="Symmetry plane name"
             style={{ width: 155 }}
             value={newSymName}
-            onChange={(e) => setNewSymName(e.target.value)}
+            onChange={setNewSymName}
           />
         </div>
         <div className="field-stack">
@@ -513,14 +496,12 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
             {(["X", "Y", "Z"] as const).map((lbl, i) => (
               <div key={lbl} className="vec3-cell">
                 <span className="vec3-axis">{lbl}</span>
-                <input
-                  className="cad-input"
-                  type="number"
-                  step="0.01"
+                <FluentNumberInput
+                  ariaLabel={`Symmetry origin ${lbl}`}
                   value={newSymOrigin[i]}
-                  onChange={(e) => {
-                    const next = [...newSymOrigin] as [string, string, string];
-                    next[i] = e.target.value;
+                  onChange={(v) => {
+                    const next = [...newSymOrigin] as [number, number, number];
+                    next[i] = v;
                     setNewSymOrigin(next);
                   }}
                 />
@@ -534,14 +515,12 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
             {(["X", "Y", "Z"] as const).map((lbl, i) => (
               <div key={lbl} className="vec3-cell">
                 <span className="vec3-axis">{lbl}</span>
-                <input
-                  className="cad-input"
-                  type="number"
-                  step="0.1"
+                <FluentNumberInput
+                  ariaLabel={`Symmetry normal ${lbl}`}
                   value={newSymNormal[i]}
-                  onChange={(e) => {
-                    const next = [...newSymNormal] as [string, string, string];
-                    next[i] = e.target.value;
+                  onChange={(v) => {
+                    const next = [...newSymNormal] as [number, number, number];
+                    next[i] = v;
                     setNewSymNormal(next);
                   }}
                 />
@@ -551,11 +530,11 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         </div>
         <div className="field-stack">
           <span className="field-label">Patches (comma-separated)</span>
-          <input
-            className="cad-input"
+          <FluentTextInput
+            ariaLabel="Symmetry patches"
             placeholder="sym_ymin, sym_ymax"
             value={newSymPatches}
-            onChange={(e) => setNewSymPatches(e.target.value)}
+            onChange={setNewSymPatches}
           />
         </div>
         <Button
@@ -573,8 +552,8 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
               ...symPlanes,
               {
                 name: newSymName.trim(),
-                origin: [num(newSymOrigin[0], 0), num(newSymOrigin[1], 0), num(newSymOrigin[2], 0)],
-                normal: [num(newSymNormal[0], 0), num(newSymNormal[1], 1), num(newSymNormal[2], 0)],
+                origin: [...newSymOrigin],
+                normal: [...newSymNormal],
                 patches: pList
               }
             ]);
@@ -625,69 +604,64 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         <div className="field-row">
           <span className="field-label">a / b Exponents</span>
           <div style={{ display: "flex", gap: 4, width: 152 }}>
-            <input
-              className="cad-input"
-              type="number"
-              step="0.5"
+            <FluentNumberInput
+              ariaLabel="a exponent"
+              positive
               value={iw.a_exp}
-              onChange={(e) => setIw({ ...iw, a_exp: num(e.target.value, iw.a_exp) })}
+              onChange={(v) => setIw({ ...iw, a_exp: v })}
             />
-            <input
-              className="cad-input"
-              type="number"
-              step="0.5"
+            <FluentNumberInput
+              ariaLabel="b exponent"
+              positive
               value={iw.b_exp}
-              onChange={(e) => setIw({ ...iw, b_exp: num(e.target.value, iw.b_exp) })}
+              onChange={(v) => setIw({ ...iw, b_exp: v })}
             />
           </div>
         </div>
         <div className="field-row">
           <span className="field-label">Alpha / Decay Factor</span>
           <div style={{ display: "flex", gap: 4, width: 152 }}>
-            <input
-              className="cad-input"
-              type="number"
-              step="0.05"
+            <FluentNumberInput
+              ariaLabel="Alpha"
+              min={0}
               value={iw.alpha}
-              onChange={(e) => setIw({ ...iw, alpha: num(e.target.value, iw.alpha) })}
+              onChange={(v) => setIw({ ...iw, alpha: v })}
             />
-            <input
-              className="cad-input"
-              type="number"
-              step="0.1"
+            <FluentNumberInput
+              ariaLabel="Decay Factor"
+              positive
               value={iw.l_def_factor}
-              onChange={(e) => setIw({ ...iw, l_def_factor: num(e.target.value, iw.l_def_factor) })}
+              onChange={(v) => setIw({ ...iw, l_def_factor: v })}
             />
           </div>
         </div>
         <div className="field-row">
           <span className="field-label">Leaf Size / Chunks</span>
           <div style={{ display: "flex", gap: 4, width: 152 }}>
-            <input
-              className="cad-input"
-              type="number"
+            <FluentNumberInput
+              ariaLabel="Leaf Size"
+              integer
               min={1}
               value={iw.leaf_size}
-              onChange={(e) => setIw({ ...iw, leaf_size: intNum(e.target.value, iw.leaf_size, 1) })}
+              onChange={(v) => setIw({ ...iw, leaf_size: v })}
             />
-            <input
-              className="cad-input"
-              type="number"
+            <FluentNumberInput
+              ariaLabel="Chunks"
+              integer
               min={1}
               value={iw.n_chunks}
-              onChange={(e) => setIw({ ...iw, n_chunks: intNum(e.target.value, iw.n_chunks, 1) })}
+              onChange={(v) => setIw({ ...iw, n_chunks: v })}
             />
           </div>
         </div>
         <div className="field-row">
           <span className="field-label">Error Tolerance</span>
-          <input
-            className="cad-input"
+          <FluentNumberInput
+            ariaLabel="Error Tolerance"
             style={{ width: 152 }}
-            type="number"
-            step="0.01"
+            min={0}
             value={iw.error_tol}
-            onChange={(e) => setIw({ ...iw, error_tol: num(e.target.value, iw.error_tol) })}
+            onChange={(v) => setIw({ ...iw, error_tol: v })}
           />
         </div>
         <Divider style={{ margin: "6px 0" }} />
@@ -714,94 +688,54 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
           <div className="mica-subform" role="region" aria-label="Post-Smoothing Options">
             <div className="field-row">
               <span className="field-label">Target Min SJ</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
                 style={{ width: 136 }}
-                type="number"
-                min={0.01}
+                min={1e-4}
                 max={0.99}
-                step="0.01"
-                aria-label="Target Min SJ"
+                ariaLabel="Target Min SJ"
                 value={ps.target_scaled_jacobian}
-                onChange={(e) => {
-                  const v = num(e.target.value, ps.target_scaled_jacobian);
-                  setPs({ target_scaled_jacobian: Math.max(1e-4, Math.min(0.99, v)) });
-                }}
+                onChange={(v) => setPs({ target_scaled_jacobian: v })}
               />
             </div>
             <div className="field-row">
               <span className="field-label">BL Weight</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
                 style={{ width: 136 }}
-                type="number"
                 min={0}
-                step="0.5"
-                aria-label="BL Weight"
+                ariaLabel="BL Weight"
                 value={ps.bl_weight}
-                onChange={(e) =>
-                  setPs({ bl_weight: Math.max(0, num(e.target.value, ps.bl_weight)) })
-                }
+                onChange={(v) => setPs({ bl_weight: v })}
               />
             </div>
             <div className="field-row">
               <span className="field-label">Untangle Weight</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
                 style={{ width: 136 }}
-                type="number"
                 min={0}
-                step="10"
-                aria-label="Untangle Weight"
+                ariaLabel="Untangle Weight"
                 value={ps.untangle_weight}
-                onChange={(e) =>
-                  setPs({
-                    untangle_weight: Math.max(0, num(e.target.value, ps.untangle_weight))
-                  })
-                }
+                onChange={(v) => setPs({ untangle_weight: v })}
               />
             </div>
             <div className="field-row">
               <span className="field-label">Gradient Tol</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
                 style={{ width: 136 }}
-                type="text"
-                inputMode="decimal"
-                aria-label="Gradient Tolerance"
-                value={gradTolDraft}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setGradTolDraft(raw);
-                  const parsed = parseFloat(raw);
-                  if (Number.isFinite(parsed) && parsed > 0) {
-                    setPs({ grad_tol: parsed });
-                  }
-                }}
-                onBlur={() => {
-                  const parsed = parseFloat(gradTolDraft);
-                  if (Number.isFinite(parsed) && parsed > 0) {
-                    setPs({ grad_tol: parsed });
-                    setGradTolDraft(String(parsed));
-                  } else {
-                    setGradTolDraft(String(ps.grad_tol));
-                  }
-                }}
+                positive
+                ariaLabel="Gradient Tolerance"
+                value={ps.grad_tol}
+                onChange={(v) => setPs({ grad_tol: v })}
               />
             </div>
             <div className="field-row" style={{ marginBottom: 4 }}>
               <span className="field-label">Max Newton Iters</span>
-              <input
-                className="cad-input"
+              <FluentNumberInput
                 style={{ width: 136 }}
-                type="number"
+                integer
                 min={1}
-                step={10}
-                aria-label="Max Newton Iters"
+                ariaLabel="Max Newton Iters"
                 value={ps.max_newton_iter}
-                onChange={(e) =>
-                  setPs({ max_newton_iter: intNum(e.target.value, ps.max_newton_iter, 1) })
-                }
+                onChange={(v) => setPs({ max_newton_iter: v })}
               />
             </div>
             <div className="hint-text" style={{ marginTop: 6 }}>
@@ -856,7 +790,7 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         <div className="field-stack">
           <span className="field-label">Output Directory</span>
           <div className="path-row">
-            <input className="cad-input" value={outDir} onChange={(e) => setOutDir(e.target.value)} />
+            <FluentTextInput ariaLabel="Output Directory" value={outDir} onChange={setOutDir} />
             <Button
               size="small"
               appearance="secondary"
@@ -874,11 +808,11 @@ export function ConfigSectionEditor(props: ConfigSectionEditorProps) {
         {outCgns && (
           <div className="field-row">
             <span className="field-label">CGNS File</span>
-            <input
-              className="cad-input"
+            <FluentTextInput
+              ariaLabel="CGNS File"
               style={{ width: 155 }}
               value={outCgnsFile}
-              onChange={(e) => setOutCgnsFile(e.target.value)}
+              onChange={setOutCgnsFile}
             />
           </div>
         )}

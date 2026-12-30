@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type {
@@ -15,6 +15,8 @@ import {
   sample3DBlockBoundaryCurves,
   type MeridionalFrame
 } from "./bsplineEval";
+import { clampedLayerCpIndices0, clampFaceLabel } from "./clampUtils";
+import { computeSelectionFrame, type FrameAxes } from "./selectionFrame";
 
 export interface TrackballLikeControls {
   enabled: boolean;
@@ -61,6 +63,8 @@ export interface FFDGizmoProps {
   layerEditMode?: "none" | "insert" | "delete";
   onInsertLayer?: (axis: number, spanIndex: number, t: number) => void;
   onDeleteLayer?: (axis: number, layerIndex: number) => void;
+  hoveredClampFace?: { axis: 0 | 1 | 2; side: 0 | 1; layers: number } | null;
+  showClampFaceLabels?: boolean;
 }
 
 const CP_RADIUS_PX = 7.0;
@@ -486,40 +490,19 @@ interface BoxBasis {
   max: Vec3;
 }
 
-function computeLocalAxes(coords: Vec3[], nCp: [number, number, number]): [THREE.Vector3, THREE.Vector3, THREE.Vector3] {
-  const [nu, nv, nw] = nCp;
-  const a0 = coords[0];
-  const vx = nu >= 2 && coords[1] && a0
-    ? new THREE.Vector3(coords[1][0] - a0[0], coords[1][1] - a0[1], coords[1][2] - a0[2])
-    : new THREE.Vector3(1, 0, 0);
-  const vy = nv >= 2 && coords[nu] && a0
-    ? new THREE.Vector3(coords[nu][0] - a0[0], coords[nu][1] - a0[1], coords[nu][2] - a0[2])
-    : new THREE.Vector3(0, 1, 0);
-  const vz = nw >= 2 && coords[nu * nv] && a0
-    ? new THREE.Vector3(coords[nu * nv][0] - a0[0], coords[nu * nv][1] - a0[1], coords[nu * nv][2] - a0[2])
-    : new THREE.Vector3(0, 0, 1);
-
-  if (vx.lengthSq() < 1e-12) vx.set(1, 0, 0);
-  else vx.normalize();
-  vy.addScaledVector(vx, -vy.dot(vx));
-  if (vy.lengthSq() < 1e-12) {
-    const ref = Math.abs(vx.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
-    vy.crossVectors(ref, vx);
-  }
-  vy.normalize();
-  vz.crossVectors(vx, vy).normalize();
-  return [vx, vy, vz];
-}
-
 function computeSelectionBox(
   selectedCoords: THREE.Vector3[],
   mode: "aabb" | "local",
   allCoords: Vec3[],
-  nCp: [number, number, number]
+  nCp: [number, number, number],
+  selectedIndices: number[],
+  frozenFrame?: FrameAxes | null
 ): BoxBasis {
-  const axes: [THREE.Vector3, THREE.Vector3, THREE.Vector3] =
+  const axes: FrameAxes =
     mode === "local"
-      ? computeLocalAxes(allCoords, nCp)
+      ? frozenFrame
+        ? [frozenFrame[0].clone(), frozenFrame[1].clone(), frozenFrame[2].clone()]
+        : computeSelectionFrame(allCoords, nCp, selectedIndices)
       : [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
   const origin = new THREE.Vector3(0, 0, 0);
   for (const p of selectedCoords) origin.add(p);
@@ -587,7 +570,7 @@ export function FFDGizmo({
   showBsplineOutline = true,
   gizmoActive,
   ffdEditMode,
-  selectionBoxMode = "local",
+  selectionBoxMode = "aabb",
   cylindricalFrame = null,
   meridionalSliceThetaDeg = 90,
   isCurvilinearParamSpace = false,
@@ -607,7 +590,9 @@ export function FFDGizmo({
   preRenderCallbacks,
   layerEditMode = "none",
   onInsertLayer,
-  onDeleteLayer
+  onDeleteLayer,
+  hoveredClampFace = null,
+  showClampFaceLabels = false
 }: FFDGizmoProps) {
   const meridionalFrame = useMemo<MeridionalFrame>(() => {
     const origin: Vec3 = cylindricalFrame?.origin ?? [0, 0, 0];
@@ -711,6 +696,10 @@ export function FFDGizmo({
   const targetRef = useRef<THREE.Object3D | null>(null);
   const isDraggingRef = useRef<boolean>(false);
   const dragChangedRef = useRef<boolean>(false);
+  const frozenLocalFrameRef = useRef<FrameAxes | null>(null);
+  const cpStatusMapRef = useRef<Record<number, CpDofStatus> | undefined>(cpStatusMap);
+  cpStatusMapRef.current = cpStatusMap;
+  const clampOverlayGroupRef = useRef<THREE.Group | null>(null);
 
   const cpCoordsRef = useRef<Vec3[]>(activeLiveCoords);
   cpCoordsRef.current = activeLiveCoords;
@@ -1171,6 +1160,9 @@ export function FFDGizmo({
           : selectedRef.current !== null && scratch[selectedRef.current - 1]
             ? [selectedRef.current]
             : [];
+      if (editModeRef.current === "deform" && cpStatusMapRef.current) {
+        activeIndices = activeIndices.filter((idx1) => cpStatusMapRef.current?.[idx1] !== "clamped");
+      }
       if (activeIndices.length === 0) {
         dragStateRef.current = null;
         return;
@@ -1242,8 +1234,12 @@ export function FFDGizmo({
         dragCoordsScratchRef.current.length === (curFfd?.cp_coords0.length ?? 0)
           ? dragCoordsScratchRef.current
           : cpCoordsRef.current;
-      const idxs =
+      const rawIdxs =
         multi.length > 1 ? multi : selectedRef.current !== null ? [selectedRef.current] : [];
+      const idxs =
+        editModeRef.current === "deform" && cpStatusMapRef.current
+          ? rawIdxs.filter((idx1) => cpStatusMapRef.current?.[idx1] !== "clamped")
+          : rawIdxs;
       if (idxs.length > 0) {
         const c = new THREE.Vector3();
         let n = 0;
@@ -1266,6 +1262,9 @@ export function FFDGizmo({
               new THREE.Vector3(...mf.normal)
             );
             target.quaternion.setFromRotationMatrix(mMat);
+          } else if (boxModeRef.current === "local" && frozenLocalFrameRef.current) {
+            const [eu, ev, ew] = frozenLocalFrameRef.current;
+            target.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(eu, ev, ew));
           } else {
             target.rotation.set(0, 0, 0);
           }
@@ -1280,6 +1279,11 @@ export function FFDGizmo({
             tcRotate.setSpace("local");
             tcRotate.showX = false;
             tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else if (boxModeRef.current === "local") {
+            tcRotate.setSpace("local");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
             tcRotate.showZ = true;
           } else {
             tcRotate.setSpace("world");
@@ -1643,6 +1647,10 @@ export function FFDGizmo({
             camera.getWorldDirection(camDir);
             const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(camDir, hitPt);
             let scaleIds = selectedMultiRef.current.filter((i1) => Boolean(scratch[i1 - 1]));
+            if (editModeRef.current === "deform" && cpStatusMapRef.current) {
+              scaleIds = scaleIds.filter((i1) => cpStatusMapRef.current?.[i1] !== "clamped");
+            }
+            if (scaleIds.length === 0) return;
             const positions = scaleIds.map((i1) => ({
               cp_index: i1,
               position: [scratch[i1 - 1][0], scratch[i1 - 1][1], scratch[i1 - 1][2]] as Vec3
@@ -2173,8 +2181,23 @@ export function FFDGizmo({
       disposeGroupDeep(selBoxGroup);
       scaleHandleMeshesRef.current = [];
       if (visible && validMulti.length > 1) {
+        if (!isDraggingRef.current && !activeIs2d && selectionBoxMode === "local") {
+          frozenLocalFrameRef.current = computeSelectionFrame(
+            coords,
+            activeBlock.n_cp,
+            validMulti,
+            frozenLocalFrameRef.current
+          );
+        }
         const selPts = validMulti.map((idx1) => new THREE.Vector3(...coords[idx1 - 1]));
-        const box = computeSelectionBox(selPts, selectionBoxMode, coords, activeBlock.n_cp);
+        const box = computeSelectionBox(
+          selPts,
+          selectionBoxMode,
+          coords,
+          activeBlock.n_cp,
+          validMulti,
+          isDraggingRef.current ? frozenLocalFrameRef.current : frozenLocalFrameRef.current
+        );
         const boxMat = new THREE.LineBasicMaterial({
           color: 0x06b6d4,
           transparent: true,
@@ -2253,12 +2276,16 @@ export function FFDGizmo({
     const rotHelper = rotHelperRef.current;
     const target = targetRef.current;
     if (tcMove && tcRotate && moveHelper && rotHelper && target) {
-      const idxs =
+      const rawIdxs =
         validMulti.length > 1
           ? validMulti
           : selectedCpIndex !== null && coords[selectedCpIndex - 1]
             ? [selectedCpIndex]
             : [];
+      const idxs =
+        ffdEditMode === "deform" && cpStatusMap
+          ? rawIdxs.filter((idx1) => cpStatusMap[idx1] !== "clamped")
+          : rawIdxs;
       if (visible && gizmoActive && idxs.length > 0) {
         showXYPlaneRef.current = !activeIs2d || idxs.length > 1;
         if (!isDraggingRef.current) {
@@ -2280,7 +2307,21 @@ export function FFDGizmo({
             target.quaternion.setFromRotationMatrix(mMat);
             tcMove.setSpace("local");
             tcMove.showZ = false;
+          } else if (selectionBoxMode === "local") {
+            const lf = computeSelectionFrame(
+              coords,
+              activeBlock.n_cp,
+              idxs,
+              frozenLocalFrameRef.current
+            );
+            frozenLocalFrameRef.current = lf;
+            target.quaternion.setFromRotationMatrix(
+              new THREE.Matrix4().makeBasis(lf[0], lf[1], lf[2])
+            );
+            tcMove.setSpace("local");
+            tcMove.showZ = true;
           } else {
+            frozenLocalFrameRef.current = null;
             target.quaternion.identity();
             tcMove.setSpace("world");
             tcMove.showZ = true;
@@ -2295,6 +2336,11 @@ export function FFDGizmo({
             tcRotate.setSpace("local");
             tcRotate.showX = false;
             tcRotate.showY = false;
+            tcRotate.showZ = true;
+          } else if (selectionBoxMode === "local") {
+            tcRotate.setSpace("local");
+            tcRotate.showX = true;
+            tcRotate.showY = true;
             tcRotate.showZ = true;
           } else {
             tcRotate.setSpace("world");
@@ -2346,6 +2392,369 @@ export function FFDGizmo({
     selectedCpIndices,
     layerEditMode
   ]);
+
+  const [domTheme, setDomTheme] = useState<string>(() =>
+    typeof document !== "undefined" ? document.documentElement.dataset.theme ?? "light" : "light"
+  );
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const obs = new MutationObserver(() => {
+      setDomTheme(document.documentElement.dataset.theme ?? "light");
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, []);
+
+  // UI-7: Render a sleek corner I/J/K lattice triad and hover-only Fluent acrylic face pill.
+  useEffect(() => {
+    if (!scene) return;
+    if (!clampOverlayGroupRef.current) {
+      const g = new THREE.Group();
+      g.name = "ffd_clamp_overlay_group";
+      clampOverlayGroupRef.current = g;
+      scene.add(g);
+    }
+    const overlay = clampOverlayGroupRef.current;
+    disposeGroupDeep(overlay);
+
+    const coords =
+      activeBlock && !activeIs2d
+        ? ffdEditMode === "baseline"
+          ? activeBlock.cp_coords0
+          : activeLiveCoords
+        : [];
+    if (!visible || !activeBlock || activeIs2d || coords.length === 0) {
+      return () => {
+        disposeGroupDeep(overlay);
+      };
+    }
+
+    const isDark = domTheme === "dark";
+    const axisColors = isDark
+      ? ["#f87171", "#4ade80", "#60a5fa"]
+      : ["#dc2626", "#16a34a", "#2563eb"];
+    const axisHexes = isDark
+      ? [0xf87171, 0x4ade80, 0x60a5fa]
+      : [0xdc2626, 0x16a34a, 0x2563eb];
+    const [nu, nv, nw] = activeBlock.n_cp;
+    const at = (i: number, j: number, k: number): Vec3 => coords[i + nu * (j + nv * k)];
+
+    const safeNormalize = (dx: number, dy: number, dz: number, fb: Vec3): THREE.Vector3 => {
+      const len = Math.hypot(dx, dy, dz);
+      if (len > 1e-12) return new THREE.Vector3(dx / len, dy / len, dz / len);
+      return new THREE.Vector3(fb[0], fb[1], fb[2]);
+    };
+
+    const makeTriadLabelSprite = (letter: string, color: string): THREE.Sprite => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 64;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 64, 64);
+        ctx.font = '600 38px "Segoe UI", system-ui, -apple-system, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.shadowColor = isDark ? "rgba(0, 0, 0, 0.85)" : "rgba(255, 255, 255, 0.92)";
+        ctx.shadowBlur = 5;
+        ctx.fillStyle = color;
+        ctx.fillText(letter, 32, 34);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      const smat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 0.95,
+        depthTest: false,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(smat);
+      sprite.renderOrder = 33;
+      sprite.userData = { disposeTexture: tex };
+      sprite.raycast = () => undefined;
+      return sprite;
+    };
+
+    const makeFacePillSprite = (label: string, accent: string): THREE.Sprite => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 112;
+      canvas.height = 52;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, 112, 52);
+        const x = 4;
+        const y = 4;
+        const w = 104;
+        const h = 44;
+        const r = 22;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, w, h, r);
+        } else {
+          ctx.moveTo(x + r, y);
+          ctx.lineTo(x + w - r, y);
+          ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+          ctx.lineTo(x + w, y + h - r);
+          ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+          ctx.lineTo(x + r, y + h);
+          ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+          ctx.lineTo(x, y + r);
+          ctx.quadraticCurveTo(x, y, x + r, y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = isDark ? "rgba(24, 28, 36, 0.88)" : "rgba(255, 255, 255, 0.90)";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = accent;
+        ctx.stroke();
+
+        // Colored axis indicator dot on left
+        ctx.beginPath();
+        ctx.arc(28, 26, 6, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+
+        // Crisp label text
+        ctx.fillStyle = isDark ? "#f8fafc" : "#111827";
+        ctx.font = '600 24px "Segoe UI", system-ui, -apple-system, sans-serif';
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, 66, 27);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.needsUpdate = true;
+      const smat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false
+      });
+      const sprite = new THREE.Sprite(smat);
+      sprite.renderOrder = 34;
+      sprite.userData = { disposeTexture: tex };
+      sprite.raycast = () => undefined;
+      return sprite;
+    };
+
+    const triadItems: Array<{
+      line: THREE.Line;
+      dir: THREE.Vector3;
+      label: THREE.Sprite;
+    }> = [];
+    const cp0Raw = at(0, 0, 0);
+    const cp0Vec = new THREE.Vector3(cp0Raw[0], cp0Raw[1], cp0Raw[2]);
+    let triadOffsetDir = new THREE.Vector3(0, 0, 0);
+
+    if (showClampFaceLabels && cp0Raw) {
+      const pI = nu > 1 ? at(1, 0, 0) : cp0Raw;
+      const pJ = nv > 1 ? at(0, 1, 0) : cp0Raw;
+      const pK = nw > 1 ? at(0, 0, 1) : cp0Raw;
+      const dirs = [
+        safeNormalize(pI[0] - cp0Raw[0], pI[1] - cp0Raw[1], pI[2] - cp0Raw[2], [1, 0, 0]),
+        safeNormalize(pJ[0] - cp0Raw[0], pJ[1] - cp0Raw[1], pJ[2] - cp0Raw[2], [0, 1, 0]),
+        safeNormalize(pK[0] - cp0Raw[0], pK[1] - cp0Raw[1], pK[2] - cp0Raw[2], [0, 0, 1])
+      ];
+      triadOffsetDir = dirs[0].clone().add(dirs[1]).add(dirs[2]);
+      const letters = ["I", "J", "K"];
+      for (let ax = 0; ax < 3; ax += 1) {
+        const lg = new THREE.BufferGeometry();
+        lg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3));
+        const lm = new THREE.LineBasicMaterial({
+          color: axisHexes[ax],
+          transparent: true,
+          opacity: 0.88,
+          depthTest: false,
+          depthWrite: false
+        });
+        const line = new THREE.Line(lg, lm);
+        line.frustumCulled = false;
+        line.renderOrder = 30;
+        line.raycast = () => undefined;
+        overlay.add(line);
+        const label = makeTriadLabelSprite(letters[ax], axisColors[ax]);
+        overlay.add(label);
+        triadItems.push({ line, dir: dirs[ax], label });
+      }
+    }
+
+    let hoverPill: {
+      sprite: THREE.Sprite;
+      faceCentroid: THREE.Vector3;
+      outwardDir: THREE.Vector3;
+    } | null = null;
+    const haloMeshes: THREE.Mesh[] = [];
+
+    if (hoveredClampFace) {
+      const axisHex = axisHexes[hoveredClampFace.axis];
+      const axisColor = axisColors[hoveredClampFace.axis];
+      const f = hoveredClampFace;
+      const layerSet = new Set(clampedLayerCpIndices0(activeBlock.n_cp, f, f.layers));
+      const quadVerts: number[] = [];
+      const pushQuad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3) => {
+        quadVerts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+        quadVerts.push(a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+      };
+      if (f.axis === 0) {
+        const i = f.side === 0 ? 0 : nu - 1;
+        for (let k = 0; k < nw - 1; k += 1) {
+          for (let j = 0; j < nv - 1; j += 1) {
+            pushQuad(at(i, j, k), at(i, j + 1, k), at(i, j + 1, k + 1), at(i, j, k + 1));
+          }
+        }
+      } else if (f.axis === 1) {
+        const j = f.side === 0 ? 0 : nv - 1;
+        for (let k = 0; k < nw - 1; k += 1) {
+          for (let i = 0; i < nu - 1; i += 1) {
+            pushQuad(at(i, j, k), at(i + 1, j, k), at(i + 1, j, k + 1), at(i, j, k + 1));
+          }
+        }
+      } else {
+        const k = f.side === 0 ? 0 : nw - 1;
+        for (let j = 0; j < nv - 1; j += 1) {
+          for (let i = 0; i < nu - 1; i += 1) {
+            pushQuad(at(i, j, k), at(i + 1, j, k), at(i + 1, j + 1, k), at(i, j + 1, k));
+          }
+        }
+      }
+      if (quadVerts.length > 0) {
+        const qg = new THREE.BufferGeometry();
+        qg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(quadVerts), 3));
+        const qm = new THREE.MeshBasicMaterial({
+          color: axisHex,
+          transparent: true,
+          opacity: 0.22,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        });
+        const qmesh = new THREE.Mesh(qg, qm);
+        qmesh.renderOrder = 22;
+        qmesh.raycast = () => undefined;
+        overlay.add(qmesh);
+      }
+
+      const ringGeo = new THREE.SphereGeometry(1, 10, 10);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: axisHex,
+        transparent: true,
+        opacity: 0.62,
+        depthTest: false,
+        depthWrite: false
+      });
+      for (const idx0 of layerSet) {
+        const p = coords[idx0];
+        if (!p) continue;
+        const m = new THREE.Mesh(ringGeo, ringMat);
+        m.position.set(p[0], p[1], p[2]);
+        m.renderOrder = 31;
+        m.raycast = () => undefined;
+        overlay.add(m);
+        haloMeshes.push(m);
+      }
+
+      // Compute orientation-independent outward pill anchor from face centroid - block centroid.
+      const faceIdxs = clampedLayerCpIndices0(activeBlock.n_cp, f, 1);
+      if (faceIdxs.length > 0) {
+        const fc = new THREE.Vector3();
+        for (const id of faceIdxs) {
+          const p = coords[id];
+          if (p) fc.set(fc.x + p[0], fc.y + p[1], fc.z + p[2]);
+        }
+        fc.divideScalar(faceIdxs.length);
+        const bc = new THREE.Vector3();
+        for (const p of coords) {
+          if (p) bc.set(bc.x + p[0], bc.y + p[1], bc.z + p[2]);
+        }
+        bc.divideScalar(coords.length);
+        const outDir = safeNormalize(
+          fc.x - bc.x,
+          fc.y - bc.y,
+          fc.z - bc.z,
+          [f.axis === 0 ? (f.side === 0 ? -1 : 1) : 0, f.axis === 1 ? (f.side === 0 ? -1 : 1) : 0, f.axis === 2 ? (f.side === 0 ? -1 : 1) : 0]
+        );
+        const pillSprite = makeFacePillSprite(clampFaceLabel(f.axis, f.side), axisColor);
+        overlay.add(pillSprite);
+        hoverPill = { sprite: pillSprite, faceCentroid: fc, outwardDir: outDir };
+      }
+    }
+
+    const updateOverlayScales = () => {
+      const hPx = domElement?.clientHeight || 1;
+      if (triadItems.length > 0) {
+        const wpp = camera ? computeWorldPerPx(camera, cp0Vec, hPx) : 0.002;
+        const shaftLen = Math.max(1e-5, wpp * 30);
+        const oX = cp0Vec.x - 0.22 * shaftLen * triadOffsetDir.x;
+        const oY = cp0Vec.y - 0.22 * shaftLen * triadOffsetDir.y;
+        const oZ = cp0Vec.z - 0.22 * shaftLen * triadOffsetDir.z;
+        const labelOff = shaftLen + Math.max(1e-5, wpp * 10);
+        const labelSize = Math.max(1e-5, wpp * 18);
+        for (const item of triadItems) {
+          const posAttr = item.line.geometry.getAttribute("position") as THREE.BufferAttribute;
+          const arr = posAttr.array as Float32Array;
+          arr[0] = oX;
+          arr[1] = oY;
+          arr[2] = oZ;
+          arr[3] = oX + shaftLen * item.dir.x;
+          arr[4] = oY + shaftLen * item.dir.y;
+          arr[5] = oZ + shaftLen * item.dir.z;
+          posAttr.needsUpdate = true;
+          item.label.position.set(
+            oX + labelOff * item.dir.x,
+            oY + labelOff * item.dir.y,
+            oZ + labelOff * item.dir.z
+          );
+          item.label.scale.set(labelSize, labelSize, 1);
+        }
+      }
+      for (const m of haloMeshes) {
+        const rWorld = camera ? computeWorldPerPx(camera, m.position, hPx) * 10 : 0.01;
+        m.scale.setScalar(Math.max(1e-5, rWorld));
+      }
+      if (hoverPill) {
+        const wpp = camera ? computeWorldPerPx(camera, hoverPill.faceCentroid, hPx) : 0.002;
+        const offset = Math.max(1e-5, wpp * 20);
+        hoverPill.sprite.position.set(
+          hoverPill.faceCentroid.x + offset * hoverPill.outwardDir.x,
+          hoverPill.faceCentroid.y + offset * hoverPill.outwardDir.y,
+          hoverPill.faceCentroid.z + offset * hoverPill.outwardDir.z
+        );
+        hoverPill.sprite.scale.set(Math.max(1e-5, wpp * 44), Math.max(1e-5, wpp * 20), 1);
+      }
+    };
+
+    updateOverlayScales();
+    const prSet = preRenderCallbacksRef.current;
+    if (prSet && (triadItems.length > 0 || haloMeshes.length > 0 || hoverPill !== null)) {
+      prSet.add(updateOverlayScales);
+    }
+
+    return () => {
+      if (prSet) prSet.delete(updateOverlayScales);
+      disposeGroupDeep(overlay);
+    };
+  }, [
+    scene,
+    camera,
+    domElement,
+    visible,
+    activeBlock,
+    activeIs2d,
+    activeLiveCoords,
+    ffdEditMode,
+    showClampFaceLabels,
+    hoveredClampFace,
+    domTheme
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (clampOverlayGroupRef.current && scene) {
+        disposeGroupDeep(clampOverlayGroupRef.current);
+        scene.remove(clampOverlayGroupRef.current);
+        clampOverlayGroupRef.current = null;
+      }
+    };
+  }, [scene]);
 
   return null;
 }

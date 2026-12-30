@@ -2551,6 +2551,7 @@ export function App() {
           activeFfdBlockIndex={state.activeFfdBlockIndex}
           selectedCpIndices={state.selectedCpIndices}
           selectionBoxMode={state.selectionBoxMode}
+          onSelectionBoxModeChange={(mode) => dispatch({ type: "SET_SELECTION_BOX_MODE", mode })}
           show2dFfdIn3d={state.show2dFfdIn3d}
           meridionalSliceThetaDeg={state.meridionalSliceThetaDeg}
           onMeridionalSliceThetaChange={(thetaDeg) =>

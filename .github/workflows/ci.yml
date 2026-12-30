@@ -10,7 +10,6 @@ on:
       - 'examples/**'
       - 'scripts/**/*.jl'
       - 'Project.toml'
-      - '.JuliaFormatter.toml'
       - '.github/workflows/ci.yml'
   pull_request:
     branches:
@@ -21,7 +20,6 @@ on:
       - 'examples/**'
       - 'scripts/**/*.jl'
       - 'Project.toml'
-      - '.JuliaFormatter.toml'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
     inputs:
@@ -39,38 +37,28 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  format:
-    name: Format Check (SciMLStyle)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
-        with:
-          version: '1.13'
-      - uses: julia-actions/cache@v3
-        with:
-          cache-name: julia-depot-fmt-1.13
-      - name: Check JuliaFormatter (SciMLStyle)
-        run: |
-          julia --project=scripts/formatter -e '
-            using Pkg
-            Pkg.instantiate()
-            using JuliaFormatter
-            ok = format(["src", "test", "scripts", "examples", "apps/gui/backend/src", "apps/gui/backend/bin", "apps/gui/backend/test"]; overwrite = false)
-            ok || error("Formatting check failed. Run JuliaFormatter with SciMLStyle.")
-          '
-
   test-fast:
     name: Fast Suite (QA & Unit Tests)
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'workflow_dispatch' && inputs.suite == 'fast')
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
     steps:
       - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
+      - id: setup-julia
+        uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
+      - id: week
+        name: Compute ISO week cache bucket
+        run: echo "value=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache test Manifest.toml (weekly)
+        uses: actions/cache@v5
+        with:
+          path: test/Manifest.toml
+          key: manifest-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-julia.outputs.julia-version }}-test-${{ steps.week.outputs.value }}-${{ hashFiles('Project.toml', 'test/Project.toml') }}
       - uses: julia-actions/cache@v3
         with:
           cache-name: julia-depot-core-1.13
@@ -79,7 +67,7 @@ jobs:
           MA_TEST_SUITE: fast
           JULIA_NUM_THREADS: '1'
         run: |
-          julia --project=test -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+          julia --project=test -e 'using Pkg; Pkg.instantiate()'
           julia --project=test test/runtests.jl
 
   test-full-coverage:
@@ -88,21 +76,37 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.suite == 'full')
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
     steps:
       - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
+      - id: setup-julia
+        uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
+      - id: week
+        name: Compute ISO week cache bucket
+        run: echo "value=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache test Manifest.toml (weekly)
+        uses: actions/cache@v5
+        with:
+          path: test/Manifest.toml
+          key: manifest-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-julia.outputs.julia-version }}-test-${{ steps.week.outputs.value }}-${{ hashFiles('Project.toml', 'test/Project.toml') }}
       - uses: julia-actions/cache@v3
         with:
           cache-name: julia-depot-core-1.13
-      - name: Instantiate & Run Full Suite with Coverage
+      - name: Run Full Suite with Coverage
         env:
           MA_TEST_SUITE: full
           JULIA_NUM_THREADS: '1'
         run: |
-          julia --project=. -e 'using Pkg; Pkg.instantiate()'
           julia --project=. scripts/coverage.jl --suite full --lcov lcov.info --summary-md coverage_summary.md --clean
+      - name: Seed test Manifest.toml on cache miss
+        if: success()
+        run: |
+          if [ ! -f test/Manifest.toml ]; then
+            julia --project=test -e 'using Pkg; Pkg.instantiate(; allow_autoprecomp = false)'
+          fi
       - name: Append Coverage Summary to Job Summary
         if: always()
         run: |

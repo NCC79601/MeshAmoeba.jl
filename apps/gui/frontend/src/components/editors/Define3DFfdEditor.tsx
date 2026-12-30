@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
   Checkbox,
@@ -23,10 +23,12 @@ import {
   EyeOff16Regular,
   LayerDiagonalAddRegular
 } from "@fluentui/react-icons";
+import { api } from "../../api/client";
 import type {
   AppStatePayload,
   Ffd2dPreviewData,
   FFDBlockInfo,
+  FfdCoverageResponse,
   GizmoTransformMode,
   Mag2SurfaceBundle,
   ProjectionMode,
@@ -43,9 +45,12 @@ import type {
 import { formatPatchDisplayName, getPatchVisibility } from "../../state/store";
 import { getPatchKindColor } from "../../theme/cadTheme";
 import { sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { clampMaxLayersForAxis, computeClampedCpStatusMap } from "../../viewport/clampUtils";
+import { classifyAffineBoxVertices } from "../../viewport/coverage";
 import { getPatchColorCss, SceneView } from "../../viewport/SceneView";
 import { FfdHierarchyTree } from "../FfdHierarchyTree";
 import { FloatingMicaCard, FloatingMicaRail, FluentDropdown } from "../FloatingMicaCard";
+import { FluentNumberInput } from "../FluentInputs";
 import { ViewportCommandBar } from "./ViewportCommandBar";
 
 export interface Define3DFfdEditorProps {
@@ -101,7 +106,8 @@ export interface Define3DFfdEditorProps {
 
 const COORD_DEF_OPTIONS = [
   { value: "param_space", label: "Parent Parametric (Curvilinear)" },
-  { value: "physical_additive", label: "World Cartesian (Additive)" }
+  { value: "physical_additive", label: "World Cartesian (Additive)" },
+  { value: "rigid_translate", label: "Rigid Center Follow (Translate)" }
 ];
 
 const BIND_MODE_OPTIONS = [
@@ -230,8 +236,11 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newNcp, setNewNcp] = useState<[number, number, number]>([3, 3, 3]);
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
-  const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newNesting, setNewNesting] = useState<
+    "param_space" | "physical_additive" | "rigid_translate"
+  >("param_space");
   const [newBindPatches, setNewBindPatches] = useState<string[]>([]);
+  const [newBindFreeExt, setNewBindFreeExt] = useState<string[]>([]);
   const [newBindContainer, setNewBindContainer] = useState(false);
 
   // Active block editor state
@@ -243,9 +252,21 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ["0", "0"]
   ]);
   const [editParent, setEditParent] = useState("");
-  const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editNesting, setEditNesting] = useState<
+    "param_space" | "physical_additive" | "rigid_translate"
+  >("param_space");
   const [editBindPatches, setEditBindPatches] = useState<string[]>([]);
+  const [editBindFreeExt, setEditBindFreeExt] = useState<string[]>([]);
   const [editBindContainer, setEditBindContainer] = useState(false);
+  const [hoveredClampFace, setHoveredClampFace] = useState<{
+    axis: 0 | 1 | 2;
+    side: 0 | 1;
+    layers: number;
+  } | null>(null);
+  const [showCoverage, setShowCoverage] = useState(false);
+  const [coverageData, setCoverageData] = useState<FfdCoverageResponse | null>(null);
+  const [coverageStale, setCoverageStale] = useState(false);
+  const coverageReqIdRef = useRef(0);
 
   // Selected baseline CP readout
   const selectedCpIdx =
@@ -302,9 +323,15 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ]);
     setEditParent(activeBlock.parent ?? "");
     setEditNesting(
-      activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
+      activeBlock.nesting_mode === "physical_additive" ||
+        activeBlock.nesting_mode === "rigid_translate"
+        ? activeBlock.nesting_mode
+        : "param_space"
     );
     setEditBindPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
+    setEditBindFreeExt(
+      activeBlock.bind.kind === "patches" ? [...(activeBlock.bind.free_exterior ?? [])] : []
+    );
     setEditBindContainer(activeBlock.bind.kind === "container");
   }, [activeBlock]);
 
@@ -345,10 +372,15 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
     const deformDefaults = targetPatchOptions.filter((o) => o.isDeform).map((o) => o.value);
     const resolvedPatches = newBindPatches.length > 0 ? newBindPatches : deformDefaults;
+    const resolvedFreeExt = newBindFreeExt.filter((p) => resolvedPatches.includes(p));
     const bindPayload =
       newBindContainer || resolvedPatches.length === 0
         ? { kind: "container", targets: [] as string[] }
-        : { kind: "patches", targets: [...resolvedPatches] };
+        : {
+            kind: "patches",
+            targets: [...resolvedPatches],
+            free_exterior: [...resolvedFreeExt]
+          };
     const payload = {
       action: "create_block",
       name: newName.trim(),
@@ -365,20 +397,36 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       setNewName("");
       setNewBindContainer(false);
       setNewBindPatches([]);
+      setNewBindFreeExt([]);
       setCreateOpen(false);
     });
   };
 
   const handleUpdateBlock = () => {
     if (!activeBlock) return;
-    const degs = editDeg.map((d, i) => Math.min(d, Math.min(editNcp[i] - 1, 3)));
-    const parsedClamp = editClamp.map(([lo, hi]) => [
-      clampInt(parseInt(lo, 10), 0, 5),
-      clampInt(parseInt(hi, 10), 0, 5)
-    ]);
+    const isEditRigid = Boolean(editParent) && editNesting === "rigid_translate";
+    const parsedClamp = isEditRigid
+      ? [
+          [0, 0],
+          [0, 0],
+          [0, 0]
+        ]
+      : editClamp.map(([lo, hi], ax) => {
+          const cap = clampMaxLayersForAxis(editNcp[ax]);
+          return [clampInt(parseInt(lo, 10), 0, cap), clampInt(parseInt(hi, 10), 0, cap)];
+        });
+    const degs = editDeg.map((d, i) => {
+      const maxDeg = Math.min(editNcp[i] - 1, 3);
+      const minDegForClamp = Math.min(maxDeg, Math.max(parsedClamp[i][0], parsedClamp[i][1]));
+      return Math.max(minDegForClamp, Math.min(d, maxDeg));
+    });
     const bindPayload = editBindContainer
       ? { kind: "container", targets: [] as string[] }
-      : { kind: "patches", targets: [...editBindPatches] };
+      : {
+          kind: "patches",
+          targets: [...editBindPatches],
+          free_exterior: editBindFreeExt.filter((p) => editBindPatches.includes(p))
+        };
     const payload = {
       action: "update_block",
       block_index: activeBlock.index,
@@ -395,6 +443,171 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     };
     confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
   };
+
+  const parsedEditClamp: Array<[number, number]> = useMemo(
+    () =>
+      Boolean(editParent) && editNesting === "rigid_translate"
+        ? [
+            [0, 0],
+            [0, 0],
+            [0, 0]
+          ]
+        : editClamp.map(([lo, hi], ax) => {
+            const cap = clampMaxLayersForAxis(editNcp[ax]);
+            return [
+              clampInt(parseInt(lo, 10), 0, cap),
+              clampInt(parseInt(hi, 10), 0, cap)
+            ] as [number, number];
+          }),
+    [editClamp, editNcp, editParent, editNesting]
+  );
+
+  const clampCpStatusMap = useMemo(() => {
+    if (!activeBlock || activeBlock.dim !== 3) return undefined;
+    return computeClampedCpStatusMap(
+      activeBlock.n_cp as [number, number, number],
+      parsedEditClamp
+    );
+  }, [activeBlock, parsedEditClamp]);
+
+  const clampAllLayersWarning = useMemo(
+    () =>
+      [0, 1, 2].some((ax) => parsedEditClamp[ax][0] + parsedEditClamp[ax][1] >= editNcp[ax]),
+    [parsedEditClamp, editNcp]
+  );
+
+  const clampDegreeWarning = useMemo(
+    () =>
+      [0, 1, 2].some(
+        (ax) => Math.max(parsedEditClamp[ax][0], parsedEditClamp[ax][1]) > Math.min(3, editNcp[ax] - 1)
+      ),
+    [parsedEditClamp, editNcp]
+  );
+
+  const clientCoveragePreview = useMemo(() => {
+    if (!showCoverage || !activeBlock || activeBlock.dim !== 3 || !surface) return null;
+    if (activeBlock.bind.kind !== "patches") return null;
+    const targetSet = new Set(activeBlock.bind.targets);
+    const zonesMap: Record<number, Uint8Array> = {};
+    let inside = 0;
+    let outsideClamped = 0;
+    let outsideInvalid = 0;
+    const ovf = new Set<string>();
+    const feSet = new Set(editBindFreeExt);
+    for (const z of surface.zones) {
+      const nVerts = z.meta.n_verts || Math.floor(z.positions.length / 3);
+      const mask = new Uint8Array(nVerts);
+      const strictMask = new Uint8Array(nVerts);
+      let anyBound = false;
+      for (const p of z.meta.patches) {
+        if (p.kind === "internal") continue;
+        if (!targetSet.has(p.name) && !targetSet.has(`${z.meta.name}:${p.name}`)) continue;
+        anyBound = true;
+        const isFreeExt = feSet.has(p.name) || feSet.has(`${z.meta.name}:${p.name}`);
+        const isStrict = !isFreeExt;
+        const start = p.tri_start * 3;
+        const end = (p.tri_start + p.tri_count) * 3;
+        for (let i = start; i < end && i < z.indices.length; i += 1) {
+          const vi = z.indices[i];
+          mask[vi] = 1;
+          if (isStrict) strictMask[vi] = 1;
+        }
+      }
+      if (!anyBound) continue;
+      const freeExtMask = new Uint8Array(nVerts);
+      for (let v = 0; v < nVerts; v += 1) {
+        if (mask[v] && !strictMask[v]) freeExtMask[v] = 1;
+      }
+      const res = classifyAffineBoxVertices(
+        activeBlock.cp_coords0 as Vec3[],
+        activeBlock.n_cp as [number, number, number],
+        parsedEditClamp,
+        z.positions,
+        mask,
+        freeExtMask
+      );
+      if (!res) return null;
+      zonesMap[z.meta.zone_index] = res.status;
+      inside += res.counts.inside;
+      outsideClamped += res.counts.outside_clamped;
+      outsideInvalid += res.counts.outside_invalid;
+      for (const f of res.overflowFaces) ovf.add(f);
+    }
+    return {
+      isAffine: true,
+      counts: { inside, outside_clamped: outsideClamped, outside_invalid: outsideInvalid },
+      overflowFaces: Array.from(ovf).sort(),
+      zones: zonesMap
+    };
+  }, [showCoverage, activeBlock, surface, parsedEditClamp, editBindFreeExt]);
+
+  useEffect(() => {
+    if (!showCoverage || !activeBlock || activeBlock.dim !== 3 || activeBlock.bind.kind !== "patches") {
+      setCoverageData(null);
+      setCoverageStale(false);
+      return;
+    }
+    const reqId = coverageReqIdRef.current + 1;
+    coverageReqIdRef.current = reqId;
+    if (!clientCoveragePreview) setCoverageStale(true);
+    const nodeId = props.tabId.startsWith("node:") ? props.tabId.slice(5) : undefined;
+    void api
+      .fetchFfdCoverage(activeBlock.index, nodeId)
+      .then((res) => {
+        if (coverageReqIdRef.current !== reqId) return;
+        setCoverageData(res);
+        setCoverageStale(false);
+      })
+      .catch(() => {
+        if (coverageReqIdRef.current !== reqId) return;
+        setCoverageStale(true);
+      });
+  }, [
+    showCoverage,
+    activeBlock?.index,
+    activeBlock?.cp_coords0,
+    activeBlock?.bind.kind,
+    activeBlock?.bind.targets,
+    activeBlock?.bind.free_exterior,
+    clientCoveragePreview
+  ]);
+
+  const activeCoverageOverlay = useMemo(() => {
+    if (!showCoverage || !activeBlock || activeBlock.bind.kind !== "patches") return null;
+    if (clientCoveragePreview) {
+      return { enabled: true, stale: false, zones: clientCoveragePreview.zones };
+    }
+    if (!coverageData || coverageData.block_name !== activeBlock.name) return null;
+    const zonesMap: Record<number, number[]> = {};
+    for (const z of coverageData.zones) zonesMap[z.zone_index] = z.vertex_status;
+    return { enabled: true, stale: coverageStale, zones: zonesMap };
+  }, [showCoverage, activeBlock, clientCoveragePreview, coverageData, coverageStale]);
+
+  const activeCoverageSummary = useMemo(() => {
+    if (!showCoverage || !activeBlock || activeBlock.bind.kind !== "patches") return null;
+    if (clientCoveragePreview) {
+      return {
+        counts: clientCoveragePreview.counts,
+        overflowFaces: clientCoveragePreview.overflowFaces,
+        isAffine: true,
+        stale: false
+      };
+    }
+    if (!coverageData || coverageData.block_name !== activeBlock.name) {
+      return {
+        counts: { inside: 0, outside_clamped: 0, outside_invalid: 0 },
+        overflowFaces: [] as string[],
+        isAffine: false,
+        stale: true
+      };
+    }
+    return {
+      counts: coverageData.counts,
+      overflowFaces: coverageData.overflow_faces,
+      isAffine: coverageData.is_affine,
+      stale: coverageStale
+    };
+  }, [showCoverage, activeBlock, clientCoveragePreview, coverageData, coverageStale]);
 
   const block3dOptions = useMemo(
     () => blocks3d.map((b) => ({ value: String(b.index), label: `${b.name} (${b.n_cp.join("×")})` })),
@@ -489,6 +702,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         renderMode={props.renderMode}
         showMeasureTool={false}
         showGizmoTool={blocks3d.length > 0}
+        showGizmoFrameToggle={blocks3d.length > 0}
+        selectionBoxMode={props.selectionBoxMode}
+        onSelectionBoxModeChange={props.onSelectionBoxModeChange}
         showFfdToggle={blocks3d.length > 0}
         showFfd={props.showFfd}
         onToolMode={props.onToolMode}
@@ -553,6 +769,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode="baseline"
+          cpStatusMap={clampCpStatusMap}
+          hoveredClampFace={hoveredClampFace}
+          showClampFaceLabels={Boolean(activeBlock && activeBlock.dim === 3)}
+          coverageOverlay={activeCoverageOverlay}
           showFfd={props.showFfd}
           showObstacles={false}
           globalSurfaceMode={props.globalSurfaceMode}
@@ -668,17 +888,27 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           />
                         </div>
                         {newParent && (
-                          <div className="field-row">
-                            <span className="field-label">Coordinate Definition</span>
-                            <FluentDropdown
-                              ariaLabel="Coordinate Definition"
-                              style={{ width: 156 }}
-                              value={newNesting}
-                              options={COORD_DEF_OPTIONS}
-                              onChange={(v) =>
-                                setNewNesting(v as "param_space" | "physical_additive")
-                              }
-                            />
+                          <div className="field-stack" style={{ marginBottom: 2 }}>
+                            <div className="field-row" style={{ marginBottom: 2 }}>
+                              <span className="field-label">Coordinate Definition</span>
+                              <FluentDropdown
+                                ariaLabel="Coordinate Definition"
+                                style={{ width: 156 }}
+                                value={newNesting}
+                                options={COORD_DEF_OPTIONS}
+                                onChange={(v) =>
+                                  setNewNesting(
+                                    v as "param_space" | "physical_additive" | "rigid_translate"
+                                  )
+                                }
+                              />
+                            </div>
+                            {newNesting === "rigid_translate" && (
+                              <span className="hint-text">
+                                Rigid translate blocks cannot clamp faces (use Free ext for
+                                transition patches).
+                              </span>
+                            )}
                           </div>
                         )}
                       </>
@@ -702,29 +932,66 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       <div className="field-stack">
                         <span className="field-label">Deforming Patches</span>
                         <div className="bounds-check-list" style={{ maxHeight: 112 }}>
-                          {targetPatchOptions.map((opt) => (
-                            <Tooltip
-                              key={`ntp-${opt.value}`}
-                              content={
-                                opt.isDeform
-                                  ? `${opt.kind} / ${opt.motion}`
-                                  : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
-                              }
-                              relationship="label"
-                            >
-                              <Checkbox
-                                size="medium"
-                                label={opt.label}
-                                disabled={!opt.isDeform}
-                                checked={newBindPatches.includes(opt.value)}
-                                onChange={(_, d) =>
-                                  setNewBindPatches((prev) =>
-                                    toggleItem(prev, opt.value, Boolean(d.checked))
-                                  )
-                                }
-                              />
-                            </Tooltip>
-                          ))}
+                          {targetPatchOptions.map((opt) => {
+                            const isBound = newBindPatches.includes(opt.value);
+                            const isFreeExt = newBindFreeExt.includes(opt.value);
+                            return (
+                              <div
+                                key={`ntp-${opt.value}`}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 4
+                                }}
+                              >
+                                <Tooltip
+                                  content={
+                                    opt.isDeform
+                                      ? `${opt.kind} / ${opt.motion}`
+                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                                  }
+                                  relationship="label"
+                                >
+                                  <Checkbox
+                                    size="medium"
+                                    label={opt.label}
+                                    disabled={!opt.isDeform}
+                                    checked={isBound}
+                                    onChange={(_, d) => {
+                                      const on = Boolean(d.checked);
+                                      setNewBindPatches((prev) => toggleItem(prev, opt.value, on));
+                                      if (!on) {
+                                        setNewBindFreeExt((prev) =>
+                                          prev.filter((x) => x !== opt.value)
+                                        );
+                                      }
+                                    }}
+                                  />
+                                </Tooltip>
+                                {isBound && (
+                                  <Tooltip
+                                    content="Allow vertices of this patch outside this FFD cage to follow volume IDWarp smoothly"
+                                    relationship="label"
+                                  >
+                                    <ToggleButton
+                                      size="small"
+                                      appearance={isFreeExt ? "primary" : "subtle"}
+                                      style={{ fontSize: 10.5, minHeight: 22, padding: "0 6px" }}
+                                      checked={isFreeExt}
+                                      onClick={() =>
+                                        setNewBindFreeExt((prev) =>
+                                          toggleItem(prev, opt.value, !isFreeExt)
+                                        )
+                                      }
+                                    >
+                                      Free ext
+                                    </ToggleButton>
+                                  </Tooltip>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -765,7 +1032,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             ? "Parametric"
                             : b.nesting_mode === "physical_additive"
                               ? "Additive"
-                              : "Root";
+                              : b.nesting_mode === "rigid_translate"
+                                ? "Rigid"
+                                : "Root";
                         return (
                           <div
                             key={b.index}
@@ -853,47 +1122,170 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         </div>
 
                         <div className="field-stack">
-                          <span className="field-label">Clamped Faces (- / + per axis)</span>
-                          {(["i", "j", "k"] as const).map((label, ax) => (
-                            <div key={label} className="field-row" style={{ marginBottom: 3 }}>
-                              <span className="field-label">Axis {label}</span>
-                              <div className="path-row" style={{ width: 132 }}>
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={0}
-                                  max={5}
-                                  value={editClamp[ax][0]}
-                                  onChange={(e) => {
-                                    const next: [[string, string], [string, string], [string, string]] = [
-                                      [...editClamp[0]] as [string, string],
-                                      [...editClamp[1]] as [string, string],
-                                      [...editClamp[2]] as [string, string]
-                                    ];
-                                    next[ax][0] = e.target.value;
-                                    setEditClamp(next);
-                                  }}
-                                />
-                                <input
-                                  className="cad-input"
-                                  type="number"
-                                  min={0}
-                                  max={5}
-                                  value={editClamp[ax][1]}
-                                  onChange={(e) => {
-                                    const next: [[string, string], [string, string], [string, string]] = [
-                                      [...editClamp[0]] as [string, string],
-                                      [...editClamp[1]] as [string, string],
-                                      [...editClamp[2]] as [string, string]
-                                    ];
-                                    next[ax][1] = e.target.value;
-                                    setEditClamp(next);
-                                  }}
-                                />
-                              </div>
+                          <span className="field-label">Clamped Faces (CP layers)</span>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "46px 1fr 1fr",
+                              gap: 4,
+                              alignItems: "center",
+                              fontSize: 11
+                            }}
+                          >
+                            <span style={{ opacity: 0.7 }}>Axis</span>
+                            <span style={{ opacity: 0.7, textAlign: "center" }}>− Face</span>
+                            <span style={{ opacity: 0.7, textAlign: "center" }}>+ Face</span>
+                            {([
+                              { label: "I", color: "#ef4444", ax: 0 as const },
+                              { label: "J", color: "#22c55e", ax: 1 as const },
+                              { label: "K", color: "#3b82f6", ax: 2 as const }
+                            ]).map(({ label, color, ax }) => {
+                              const maxL = clampMaxLayersForAxis(editNcp[ax]);
+                              return (
+                                <div
+                                  key={label}
+                                  style={{ display: "contents" }}
+                                >
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, fontWeight: 600 }}>
+                                    <span
+                                      style={{
+                                        width: 8,
+                                        height: 8,
+                                        borderRadius: "50%",
+                                        background: color,
+                                        display: "inline-block"
+                                      }}
+                                    />
+                                    {label}
+                                  </span>
+                                  {([0, 1] as const).map((side) => (
+                                    <div
+                                      key={`${label}-${side}`}
+                                      style={{ minWidth: 0 }}
+                                      onMouseEnter={() =>
+                                        setHoveredClampFace({
+                                          axis: ax,
+                                          side,
+                                          layers: parsedEditClamp[ax][side]
+                                        })
+                                      }
+                                      onMouseLeave={() => setHoveredClampFace(null)}
+                                      onFocus={() =>
+                                        setHoveredClampFace({
+                                          axis: ax,
+                                          side,
+                                          layers: parsedEditClamp[ax][side]
+                                        })
+                                      }
+                                      onBlur={() => setHoveredClampFace(null)}
+                                    >
+                                      <SpinButton
+                                        size="small"
+                                        style={{ width: "100%", minWidth: 0 }}
+                                        min={0}
+                                        max={maxL}
+                                        disabled={
+                                          Boolean(editParent) && editNesting === "rigid_translate"
+                                        }
+                                        value={
+                                          Boolean(editParent) && editNesting === "rigid_translate"
+                                            ? 0
+                                            : clampInt(parseInt(editClamp[ax][side], 10), 0, maxL)
+                                        }
+                                        aria-label={`${label}${side === 0 ? "-" : "+"} clamped layers`}
+                                        onChange={(_, d) => {
+                                          const rawVal =
+                                            d.value !== undefined && d.value !== null
+                                              ? d.value
+                                              : parseInt(d.displayValue ?? "0", 10);
+                                          const v = clampInt(rawVal, 0, maxL);
+                                          const next: [[string, string], [string, string], [string, string]] = [
+                                            [...editClamp[0]] as [string, string],
+                                            [...editClamp[1]] as [string, string],
+                                            [...editClamp[2]] as [string, string]
+                                          ];
+                                          next[ax][side] = String(v);
+                                          setEditClamp(next);
+                                          if (v > editDeg[ax] && v <= Math.min(3, editNcp[ax] - 1)) {
+                                            const nextDeg: [number, number, number] = [...editDeg];
+                                            nextDeg[ax] = v;
+                                            setEditDeg(nextDeg);
+                                          }
+                                          setHoveredClampFace({ axis: ax, side, layers: v });
+                                        }}
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <div className="hint-text" style={{ fontSize: 10.5, marginTop: 2 }}>
+                            {Boolean(editParent) && editNesting === "rigid_translate"
+                              ? "Rigid translate blocks cannot clamp faces (use Free ext for transition patches)."
+                              : "0 Free · 1 Zero displacement · 2 Zero displacement & slope"}
+                          </div>
+                          {clampAllLayersWarning && (
+                            <div className="hint-text" style={{ fontSize: 10.5, color: "#dc2626" }}>
+                              Opposing clamps leave zero free CP layers along an axis.
                             </div>
-                          ))}
+                          )}
+                          {clampDegreeWarning && (
+                            <div className="hint-text" style={{ fontSize: 10.5, color: "#d97706" }}>
+                              Clamp count exceeds max allowed degree (min(3, n_cp - 1)).
+                            </div>
+                          )}
                         </div>
+
+                        {activeBlock && activeBlock.bind.kind === "patches" && (
+                          <div className="field-stack" style={{ marginTop: 4 }}>
+                            <div className="field-row" style={{ marginBottom: 2 }}>
+                              <span className="field-label">Coverage Overlay</span>
+                              <ToggleButton
+                                size="small"
+                                checked={showCoverage}
+                                onClick={() => setShowCoverage((v) => !v)}
+                              >
+                                {showCoverage ? "Hide coverage" : "Show coverage"}
+                              </ToggleButton>
+                            </div>
+                            {showCoverage && activeCoverageSummary && (
+                              <div
+                                className="hint-text"
+                                style={{
+                                  fontSize: 10.5,
+                                  lineHeight: 1.35,
+                                  padding: "4px 6px",
+                                  borderRadius: 4,
+                                  background: "var(--colorNeutralBackground3)"
+                                }}
+                              >
+                                Inside: <strong>{activeCoverageSummary.counts.inside}</strong>
+                                {" · "}Cut (valid):{" "}
+                                <strong>{activeCoverageSummary.counts.outside_clamped}</strong>
+                                {" · "}Invalid:{" "}
+                                <strong
+                                  style={{
+                                    color:
+                                      activeCoverageSummary.counts.outside_invalid > 0
+                                        ? "#dc2626"
+                                        : undefined
+                                  }}
+                                >
+                                  {activeCoverageSummary.counts.outside_invalid}
+                                </strong>
+                                {activeCoverageSummary.overflowFaces.length > 0 && (
+                                  <>
+                                    {" "}
+                                    ({activeCoverageSummary.overflowFaces.join(", ")})
+                                  </>
+                                )}
+                                {activeCoverageSummary.stale && " · pending…"}
+                                {!activeCoverageSummary.isAffine && " · curved cage"}
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         <div className="field-row">
                           <span className="field-label">Parent Block</span>
@@ -915,9 +1307,20 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 style={{ width: 156 }}
                                 value={editNesting}
                                 options={COORD_DEF_OPTIONS}
-                                onChange={(v) =>
-                                  setEditNesting(v as "param_space" | "physical_additive")
-                                }
+                                onChange={(v) => {
+                                  const next = v as
+                                    | "param_space"
+                                    | "physical_additive"
+                                    | "rigid_translate";
+                                  setEditNesting(next);
+                                  if (next === "rigid_translate") {
+                                    setEditClamp([
+                                      ["0", "0"],
+                                      ["0", "0"],
+                                      ["0", "0"]
+                                    ]);
+                                  }
+                                }}
                               />
                             </div>
                             {activeBlock.nesting_mode !== editNesting && (
@@ -947,30 +1350,69 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         {!editBindContainer && targetPatchOptions.length > 0 && (
                           <div className="field-stack">
                             <span className="field-label">Deforming Patches</span>
-                            <div className="bounds-check-list" style={{ maxHeight: 112 }}>
-                              {targetPatchOptions.map((opt) => (
-                                <Tooltip
-                                  key={`etp-${opt.value}`}
-                                  content={
-                                    opt.isDeform
-                                      ? `${opt.kind} / ${opt.motion}`
-                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
-                                  }
-                                  relationship="label"
-                                >
-                                  <Checkbox
-                                    size="medium"
-                                    label={opt.label}
-                                    disabled={!opt.isDeform}
-                                    checked={editBindPatches.includes(opt.value)}
-                                    onChange={(_, d) =>
-                                      setEditBindPatches((prev) =>
-                                        toggleItem(prev, opt.value, Boolean(d.checked))
-                                      )
-                                    }
-                                  />
-                                </Tooltip>
-                              ))}
+                            <div className="bounds-check-list" style={{ maxHeight: 128 }}>
+                              {targetPatchOptions.map((opt) => {
+                                const isBound = editBindPatches.includes(opt.value);
+                                const isFreeExt = editBindFreeExt.includes(opt.value);
+                                return (
+                                  <div
+                                    key={`etp-${opt.value}`}
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 4
+                                    }}
+                                  >
+                                    <Tooltip
+                                      content={
+                                        opt.isDeform
+                                          ? `${opt.kind} / ${opt.motion}`
+                                          : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                                      }
+                                      relationship="label"
+                                    >
+                                      <Checkbox
+                                        size="medium"
+                                        label={opt.label}
+                                        disabled={!opt.isDeform}
+                                        checked={isBound}
+                                        onChange={(_, d) => {
+                                          const on = Boolean(d.checked);
+                                          setEditBindPatches((prev) =>
+                                            toggleItem(prev, opt.value, on)
+                                          );
+                                          if (!on) {
+                                            setEditBindFreeExt((prev) =>
+                                              prev.filter((x) => x !== opt.value)
+                                            );
+                                          }
+                                        }}
+                                      />
+                                    </Tooltip>
+                                    {isBound && (
+                                      <Tooltip
+                                        content="Allow vertices of this patch outside this FFD cage to follow volume IDWarp smoothly"
+                                        relationship="label"
+                                      >
+                                        <ToggleButton
+                                          size="small"
+                                          appearance={isFreeExt ? "primary" : "subtle"}
+                                          style={{ fontSize: 10.5, minHeight: 22, padding: "0 6px" }}
+                                          checked={isFreeExt}
+                                          onClick={() =>
+                                            setEditBindFreeExt((prev) =>
+                                              toggleItem(prev, opt.value, !isFreeExt)
+                                            )
+                                          }
+                                        >
+                                          Free ext
+                                        </ToggleButton>
+                                      </Tooltip>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         )}
@@ -1044,10 +1486,17 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 const degs = editDeg.map((d, i) =>
                                   Math.min(d, Math.min(editNcp[i] - 1, 3))
                                 );
-                                const parsedClamp = editClamp.map(([lo, hi]) => [
-                                  clampInt(parseInt(lo, 10), 0, 5),
-                                  clampInt(parseInt(hi, 10), 0, 5)
-                                ]);
+                                const parsedClamp =
+                                  Boolean(editParent) && editNesting === "rigid_translate"
+                                    ? [
+                                        [0, 0],
+                                        [0, 0],
+                                        [0, 0]
+                                      ]
+                                    : editClamp.map(([lo, hi]) => [
+                                        clampInt(parseInt(lo, 10), 0, 5),
+                                        clampInt(parseInt(hi, 10), 0, 5)
+                                      ]);
                                 const payload = {
                                   action: "reinit_block",
                                   block_index: activeBlock.index,
@@ -1058,7 +1507,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   nesting_mode: editParent ? editNesting : "root",
                                   bind: editBindContainer
                                     ? { kind: "container", targets: [] as string[] }
-                                    : { kind: "patches", targets: [...editBindPatches] }
+                                    : {
+                                        kind: "patches",
+                                        targets: [...editBindPatches],
+                                        free_exterior: editBindFreeExt.filter((p) =>
+                                          editBindPatches.includes(p)
+                                        )
+                                      }
                                 };
                                 confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
                               }}
@@ -1142,7 +1597,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
               </div>
 
               <div className="field-row" style={{ marginBottom: 8 }}>
-                <span className="field-label">Scale Box Frame</span>
+                <span className="field-label">Gizmo Frame</span>
                 <div
                   style={{
                     display: "inline-flex",
@@ -1183,14 +1638,12 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                     {(["X", "Y", "Z"] as const).map((ax, i) => (
                       <div key={ax} className="vec3-cell">
                         <span className="vec3-axis">{ax}</span>
-                        <input
-                          className="cad-input"
-                          type="number"
-                          step="0.01"
-                          value={cpDraft[i]}
-                          onChange={(e) => {
+                        <FluentNumberInput
+                          ariaLabel={`CP ${ax}`}
+                          value={parseFloat(cpDraft[i]) || 0}
+                          onChange={(v) => {
                             const next: [string, string, string] = [...cpDraft];
-                            next[i] = e.target.value;
+                            next[i] = String(v);
                             setCpDraft(next);
                           }}
                         />

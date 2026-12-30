@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   Button,
   Menu,
@@ -59,6 +60,48 @@ export interface MenuBarProps {
 const CHECK_PLACEHOLDER = <span style={{ display: "inline-block", width: 16 }} />;
 
 export function MenuBar(props: MenuBarProps) {
+  const [navInputMode, setNavInputMode] = useState<"mouse" | "trackpad">(() => {
+    try {
+      const saved = window.localStorage.getItem("mesh_amoeba_nav_input");
+      if (saved === "mouse" || saved === "trackpad") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "mouse";
+  });
+  const [gridPlane, setGridPlane] = useState<"xy" | "xz" | "yz" | "off">(() => {
+    try {
+      const saved = window.localStorage.getItem("mesh_amoeba_grid_plane");
+      if (saved === "xy" || saved === "xz" || saved === "yz" || saved === "off") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "xz";
+  });
+
+  useEffect(() => {
+    const onViewportCmd = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ type?: string; mode?: string; plane?: string }>).detail;
+      if (!detail) return;
+      if (
+        detail.type === "set_nav_input" &&
+        (detail.mode === "mouse" || detail.mode === "trackpad")
+      ) {
+        setNavInputMode(detail.mode);
+      } else if (
+        detail.type === "set_grid_plane" &&
+        (detail.plane === "xy" ||
+          detail.plane === "xz" ||
+          detail.plane === "yz" ||
+          detail.plane === "off")
+      ) {
+        setGridPlane(detail.plane);
+      }
+    };
+    window.addEventListener("mesh-amoeba-viewport-cmd", onViewportCmd);
+    return () => window.removeEventListener("mesh-amoeba-viewport-cmd", onViewportCmd);
+  }, []);
+
   return (
     <header className="menubar">
       <div className="menu-left">
@@ -185,6 +228,62 @@ export function MenuBar(props: MenuBarProps) {
               >
                 Show Reference Grid
               </MenuItem>
+              <Menu>
+                <MenuTrigger disableButtonEnhancement>
+                  <MenuItem icon={CHECK_PLACEHOLDER}>Reference Grid Plane</MenuItem>
+                </MenuTrigger>
+                <MenuPopover className="acrylic-popover">
+                  <MenuList>
+                    {(["xy", "xz", "yz", "off"] as const).map((gp) => (
+                      <MenuItem
+                        key={gp}
+                        icon={gridPlane === gp ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
+                        onClick={() =>
+                          window.dispatchEvent(
+                            new CustomEvent("mesh-amoeba-viewport-cmd", {
+                              detail: { type: "set_grid_plane", plane: gp }
+                            })
+                          )
+                        }
+                      >
+                        {gp === "xy"
+                          ? "XY Plane (+Z up)"
+                          : gp === "xz"
+                            ? "XZ Plane (+Y up)"
+                            : gp === "yz"
+                              ? "YZ Plane (+X up)"
+                              : "Off"}
+                      </MenuItem>
+                    ))}
+                  </MenuList>
+                </MenuPopover>
+              </Menu>
+              <Menu>
+                <MenuTrigger disableButtonEnhancement>
+                  <MenuItem icon={CHECK_PLACEHOLDER}>Navigation Input</MenuItem>
+                </MenuTrigger>
+                <MenuPopover className="acrylic-popover">
+                  <MenuList>
+                    {(["mouse", "trackpad"] as const).map((mode) => (
+                      <MenuItem
+                        key={mode}
+                        icon={navInputMode === mode ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
+                        onClick={() =>
+                          window.dispatchEvent(
+                            new CustomEvent("mesh-amoeba-viewport-cmd", {
+                              detail: { type: "set_nav_input", mode }
+                            })
+                          )
+                        }
+                      >
+                        {mode === "mouse"
+                          ? "Mouse (Wheel: Zoom)"
+                          : "Trackpad (2-Finger: Pan, Pinch: Zoom)"}
+                      </MenuItem>
+                    ))}
+                  </MenuList>
+                </MenuPopover>
+              </Menu>
               <MenuItem
                 icon={props.showAxes ? <Checkmark16Regular /> : CHECK_PLACEHOLDER}
                 onClick={props.onToggleShowAxes}

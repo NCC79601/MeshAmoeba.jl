@@ -9,6 +9,7 @@ import {
 } from "@fluentui/react-icons";
 import type { AppStatePayload, DesignVarItem, SelectionItem, Vec3 } from "../api/types";
 import { FluentDropdown } from "./FloatingMicaCard";
+import { finiteOr, FluentNumberInput, FluentTextInput } from "./FluentInputs";
 
 export interface DesignVarEditorProps {
   app: AppStatePayload;
@@ -268,12 +269,12 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
           {!editingName && (
             <div className="field-row">
               <span className="field-label">Name</span>
-              <input
-                className="cad-input"
+              <FluentTextInput
+                ariaLabel="Design Variable Name"
                 style={{ width: 152 }}
                 placeholder="Auto (e.g. dv_1)"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={setName}
               />
             </div>
           )}
@@ -290,11 +291,11 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
           <div className="field-row">
             <span className="field-label">Target CPs</span>
             <div style={{ display: "flex", gap: 4, width: 152 }}>
-              <input
-                className="cad-input"
+              <FluentTextInput
+                ariaLabel="Target Control Points"
                 placeholder="1, 2, 3, 4"
                 value={targets}
-                onChange={(e) => setTargets(e.target.value)}
+                onChange={setTargets}
               />
               {selectedCpIndices.length > 0 && (
                 <Button
@@ -342,14 +343,12 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.01"
-                      value={origin[i]}
-                      onChange={(e) => {
+                    <FluentNumberInput
+                      ariaLabel={`Origin ${lbl}`}
+                      value={parseFloat(origin[i]) || 0}
+                      onChange={(v) => {
                         const next = [...origin] as [string, string, string];
-                        next[i] = e.target.value;
+                        next[i] = String(v);
                         setOrigin(next);
                       }}
                     />
@@ -367,14 +366,12 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.1"
-                      value={axis[i]}
-                      onChange={(e) => {
+                    <FluentNumberInput
+                      ariaLabel={`Axis ${lbl}`}
+                      value={parseFloat(axis[i]) || 0}
+                      onChange={(v) => {
                         const next = [...axis] as [string, string, string];
-                        next[i] = e.target.value;
+                        next[i] = String(v);
                         setAxis(next);
                       }}
                     />
@@ -390,14 +387,12 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
                 {(["X", "Y", "Z"] as const).map((lbl, i) => (
                   <div key={lbl} className="vec3-cell">
                     <span className="vec3-axis">{lbl}</span>
-                    <input
-                      className="cad-input"
-                      type="number"
-                      step="0.1"
-                      value={scaleMask[i]}
-                      onChange={(e) => {
+                    <FluentNumberInput
+                      ariaLabel={`Scale mask ${lbl}`}
+                      value={parseFloat(scaleMask[i]) || 0}
+                      onChange={(v) => {
                         const next = [...scaleMask] as [string, string, string];
-                        next[i] = e.target.value;
+                        next[i] = String(v);
                         setScaleMask(next);
                       }}
                     />
@@ -408,31 +403,25 @@ export function DesignVarEditor(props: DesignVarEditorProps) {
           )}
           <div className="field-row">
             <span className="field-label">Scale</span>
-            <input
-              className="cad-input"
+            <FluentNumberInput
+              ariaLabel="Scale"
               style={{ width: 145 }}
-              type="number"
-              step="0.01"
-              value={scale}
-              onChange={(e) => setScale(e.target.value)}
+              value={finiteOr(scale, 1)}
+              onChange={(v) => setScale(String(v))}
             />
           </div>
           <div className="field-row">
             <span className="field-label">Bounds [lo, hi]</span>
             <div style={{ display: "flex", gap: 4, width: 145 }}>
-              <input
-                className="cad-input"
-                type="number"
-                step="0.1"
-                value={lo}
-                onChange={(e) => setLo(e.target.value)}
+              <FluentNumberInput
+                ariaLabel="Lower bound"
+                value={parseFloat(lo) || 0}
+                onChange={(v) => setLo(String(v))}
               />
-              <input
-                className="cad-input"
-                type="number"
-                step="0.1"
-                value={hi}
-                onChange={(e) => setHi(e.target.value)}
+              <FluentNumberInput
+                ariaLabel="Upper bound"
+                value={parseFloat(hi) || 0}
+                onChange={(v) => setHi(String(v))}
               />
             </div>
           </div>

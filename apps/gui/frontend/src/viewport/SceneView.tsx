@@ -321,6 +321,12 @@ function extractZoneFeatureEdgePairs(zone: Mag2ZoneForEdges): number[] {
   return sharedPairs;
 }
 
+import {
+  buildCreaseSplitGeometry,
+  DEFAULT_CREASE_ANGLE_DEG,
+  syncCreaseSplitPositions
+} from "./creaseNormals";
+
 interface PatchEntry {
   zoneIndex: number;
   patchName: string;
@@ -333,31 +339,7 @@ interface PatchEntry {
   edgeObject: THREE.LineSegments | THREE.Mesh;
   edgeGeometry: THREE.BufferGeometry | null; // null when shared directly with mesh geometry
   geometry: THREE.BufferGeometry;
-}
-
-export function classifyWheelGesture(
-  ev: {
-    ctrlKey: boolean;
-    shiftKey: boolean;
-    deltaMode: number;
-    deltaX: number;
-    deltaY: number;
-  },
-  inTrackpadInertia = false
-): "zoom" | "orbit" | "pan" {
-  if (ev.ctrlKey || ev.deltaMode !== 0) {
-    return "zoom";
-  }
-  const isMouseWheelTick =
-    !inTrackpadInertia &&
-    ev.deltaX === 0 &&
-    Number.isInteger(ev.deltaY) &&
-    Math.abs(ev.deltaY) >= 100 &&
-    Math.abs(ev.deltaY) % 120 === 0;
-  if (isMouseWheelTick) {
-    return "zoom";
-  }
-  return ev.shiftKey ? "pan" : "orbit";
+  srcVertMap: Uint32Array;
 }
 
 function buildPitchMatrices(
@@ -445,13 +427,20 @@ export function SceneView(props: SceneViewProps) {
     isCurvilinearParamSpace = false,
     selectedCpIndices,
     gizmoTransformMode = "translate",
-    selectionBoxMode = "local",
+    selectionBoxMode = "aabb",
     show2dFfdIn3d = false,
     ffd2dPreviews,
     brushSelect = true,
     layerEditMode = "none",
     onInsertLayer,
     onDeleteLayer,
+    hoveredClampFace = null,
+    showClampFaceLabels = false,
+    coverageOverlay = null,
+    gridPlane,
+    navInputMode,
+    onFitVisibleTrigger = 0,
+    onHomeViewTrigger = 0,
     tabKey,
     initialCamera,
     onCameraChange,
@@ -519,10 +508,41 @@ export function SceneView(props: SceneViewProps) {
   const sliceGroupRef = useRef<THREE.Group | null>(null);
   const negativeCellsGroupRef = useRef<THREE.Group | null>(null);
   const periodicGhostGroupRef = useRef<THREE.Group | null>(null);
+  const coverageGroupRef = useRef<THREE.Group | null>(null);
+  const pivotMarkerRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
+  const zoomToBoxActiveRef = useRef<boolean>(false);
+  const [navMenu, setNavMenu] = useState<{
+    x: number;
+    y: number;
+    hitPoint: Vec3 | null;
+  } | null>(null);
+  const [gridPlanePref, setGridPlanePref] = useState<"xy" | "xz" | "yz" | "off">(() => {
+    try {
+      const saved = window.localStorage.getItem("mesh_amoeba_grid_plane");
+      if (saved === "xy" || saved === "xz" || saved === "yz" || saved === "off") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "xz";
+  });
+  const [navInputPref, setNavInputPref] = useState<"mouse" | "trackpad">(() => {
+    try {
+      const saved = window.localStorage.getItem("mesh_amoeba_nav_input");
+      if (saved === "mouse" || saved === "trackpad") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "mouse";
+  });
+  const effectiveGridPlane = gridPlane ?? gridPlanePref;
+  const effectiveNavInput = navInputMode ?? navInputPref;
+  const lastFitVisibleTriggerRef = useRef<number>(onFitVisibleTrigger);
+  const lastHomeTriggerRef = useRef<number>(onHomeViewTrigger);
   const axesRef = useRef<THREE.Group | null>(null);
   const pickMarkerRef = useRef<THREE.Mesh | null>(null);
   const patchEntriesRef = useRef<PatchEntry[]>([]);
+  const zonePosAttrsRef = useRef<Map<number, THREE.BufferAttribute>>(new Map());
   const baseBoxRef = useRef<THREE.Box3>(new THREE.Box3());
   const hasMovingRef = useRef<boolean>(false);
   const lastFitKeyRef = useRef<number>(-1);
@@ -605,8 +625,9 @@ export function SceneView(props: SceneViewProps) {
     el.appendChild(renderer.domElement);
 
     const controls = new CadTrackballControls(initialCam, renderer.domElement);
-    // Standard CAD bindings: scroll/pinch zooms, left-drag tumbles freely (quaternion), right/middle-drag pans.
+    // UI-4: LMB orbit around pivot/hit, RMB drag or Alt+LMB dolly, MMB/Shift+LMB/2-finger Pan, wheel zoom-to-cursor.
     controls.enableZoom = true;
+    controls.navInputMode = effectiveNavInput;
 
     const onControlsStart = () => {
       cameraAnimRef.current = null;
@@ -666,6 +687,26 @@ export function SceneView(props: SceneViewProps) {
     negativeCellsGroup.name = "negative_cells_group";
     const periodicGhostGroup = new THREE.Group();
     periodicGhostGroup.name = "periodic_ghost_group";
+    const coverageGroup = new THREE.Group();
+    coverageGroup.name = "ffd_coverage_overlay_group";
+    const pivotMarker = new THREE.Group();
+    pivotMarker.name = "orbit_pivot_marker";
+    const pmGeo = new THREE.BufferGeometry();
+    pmGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(
+        new Float32Array([
+          -1, 0, 0, 1, 0, 0,
+          0, -1, 0, 0, 1, 0,
+          0, 0, -1, 0, 0, 1
+        ]),
+        3
+      )
+    );
+    const pmMat = new THREE.LineBasicMaterial({ color: 0x06b6d4, depthTest: false, depthWrite: false });
+    pivotMarker.add(new THREE.LineSegments(pmGeo, pmMat));
+    pivotMarker.visible = false;
+    pivotMarker.renderOrder = 33;
     scene.add(
       surfaceGroup,
       obstacleGroup,
@@ -676,7 +717,9 @@ export function SceneView(props: SceneViewProps) {
       measureGroup,
       sliceGroup,
       negativeCellsGroup,
-      periodicGhostGroup
+      periodicGhostGroup,
+      coverageGroup,
+      pivotMarker
     );
     surfaceGroupRef.current = surfaceGroup;
     obstacleGroupRef.current = obstacleGroup;
@@ -688,6 +731,8 @@ export function SceneView(props: SceneViewProps) {
     sliceGroupRef.current = sliceGroup;
     negativeCellsGroupRef.current = negativeCellsGroup;
     periodicGhostGroupRef.current = periodicGhostGroup;
+    coverageGroupRef.current = coverageGroup;
+    pivotMarkerRef.current = pivotMarker;
 
     // Unit sphere scaled each frame for constant screen-pixel marker size.
     const markerGeo = new THREE.SphereGeometry(1, 14, 12);
@@ -812,6 +857,24 @@ export function SceneView(props: SceneViewProps) {
       return entries;
     };
 
+    // UI-4: Per-drag BVH surface pivot query (falls back to controls.target, never world origin).
+    controls.pickPivot = (clientX: number, clientY: number) => {
+      const entries = patchEntriesRef.current.filter(
+        (e) => (e.mesh.visible || e.edgeObject.visible) && e.pickable
+      );
+      if (entries.length === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, activeCameraRef.current ?? initialCam);
+      for (const e of entries) e.geometry.boundsTree?.refit?.();
+      const hits = raycaster.intersectObjects(
+        entries.map((e) => e.mesh),
+        false
+      );
+      return hits.length > 0 ? hits[0].point.clone() : null;
+    };
+
     const openContextMenuAt = (ev: PointerEvent) => {
       if (!onContextRef.current) return;
       toPointerNdc(ev);
@@ -879,10 +942,22 @@ export function SceneView(props: SceneViewProps) {
     };
 
     const onPointerDown = (ev: PointerEvent) => {
+      setNavMenu(null);
       if (ev.button === 2) {
         rightDownX = ev.clientX;
         rightDownY = ev.clientY;
         rightDownValid = true;
+        return;
+      }
+      if (ev.button === 0 && zoomToBoxActiveRef.current) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        leftDownX = ev.clientX;
+        leftDownY = ev.clientY;
+        leftDownLocalX = ev.clientX - rect.left;
+        leftDownLocalY = ev.clientY - rect.top;
+        leftDownValid = true;
+        marqueeActive = true;
+        controls.enabled = false;
         return;
       }
       if (ev.button === 0) {
@@ -1054,8 +1129,19 @@ export function SceneView(props: SceneViewProps) {
         }
         return;
       }
-      if (toolModeRef.current !== "select") return;
+      if (toolModeRef.current !== "select" && !zoomToBoxActiveRef.current) return;
       if (Math.hypot(ev.clientX - leftDownX, ev.clientY - leftDownY) < 5) return;
+      if (zoomToBoxActiveRef.current) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        marqueeActive = true;
+        setMarquee({
+          x1: leftDownLocalX,
+          y1: leftDownLocalY,
+          x2: ev.clientX - rect.left,
+          y2: ev.clientY - rect.top
+        });
+        return;
+      }
       if (brushSelectRef.current) {
         if (!brushActive) {
           brushActive = true;
@@ -1092,11 +1178,60 @@ export function SceneView(props: SceneViewProps) {
     };
 
     const onWindowPointerUp = (ev: PointerEvent) => {
-      // macOS right-drag pan fires contextmenu on mouseup; trigger custom menu ONLY on short right-click.
+      // macOS right-drag dolly fires contextmenu on mouseup; trigger custom menu ONLY on short right-click.
       if (ev.button === 2 && rightDownValid) {
         rightDownValid = false;
-        if (Math.hypot(ev.clientX - rightDownX, ev.clientY - rightDownY) < 4) {
-          openContextMenuAt(ev);
+        if (controls.getLastMaxExcursion() < 4 && Math.hypot(ev.clientX - rightDownX, ev.clientY - rightDownY) < 4) {
+          const hitPt = controls.pickPivot?.(ev.clientX, ev.clientY) ?? null;
+          if (!onContextRef.current) {
+            setNavMenu({
+              x: ev.clientX,
+              y: ev.clientY,
+              hitPoint: hitPt ? [hitPt.x, hitPt.y, hitPt.z] : null
+            });
+          } else {
+            openContextMenuAt(ev);
+          }
+        }
+        return;
+      }
+      if (ev.button === 0 && leftDownValid && zoomToBoxActiveRef.current) {
+        leftDownValid = false;
+        marqueeActive = false;
+        zoomToBoxActiveRef.current = false;
+        controls.enabled = true;
+        const rect = renderer.domElement.getBoundingClientRect();
+        const curX = ev.clientX - rect.left;
+        const curY = ev.clientY - rect.top;
+        setMarquee(null);
+        if (Math.hypot(curX - leftDownLocalX, curY - leftDownLocalY) >= 8) {
+          const cx = (leftDownLocalX + curX) * 0.5;
+          const cy = (leftDownLocalY + curY) * 0.5;
+          const boxFrac = Math.max(
+            0.08,
+            Math.max(Math.abs(curX - leftDownLocalX) / rect.width, Math.abs(curY - leftDownLocalY) / rect.height)
+          );
+          const cam = activeCameraRef.current ?? initialCam;
+          const ndcX = (cx / rect.width) * 2 - 1;
+          const ndcY = -(cy / rect.height) * 2 + 1;
+          const dist = Math.max(1e-3, cam.position.distanceTo(controls.target));
+          const ray = new THREE.Raycaster();
+          ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), cam);
+          const newTarget = ray.ray.origin.clone().addScaledVector(ray.ray.direction, dist);
+          const shift = newTarget.clone().sub(controls.target);
+          controls.target.copy(newTarget);
+          cam.position.add(shift);
+          if ((cam as THREE.PerspectiveCamera).isPerspectiveCamera) {
+            const off = cam.position.clone().sub(controls.target);
+            off.multiplyScalar(boxFrac);
+            cam.position.copy(controls.target).add(off);
+          } else {
+            const oCam = cam as THREE.OrthographicCamera;
+            oCam.zoom = Math.max(0.01, Math.min(500, oCam.zoom / boxFrac));
+            oCam.updateProjectionMatrix();
+          }
+          cam.updateMatrixWorld();
+          controls.update();
         }
         return;
       }
@@ -1436,21 +1571,30 @@ export function SceneView(props: SceneViewProps) {
       oldGrid.geometry.dispose();
       (Array.isArray(oldGrid.material) ? oldGrid.material : [oldGrid.material]).forEach((m) => m.dispose());
     }
+    const radius = baseBoxRef.current.isEmpty()
+      ? 2
+      : Math.max(0.25, baseBoxRef.current.getSize(new THREE.Vector3()).length() * 0.9);
+    const gridSize = Math.pow(10, Math.ceil(Math.log10(radius * 2.2)));
     const nextGrid = new THREE.GridHelper(
-      4,
-      16,
+      gridSize,
+      20,
       theme === "light" ? 0xcbd3df : 0x2e3542,
       theme === "light" ? 0xdce2ea : 0x222833
     );
+    if (effectiveGridPlane === "xy") {
+      nextGrid.rotation.x = Math.PI * 0.5;
+    } else if (effectiveGridPlane === "yz") {
+      nextGrid.rotation.z = Math.PI * 0.5;
+    }
     nextGrid.renderOrder = 0;
     (Array.isArray(nextGrid.material) ? nextGrid.material : [nextGrid.material]).forEach((m) => {
       m.depthWrite = false;
     });
-    nextGrid.visible = showGrid;
+    nextGrid.visible = showGrid && effectiveGridPlane !== "off";
     threeCtx.scene.add(nextGrid);
     gridRef.current = nextGrid;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, threeCtx]);
+  }, [theme, threeCtx, effectiveGridPlane, surface]);
 
   const animateToView = (direction: Vec3, upHint?: Vec3) => {
     if (!threeCtx) return;
@@ -1486,19 +1630,52 @@ export function SceneView(props: SceneViewProps) {
     };
   };
 
-  const fitCamera = () => {
-    if (!threeCtx || baseBoxRef.current.isEmpty()) return;
+  const computeVisibleLiveBox = (): THREE.Box3 => {
+    const box = new THREE.Box3();
+    const v = new THREE.Vector3();
+    for (const entry of patchEntriesRef.current) {
+      if (!entry.mesh.visible && !entry.edgeObject.visible) continue;
+      const posAttr = entry.geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+      const idxAttr = entry.geometry.getIndex();
+      if (!posAttr || !idxAttr) continue;
+      const arr = posAttr.array as Float32Array;
+      const idx = idxAttr.array;
+      for (let i = 0; i < idx.length; i += 1) {
+        const vi = idx[i] * 3;
+        v.set(arr[vi], arr[vi + 1], arr[vi + 2]);
+        box.expandByPoint(v);
+      }
+    }
+    return box.isEmpty() ? baseBoxRef.current.clone() : box;
+  };
+
+  const applyCameraBoxFit = (box: THREE.Box3, resetOrientation: boolean) => {
+    if (!threeCtx || box.isEmpty()) return;
     cameraAnimRef.current = null;
     const center = new THREE.Vector3();
     const size = new THREE.Vector3();
-    baseBoxRef.current.getCenter(center);
-    baseBoxRef.current.getSize(size);
+    box.getCenter(center);
+    box.getSize(size);
     const radius = Math.max(1e-3, size.length() * 0.5);
     const dist = radius * 2.5;
+    const cam = activeCameraRef.current ?? threeCtx.perspCamera;
+    const dir = resetOrientation
+      ? new THREE.Vector3(0.75, 0.6, 0.85).normalize()
+      : cam.position.clone().sub(threeCtx.controls.target).lengthSq() > 1e-12
+        ? cam.position.clone().sub(threeCtx.controls.target).normalize()
+        : new THREE.Vector3(0.75, 0.6, 0.85).normalize();
     threeCtx.controls.target.copy(center);
-    threeCtx.perspCamera.up.set(0, 1, 0);
-    threeCtx.orthoCamera.up.set(0, 1, 0);
-    threeCtx.perspCamera.position.set(center.x + dist * 0.75, center.y + dist * 0.6, center.z + dist * 0.85);
+    if (resetOrientation) {
+      const canonUp =
+        effectiveGridPlane === "xy"
+          ? new THREE.Vector3(0, 0, 1)
+          : effectiveGridPlane === "yz"
+            ? new THREE.Vector3(1, 0, 0)
+            : new THREE.Vector3(0, 1, 0);
+      threeCtx.perspCamera.up.copy(canonUp);
+      threeCtx.orthoCamera.up.copy(canonUp);
+    }
+    threeCtx.perspCamera.position.copy(center).addScaledVector(dir, dist);
     const { near, far } = computeAdaptiveClipPlanes(dist, dist, radius);
     threeCtx.perspCamera.near = near;
     threeCtx.perspCamera.far = far;
@@ -1519,6 +1696,14 @@ export function SceneView(props: SceneViewProps) {
     onFitCamera?.();
   };
 
+  const fitCamera = () => {
+    applyCameraBoxFit(computeVisibleLiveBox(), true);
+  };
+
+  const fitVisibleCamera = () => {
+    applyCameraBoxFit(computeVisibleLiveBox(), false);
+  };
+
   // Build role-colored surface patch meshes, true unsplit quad/tri edge overlays & BVH trees on MAG2 reload.
   useEffect(() => {
     const group = surfaceGroupRef.current;
@@ -1532,22 +1717,28 @@ export function SceneView(props: SceneViewProps) {
       hasMovingRef.current = hasMoving;
       const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
       const nextEntries: PatchEntry[] = [];
+      const nextZonePosAttrs = new Map<number, THREE.BufferAttribute>();
       let globalPatchIdx = 0;
       for (const zone of surface.zones) {
         const hasTrueEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
+        // One unsplit position buffer per zone keeps Wireframe / Surface+Edges aligned with edgeIndices.
+        const zonePosAttr = new THREE.BufferAttribute(zone.positions.slice(), 3);
+        nextZonePosAttrs.set(zone.meta.zone_index, zonePosAttr);
         for (const patch of zone.meta.patches) {
           const patchIdx = globalPatchIdx;
           globalPatchIdx += 1;
-          const posAttr = new THREE.BufferAttribute(zone.positions.slice(), 3);
           const subIdx = zone.indices.slice(patch.tri_start * 3, (patch.tri_start + patch.tri_count) * 3);
+          const split = buildCreaseSplitGeometry(zone.positions, subIdx, DEFAULT_CREASE_ANGLE_DEG);
+          const posAttr = new THREE.BufferAttribute(split.positions, 3);
           const geo = new THREE.BufferGeometry();
           geo.setAttribute("position", posAttr);
-          geo.setIndex(new THREE.BufferAttribute(subIdx, 1));
+          geo.setIndex(new THREE.BufferAttribute(split.indices, 1));
           geo.computeVertexNormals();
+          // UI-2: Compute bbox strictly over this patch's compact vertex buffer.
           geo.computeBoundingBox();
           geo.computeBoundingSphere();
           geo.computeBoundsTree?.();
-          if (geo.boundingBox) baseBoxRef.current.union(geo.boundingBox);
+          if (geo.boundingBox && !geo.boundingBox.isEmpty()) baseBoxRef.current.union(geo.boundingBox);
 
           const roleColor = patchKindColorHex(patch.kind, patch.motion, theme);
           const mat = new THREE.MeshStandardMaterial({
@@ -1570,9 +1761,9 @@ export function SceneView(props: SceneViewProps) {
             patch.edge_count > 0 &&
             (patch.edge_start + patch.edge_count) * 2 <= zone.edgeIndices.length
           ) {
-            // Share the exact position BufferAttribute so MAG1 updates deform edges automatically.
+            // Share the unsplit per-zone BufferAttribute so edgeIndices stay valid across MAG1 updates.
             edgeGeometry = new THREE.BufferGeometry();
-            edgeGeometry.setAttribute("position", posAttr);
+            edgeGeometry.setAttribute("position", zonePosAttr);
             const subEdges = zone.edgeIndices.slice(
               patch.edge_start * 2,
               (patch.edge_start + patch.edge_count) * 2
@@ -1613,10 +1804,12 @@ export function SceneView(props: SceneViewProps) {
             mesh,
             edgeObject,
             edgeGeometry,
-            geometry: geo
+            geometry: geo,
+            srcVertMap: split.srcVertMap
           });
         }
       }
+      zonePosAttrsRef.current = nextZonePosAttrs;
       patchEntriesRef.current = nextEntries;
     }
 
@@ -1631,6 +1824,7 @@ export function SceneView(props: SceneViewProps) {
         group.remove(entry.edgeObject);
       }
       patchEntriesRef.current = [];
+      zonePosAttrsRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
@@ -1710,9 +1904,203 @@ export function SceneView(props: SceneViewProps) {
 
   // Bind reference grid and coordinate axes visibility toggles.
   useEffect(() => {
-    if (gridRef.current) gridRef.current.visible = showGrid;
+    if (gridRef.current) gridRef.current.visible = showGrid && effectiveGridPlane !== "off";
     if (axesRef.current) axesRef.current.visible = showAxes;
-  }, [showGrid, showAxes, threeCtx]);
+  }, [showGrid, effectiveGridPlane, showAxes, threeCtx]);
+
+  // Sync UI-4 navInputMode into controls.
+  useEffect(() => {
+    if (threeCtx) threeCtx.controls.navInputMode = effectiveNavInput;
+  }, [threeCtx, effectiveNavInput]);
+
+  // UI-2: Handle external Fit Visible / Home View triggers and 'F' hotkey.
+  useEffect(() => {
+    if (onFitVisibleTrigger !== lastFitVisibleTriggerRef.current) {
+      lastFitVisibleTriggerRef.current = onFitVisibleTrigger;
+      fitVisibleCamera();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onFitVisibleTrigger]);
+
+  useEffect(() => {
+    if (onHomeViewTrigger !== lastHomeTriggerRef.current) {
+      lastHomeTriggerRef.current = onHomeViewTrigger;
+      fitCamera();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onHomeViewTrigger]);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const el = ev.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
+      if ((ev.key === "f" || ev.key === "F") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        fitVisibleCamera();
+      }
+    };
+    const onViewportCmd = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        type: string;
+        clientX?: number;
+        clientY?: number;
+        plane?: "xy" | "xz" | "yz" | "off";
+        mode?: "mouse" | "trackpad";
+      }>).detail;
+      if (!detail) return;
+      if (detail.type === "fit_visible") fitVisibleCamera();
+      else if (detail.type === "home_view") fitCamera();
+      else if (detail.type === "zoom_to_box") zoomToBoxActiveRef.current = true;
+      else if (detail.type === "reset_pivot" && threeCtx) {
+        threeCtx.controls.pinnedPivot = null;
+        if (pivotMarkerRef.current) pivotMarkerRef.current.visible = false;
+      } else if (
+        detail.type === "set_pivot_at_cursor" &&
+        threeCtx &&
+        typeof detail.clientX === "number" &&
+        typeof detail.clientY === "number"
+      ) {
+        const hit = threeCtx.controls.pickPivot?.(detail.clientX, detail.clientY);
+        if (hit) {
+          threeCtx.controls.pinnedPivot = hit.clone();
+          if (pivotMarkerRef.current) {
+            pivotMarkerRef.current.position.copy(hit);
+            pivotMarkerRef.current.scale.setScalar(
+              Math.max(0.01, threeCtx.perspCamera.position.distanceTo(threeCtx.controls.target) * 0.015)
+            );
+            pivotMarkerRef.current.visible = true;
+          }
+        }
+      } else if (detail.type === "set_grid_plane" && detail.plane) {
+        setGridPlanePref(detail.plane);
+        try {
+          window.localStorage.setItem("mesh_amoeba_grid_plane", detail.plane);
+        } catch {
+          // ignore
+        }
+      } else if (
+        detail.type === "set_nav_input" &&
+        (detail.mode === "mouse" || detail.mode === "trackpad")
+      ) {
+        setNavInputPref(detail.mode);
+        try {
+          window.localStorage.setItem("mesh_amoeba_nav_input", detail.mode);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mesh-amoeba-viewport-cmd", onViewportCmd);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mesh-amoeba-viewport-cmd", onViewportCmd);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threeCtx, surface, effectiveGridPlane]);
+
+  // UI-8: Opaque vertexColors coverage overlay + 1-px cut-contour LineSegments (never mat.transparent!).
+  useEffect(() => {
+    const group = coverageGroupRef.current;
+    if (!group || !threeCtx) return;
+    disposeObjectGroup(group);
+    if (!coverageOverlay?.enabled || !surface) return;
+
+    const cInside = [0.22, 0.78, 0.9];
+    const cCut = [0.58, 0.62, 0.68];
+    const cMixed = [0.96, 0.68, 0.16];
+    const cInvalid = [0.92, 0.25, 0.25];
+    const contourVerts: number[] = [];
+
+    for (const zone of surface.zones) {
+      const vStatus = coverageOverlay.zones[zone.meta.zone_index];
+      if (!vStatus) continue;
+      const pos = liveCoords[zone.meta.zone_index] ?? zone.positions;
+      const triPos: number[] = [];
+      const triCol: number[] = [];
+
+      for (const patch of zone.meta.patches) {
+        if (patch.kind === "internal") continue;
+        const start = patch.tri_start;
+        const end = start + patch.tri_count;
+        for (let t = start; t < end; t += 1) {
+          const i0 = zone.indices[t * 3];
+          const i1 = zone.indices[t * 3 + 1];
+          const i2 = zone.indices[t * 3 + 2];
+          const s0 = vStatus[i0] ?? 0;
+          const s1 = vStatus[i1] ?? 0;
+          const s2 = vStatus[i2] ?? 0;
+          if (s0 === 0 || s1 === 0 || s2 === 0) continue;
+
+          const hasInvalid = s0 === 3 || s1 === 3 || s2 === 3;
+          const hasIn = s0 === 1 || s1 === 1 || s2 === 1;
+          const hasCut = s0 === 2 || s1 === 2 || s2 === 2;
+          const col = hasInvalid ? cInvalid : hasIn && hasCut ? cMixed : hasIn ? cInside : cCut;
+
+          const idxs = [i0, i1, i2];
+          for (let c = 0; c < 3; c += 1) {
+            const vi = idxs[c] * 3;
+            triPos.push(pos[vi], pos[vi + 1], pos[vi + 2]);
+            triCol.push(col[0], col[1], col[2]);
+          }
+          if (hasIn && (hasCut || hasInvalid)) {
+            const pairs: Array<[number, number, number, number]> = [
+              [i0, i1, s0, s1],
+              [i1, i2, s1, s2],
+              [i2, i0, s2, s0]
+            ];
+            for (const [a, b, sa, sb] of pairs) {
+              if ((sa === 1) !== (sb === 1)) {
+                const mx = 0.5 * (pos[a * 3] + pos[b * 3]);
+                const my = 0.5 * (pos[a * 3 + 1] + pos[b * 3 + 1]);
+                const mz = 0.5 * (pos[a * 3 + 2] + pos[b * 3 + 2]);
+                contourVerts.push(mx, my, mz);
+              }
+            }
+          }
+        }
+      }
+
+      if (triPos.length > 0) {
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(triPos), 3));
+        geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(triCol), 3));
+        geo.computeVertexNormals();
+        const mat = new THREE.MeshStandardMaterial({
+          vertexColors: true,
+          roughness: 0.62,
+          metalness: 0.05,
+          side: THREE.DoubleSide,
+          depthWrite: true,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = 3;
+        mesh.raycast = () => undefined;
+        group.add(mesh);
+      }
+    }
+
+    if (contourVerts.length >= 6) {
+      const evenLen = contourVerts.length - (contourVerts.length % 6);
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(contourVerts.slice(0, evenLen)), 3)
+      );
+      const lm = new THREE.LineBasicMaterial({ color: 0xf59e0b, depthTest: false });
+      const lines = new THREE.LineSegments(lg, lm);
+      lines.renderOrder = 12;
+      lines.raycast = () => undefined;
+      group.add(lines);
+    }
+
+    return () => {
+      disposeObjectGroup(group);
+    };
+  }, [coverageOverlay, surface, liveCoords, threeCtx]);
 
   // Render optional 3D cylindrical reference axis arrow (origin + axis) after baseBoxRef is populated.
   useEffect(() => {
@@ -1816,17 +2204,26 @@ export function SceneView(props: SceneViewProps) {
 
   // Apply live MAG1 vertex coordinate updates in-place, or restore baseline when liveCoords is cleared.
   useEffect(() => {
+    for (const [zi, zonePosAttr] of zonePosAttrsRef.current.entries()) {
+      const coords =
+        liveCoords[zi] ?? surface?.zones.find((z) => z.meta.zone_index === zi)?.positions;
+      if (!coords || zonePosAttr.array.length !== coords.length) continue;
+      (zonePosAttr.array as Float32Array).set(coords);
+      zonePosAttr.needsUpdate = true;
+    }
     for (const entry of patchEntriesRef.current) {
       const coords =
         liveCoords[entry.zoneIndex] ??
         surface?.zones.find((z) => z.meta.zone_index === entry.zoneIndex)?.positions;
-      if (!coords) continue;
+      const zpa = zonePosAttrsRef.current.get(entry.zoneIndex);
+      if (!coords || !zpa || zpa.array.length !== coords.length) continue;
       const attr = entry.geometry.getAttribute("position") as THREE.BufferAttribute;
-      if (attr.array.length === coords.length) {
-        (attr.array as Float32Array).set(coords);
-        attr.needsUpdate = true;
-        entry.geometry.computeVertexNormals();
-        entry.geometry.computeBoundingSphere();
+      syncCreaseSplitPositions(attr.array as Float32Array, coords, entry.srcVertMap);
+      attr.needsUpdate = true;
+      entry.geometry.computeVertexNormals();
+      entry.geometry.computeBoundingSphere();
+      if (entry.edgeGeometry) {
+        entry.edgeGeometry.computeBoundingSphere();
       }
     }
   }, [liveCoords, surface, threeCtx]);
@@ -2691,6 +3088,8 @@ export function SceneView(props: SceneViewProps) {
         meridionalSliceThetaDeg={meridionalSliceThetaDeg}
         isCurvilinearParamSpace={isCurvilinearParamSpace}
         cpStatusMap={cpStatusMap}
+        hoveredClampFace={hoveredClampFace}
+        showClampFaceLabels={showClampFaceLabels}
         ffdEditMode={ffdEditMode}
         selectedCpIndex={selection.kind === "cp" ? selection.index : null}
         selectedCpIndices={selectedCpIndices}
@@ -2726,6 +3125,138 @@ export function SceneView(props: SceneViewProps) {
             zIndex: 15
           }}
         />
+      )}
+
+      {navMenu && (
+        <div
+          className="acrylic-popover"
+          style={{
+            position: "fixed",
+            left: navMenu.x,
+            top: navMenu.y,
+            zIndex: 60,
+            minWidth: 196,
+            padding: 4,
+            borderRadius: 6,
+            display: "flex",
+            flexDirection: "column",
+            gap: 2,
+            fontSize: 12
+          }}
+          onMouseLeave={() => setNavMenu(null)}
+        >
+          {navMenu.hitPoint && (
+            <button
+              className="cad-menu-item"
+              onClick={() => {
+                if (!threeCtx || !navMenu.hitPoint) return;
+                const [x, y, z] = navMenu.hitPoint;
+                threeCtx.controls.pinnedPivot = new THREE.Vector3(x, y, z);
+                if (pivotMarkerRef.current) {
+                  pivotMarkerRef.current.position.set(x, y, z);
+                  pivotMarkerRef.current.scale.setScalar(
+                    Math.max(0.01, threeCtx.perspCamera.position.distanceTo(threeCtx.controls.target) * 0.015)
+                  );
+                  pivotMarkerRef.current.visible = true;
+                }
+                setNavMenu(null);
+              }}
+            >
+              Set Center of Rotation Here
+            </button>
+          )}
+          <button
+            className="cad-menu-item"
+            onClick={() => {
+              if (!threeCtx) return;
+              threeCtx.controls.pinnedPivot = null;
+              if (pivotMarkerRef.current) pivotMarkerRef.current.visible = false;
+              setNavMenu(null);
+            }}
+          >
+            Reset Center of Rotation
+          </button>
+          <button
+            className="cad-menu-item"
+            onClick={() => {
+              fitVisibleCamera();
+              setNavMenu(null);
+            }}
+          >
+            Fit Visible (F)
+          </button>
+          <button
+            className="cad-menu-item"
+            onClick={() => {
+              fitCamera();
+              setNavMenu(null);
+            }}
+          >
+            Home View
+          </button>
+          <button
+            className="cad-menu-item"
+            onClick={() => {
+              zoomToBoxActiveRef.current = true;
+              setNavMenu(null);
+            }}
+          >
+            Zoom to Box
+          </button>
+          <div style={{ borderTop: "1px solid var(--colorNeutralStroke2)", margin: "2px 0" }} />
+          <div style={{ display: "flex", gap: 2, padding: "2px 4px", fontSize: 10.5 }}>
+            <span style={{ opacity: 0.7, marginRight: 4 }}>Grid:</span>
+            {(["xy", "xz", "yz", "off"] as const).map((gp) => (
+              <button
+                key={gp}
+                className="cad-menu-item"
+                style={{ fontWeight: effectiveGridPlane === gp ? 700 : 400, padding: "1px 4px" }}
+                onClick={() => {
+                  setGridPlanePref(gp);
+                  try {
+                    window.localStorage.setItem("mesh_amoeba_grid_plane", gp);
+                  } catch {
+                    // ignore
+                  }
+                  window.dispatchEvent(
+                    new CustomEvent("mesh-amoeba-viewport-cmd", {
+                      detail: { type: "set_grid_plane", plane: gp }
+                    })
+                  );
+                  setNavMenu(null);
+                }}
+              >
+                {gp.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <div style={{ display: "flex", gap: 2, padding: "2px 4px", fontSize: 10.5 }}>
+            <span style={{ opacity: 0.7, marginRight: 4 }}>Input:</span>
+            {(["mouse", "trackpad"] as const).map((nm) => (
+              <button
+                key={nm}
+                className="cad-menu-item"
+                style={{ fontWeight: effectiveNavInput === nm ? 700 : 400, padding: "1px 4px" }}
+                onClick={() => {
+                  setNavInputPref(nm);
+                  try {
+                    window.localStorage.setItem("mesh_amoeba_nav_input", nm);
+                  } catch {
+                    // ignore
+                  }
+                  window.dispatchEvent(
+                    new CustomEvent("mesh-amoeba-viewport-cmd", {
+                      detail: { type: "set_nav_input", mode: nm }
+                    })
+                  );
+                  setNavMenu(null);
+                }}
+              >
+                {nm}
+              </button>
+            ))}
+          </div>
+        </div>
       )}
 
       <ViewCube

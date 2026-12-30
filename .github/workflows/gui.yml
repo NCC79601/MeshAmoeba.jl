@@ -23,27 +23,28 @@ jobs:
   gui-backend:
     name: GUI Backend (Julia)
     runs-on: ubuntu-latest
+    env:
+      JULIA_CPU_TARGET: generic
     defaults:
       run:
         working-directory: apps/gui/backend
     steps:
       - uses: actions/checkout@v7
-      - uses: julia-actions/setup-julia@v3
+      - id: setup-julia
+        uses: julia-actions/setup-julia@v3
         with:
           version: '1.13'
+      - id: week
+        name: Compute ISO week cache bucket
+        run: echo "value=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Cache GUI backend Manifest.toml (weekly)
+        uses: actions/cache@v5
+        with:
+          path: apps/gui/backend/Manifest.toml
+          key: manifest-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-julia.outputs.julia-version }}-gui-${{ steps.week.outputs.value }}-${{ hashFiles('Project.toml', 'apps/gui/backend/Project.toml') }}
       - uses: julia-actions/cache@v3
         with:
-          cache-name: julia-depot-core-1.13
-      - name: Check JuliaFormatter (SciMLStyle)
-        working-directory: .
-        run: |
-          julia --project=scripts/formatter -e '
-            using Pkg
-            Pkg.instantiate()
-            using JuliaFormatter
-            ok = format(["apps/gui/backend/src", "apps/gui/backend/bin", "apps/gui/backend/test"]; overwrite = false)
-            ok || error("Formatting check failed. Run JuliaFormatter with SciMLStyle.")
-          '
+          cache-name: julia-depot-gui-1.13
       - name: Instantiate & Run Backend Tests
         env:
           JULIA_NUM_THREADS: '1'

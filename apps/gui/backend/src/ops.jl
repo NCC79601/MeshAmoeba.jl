@@ -121,6 +121,121 @@ function _ensure_2d_embs!(
     return cache
 end
 
+function _propagate_3d_child_cps(
+        ffd_tree::NestedFFDTree{3, Float64},
+        cp_offsets::Vector{Int},
+        P0::Matrix{Float64},
+        dP::Matrix{Float64}
+)::Vector{Matrix{Float64}}
+    nodes = ffd_tree.nodes
+    nb = length(nodes)
+    dP_cl = Vector{Matrix{Float64}}(undef, nb)
+    out = Vector{Matrix{Float64}}(undef, nb)
+    for nid in ffd_tree.eval_order
+        node = nodes[nid]
+        off = cp_offsets[nid]
+        nt = size(node.base_cp_flat, 2)
+        d_blk = copy(@view dP[:, (off + 1):(off + nt)])
+        apply_face_clamping_flat!(d_blk, node.n_cp, node.clamped_faces)
+        dP_cl[nid] = d_blk
+        p_ref = P0[:, (off + 1):(off + nt)] .+ d_blk
+        pid = node.parent_idx
+        if pid > 0
+            if node.nesting_mode === :param_space
+                pnode = nodes[pid]
+                d_par = dP_cl[pid]
+                if any(!iszero, d_par)
+                    p_mat = copy(p_ref)
+                    c_emb = node.child_in_parent
+                    seed_tree = nothing
+                    seed_pts = nothing
+                    seed_xis = nothing
+                    for j in axes(p_ref, 2)
+                        xr = SVector{3, Float64}(p_ref[1, j], p_ref[2, j], p_ref[3, j])
+                        u_new = if c_emb !== nothing &&
+                                   all(d -> iszero(d_blk[d, j]), 1:3)
+                            SVector{3, Float64}(
+                                c_emb.params[1, j], c_emb.params[2, j], c_emb.params[3, j]
+                            )
+                        else
+                            u0 = c_emb !== nothing ?
+                                 SVector{3, Float64}(
+                                c_emb.params[1, j], c_emb.params[2, j], c_emb.params[3, j]
+                            ) :
+                                 SVector{3, Float64}(0.5, 0.5, 0.5)
+                            try
+                                MeshAmoeba._invert_parent_baseline(
+                                    pnode.base_cp_flat, pnode.n_cp, pnode.degrees,
+                                    pnode.knots, xr, u0, 1.0e-3, node.block.name, j
+                                )
+                            catch err
+                                err isa DomainError || rethrow()
+                                if seed_tree === nothing
+                                    seed_tree, seed_pts,
+                                    seed_xis = MeshAmoeba._build_coarse_seed_tree(
+                                        pnode.block
+                                    )
+                                end
+                                xi_fb, _ = MeshAmoeba.invert_ffd_point(
+                                    pnode.block, xr;
+                                    seed_tree = seed_tree, seed_pts = seed_pts,
+                                    seed_xis = seed_xis
+                                )
+                                SVector{3, Float64}(
+                                    clamp(xi_fb[1], 0.0, 1.0),
+                                    clamp(xi_fb[2], 0.0, 1.0),
+                                    clamp(xi_fb[3], 0.0, 1.0)
+                                )
+                            end
+                        end
+                        dxp = MeshAmoeba._eval_flat_ffd(
+                            d_par, pnode.n_cp, pnode.degrees, pnode.knots, u_new
+                        )
+                        @inbounds for d in 1:3
+                            p_mat[d, j] = xr[d] + dxp[d]
+                        end
+                    end
+                    out[nid] = p_mat
+                else
+                    out[nid] = p_ref
+                end
+            elseif node.nesting_mode === :rigid_translate
+                p_mat = copy(p_ref)
+                d_par = dP_cl[pid]
+                c_emb = node.child_in_parent
+                if c_emb !== nothing && any(!iszero, d_par)
+                    tp = zeros(Float64, 3, 1)
+                    eval_ffd_displacement!(tp, d_par, c_emb)
+                    @inbounds for j in axes(p_mat, 2), d in 1:3
+
+                        p_mat[d, j] += tp[d, 1]
+                    end
+                end
+                out[nid] = p_mat
+            else
+                # :physical_additive child cage follows clamped ancestor displacements.
+                p_mat = copy(p_ref)
+                base_k = P0[:, (off + 1):(off + nt)]
+                anc = pid
+                while anc > 0
+                    d_anc = dP_cl[anc]
+                    if any(!iszero, d_anc)
+                        anc_emb = embed_points(
+                            nodes[anc].block, base_k; check_residual = false
+                        )
+                        eval_ffd_displacement!(p_mat, d_anc, anc_emb)
+                    end
+                    anc = nodes[anc].parent_idx
+                end
+                out[nid] = p_mat
+            end
+        else
+            out[nid] = p_ref
+        end
+    end
+    return out
+end
+
 function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool = true)
     sess = st.session
     cfg = st.config
@@ -160,7 +275,8 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
             end
             tmp_sm = MeshAmoeba._SessionSurfMap(
                 true, P0_all, cp_offsets, n_cps, clamped, sm.dvs, sm.surf_constraints,
-                sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.ffd_2d,
+                sm.ffd_tree, sm.zone_pt_embs, sm.zone_par_embs, sm.zone_anc_embs,
+                sm.zone_sym_surf_projs, sm.ffd_2d,
                 sm.zone_embs_2d, sm.coord_sys, sm.mov_locals,
                 sm.meridional_parents_3d, sm.child3d_par_embs_2d, sm.has_2d_parent,
                 sm.zone_2d_block_idx, sm.zone_3d_block_ids,
@@ -258,21 +374,26 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 end
             end
             for iz in eachindex(X_surfs)
+                MeshAmoeba._apply_plane_displacement_projections!(
+                    X_surfs[iz], eval_sm.zone_sym_surf_projs[iz]
+                )
                 copyto!(X_surfs_mid[iz], X_surfs[iz])
             end
         end
         has_active_2d = dP2_cl !== nothing &&
                         eval_sm.coord_sys isa CylindricalCoordSystem &&
                         any(!iszero, dP2_cl)
+        deformed_3d_mats = eval_sm.ffd_tree !== nothing ?
+                           _propagate_3d_child_cps(
+            eval_sm.ffd_tree, eval_sm.cp_offsets, P0, dP
+        ) : Matrix{Float64}[]
         if cfg !== nothing && cfg.ffd !== nothing
             k3 = 0
             off2 = 0
             for b in cfg.ffd.blocks
                 if b.dim == 3 && eval_sm.ffd_tree !== nothing
                     k3 += 1
-                    off = eval_sm.cp_offsets[k3]
-                    nt = prod(b.n_cp)
-                    p_mat = P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+                    p_mat = copy(deformed_3d_mats[k3])
                     p2 = k3 <= length(eval_sm.meridional_parents_3d) ?
                          eval_sm.meridional_parents_3d[k3] : 0
                     if has_active_2d && p2 > 0
@@ -303,9 +424,7 @@ function _compute_deformed_surfaces_staged(st::GUIState; need_world_xsurfs::Bool
                 end
             end
         elseif eval_sm.ffd_tree !== nothing
-            off = eval_sm.cp_offsets[1]
-            nt = prod(eval_sm.n_cps[1])
-            p_mat = P0[:, (off + 1):(off + nt)] .+ dP[:, (off + 1):(off + nt)]
+            p_mat = copy(deformed_3d_mats[1])
             p2 = !isempty(eval_sm.meridional_parents_3d) ?
                  eval_sm.meridional_parents_3d[1] : 0
             if has_active_2d && p2 > 0
@@ -575,6 +694,100 @@ function _build_2d_parent_inv_ctx(st::GUIState, block_index::Int)
     )
 end
 
+function _build_3d_parent_inv_ctx(
+        st::GUIState, block_index::Int,
+        p0_3d::Union{Nothing, Matrix{Float64}} = nothing,
+        pdef_3d::Union{Nothing, Matrix{Float64}} = nothing
+)
+    sess = st.session
+    cfg = st.config
+    (sess === nothing || cfg === nothing || cfg.ffd === nothing ||
+     sess.ffd_tree === nothing) && return nothing
+    nid = 0
+    for i in 1:block_index
+        cfg.ffd.blocks[i].dim == 3 && (nid += 1)
+    end
+    nodes = sess.ffd_tree.nodes
+    (1 <= nid <= length(nodes)) || return nothing
+    node = nodes[nid]
+    node.parent_idx > 0 || return nothing
+
+    P0_all = p0_3d !== nothing ? p0_3d :
+             reduce(hcat, (n.base_cp_flat for n in nodes))
+    P_def = if pdef_3d !== nothing
+        pdef_3d
+    else
+        buf = similar(P0_all)
+        apply_design_variables!(buf, P0_all, sess.design_vars, st.alpha)
+        buf
+    end
+    dP_all = (P_def .- P0_all) .+ st.cp_deltas
+    dP_cl = Dict{Int, Matrix{Float64}}()
+    off = 0
+    offsets = Vector{Int}(undef, length(nodes))
+    for k in eachindex(nodes)
+        offsets[k] = off
+        off += size(nodes[k].base_cp_flat, 2)
+    end
+    anc = node.parent_idx
+    while anc > 0
+        an = nodes[anc]
+        nt = size(an.base_cp_flat, 2)
+        d_blk = copy(@view dP_all[:, (offsets[anc] + 1):(offsets[anc] + nt)])
+        apply_face_clamping_flat!(d_blk, an.n_cp, an.clamped_faces)
+        dP_cl[anc] = d_blk
+        anc = an.parent_idx
+    end
+    if node.nesting_mode === :param_space
+        pid = node.parent_idx
+        d_par = dP_cl[pid]
+        any(!iszero, d_par) || return nothing
+        pnode = nodes[pid]
+        cp_def_arr = reshape(pnode.base_cp_flat .+ d_par, 3, pnode.n_cp...)
+        def_blk = MeshAmoeba.BSplineFFD{3, Float64}(
+            "$(pnode.block.name)_def", pnode.degrees, pnode.knots,
+            cp_def_arr, pnode.clamped_faces
+        )
+        seed_tree, seed_pts, seed_xis = MeshAmoeba._build_coarse_seed_tree(def_blk)
+        return (
+            mode = :param_space,
+            pnode = pnode,
+            def_blk = def_blk,
+            seed_tree = seed_tree,
+            seed_pts = seed_pts,
+            seed_xis = seed_xis
+        )
+    elseif node.nesting_mode === :rigid_translate
+        pid = node.parent_idx
+        d_par = dP_cl[pid]
+        c_emb = node.child_in_parent
+        (c_emb !== nothing && any(!iszero, d_par)) || return nothing
+        tp = zeros(Float64, 3, 1)
+        eval_ffd_displacement!(tp, d_par, c_emb)
+        anc_disp = repeat(tp, 1, size(node.base_cp_flat, 2))
+        return (mode = :physical_additive, anc_disp = anc_disp)
+    else
+        # :physical_additive: precompute cumulative clamped ancestor offsets at child CPs
+        # so multi-CP batch drags subtract them in O(1) without rebuilding seed trees.
+        anc_disp = zeros(Float64, 3, size(node.base_cp_flat, 2))
+        has_active = false
+        cur = node.parent_idx
+        while cur > 0
+            d_c = dP_cl[cur]
+            if any(!iszero, d_c)
+                has_active = true
+                anc_emb = embed_points(
+                    nodes[cur].block, node.base_cp_flat; check_residual = false
+                )
+                eval_ffd_displacement!(anc_disp, d_c, anc_emb)
+            end
+            cur = nodes[cur].parent_idx
+        end
+        has_active || return nothing
+        return (mode = :physical_additive, anc_disp = anc_disp)
+    end
+end
+
 function _set_single_cp_delta!(
         st::GUIState, cp_index::Int, delta;
         block_index::Int = 1,
@@ -582,6 +795,7 @@ function _set_single_cp_delta!(
         pdef_3d::Union{Nothing, Matrix{Float64}} = nothing,
         pdef_2d::Union{Nothing, Matrix{Float64}} = nothing,
         inv_ctx = nothing,
+        inv3_ctx = nothing,
         world_space::Bool = false
 )
     sess = st.session
@@ -646,23 +860,50 @@ function _set_single_cp_delta!(
         end
         r1, r2, r3 = d1, d2, d3
         if world_space
+            p0_pt = SVector{3, Float64}(
+                P0_all[1, gidx], P0_all[2, gidx], P0_all[3, gidx]
+            )
+            xr = p0_pt + SVector{3, Float64}(d1, d2, d3)
             ctx = inv_ctx !== nothing ? inv_ctx :
                   _build_2d_parent_inv_ctx(st, block_index)
             if ctx !== nothing
-                p0_pt = SVector{3, Float64}(
-                    P0_all[1, gidx], P0_all[2, gidx], P0_all[3, gidx]
-                )
-                xw = p0_pt + SVector{3, Float64}(d1, d2, d3)
                 xr = invert_meridional_2d_point(
-                    ctx.ffd2d_blk, ctx.dP2_blk, ctx.cs, xw;
+                    ctx.ffd2d_blk, ctx.dP2_blk, ctx.cs, xr;
                     ffd2d_def = ctx.def_blk,
                     seed_tree = ctx.seed_tree,
                     seed_pts = ctx.seed_pts,
                     seed_xis = ctx.seed_xis
                 )
-                dr = xr - p0_pt
-                r1, r2, r3 = dr[1], dr[2], dr[3]
             end
+            ctx3 = inv3_ctx !== nothing ? inv3_ctx :
+                   _build_3d_parent_inv_ctx(st, block_index, P0_all, P_def)
+            if ctx3 !== nothing
+                if ctx3.mode === :param_space
+                    u_w, _ = MeshAmoeba.invert_ffd_point(
+                        ctx3.def_blk, xr;
+                        seed_tree = ctx3.seed_tree,
+                        seed_pts = ctx3.seed_pts,
+                        seed_xis = ctx3.seed_xis
+                    )
+                    u_cl = SVector{3, Float64}(
+                        clamp(u_w[1], 0.0, 1.0),
+                        clamp(u_w[2], 0.0, 1.0),
+                        clamp(u_w[3], 0.0, 1.0)
+                    )
+                    pn = ctx3.pnode
+                    xr = MeshAmoeba._eval_flat_ffd(
+                        pn.base_cp_flat, pn.n_cp, pn.degrees, pn.knots, u_cl
+                    )
+                else
+                    xr -= SVector{3, Float64}(
+                        ctx3.anc_disp[1, cp_index],
+                        ctx3.anc_disp[2, cp_index],
+                        ctx3.anc_disp[3, cp_index]
+                    )
+                end
+            end
+            dr = xr - p0_pt
+            r1, r2, r3 = dr[1], dr[2], dr[3]
         end
         st.cp_deltas[1, gidx] = r1 - (P_def[1, gidx] - P0_all[1, gidx])
         st.cp_deltas[2, gidx] = r2 - (P_def[2, gidx] - P0_all[2, gidx])
@@ -705,11 +946,15 @@ function _apply_cp_deltas_batch_unlocked!(
     pdef_2d = nothing
     inv_ctx = (world_space && cfg.ffd.blocks[block_index].dim == 3) ?
               _build_2d_parent_inv_ctx(st, block_index) : nothing
+    inv3_ctx = nothing
     if sess !== nothing
         if sess.ffd_tree !== nothing
             p0_3d = reduce(hcat, (n.base_cp_flat for n in sess.ffd_tree.nodes))
             pdef_3d = similar(p0_3d)
             apply_design_variables!(pdef_3d, p0_3d, sess.design_vars, st.alpha)
+            if world_space && cfg.ffd.blocks[block_index].dim == 3
+                inv3_ctx = _build_3d_parent_inv_ctx(st, block_index, p0_3d, pdef_3d)
+            end
         elseif sess.pipeline.surf_map!.has_ffd &&
                size(sess.pipeline.surf_map!.P0, 1) >= 2 &&
                size(sess.pipeline.surf_map!.P0, 2) == size(st.cp_deltas_2d, 2)
@@ -729,7 +974,7 @@ function _apply_cp_deltas_batch_unlocked!(
                 st, Int(u["cp_index"]), u["delta"];
                 block_index = block_index,
                 p0_3d = p0_3d, pdef_3d = pdef_3d, pdef_2d = pdef_2d,
-                inv_ctx = inv_ctx, world_space = world_space
+                inv_ctx = inv_ctx, inv3_ctx = inv3_ctx, world_space = world_space
             )
         end
     catch

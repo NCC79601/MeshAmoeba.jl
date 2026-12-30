@@ -26,6 +26,7 @@ import {
   Save16Regular
 } from "@fluentui/react-icons";
 import { api } from "../../api/client";
+import { FluentNumberInput } from "../FluentInputs";
 import type {
   AppStatePayload,
   ConstraintTelemetry,
@@ -53,6 +54,7 @@ import type {
 } from "../../api/types";
 import { derivePreviewSyncStatus } from "../../state/store";
 import { computeMeshMidPitchDeg, sample2DBlockBoundaryCurves } from "../../viewport/bsplineEval";
+import { computeClampedCpStatusMap } from "../../viewport/clampUtils";
 import { SceneView } from "../../viewport/SceneView";
 import { ConfigSectionEditor, normalizePostSmoothing } from "../ConfigSectionEditor";
 import { ConstraintEditor } from "../ConstraintEditor";
@@ -90,6 +92,7 @@ export interface DeformMeshEditorProps {
   activeFfdBlockIndex: number;
   selectedCpIndices: number[];
   selectionBoxMode: "aabb" | "local";
+  onSelectionBoxModeChange: (mode: "aabb" | "local") => void;
   show2dFfdIn3d: boolean;
   soloActiveFfd: boolean;
   showFfd: boolean;
@@ -216,7 +219,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     onToggleSoloActiveFfd,
     soloActiveFfd
   } = props;
-  const [slicePosDraft, setSlicePosDraft] = useState<string>(String(slice.position));
   const [maxNegDraft, setMaxNegDraft] = useState<string>(String(props.maxNegativeCells));
   const [showPeriodicGhost, setShowPeriodicGhost] = useState(false);
   const [runningVolume, setRunningVolume] = useState(false);
@@ -349,6 +351,13 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
     () => ffdBlocks.find((b) => b.index === props.activeFfdBlockIndex) ?? ffdBlocks[0] ?? null,
     [ffdBlocks, props.activeFfdBlockIndex]
   );
+  const deformCpStatusMap = useMemo(() => {
+    if (!activeBlock || activeBlock.dim !== 3) return undefined;
+    return computeClampedCpStatusMap(
+      activeBlock.n_cp as [number, number, number],
+      activeBlock.clamped_faces
+    );
+  }, [activeBlock]);
   const cylindricalFrame = useMemo(() => {
     const cs = app?.coordinate_system;
     if (!cs || cs.type !== "cylindrical") return null;
@@ -418,7 +427,6 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
   );
 
   useEffect(() => {
-    setSlicePosDraft(String(slice.position));
   }, [slice.position]);
 
   useEffect(() => {
@@ -475,6 +483,37 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
               <span className="thread-warn-badge">1 thread</span>
             </Tooltip>
           )}
+          {activeBlock && activeBlock.dim === 3 && (() => {
+            const totalActiveCps = activeBlock.cp_coords0.length;
+            const allCpsSelected =
+              totalActiveCps > 0 && props.selectedCpIndices.length === totalActiveCps;
+            return (
+              <Tooltip
+                content="Select all control points of the active 3D FFD block for rigid translation/rotation"
+                relationship="label"
+                positioning="below"
+              >
+                <ToggleButton
+                  size="small"
+                  appearance="subtle"
+                  checked={allCpsSelected}
+                  disabled={busy || totalActiveCps === 0}
+                  onClick={() => {
+                    if (allCpsSelected) {
+                      props.onSelectCpIndices([]);
+                    } else {
+                      props.onSelectCpIndices(
+                        Array.from({ length: totalActiveCps }, (_, i) => i + 1)
+                      );
+                      props.onToolMode("gizmo");
+                    }
+                  }}
+                >
+                  All CPs
+                </ToggleButton>
+              </Tooltip>
+            );
+          })()}
           {ffdBlocks.length > 1 && (
             <Tooltip
               content={soloActiveFfd ? "Show all FFD blocks" : "Solo active FFD block"}
@@ -585,6 +624,9 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
         showPickTools={true}
         showMeasureTool={false}
         showGizmoTool={hasFfd}
+        showGizmoFrameToggle={hasFfd && activeBlock?.dim !== 2}
+        selectionBoxMode={props.selectionBoxMode}
+        onSelectionBoxModeChange={props.onSelectionBoxModeChange}
         showFfdToggle={hasFfd}
         showFfd={props.showFfd}
         showSliceToggle={hasZones}
@@ -635,6 +677,7 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
           surfaceColorMode={surfaceColorMode}
           cameraFitKey={props.cameraFitKey}
           ffdEditMode={props.ffdEditMode}
+          cpStatusMap={deformCpStatusMap}
           showFfd={props.showFfd}
           showObstacles={props.showObstacles}
           globalSurfaceMode={props.globalSurfaceMode}
@@ -1187,29 +1230,11 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
                 </div>
                 <div className="field-row">
                   <span className="field-label">Slice Position</span>
-                  <input
-                    className="cad-input"
+                  <FluentNumberInput
+                    ariaLabel="Slice Position"
                     style={{ width: 96 }}
-                    type="text"
-                    inputMode="decimal"
-                    value={slicePosDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setSlicePosDraft(raw);
-                      const parsed = parseFloat(raw);
-                      if (Number.isFinite(parsed)) {
-                        props.onSliceChange({ position: parsed });
-                      }
-                    }}
-                    onBlur={() => {
-                      const parsed = parseFloat(slicePosDraft);
-                      if (Number.isFinite(parsed)) {
-                        props.onSliceChange({ position: parsed });
-                        setSlicePosDraft(String(parsed));
-                      } else {
-                        setSlicePosDraft(String(slice.position));
-                      }
-                    }}
+                    value={slice.position}
+                    onChange={(v) => props.onSliceChange({ position: v })}
                   />
                 </div>
                 <Button

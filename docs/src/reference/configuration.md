@@ -17,17 +17,20 @@ workflows.
   - Single-zone (`mesh.patches`) or multi-zone (`mesh.zones`) definitions, where each zone
     specifies per-patch orthogonal `kind` (`wall`, `boundary`, `symmetry`, `periodic`,
     `internal`, and in cylindrical coordinates `hub`, `shroud`, `mixing_plane`) and `motion`
-    (`deform`, `fixed`, `slide`, `free`), optional `cgns_patch` / `cgns_patches` /
-    `cgns_atoms` selectors, `periodicity` (`none`, `rotational`, `translational`),
-    `symmetry_planes`, and optional cylindrical `clearances`.
+    (`deform`, `fixed`, `slide`, `free`; `kind: wall` accepts `motion: free` for unbound
+    passive walls), optional `cgns_patch` / `cgns_patches` / `cgns_atoms` selectors,
+    `periodicity` (`none`, `rotational`, `translational`), `symmetry_planes`, and optional
+    cylindrical `clearances`.
 - `output`:
   - `directory`, `cgns_export` (`enabled`, `mode: "cgns_overwrite"`, `filename`), and
     `vtk_export` (`enabled`, `surface`, `volume`).
 - Optional parameterization sections (omitted when unused):
   - `ref_geom`: named non-AD reference geometry primitives (`point`, `axis`, `plane`, `curve`).
   - `ffd`: 2D/3D B-spline FFD blocks (`box`, `control_points`, `meridional_2d`) with
-    explicit non-empty `bind` (`zones`, `patches`, or `container: true`), optional nested
-    couplings (`root`, `param_space`, `physical_additive`), and `clamped_faces`.
+    explicit non-empty `bind` (`zones`, `patches` with optional `free_exterior` subset, or
+    `container: true`), optional nested couplings (`root`, `param_space`,
+    `physical_additive`, `rigid_translate`), and `clamped_faces` (must be zero for
+    `rigid_translate`).
   - `design_variables`: strictly ordered operator chain (`bare_cp`, `local_shift`,
     `section_twist`, `section_scale`, `rigid_axis_rotation`).
   - `surface_constraints`: ordered post-FFD constraints (`mirrored_cp`, `plane_projection`).

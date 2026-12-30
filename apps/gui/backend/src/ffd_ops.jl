@@ -117,10 +117,14 @@ function _init_cylindrical_sector_cp(
     zs = Float64[]
     rs = Float64[]
     ts = Float64[]
+    pts_x = Float64[]
+    pts_y = Float64[]
+    pts_z = Float64[]
     for (iz, zc) in enumerate(cfg.mesh.zones)
         iz <= length(surfaces) || continue
         (!isempty(tz_set) && !(zc.name in tz_set)) && continue
         sc = surfaces[iz]
+        seen = falses(size(sc.verts0, 2))
         for pm in sc.patches
             pname = String(pm["name"])
             pkind = String(get(pm, "kind", ""))
@@ -136,15 +140,19 @@ function _init_cylindrical_sector_cp(
             for f in (ts_i + 1):(ts_i + tc_i), k in 1:3
 
                 vid = sc.tris[k, f]
-                d = SVector{3, Float64}(
-                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
-                ) - origin
+                seen[vid] && continue
+                seen[vid] = true
+                px, py, pz = sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                d = SVector{3, Float64}(px, py, pz) - origin
                 z = dot(d, e3)
                 c1 = dot(d, e1)
                 c2 = dot(d, e2)
                 push!(zs, z)
                 push!(rs, hypot(c1, c2))
                 push!(ts, atan(c2, c1))
+                push!(pts_x, px)
+                push!(pts_y, py)
+                push!(pts_z, pz)
             end
         end
     end
@@ -155,60 +163,104 @@ function _init_cylindrical_sector_cp(
             (!isempty(tz_set) && !(zc.name in tz_set)) && continue
             sc = surfaces[iz]
             for vid in axes(sc.verts0, 2)
-                d = SVector{3, Float64}(
-                    sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
-                ) - origin
+                px, py, pz = sc.verts0[1, vid], sc.verts0[2, vid], sc.verts0[3, vid]
+                d = SVector{3, Float64}(px, py, pz) - origin
                 z = dot(d, e3)
                 c1 = dot(d, e1)
                 c2 = dot(d, e2)
                 push!(zs, z)
                 push!(rs, hypot(c1, c2))
                 push!(ts, atan(c2, c1))
+                push!(pts_x, px)
+                push!(pts_y, py)
+                push!(pts_z, pz)
             end
         end
     end
     isempty(zs) && return nothing
     t_mean = atan(sum(sin.(ts)) / length(ts), sum(cos.(ts)) / length(ts))
     t_uw = Float64[t_mean + atan(sin(t - t_mean), cos(t - t_mean)) for t in ts]
-    z0, z1 = minimum(zs), maximum(zs)
-    r0, r1 = minimum(rs), maximum(rs)
-    t0, t1 = minimum(t_uw), maximum(t_uw)
+    z0_raw, z1_raw = minimum(zs), maximum(zs)
+    r0_raw, r1_raw = minimum(rs), maximum(rs)
+    t0_raw, t1_raw = minimum(t_uw), maximum(t_uw)
     # Full-360° clouds cannot be represented as a single injective cylindrical sector.
-    (r1 > 1.0e-5 && (t1 - t0) < 1.8 * π) || return nothing
-    dz = max(z1 - z0, 1.0e-4)
-    dr = max(r1 - r0, 1.0e-4)
-    dt = max(t1 - t0, 1.0e-3)
-    z0 -= 0.05 * dz
-    z1 += 0.05 * dz
-    r0 = max(1.0e-4 * r1, r0 - 0.05 * dr)
-    r1 += 0.05 * dr
-    t0 -= 0.05 * dt
-    t1 += 0.05 * dt
+    (r1_raw > 1.0e-5 && (t1_raw - t0_raw) < 1.8 * π) || return nothing
+    dz = max(z1_raw - z0_raw, 1.0e-4)
+    dr = max(r1_raw - r0_raw, 1.0e-4)
+    dt = max(t1_raw - t0_raw, 1.0e-3)
+    n_pts = length(pts_x)
+    target_pts = Matrix{Float64}(undef, 3, n_pts)
+    @inbounds for p in 1:n_pts
+        target_pts[1, p] = pts_x[p]
+        target_pts[2, p] = pts_y[p]
+        target_pts[3, p] = pts_z[p]
+    end
     ni, nj, nk = ncp[1], ncp[2], ncp[3]
-    cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
-    x_min = fill(Inf, 3)
-    x_max = fill(-Inf, 3)
-    for k in 1:nk, j in 1:nj, i in 1:ni
-        tz_f = (i - 1) / max(1, ni - 1)
-        tr_f = (j - 1) / max(1, nj - 1)
-        tt_f = (k - 1) / max(1, nk - 1)
-        zv = z0 + tz_f * (z1 - z0)
-        rv = r0 + tr_f * (r1 - r0)
-        tv = t0 + tt_f * (t1 - t0)
-        p = origin + zv * e3 + rv * (cos(tv) * e1 + sin(tv) * e2)
-        for d in 1:3
-            cp[d, i, j, k] = p[d]
-            p[d] < x_min[d] && (x_min[d] = p[d])
-            p[d] > x_max[d] && (x_max[d] = p[d])
+    degs = (min(3, max(1, ni - 1)), min(3, max(1, nj - 1)), min(3, max(1, nk - 1)))
+    knots = (
+        MeshAmoeba.clamped_uniform_knots(ni, degs[1]),
+        MeshAmoeba.clamped_uniform_knots(nj, degs[2]),
+        MeshAmoeba.clamped_uniform_knots(nk, degs[3])
+    )
+    can_check = ni >= 2 && nj >= 2 && nk >= 2
+    cp_best = nothing
+    xmin_best = fill(Inf, 3)
+    xmax_best = fill(-Inf, 3)
+    # Try progressively wider padding so curved B-spline faces strictly enclose target vertices.
+    for pad in (0.08, 0.12, 0.18)
+        z0 = z0_raw - pad * dz
+        z1 = z1_raw + pad * dz
+        r0 = max(1.0e-4 * r1_raw, r0_raw - pad * dr)
+        r1 = r1_raw + pad * dr
+        t0 = t0_raw - pad * dt
+        t1 = t1_raw + pad * dt
+        if (t1 - t0) >= 1.8 * π
+            cp_best === nothing || break
+            half_cap = 0.89 * π
+            t_mid = 0.5 * (t0_raw + t1_raw)
+            t0 = t_mid - half_cap
+            t1 = t_mid + half_cap
+        end
+        cp = Array{Float64, 4}(undef, 3, ni, nj, nk)
+        x_min = fill(Inf, 3)
+        x_max = fill(-Inf, 3)
+        for k in 1:nk, j in 1:nj, i in 1:ni
+            tz_f = (i - 1) / max(1, ni - 1)
+            tr_f = (j - 1) / max(1, nj - 1)
+            tt_f = (k - 1) / max(1, nk - 1)
+            zv = z0 + tz_f * (z1 - z0)
+            rv = r0 + tr_f * (r1 - r0)
+            tv = t0 + tt_f * (t1 - t0)
+            p = origin + zv * e3 + rv * (cos(tv) * e1 + sin(tv) * e2)
+            for d in 1:3
+                cp[d, i, j, k] = p[d]
+                p[d] < x_min[d] && (x_min[d] = p[d])
+                p[d] > x_max[d] && (x_max[d] = p[d])
+            end
+        end
+        cp_best = cp
+        xmin_best = x_min
+        xmax_best = x_max
+        if can_check
+            tmp_blk = MeshAmoeba.BSplineFFD{3, Float64}(
+                "tmp_cyl_sector", degs, knots, cp, ((0, 0), (0, 0), (0, 0))
+            )
+            sts = MeshAmoeba.classify_ffd_points(
+                tmp_blk, target_pts; curved_boundary_tol = 0.0
+            )[1]
+            all(==(:inside), sts) && break
+        else
+            break
         end
     end
+    cp_best === nothing && return nothing
     for d in 1:3
-        if !(x_max[d] > x_min[d])
-            x_min[d] = bmin_fb[d]
-            x_max[d] = bmax_fb[d]
+        if !(xmax_best[d] > xmin_best[d])
+            xmin_best[d] = bmin_fb[d]
+            xmax_best[d] = bmax_fb[d]
         end
     end
-    return (cp, x_min, x_max)
+    return (cp_best, xmin_best, xmax_best)
 end
 
 function _compute_ffd_default_bounds_from_surfaces(
@@ -320,7 +372,9 @@ function _compute_ffd_target_bounds_from_surfaces(
         cfg::DeformationConfig,
         surfaces::Vector{SurfaceZoneCache},
         bind_zones::Vector{String},
-        bind_patches::Vector{String}
+        bind_patches::Vector{String};
+        strict::Bool = false,
+        pad_frac::Float64 = 0.05
 )
     tz_set = Set{String}(bind_zones)
     tp_set = Set{String}(bind_patches)
@@ -356,14 +410,265 @@ function _compute_ffd_target_bounds_from_surfaces(
         end
     end
     if !all(isfinite, bmin)
+        if strict && (!isempty(tz_set) || !isempty(tp_set))
+            throw(
+                ArgumentError(
+                "FFD target bind matched zero surface vertices (zones=$(bind_zones), patches=$(bind_patches))."
+            )
+            )
+        end
         return _compute_ffd_default_bounds_from_surfaces(cfg, surfaces)
     end
+    diag = sqrt(sum((bmax[d] - bmin[d])^2 for d in 1:3))
+    min_span = 1.0e-6 * max(diag, 1.0)
     for d in 1:3
-        span = max(bmax[d] - bmin[d], 1.0e-3)
-        bmin[d] -= 0.05 * span
-        bmax[d] += 0.05 * span
+        raw_span = bmax[d] - bmin[d]
+        span = max(raw_span, min_span)
+        pad = pad_frac * span
+        if raw_span < min_span
+            mid = 0.5 * (bmin[d] + bmax[d])
+            bmin[d] = mid - 0.5 * span - pad
+            bmax[d] = mid + 0.5 * span + pad
+        else
+            bmin[d] -= pad
+            bmax[d] += pad
+        end
     end
     return bmin, bmax
+end
+
+function _build_new_ffd_block_from_payload(
+        cfg::DeformationConfig,
+        surfaces::Vector{SurfaceZoneCache},
+        body
+)
+    kind = Symbol(lowercase(strip(String(get(body, "kind", "box")))))
+    kind in (:box, :control_points, :meridional_2d) ||
+        throw(ArgumentError("Unsupported FFD block kind `:$kind`."))
+    dim = kind === :meridional_2d ? 2 : Int(get(body, "dim", 3))
+    dim in (2, 3) || throw(ArgumentError("FFD block `dim` must be 2 or 3."))
+    existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
+    bname = _opt_name(body, "ffd", existing)
+    any(==(bname), existing) &&
+        throw(ArgumentError("Duplicate FFD block name `$bname`."))
+    ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : fill(2, dim)
+    (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
+        throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
+    degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
+           Int[min(n - 1, 3) for n in ncp_raw]
+    length(degs) == dim ||
+        throw(ArgumentError("`degrees` must have $dim entries."))
+    cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
+         fill((0, 0), dim)
+
+    # Parse bind BEFORE computing default bounds so new 3D blocks fit their actual target.
+    bind = _parse_ffd_bind_payload(body, cfg, dim)
+    tz = bind.kind === :zones ? bind.targets : String[]
+    tp = bind.kind === :patches ? bind.targets : String[]
+
+    has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
+    bmin, bmax = if has_explicit_box
+        (Float64[Float64(x) for x in body["bmin"]],
+            Float64[Float64(x) for x in body["bmax"]])
+    elseif dim == 3
+        if bind.kind === :container
+            _compute_ffd_target_bounds_from_surfaces(
+                cfg, surfaces, String[], String[]; strict = false, pad_frac = 0.12
+            )
+        else
+            _compute_ffd_target_bounds_from_surfaces(
+                cfg, surfaces, tz, tp; strict = true, pad_frac = 0.05
+            )
+        end
+    else
+        _compute_2d_default_bounds_from_surfaces(cfg, surfaces)
+    end
+    (length(bmin) == dim && length(bmax) == dim &&
+     all(isfinite, bmin) && all(isfinite, bmax) &&
+     all(d -> bmin[d] < bmax[d], 1:dim)) ||
+        throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
+    parent_name = String(strip(String(get(body, "parent", ""))))
+    if dim == 2 && !isempty(parent_name)
+        throw(
+            ArgumentError("2D meridional FFD block `$bname` must be a root block and cannot specify a parent (`$parent_name`).")
+        )
+    end
+    mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
+        isempty(parent_name) ? "root" : "param_space")))))
+    mode in (:root, :param_space, :physical_additive, :rigid_translate) ||
+        throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
+    cp_arr = if kind === :control_points
+        tmp_blk = FFDBlockConfig(
+            bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
+            FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] :
+                                                         String[])
+        )
+        flat = _block_base_cp_flat(tmp_blk)
+        reshape(copy(flat), dim, ncp_raw...)
+    else
+        nothing
+    end
+    has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
+                    any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
+    if dim == 3 && !haskey(body, "control_points") &&
+       (!has_explicit_box || has_2d_parent) &&
+       (cfg.mesh.coordinate_system isa CylindricalCoordSystem || has_2d_parent)
+        cyl_cp = _init_cylindrical_sector_cp(
+            cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
+        )
+        if cyl_cp !== nothing
+            kind = :control_points
+            cp_arr = cyl_cp[1]
+            bmin, bmax = cyl_cp[2], cyl_cp[3]
+        end
+    end
+    new_blk = FFDBlockConfig(
+        bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
+    )
+    return new_blk, NestedCouplingConfig(bname, parent_name, mode)
+end
+
+function _format_ffd_overflow_faces(faces::Vector{Tuple{Int, Int}})::Vector{String}
+    labels = Dict(
+        (1, 1) => "-i", (1, 2) => "+i",
+        (2, 1) => "-j", (2, 2) => "+j",
+        (3, 1) => "-k", (3, 2) => "+k"
+    )
+    return String[get(labels, f, string(f)) for f in faces]
+end
+
+"""
+    compute_ffd_coverage(st::GUIState, block_index::Int; node_id = "") -> Dict{String, Any}
+
+Classify baseline surface vertices bound to 3D FFD block `block_index` using the exact
+core `MeshAmoeba.classify_ffd_points` routine. Per-vertex status codes are:
+`0 = unrelated`, `1 = inside`, `2 = outside_clamped_cut`, `3 = outside_invalid`.
+"""
+function compute_ffd_coverage(
+        st::GUIState, block_index::Int; node_id::AbstractString = ""
+)::Dict{String, Any}
+    return lock(st.lock) do
+        cfg = st.config
+        surfs = st.surfaces
+        if !isempty(node_id)
+            sync_node_records!(st)
+            if haskey(st.node_records, node_id)
+                nr = st.node_records[node_id]
+                nr.stage_config !== nothing && (cfg = nr.stage_config)
+                !isempty(nr.stage_surfaces) && (surfs = nr.stage_surfaces)
+            end
+        end
+        (cfg === nothing || cfg.ffd === nothing || isempty(cfg.ffd.blocks)) &&
+            throw(ArgumentError("No active FFD blocks configured."))
+        (1 <= block_index <= length(cfg.ffd.blocks)) ||
+            throw(ArgumentError("`block_index` ($block_index) out of range."))
+        bcfg = cfg.ffd.blocks[block_index]
+        bcfg.dim == 3 ||
+            throw(ArgumentError("FFD coverage is only supported for 3D blocks."))
+        blk = MeshAmoeba._build_ffd_block(bcfg)
+        n_inside = 0
+        n_clamped = 0
+        n_invalid = 0
+        is_affine_all = true
+        ovf_set = Set{Tuple{Int, Int}}()
+        zones_out = Dict{String, Any}[]
+
+        for (iz, zc) in enumerate(cfg.mesh.zones)
+            iz <= length(surfs) || continue
+            sc = surfs[iz]
+            nv = size(sc.verts0, 2)
+            vstatus = zeros(Int, nv)
+            if bcfg.bind.kind === :patches
+                tp_set = Set{String}(bcfg.bind.targets)
+                fe_specs = bcfg.bind.free_exterior
+                free_ext_pnames = Set{String}(
+                    p.name
+                for p in zc.patches
+                if p.motion === :deform &&
+                    ((p.name in fe_specs) || ("$(zc.name):$(p.name)" in fe_specs))
+                )
+                bound_mask = falses(nv)
+                strict_mask = falses(nv)
+                for pm in sc.patches
+                    pname = String(get(pm, "name", ""))
+                    pkind = String(get(pm, "kind", ""))
+                    pkind == "internal" && continue
+                    ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
+                    is_strict = !(pname in free_ext_pnames)
+                    t0 = Int(get(pm, "tri_start", 0))
+                    tc = Int(get(pm, "tri_count", 0))
+                    @inbounds for ti in (t0 + 1):(t0 + tc)
+                        ti <= size(sc.tris, 2) || break
+                        for corner in 1:3
+                            vi = sc.tris[corner, ti]
+                            if 1 <= vi <= nv
+                                bound_mask[vi] = true
+                                is_strict && (strict_mask[vi] = true)
+                            end
+                        end
+                    end
+                end
+                idxs = findall(bound_mask)
+                if !isempty(idxs)
+                    pts = sc.verts0[:, idxs]
+                    has_strict_vert = any(vi -> strict_mask[vi], idxs)
+                    c_tol = has_strict_vert ? 0.01 : 0.0
+                    sts, _, res_vec, ovf, is_aff = classify_ffd_points(
+                        blk, pts; curved_boundary_tol = c_tol
+                    )
+                    res_tol = max(1.0e-6 * MeshAmoeba._ffd_cp_bbox_diag(blk), 1.0e-9)
+                    is_affine_all &= is_aff
+                    strict_invalid_vis = Int[]
+                    has_free_ext_vert = false
+                    for (k, vi) in enumerate(idxs)
+                        s = sts[k]
+                        is_st = strict_mask[vi]
+                        !is_st && (has_free_ext_vert = true)
+                        if s === :inside && (is_st || res_vec[k] <= res_tol)
+                            vstatus[vi] = 1
+                            n_inside += 1
+                        elseif s === :outside_clamped_cut
+                            vstatus[vi] = 2
+                            n_clamped += 1
+                        elseif !is_st
+                            # Free-exterior patch vertices outside the strict block interior follow IDWarp.
+                            vstatus[vi] = 2
+                            n_clamped += 1
+                        else
+                            vstatus[vi] = 3
+                            n_invalid += 1
+                            push!(strict_invalid_vis, vi)
+                        end
+                    end
+                    if !isempty(strict_invalid_vis)
+                        if !has_free_ext_vert
+                            union!(ovf_set, ovf)
+                        else
+                            _, _, _, strict_ovf, _ = classify_ffd_points(
+                                blk, sc.verts0[:, strict_invalid_vis]
+                            )
+                            union!(ovf_set, strict_ovf)
+                        end
+                    end
+                end
+            end
+            push!(zones_out, Dict{String, Any}("zone_index" => iz, "vertex_status" =>
+                vstatus))
+        end
+
+        return Dict{String, Any}(
+            "ok" => true,
+            "block_name" => bcfg.name,
+            "is_affine" => is_affine_all,
+            "counts" => Dict{String, Any}(
+                "inside" => n_inside,
+                "outside_clamped" => n_clamped,
+                "outside_invalid" => n_invalid
+            ),
+            "overflow_faces" => _format_ffd_overflow_faces(sort!(collect(ovf_set))),
+            "zones" => zones_out
+        )
+    end
 end
 
 function _default_ffd_bind(cfg::DeformationConfig, dim::Int)::FFDBlockBind
@@ -403,7 +708,26 @@ function _parse_ffd_bind_payload(
                 throw(ArgumentError("`bind.zones` is only valid for 2D FFD blocks."))
             bk === :patches && dim != 3 &&
                 throw(ArgumentError("`bind.patches` is only valid for 3D FFD blocks."))
-            return FFDBlockBind(bk, unique(ts))
+            ts_u = unique(ts)
+            raw_fe = get(bd, "free_exterior", Any[])
+            fe_u = if bk === :patches && raw_fe !== nothing
+                raw_fe isa AbstractVector ||
+                    throw(ArgumentError("`bind.free_exterior` must be a list of patch names."))
+                fe_tmp = unique(String[strip(String(x))
+                                       for x in raw_fe if !isempty(strip(String(x)))])
+                ts_set = Set{String}(ts_u)
+                for s in fe_tmp
+                    s in ts_set || throw(
+                        ArgumentError(
+                        "`bind.free_exterior` entry `$s` must also appear in `bind.patches`."
+                    )
+                    )
+                end
+                fe_tmp
+            else
+                String[]
+            end
+            return FFDBlockBind(bk, ts_u, fe_u)
         end
         raw_d = Dict{String, Any}(String(k) => v for (k, v) in pairs(bd))
         return MeshAmoeba._parse_ffd_bind(raw_d, dim, String(get(body, "name", "ffd")), "body")
@@ -436,13 +760,13 @@ function _build_reinit_block(
     mode_in = haskey(body, "nesting_mode") ?
               Symbol(lowercase(strip(String(body["nesting_mode"])))) :
               (isempty(parent_in) ? :root : old_cpl.mode)
-    mode_in in (:root, :param_space, :physical_additive) ||
+    mode_in in (:root, :param_space, :physical_additive, :rigid_translate) ||
         throw(ArgumentError("Invalid `nesting_mode` `:$mode_in`."))
     has_2d_parent = !isempty(parent_in) && cfg.ffd !== nothing &&
                     any(b -> b.name == parent_in && b.dim == 2, cfg.ffd.blocks)
     if dim == 3
         bmin, bmax = _compute_ffd_target_bounds_from_surfaces(cfg, surfaces, tz, tp)
-        if mode_in !== :physical_additive &&
+        if !(mode_in in (:physical_additive, :rigid_translate)) &&
            (has_2d_parent || cfg.mesh.coordinate_system isa CylindricalCoordSystem)
             cyl_cp = _init_cylindrical_sector_cp(
                 cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
@@ -681,81 +1005,11 @@ function _mutate_ffd_config(
         )
         return ffd_cfg
     elseif action == "create_block"
-        kind = Symbol(lowercase(strip(String(get(body, "kind", "box")))))
-        kind in (:box, :control_points, :meridional_2d) ||
-            throw(ArgumentError("Unsupported FFD block kind `:$kind`."))
-        dim = kind === :meridional_2d ? 2 : Int(get(body, "dim", 3))
-        dim in (2, 3) || throw(ArgumentError("FFD block `dim` must be 2 or 3."))
-        existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
-        bname = _opt_name(body, "ffd", existing)
-        any(==(bname), existing) &&
-            throw(ArgumentError("Duplicate FFD block name `$bname`."))
-        ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] : fill(2, dim)
-        (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
-            throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
-        degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
-               Int[min(n - 1, 3) for n in ncp_raw]
-        length(degs) == dim ||
-            throw(ArgumentError("`degrees` must have $dim entries."))
-        cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
-             fill((0, 0), dim)
-        bmin, bmax = if haskey(body, "bmin") && haskey(body, "bmax")
-            (Float64[Float64(x) for x in body["bmin"]],
-                Float64[Float64(x) for x in body["bmax"]])
-        else
-            dim == 3 ? _compute_ffd_default_bounds_from_surfaces(cfg, surfaces) :
-            _compute_2d_default_bounds_from_surfaces(cfg, surfaces)
-        end
-        (length(bmin) == dim && length(bmax) == dim &&
-         all(isfinite, bmin) && all(isfinite, bmax) &&
-         all(d -> bmin[d] < bmax[d], 1:dim)) ||
-            throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
-        parent_name = String(strip(String(get(body, "parent", ""))))
-        if dim == 2 && !isempty(parent_name)
-            throw(
-                ArgumentError("2D meridional FFD block `$bname` must be a root block and cannot specify a parent (`$parent_name`).")
-            )
-        end
-        mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
-            isempty(parent_name) ? "root" : "param_space")))))
-        mode in (:root, :param_space, :physical_additive) ||
-            throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
-        cp_arr = if kind === :control_points
-            tmp_blk = FFDBlockConfig(
-                bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
-                FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ? String["__tmp__"] :
-                                                             String[])
-            )
-            flat = _block_base_cp_flat(tmp_blk)
-            reshape(copy(flat), dim, ncp_raw...)
-        else
-            nothing
-        end
-        bind = _parse_ffd_bind_payload(body, cfg, dim)
-        tz = bind.kind === :zones ? bind.targets : String[]
-        tp = bind.kind === :patches ? bind.targets : String[]
-        has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
-                        any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
-        has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
-        if dim == 3 && !haskey(body, "control_points") &&
-           (!has_explicit_box || has_2d_parent) &&
-           (cfg.mesh.coordinate_system isa CylindricalCoordSystem || has_2d_parent)
-            cyl_cp = _init_cylindrical_sector_cp(
-                cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
-            )
-            if cyl_cp !== nothing
-                kind = :control_points
-                cp_arr = cyl_cp[1]
-                bmin, bmax = cyl_cp[2], cyl_cp[3]
-            end
-        end
-        new_blk = FFDBlockConfig(
-            bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
-        )
+        new_blk, new_cpl = _build_new_ffd_block_from_payload(cfg, surfaces, body)
         blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
         cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
         push!(blks, new_blk)
-        push!(cpls, NestedCouplingConfig(bname, parent_name, mode))
+        push!(cpls, new_cpl)
         ffd_cfg = FFDConfig(blks, cpls)
         validate_config(
             DeformationConfig(
@@ -1048,82 +1302,11 @@ function handle_ffd!(st::GUIState, body)::Dict{String, Any}
             )
             return _commit_validated_config!(st, new_cfg; preserve_alpha = false)
         elseif action == "create_block"
-            kind = Symbol(lowercase(strip(String(get(body, "kind", "box")))))
-            kind in (:box, :control_points, :meridional_2d) ||
-                throw(ArgumentError("Unsupported FFD block kind `:$kind`."))
-            dim = kind === :meridional_2d ? 2 : Int(get(body, "dim", 3))
-            dim in (2, 3) || throw(ArgumentError("FFD block `dim` must be 2 or 3."))
-            existing = cfg.ffd === nothing ? String[] : [b.name for b in cfg.ffd.blocks]
-            bname = _opt_name(body, "ffd", existing)
-            any(==(bname), existing) &&
-                throw(ArgumentError("Duplicate FFD block name `$bname`."))
-            ncp_raw = haskey(body, "n_cp") ? Int[Int(x) for x in body["n_cp"]] :
-                      fill(2, dim)
-            (length(ncp_raw) == dim && all(>=(2), ncp_raw)) ||
-                throw(ArgumentError("`n_cp` must have $dim entries all >= 2."))
-            degs = haskey(body, "degrees") ? Int[Int(x) for x in body["degrees"]] :
-                   Int[min(n - 1, 3) for n in ncp_raw]
-            length(degs) == dim ||
-                throw(ArgumentError("`degrees` must have $dim entries."))
-            cf = haskey(body, "clamped_faces") ? _parse_cf(body["clamped_faces"], dim) :
-                 fill((0, 0), dim)
-            bmin, bmax = if haskey(body, "bmin") && haskey(body, "bmax")
-                (Float64[Float64(x) for x in body["bmin"]],
-                    Float64[Float64(x) for x in body["bmax"]])
-            else
-                dim == 3 ? _compute_ffd_default_bounds(st) : _compute_2d_default_bounds(st)
-            end
-            (length(bmin) == dim && length(bmax) == dim &&
-             all(isfinite, bmin) && all(isfinite, bmax) &&
-             all(d -> bmin[d] < bmax[d], 1:dim)) ||
-                throw(ArgumentError("Invalid `bmin`/`bmax` bounds for dim=$dim block."))
-            parent_name = String(strip(String(get(body, "parent", ""))))
-            if dim == 2 && !isempty(parent_name)
-                throw(
-                    ArgumentError("2D meridional FFD block `$bname` must be a root block and cannot specify a parent (`$parent_name`).")
-                )
-            end
-            mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
-                isempty(parent_name) ? "root" : "param_space")))))
-            mode in (:root, :param_space, :physical_additive) ||
-                throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
-            cp_arr = if kind === :control_points
-                tmp_blk = FFDBlockConfig(
-                    bname, :box, dim, bmin, bmax, ncp_raw, degs, cf, nothing,
-                    FFDBlockBind(dim == 2 ? :zones : :container, dim == 2 ?
-                                                                 String["__tmp__"] :
-                                                                 String[])
-                )
-                flat = _block_base_cp_flat(tmp_blk)
-                reshape(copy(flat), dim, ncp_raw...)
-            else
-                nothing
-            end
-            bind = _parse_ffd_bind_payload(body, cfg, dim)
-            tz = bind.kind === :zones ? bind.targets : String[]
-            tp = bind.kind === :patches ? bind.targets : String[]
-            has_2d_parent = !isempty(parent_name) && cfg.ffd !== nothing &&
-                            any(b -> b.name == parent_name && b.dim == 2, cfg.ffd.blocks)
-            has_explicit_box = haskey(body, "bmin") && haskey(body, "bmax")
-            if dim == 3 && !haskey(body, "control_points") &&
-               (!has_explicit_box || has_2d_parent) &&
-               (cfg.mesh.coordinate_system isa CylindricalCoordSystem || has_2d_parent)
-                cyl_cp = _init_cylindrical_sector_cp(
-                    cfg, st.surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax
-                )
-                if cyl_cp !== nothing
-                    kind = :control_points
-                    cp_arr = cyl_cp[1]
-                    bmin, bmax = cyl_cp[2], cyl_cp[3]
-                end
-            end
-            new_blk = FFDBlockConfig(
-                bname, kind, dim, bmin, bmax, ncp_raw, degs, cf, cp_arr, bind
-            )
+            new_blk, new_cpl = _build_new_ffd_block_from_payload(cfg, st.surfaces, body)
             blks = cfg.ffd === nothing ? FFDBlockConfig[] : copy(cfg.ffd.blocks)
             cpls = cfg.ffd === nothing ? NestedCouplingConfig[] : copy(cfg.ffd.couplings)
             push!(blks, new_blk)
-            push!(cpls, NestedCouplingConfig(bname, parent_name, mode))
+            push!(cpls, new_cpl)
             ffd_cfg = FFDConfig(blks, cpls)
             new_cfg = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_cfg,

@@ -1109,4 +1109,28 @@ end
               sum(dot(bar_bt[i], dbt[i]) for i in eachindex(bar_bt); init = 0.0)
         @test isapprox(lhs, rhs; rtol = 1.0e-10, atol = 1.0e-12)
     end
+
+    @testset "FlowpathPlan respects idw_options.pushup_mode" begin
+        zone, blade_v, hub_v, shr_v, inl_v, out_v, _ = _make_test_annulus_zone()
+        x0 = zone.coords
+        blk2 = create_box_ffd(
+            "m2d", SVector(-0.05, 0.15), SVector(0.45, 0.45), (3, 2); degrees = (2, 1)
+        )
+        plan_aw = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18,
+            idw_options = IDWarpOptions(pushup_mode = :area_weighted)
+        )
+        plan_uw = build_flowpath_plan(
+            zone, x0, blk2, cs;
+            blade_verts = blade_v, blade_patch_names = ["blade"],
+            hub_verts = hub_v, shroud_verts = shr_v,
+            inlet_verts = inl_v, outlet_verts = out_v, n_blades = 18,
+            idw_options = IDWarpOptions(pushup_mode = :unweighted)
+        )
+        @test plan_aw.idw_topo.pushup_mode === :area_weighted
+        @test plan_uw.idw_topo.pushup_mode === :unweighted
+    end
 end

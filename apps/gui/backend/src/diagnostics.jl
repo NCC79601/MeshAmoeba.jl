@@ -97,6 +97,20 @@ function _eval_surface_idwarp_preview!(
                 sc.verts[3, k] = xn[3]
             end
         end
+        if !isempty(stage.sym_vol_projs)
+            gv_to_k = Dict{Int, Int}(sc.vol_indices[k] => k for k in free_ks)
+            @inbounds for (vol_idxs, n, d0) in stage.sym_vol_projs
+                for (m, gv) in enumerate(vol_idxs)
+                    k = get(gv_to_k, gv, 0)
+                    k == 0 && continue
+                    dist = sc.verts[1, k] * n[1] + sc.verts[2, k] * n[2] +
+                           sc.verts[3, k] * n[3] - d0[m]
+                    sc.verts[1, k] -= dist * n[1]
+                    sc.verts[2, k] -= dist * n[2]
+                    sc.verts[3, k] -= dist * n[3]
+                end
+            end
+        end
     end
     return nothing
 end

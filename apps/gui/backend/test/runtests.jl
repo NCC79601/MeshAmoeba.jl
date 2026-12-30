@@ -524,20 +524,35 @@ end
                         "patch_names" => ["ELLIPSOID_2D"], "kind" => "wall",
                         "motion" => "deform")))
                 @test JSON3.read(String(r_role.body))["ok"] == true
-                r_sym_role = HTTP.post("$base/api/mesh/patches",
+                # Setting a non-planar patch to auto-inferred symmetry without an explicit plane fails loudly.
+                r_sym_bad = HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
                         "patch_names" => ["FARFIELD_2D"], "kind" => "symmetry",
-                        "motion" => "slide")))
-                @test JSON3.read(String(r_sym_role.body))["ok"] == true
+                        "motion" => "slide"));
+                    status_exception = false)
+                @test r_sym_bad.status == 400
 
-                # Add a constraint & symmetry plane referencing patches before rename
-                r_sp = HTTP.post("$base/api/config/sections",
-                    ["Content-Type" => "application/json"],
-                    JSON3.write(Dict("section" => "symmetry_planes", "zone_index" => 1,
-                        "data" => [Dict("name" => "sym1", "origin" => [0, 0, 0],
-                            "normal" => [0, 1, 0], "patches" => ["FARFIELD_2D"])])))
-                @test JSON3.read(String(r_sp.body))["ok"] == true
+                # Seed an explicit symmetry plane + symmetry kind together to verify rename/prefix propagation.
+                z0_s = st.config.mesh.zones[1]
+                ps_s = [p.name == "FARFIELD_2D" ?
+                        PatchConfig(p.name, p.cgns_atoms, :symmetry, :slide, p.partner) : p
+                        for p in z0_s.patches]
+                sp_s = [SymmetryPlaneConfig(
+                    "sym1", SVector(0.0, 0.0, 0.0), SVector(0.0, 1.0, 0.0), ["FARFIELD_2D"]
+                )]
+                z_list_s = copy(st.config.mesh.zones)
+                z_list_s[1] = MeshZoneConfig(
+                    z0_s.name, z0_s.cgns_zone, z0_s.reader, z0_s.mesh_file,
+                    z0_s.unit_scale, ps_s, z0_s.periodicity, sp_s, z0_s.clearances
+                )
+                st.config = DeformationConfig(
+                    st.config.metadata, MeshConfig(st.config.mesh.coordinate_system, z_list_s),
+                    st.config.output, st.config.ref_geom, st.config.ffd,
+                    st.config.design_variables, st.config.surface_constraints,
+                    st.config.idwarp, st.config.constraints
+                )
+                st.session = build_session(st.config; method = :tree, threaded = false)
                 HTTP.post("$base/api/constraints",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("action" => "create", "type" => "surface_area",
@@ -1887,6 +1902,9 @@ end
                             "patches" => ["ellipsoid", "farfield"]
                         )]
                     ))))
+                HTTP.post("$base/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict("action" => "delete")))
                 HTTP.post("$base/api/mesh/patches",
                     ["Content-Type" => "application/json"],
                     JSON3.write(Dict("zone_index" => 1, "action" => "set_bc",
@@ -3148,6 +3166,66 @@ end
                                 if b["name"] == "cyl_child_3d"])
                 @test length(cyl_blk["cp_coords0"]) == 8
 
+                # Curved 3x3x3 cylindrical sector init strictly encloses target points (curved_boundary_tol = 0.0)
+                let
+                    zc_cyl = MeshAmoeba.MeshZoneConfig(
+                        "z", "Z", MeshAmoeba.CGNSReader(), "a.cgns", 1.0,
+                        MeshAmoeba.PatchConfig[], MeshAmoeba.NoPeriodicity(),
+                        MeshAmoeba.SymmetryPlaneConfig[], MeshAmoeba.ZoneClearanceConfig[]
+                    )
+                    cfg_t = MeshAmoeba.DeformationConfig(
+                        MeshAmoeba.MetadataConfig("cyl_test", "", 2),
+                        MeshAmoeba.MeshConfig(
+                            MeshAmoeba.CylindricalCoordSystem(
+                                [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]
+                            ),
+                            [zc_cyl]
+                        ),
+                        MeshAmoeba.OutputConfig(
+                            "out", false, MeshAmoeba.CGNSOverwriteWriter(),
+                            "o.cgns", false, false, false
+                        )
+                    )
+                    pts_list = Vector{Float64}[]
+                    for zi in range(0.0, 0.05; length = 4),
+                        ri in range(0.08, 0.12; length = 4),
+                        ti in range(-0.35, 0.35; length = 6)
+                        push!(pts_list, [ri * cos(ti), ri * sin(ti), zi])
+                    end
+                    verts = reduce(hcat, pts_list)
+                    tris = Matrix{Int}(undef, 3, div(size(verts, 2), 3))
+                    for f in axes(tris, 2)
+                        tris[:, f] .= (3 * f - 2, 3 * f - 1, 3 * f)
+                    end
+                    sc_cyl = MeshAmoebaGUI.SurfaceZoneCache(
+                        "z", verts, copy(verts), tris, zeros(Int, 2, 0),
+                        collect(1:size(verts, 2)), collect(1:size(verts, 2)),
+                        [Dict{String, Any}(
+                            "name" => "blade", "kind" => "wall",
+                            "motion" => "deform", "tri_start" => 0,
+                            "tri_count" => size(tris, 2)
+                        )]
+                    )
+                    res_cyl = MeshAmoebaGUI._init_cylindrical_sector_cp(
+                        cfg_t, [sc_cyl], [3, 3, 3], ["z"], ["blade"]
+                    )
+                    @test res_cyl !== nothing
+                    cp_c, _, _ = res_cyl
+                    degs_c = (2, 2, 2)
+                    knots_c = (
+                        MeshAmoeba.clamped_uniform_knots(3, 2),
+                        MeshAmoeba.clamped_uniform_knots(3, 2),
+                        MeshAmoeba.clamped_uniform_knots(3, 2)
+                    )
+                    blk_c = MeshAmoeba.BSplineFFD{3, Float64}(
+                        "test_cyl_init", degs_c, knots_c, cp_c, ((0, 0), (0, 0), (0, 0))
+                    )
+                    sts_c = MeshAmoeba.classify_ffd_points(
+                        blk_c, verts; curved_boundary_tol = 0.0
+                    )[1]
+                    @test all(==(:inside), sts_c)
+                end
+
                 # Upstream update marks downstream deform node outdated
                 r_u2 = HTTP.post("$base/api/node/f3_a/update",
                     ["Content-Type" => "application/json"], "{}")
@@ -4228,6 +4306,668 @@ end
                     )
                 )
             )
+        end
+    end
+
+    @testset "Sprint 10 UI-1 Target Bounds & UI-8 /api/ffd/coverage Endpoint" begin
+        mktempdir() do tmp
+            cfg_path = joinpath(tmp, "ui1_ui8.yml")
+            mesh_src = normpath(
+                joinpath(@__DIR__, "..", "..", "..", "..", "examples", "SimpleEllipsoid",
+                "meshes", "SimpleEllipsoid_mesh.cgns")
+            )
+            cp(mesh_src, joinpath(tmp, "SimpleEllipsoid_mesh.cgns"); force = true)
+            write(
+                cfg_path,
+                """
+                metadata: { name: ui1_ui8, schema_version: 2 }
+                mesh:
+                  name: SimpleEllipsoid_mesh
+                  cgns_zone: SimpleEllipsoid_mesh
+                  reader: { type: cgns, path: SimpleEllipsoid_mesh.cgns, unit: m }
+                  patches:
+                    ELLIPSOID_2D: { kind: wall, motion: deform }
+                    FARFIELD_2D: { kind: boundary, motion: fixed }
+                """
+            )
+            st = GUIState()
+            load_case!(st, cfg_path)
+            st.config = st.config
+            # Compute target patch bbox directly for comparison.
+            sc = st.surfaces[1]
+            pm_e = only(filter(p -> p["name"] == "ELLIPSOID_2D", sc.patches))
+            t0, tc = Int(pm_e["tri_start"]), Int(pm_e["tri_count"])
+            e_min = fill(Inf, 3)
+            e_max = fill(-Inf, 3)
+            for ti in (t0 + 1):(t0 + tc), c in 1:3
+
+                vi = sc.tris[c, ti]
+                for d in 1:3
+                    e_min[d] = min(e_min[d], sc.verts0[d, vi])
+                    e_max[d] = max(e_max[d], sc.verts0[d, vi])
+                end
+            end
+
+            # UI-1: bind: patches fits target tightly (+5% pad), not full farfield.
+            r_fit = MeshAmoebaGUI.handle_http_request(
+                st,
+                HTTP.Request(
+                    "POST", "/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "action" => "create_block",
+                        "name" => "fit_ell",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "n_cp" => [2, 3, 2],
+                        "degrees" => [1, 2, 1],
+                        "bind" => Dict("kind" => "patches", "targets" => ["ELLIPSOID_2D"])
+                    ))
+                )
+            )
+            @test r_fit.status == 200
+            j_fit = JSON3.read(String(r_fit.body))
+            b1 = j_fit["ffd_blocks"][1]
+            span_x = e_max[1] - e_min[1]
+            @test b1["bmin"][1] ≈ e_min[1] - 0.05 * span_x atol = 1.0e-8
+            @test b1["bmax"][1] ≈ e_max[1] + 0.05 * span_x atol = 1.0e-8
+
+            # UI-1: bind: container uses +12% padding over deforming patches.
+            r_ctr = MeshAmoebaGUI.handle_http_request(
+                st,
+                HTTP.Request(
+                    "POST", "/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "action" => "create_block",
+                        "name" => "ctr_ell",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "bind" => Dict("kind" => "container", "targets" => String[])
+                    ))
+                )
+            )
+            @test r_ctr.status == 200
+            b2 = JSON3.read(String(r_ctr.body))["ffd_blocks"][2]
+            @test b2["bmin"][1] ≈ e_min[1] - 0.12 * span_x atol = 1.0e-8
+            @test b2["bmax"][1] ≈ e_max[1] + 0.12 * span_x atol = 1.0e-8
+
+            # UI-1: explicit unknown patch target throws HTTP 400.
+            r_bad = MeshAmoebaGUI.handle_http_request(
+                st,
+                HTTP.Request(
+                    "POST", "/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "action" => "create_block",
+                        "name" => "bad_tgt",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "bind" => Dict("kind" => "patches", "targets" => ["NON_EXISTENT"])
+                    ))
+                )
+            )
+            @test r_bad.status == 400
+
+            # UI-8: full coverage returns all inside, zero invalid.
+            r_cov1 = MeshAmoebaGUI.handle_http_request(
+                st, HTTP.Request("GET", "/api/ffd/coverage?block_index=1")
+            )
+            @test r_cov1.status == 200
+            j_cov1 = JSON3.read(String(r_cov1.body))
+            @test j_cov1["ok"] == true
+            @test j_cov1["is_affine"] == true
+            @test j_cov1["counts"]["inside"] > 0
+            @test j_cov1["counts"]["outside_clamped"] == 0
+            @test j_cov1["counts"]["outside_invalid"] == 0
+
+            # UI-8: reset case so fit_ell does not mask cut_bad during build_session validation.
+            load_case!(st, cfg_path)
+            mid_x = 0.5 * (e_min[1] + e_max[1])
+            r_cut_bad = MeshAmoebaGUI.handle_http_request(
+                st,
+                HTTP.Request(
+                    "POST", "/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "action" => "create_block",
+                        "name" => "cut_bad",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "bmin" => [e_min[1] - 0.1, e_min[2] - 0.1, e_min[3] - 0.1],
+                        "bmax" => [mid_x, e_max[2] + 0.1, e_max[3] + 0.1],
+                        "n_cp" => [4, 2, 2],
+                        "degrees" => [3, 1, 1],
+                        "clamped_faces" => [[0, 0], [0, 0], [0, 0]],
+                        "bind" => Dict("kind" => "patches", "targets" => ["ELLIPSOID_2D"])
+                    ))
+                )
+            )
+            # Build fails validation because build_session enforces Core-2 clamped cuts.
+            @test r_cut_bad.status == 400
+            # Direct compute_ffd_coverage on a valid clamped cut verifies outside_clamped > 0.
+            r_cut_ok = MeshAmoebaGUI.handle_http_request(
+                st,
+                HTTP.Request(
+                    "POST", "/api/ffd",
+                    ["Content-Type" => "application/json"],
+                    JSON3.write(Dict(
+                        "action" => "create_block",
+                        "name" => "cut_ok",
+                        "kind" => "box",
+                        "dim" => 3,
+                        "bmin" => [e_min[1] - 0.1, e_min[2] - 0.1, e_min[3] - 0.1],
+                        "bmax" => [mid_x, e_max[2] + 0.1, e_max[3] + 0.1],
+                        "n_cp" => [4, 2, 2],
+                        "degrees" => [3, 1, 1],
+                        "clamped_faces" => [[0, 2], [0, 0], [0, 0]],
+                        "bind" => Dict("kind" => "patches", "targets" => ["ELLIPSOID_2D"])
+                    ))
+                )
+            )
+            @test r_cut_ok.status == 200
+            r_cov_ok = MeshAmoebaGUI.handle_http_request(
+                st, HTTP.Request("GET", "/api/ffd/coverage?block_index=1")
+            )
+            @test r_cov_ok.status == 200
+            j_cov_ok = JSON3.read(String(r_cov_ok.body))
+            @test j_cov_ok["counts"]["inside"] > 0
+            @test j_cov_ok["counts"]["outside_clamped"] > 0
+            @test j_cov_ok["counts"]["outside_invalid"] == 0
+            @test any(==(1), j_cov_ok["zones"][1]["vertex_status"])
+            @test any(==(2), j_cov_ok["zones"][1]["vertex_status"])
+            @test any(==(0), j_cov_ok["zones"][1]["vertex_status"])
+
+            # Direct coverage check on an unclamped cut verifies status 3 & overflow_faces == ["+i"].
+            bad_blk = FFDBlockConfig(
+                "cut_unclamped", :box, 3,
+                [e_min[1] - 0.1, e_min[2] - 0.1, e_min[3] - 0.1],
+                [mid_x, e_max[2] + 0.1, e_max[3] + 0.1],
+                [4, 2, 2], [3, 1, 1], [(0, 0), (0, 0), (0, 0)], nothing,
+                FFDBlockBind(:patches, ["ELLIPSOID_2D"])
+            )
+            st.config = DeformationConfig(
+                st.config.metadata, st.config.mesh, st.config.output, st.config.ref_geom,
+                FFDConfig([bad_blk], [NestedCouplingConfig("cut_unclamped", "", :root)]),
+                st.config.design_variables, st.config.surface_constraints,
+                st.config.idwarp, st.config.constraints
+            )
+            r_cov_bad = MeshAmoebaGUI.handle_http_request(
+                st, HTTP.Request("GET", "/api/ffd/coverage?block_index=1")
+            )
+            @test r_cov_bad.status == 200
+            j_cov_bad = JSON3.read(String(r_cov_bad.body))
+            @test j_cov_bad["counts"]["inside"] > 0
+            @test j_cov_bad["counts"]["outside_invalid"] > 0
+            @test j_cov_bad["overflow_faces"] == ["+i"]
+            @test any(==(3), j_cov_bad["zones"][1]["vertex_status"])
+        end
+
+        @testset "3D parent -> child cage propagation & world_space drag round-trip" begin
+            p_blk = MeshAmoeba.create_box_ffd(
+                "parent_3d", SVector(-1.0, -1.0, -1.0), SVector(3.0, 3.0, 3.0), (4, 3, 3)
+            )
+            c_ps = MeshAmoeba.create_box_ffd(
+                "child_ps", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            c_pa = MeshAmoeba.create_box_ffd(
+                "child_pa", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            tree = build_nested_ffd_tree(
+                [p_blk, c_ps, c_pa], [0, 1, 1], [:root, :param_space, :physical_additive]
+            )
+            n_tot = sum(n_cp_total(n.block) for n in tree.nodes)
+            P0 = reduce(hcat, (n.base_cp_flat for n in tree.nodes))
+            cp_offsets = [0, n_cp_total(p_blk), n_cp_total(p_blk) + n_cp_total(c_ps)]
+            dP = zeros(3, n_tot)
+            # Apply nonlinear shift + bend to parent_3d
+            for j in 1:n_cp_total(p_blk)
+                x = P0[1, j]
+                dP[2, j] = 0.25 + 0.05 * x
+                dP[3, j] = 0.15
+            end
+            deformed = MeshAmoebaGUI._propagate_3d_child_cps(tree, cp_offsets, P0, dP)
+            # Both :param_space and :physical_additive child cages must deform with parent_3d!
+            for cid in (2, 3)
+                child_base = tree.nodes[cid].base_cp_flat
+                @test maximum(abs.(deformed[cid] .- child_base)) > 0.2
+                # Verify exact match to parent displacement at child CP #1.
+                emb_chk = embed_points(p_blk, child_base[:, 1:1])
+                dp_chk = zeros(3, 1)
+                eval_ffd_displacement!(dp_chk, dP[:, 1:n_cp_total(p_blk)], emb_chk)
+                @test deformed[cid][:, 1] ≈ child_base[:, 1] + dp_chk[:, 1] atol = 1.0e-11
+            end
+
+            # :rigid_translate child cage translates uniformly by parent displacement at center c0.
+            c_rt = MeshAmoeba.create_box_ffd(
+                "child_rt", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            tree_rt = build_nested_ffd_tree(
+                [p_blk, c_rt], [0, 1], [:root, :rigid_translate]
+            )
+            n_tot_rt = n_cp_total(p_blk) + n_cp_total(c_rt)
+            P0_rt = reduce(hcat, (n.base_cp_flat for n in tree_rt.nodes))
+            offs_rt = [0, n_cp_total(p_blk)]
+            dP_rt = zeros(3, n_tot_rt)
+            for j in 1:n_cp_total(p_blk)
+                x = P0_rt[1, j]
+                dP_rt[2, j] = 0.25 + 0.05 * x
+                dP_rt[3, j] = 0.15
+            end
+            def_rt = MeshAmoebaGUI._propagate_3d_child_cps(tree_rt, offs_rt, P0_rt, dP_rt)
+            shifts_rt = def_rt[2] .- tree_rt.nodes[2].base_cp_flat
+            t_exp = zeros(3, 1)
+            eval_ffd_displacement!(
+                t_exp, dP_rt[:, 1:n_cp_total(p_blk)], tree_rt.nodes[2].child_in_parent
+            )
+            @test maximum(abs.(shifts_rt .- t_exp)) < 1.0e-12
+        end
+
+        @testset "Save config preserves uncompiled/errored DAG edits & backend specs" begin
+            tmp_dir = mktempdir()
+            try
+                port_sv = 56721
+                st_sv = MeshAmoebaGUI.GUIState()
+                srv_sv = MeshAmoebaGUI.start_server(
+                    st_sv; host = "127.0.0.1", port = port_sv, dist_dir = tmp_dir
+                )
+                try
+                    base_url = "http://127.0.0.1:$port_sv"
+                    # Build a temp SimpleEllipsoid config with an initial FFD block so
+                    # /api/workflow/from-yaml synthesizes define_3d_ffd_1 -> deform_mesh_1.
+                    repo_root = normpath(joinpath(@__DIR__, "..", "..", "..", ".."))
+                    raw_cfg = MeshAmoeba.YAML.load_file(
+                        joinpath(repo_root, "examples", "SimpleEllipsoid", "config.yml")
+                    )
+                    raw_cfg["mesh"]["reader"]["path"] = joinpath(
+                        repo_root, "examples", "SimpleEllipsoid", "meshes",
+                        "SimpleEllipsoid_mesh.cgns"
+                    )
+                    raw_cfg["ffd"] = Dict(
+                        "blocks" => Any[
+                        Dict(
+                        "name" => "box0",
+                        "type" => "box",
+                        "dim" => 3,
+                        "min" => [-2.0, -2.0, -2.0],
+                        "max" => [2.0, 2.0, 2.0],
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "clamped_faces" => [[0, 0], [0, 0], [0, 0]],
+                        "bind" => Dict("patches" => ["ellipsoid"])
+                    )
+                    ]
+                    )
+                    cfg_src = joinpath(tmp_dir, "init_ellipsoid.yml")
+                    MeshAmoeba.YAML.write_file(cfg_src, raw_cfg)
+                    r_ld = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => cfg_src))
+                    )
+                    @test r_ld.status == 200
+                    wf_init = JSON3.read(
+                        String(HTTP.get("$base_url/api/state").body), Dict{String, Any}
+                    )["workflow"]
+                    if wf_init === nothing
+                        r_wf = HTTP.post(
+                            "$base_url/api/workflow/from-yaml",
+                            ["Content-Type" => "application/json"],
+                            JSON3.write(Dict("persist" => true))
+                        )
+                        @test r_wf.status == 200
+                        wf_init = JSON3.read(String(r_wf.body), Dict{String, Any})["workflow"]
+                    end
+                    ffd_nid = ""
+                    def_nid = ""
+                    for n in wf_init["nodes"]
+                        if n["type"] == "define_3d_ffd"
+                            ffd_nid = String(n["id"])
+                        elseif n["type"] == "deform_mesh"
+                            def_nid = String(n["id"])
+                        end
+                    end
+                    @test !isempty(ffd_nid)
+                    @test !isempty(def_nid)
+                    # Add an out-of-bounds patch-bound block to trigger ConfigError on deform_mesh update.
+                    r_act = HTTP.post(
+                        "$base_url/api/node/$ffd_nid/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "create_block",
+                            "name" => "unsaved_edit_box",
+                            "dim" => 3,
+                            "min" => [50.0, 50.0, 50.0],
+                            "max" => [55.0, 55.0, 55.0],
+                            "n_cp" => [2, 2, 2],
+                            "degrees" => [1, 1, 1],
+                            "bind" => Dict("patches" => ["ellipsoid"])
+                        ))
+                    )
+                    @test r_act.status == 200
+                    # Move the block strictly outside the ellipsoid to trigger ConfigError.
+                    r_mv = HTTP.post(
+                        "$base_url/api/node/$ffd_nid/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_box",
+                            "block_index" => 2,
+                            "bmin" => [50.0, 50.0, 50.0],
+                            "bmax" => [55.0, 55.0, 55.0]
+                        ))
+                    )
+                    @test r_mv.status == 200
+                    # Trigger deform_mesh compile error (reproducing the exact Bug A1 state).
+                    r_upd = HTTP.post(
+                        "$base_url/api/node/$def_nid/update",
+                        ["Content-Type" => "application/json"],
+                        "{}";
+                        status_exception = false
+                    )
+                    @test r_upd.status == 200
+                    j_upd = JSON3.read(String(r_upd.body))
+                    @test j_upd["node_statuses"][def_nid]["status"] == "error"
+                    # Simulate frontend ReactFlow workflow JSON that omits data.spec!
+                    stripped_wf = deepcopy(wf_init)
+                    for n in stripped_wf["nodes"]
+                        haskey(n["data"], "spec") && delete!(n["data"], "spec")
+                    end
+                    dst_yml = joinpath(tmp_dir, "saved_uncompiled.yml")
+                    r_sv = HTTP.post(
+                        "$base_url/api/config/save",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "path" => dst_yml,
+                            "relativize" => false,
+                            "workflow" => stripped_wf
+                        ))
+                    )
+                    @test r_sv.status == 200
+                    saved = MeshAmoeba.YAML.load_file(dst_yml)
+                    blk_names = [String(b["name"]) for b in saved["ffd"]["blocks"]]
+                    @test "unsaved_edit_box" in blk_names
+                    ffd_wn = first(
+                        n for n in saved["workflow"]["nodes"] if String(n["id"]) == ffd_nid
+                    )
+                    @test haskey(ffd_wn["data"], "spec")
+                    spec_blks = [String(b["name"])
+                                 for b in ffd_wn["data"]["spec"]["blocks"]]
+                    @test "unsaved_edit_box" in spec_blks
+                finally
+                    close(srv_sv)
+                end
+            finally
+                rm(tmp_dir; recursive = true, force = true)
+            end
+        end
+
+        @testset "bind.free_exterior /api/ffd, DAG reconciliation, Patch Ops & /api/ffd/coverage" begin
+            tmp_dir = mktempdir()
+            try
+                port_fe = 56723
+                st_fe = MeshAmoebaGUI.GUIState()
+                srv_fe = MeshAmoebaGUI.start_server(
+                    st_fe; host = "127.0.0.1", port = port_fe, dist_dir = tmp_dir
+                )
+                try
+                    base_url = "http://127.0.0.1:$port_fe"
+                    repo_root = normpath(joinpath(@__DIR__, "..", "..", "..", ".."))
+                    raw_cfg = MeshAmoeba.YAML.load_file(
+                        joinpath(repo_root, "examples", "SimpleEllipsoid", "config.yml")
+                    )
+                    raw_cfg["mesh"]["reader"]["path"] = joinpath(
+                        repo_root, "examples", "SimpleEllipsoid", "meshes",
+                        "SimpleEllipsoid_mesh.cgns"
+                    )
+                    raw_cfg["ffd"] = Dict(
+                        "blocks" => Any[
+                        Dict(
+                        "name" => "half_box",
+                        "type" => "box",
+                        "dim" => 3,
+                        "min" => [-2.0, -2.0, -2.0],
+                        "max" => [2.0, 2.0, 0.0],
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "clamped_faces" => [[0, 0], [0, 0], [0, 0]],
+                        "bind" => Dict(
+                            "patches" => ["ellipsoid"],
+                            "free_exterior" => ["ellipsoid"]
+                        )
+                    )
+                    ]
+                    )
+                    cfg_src = joinpath(tmp_dir, "fe_init.yml")
+                    MeshAmoeba.YAML.write_file(cfg_src, raw_cfg)
+                    r_ld = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => cfg_src))
+                    )
+                    @test r_ld.status == 200
+                    s_j = JSON3.read(String(HTTP.get("$base_url/api/state").body))
+                    @test collect(
+                        String, s_j["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+                    @test !haskey(s_j, :free_exterior_patches)
+                    ell_p = first(
+                        p for p in s_j["zones"][1]["patches"] if p["name"] == "ellipsoid"
+                    )
+                    @test !haskey(ell_p, "free_exterior")
+
+                    # Coverage reports exterior vertices of free_exterior patch as status 2 (valid), 0 invalid.
+                    r_cov = HTTP.get("$base_url/api/ffd/coverage?block_index=1")
+                    @test r_cov.status == 200
+                    j_cov = JSON3.read(String(r_cov.body))
+                    @test j_cov["counts"]["inside"] > 0
+                    @test j_cov["counts"]["outside_clamped"] > 0
+                    @test j_cov["counts"]["outside_invalid"] == 0
+                    @test isempty(j_cov["overflow_faces"])
+
+                    # Synthesize workflow, then DAG save -> reload round-trip preserves bind.free_exterior.
+                    r_wf_init = HTTP.post(
+                        "$base_url/api/workflow/from-yaml",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("persist" => true))
+                    )
+                    @test r_wf_init.status == 200
+                    dst_yml = joinpath(tmp_dir, "fe_saved.yml")
+                    r_sv = HTTP.post(
+                        "$base_url/api/config/save",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => dst_yml, "relativize" => false))
+                    )
+                    @test r_sv.status == 200
+                    saved_fe = MeshAmoeba.YAML.load_file(dst_yml)
+                    @test saved_fe["ffd"]["blocks"][1]["bind"]["free_exterior"] ==
+                          ["ellipsoid"]
+                    @test !haskey(saved_fe["ffd"], "free_exterior_patches")
+                    @test !haskey(saved_fe["mesh"]["patches"]["ellipsoid"], "free_exterior")
+
+                    # Reconciliation regression: edit top-level YAML `bind.free_exterior`
+                    # while saved `workflow:` still has stale block spec without `free_exterior`.
+                    stale_yml = joinpath(tmp_dir, "fe_stale_wf.yml")
+                    stale_raw = deepcopy(saved_fe)
+                    @test haskey(stale_raw, "workflow")
+                    # Strip free_exterior from saved workflow node spec only.
+                    for n in stale_raw["workflow"]["nodes"]
+                        if n["type"] == "define_3d_ffd"
+                            for bd in n["data"]["spec"]["blocks"]
+                                haskey(bd["bind"], "free_exterior") &&
+                                    delete!(bd["bind"], "free_exterior")
+                            end
+                        end
+                    end
+                    MeshAmoeba.YAML.write_file(stale_yml, stale_raw)
+                    r_re = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => stale_yml))
+                    )
+                    @test r_re.status == 200
+                    wf_re = JSON3.read(
+                        String(HTTP.get("$base_url/api/state").body), Dict{String, Any}
+                    )["workflow"]
+                    ffd3_id = String(first(
+                        n["id"]
+                    for n in wf_re["nodes"] if n["type"] == "define_3d_ffd"
+                    ))
+                    nd_re = JSON3.read(
+                        String(HTTP.get("$base_url/api/node/$ffd3_id/state").body)
+                    )
+                    @test collect(
+                        String, nd_re["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+
+                    # /api/ffd update_block removing free_exterior -> rejected under half-box (strict enclosure).
+                    r_off = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => String[])
+                        ));
+                        status_exception = false
+                    )
+                    @test r_off.status == 400
+
+                    # Node-scoped update_block toggling free_exterior off/on on define_3d_ffd.
+                    r_node_off = HTTP.post(
+                        "$base_url/api/node/$ffd3_id/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => String[])
+                        ))
+                    )
+                    @test r_node_off.status == 200
+                    j_noff = JSON3.read(String(r_node_off.body))
+                    @test isempty(j_noff["ffd_blocks"][1]["bind"]["free_exterior"])
+                    r_node_on = HTTP.post(
+                        "$base_url/api/node/$ffd3_id/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => ["ellipsoid"])
+                        ))
+                    )
+                    @test r_node_on.status == 200
+                    j_non = JSON3.read(String(r_node_on.body))
+                    @test collect(
+                        String, j_non["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+
+                    # Rename patch via /api/mesh/patches remaps both bind.targets and bind.free_exterior.
+                    r_ren = HTTP.post(
+                        "$base_url/api/mesh/patches",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "zone_index" => 1,
+                            "action" => "rename_alias",
+                            "patch_names" => ["ellipsoid"],
+                            "new_name" => "ell_renamed"
+                        ))
+                    )
+                    @test r_ren.status == 200
+                    j_ren = JSON3.read(String(r_ren.body))
+                    @test collect(
+                        String, j_ren["ffd_blocks"][1]["bind"]["targets"]
+                    ) == ["ell_renamed"]
+                    @test collect(
+                        String, j_ren["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ell_renamed"]
+
+                    # HTTP create_block / update_block round-trip for nesting_mode: "rigid_translate"
+                    r_pc = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "create_block",
+                            "name" => "rt_parent",
+                            "kind" => "box",
+                            "dim" => 3,
+                            "bmin" => [-3.0, -3.0, -3.0],
+                            "bmax" => [3.0, 3.0, 3.0],
+                            "n_cp" => [2, 2, 2],
+                            "degrees" => [1, 1, 1],
+                            "bind" => Dict("kind" => "container", "targets" => String[])
+                        ))
+                    )
+                    @test r_pc.status == 200
+                    # Reject switching clamped block to rigid_translate
+                    r_bad_rt = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "parent" => "rt_parent",
+                            "nesting_mode" => "rigid_translate",
+                            "clamped_faces" => [[1, 0], [0, 0], [0, 0]]
+                        ));
+                        status_exception = false
+                    )
+                    @test r_bad_rt.status == 400
+                    # Valid switch to rigid_translate with zero clamped_faces
+                    r_ok_rt = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "parent" => "rt_parent",
+                            "nesting_mode" => "rigid_translate",
+                            "clamped_faces" => [[0, 0], [0, 0], [0, 0]]
+                        ))
+                    )
+                    @test r_ok_rt.status == 200
+                    j_rt = JSON3.read(String(r_ok_rt.body))
+                    @test j_rt["ffd_blocks"][1]["parent"] == "rt_parent"
+                    @test j_rt["ffd_blocks"][1]["nesting_mode"] == "rigid_translate"
+                    # Verify _build_3d_parent_inv_ctx returns uniform parent shift at child c0.
+                    nid_p = findfirst(
+                        n -> n.block.name == "rt_parent", st_fe.session.ffd_tree.nodes
+                    )
+                    nid_c = findfirst(
+                        n -> n.block.name == "half_box", st_fe.session.ffd_tree.nodes
+                    )
+                    off_p = st_fe.session.pipeline.surf_map!.cp_offsets[nid_p]
+                    saved_cp = copy(st_fe.cp_deltas)
+                    st_fe.cp_deltas .= 0.0
+                    for j in 1:8
+                        st_fe.cp_deltas[1, off_p + j] = 0.25 + 0.05 * j
+                        st_fe.cp_deltas[3, off_p + j] = -0.1
+                    end
+                    inv_ctx_rt = MeshAmoebaGUI._build_3d_parent_inv_ctx(st_fe, 1)
+                    @test inv_ctx_rt !== nothing
+                    @test inv_ctx_rt.mode === :physical_additive
+                    t_exp_rt = zeros(3, 1)
+                    eval_ffd_displacement!(
+                        t_exp_rt,
+                        st_fe.cp_deltas[:, (off_p + 1):(off_p + 8)],
+                        st_fe.session.ffd_tree.nodes[nid_c].child_in_parent
+                    )
+                    @test maximum(abs.(inv_ctx_rt.anc_disp .- t_exp_rt)) < 1.0e-12
+                    st_fe.cp_deltas .= saved_cp
+                finally
+                    close(srv_fe)
+                end
+            finally
+                rm(tmp_dir; recursive = true, force = true)
+            end
         end
     end
 end

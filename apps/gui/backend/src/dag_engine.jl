@@ -26,6 +26,14 @@ function _sync_node_spec_to_workflow!(st::GUIState, rec::NodeRecord)
     return nothing
 end
 
+function _resync_all_node_specs_to_workflow!(st::GUIState)
+    st.workflow === nothing && return nothing
+    for rec in values(st.node_records)
+        _sync_node_spec_to_workflow!(st, rec)
+    end
+    return nothing
+end
+
 function _node_statuses_dict(st::GUIState)::Dict{String, Any}
     return Dict{String, Any}(
         nid => Dict{String, Any}("status" => r.status, "message" => r.status_message)
@@ -338,7 +346,8 @@ function _serialize_node_ffd_blocks(
                 "parent" => cpl.parent_name, "nesting_mode" => string(cpl.mode),
                 "bind" => Dict{String, Any}(
                     "kind" => string(b.bind.kind),
-                    "targets" => copy(b.bind.targets)
+                    "targets" => copy(b.bind.targets),
+                    "free_exterior" => copy(b.bind.free_exterior)
                 ),
                 "cp_coords0" => cp0, "cp_coords" => deepcopy(cp0), "edges" => edges,
                 "cp_offset" => cp_off, "boundary_curves" => bcurves
@@ -380,6 +389,11 @@ function _parse_ref_geom_list(raw_list)::Vector{RefGeomEntryConfig}
 end
 
 function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
+    bd = Dict{String, Any}(
+        "kind" => string(b.bind.kind),
+        "targets" => copy(b.bind.targets)
+    )
+    !isempty(b.bind.free_exterior) && (bd["free_exterior"] = copy(b.bind.free_exterior))
     d = Dict{String, Any}(
         "name" => b.name,
         "kind" => string(b.kind),
@@ -389,10 +403,7 @@ function _serialize_ffd_block_spec(b::FFDBlockConfig)::Dict{String, Any}
         "n_cp" => copy(b.n_cp),
         "degrees" => copy(b.degrees),
         "clamped_faces" => [Int[p[1], p[2]] for p in b.clamped_faces],
-        "bind" => Dict{String, Any}(
-            "kind" => string(b.bind.kind),
-            "targets" => copy(b.bind.targets)
-        )
+        "bind" => bd
     )
     if b.control_points !== nothing
         d["control_points_flat"] = vec(b.control_points)
@@ -419,7 +430,12 @@ function _parse_ffd_block_spec(d::AbstractDict)::FFDBlockConfig
         bk = Symbol(lowercase(String(get(bd, "kind", dim == 2 ? "zones" : "container"))))
         ts = String[String(x)
                     for x in get(bd, "targets", String[]) if !isempty(strip(String(x)))]
-        FFDBlockBind(bk, ts)
+        fe = bk === :patches ?
+             String[String(x)
+                    for x in get(bd, "free_exterior", String[])
+                    if !isempty(strip(String(x))) && String(x) in ts] :
+             String[]
+        FFDBlockBind(bk, ts, fe)
     else
         FFDBlockBind(dim == 2 ? :zones : :container, String[])
     end
@@ -956,6 +972,172 @@ function _parse_loaded_patch_list(raw_list)::Vector{PatchConfig}
     return out
 end
 
+function _apply_patch_bc_overrides_to_cfg(
+        cfg::DeformationConfig, pr_map
+)::DeformationConfig
+    (pr_map isa AbstractDict && !isempty(pr_map)) || return cfg
+    zones = copy(cfg.mesh.zones)
+    changed = false
+    for (zkey, zov) in pr_map
+        iz = tryparse(Int, String(zkey))
+        (iz === nothing || iz < 1 || iz > length(zones)) && continue
+        zov isa AbstractDict || continue
+        z = zones[iz]
+        patches = copy(z.patches)
+        z_changed = false
+        for (pi, p) in enumerate(patches)
+            haskey(zov, p.name) || continue
+            ov = zov[p.name]
+            ov isa AbstractDict || continue
+            kind = Symbol(lowercase(strip(String(get(ov, "kind", string(p.kind))))))
+            motion = Symbol(lowercase(strip(String(get(ov, "motion",
+                string(get(MeshAmoeba._DEFAULT_MOTION_BY_KIND, kind, p.motion)))))))
+            partner = String(get(ov, "partner", p.partner))
+            kind !== :periodic && (partner = "")
+            patches[pi] = PatchConfig(
+                p.name, p.cgns_patch, kind, motion, partner, p.cgns_patches,
+                copy(p.cgns_atoms)
+            )
+            z_changed = true
+        end
+        if z_changed
+            zones[iz] = MeshZoneConfig(
+                z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
+                patches, z.periodicity, z.symmetry_planes, z.clearances
+            )
+            changed = true
+        end
+    end
+    changed || return cfg
+    return DeformationConfig(
+        cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
+        cfg.ref_geom, cfg.ffd, cfg.design_variables, cfg.surface_constraints,
+        cfg.idwarp, cfg.constraints
+    )
+end
+
+"""
+    _assemble_save_config(st::GUIState) -> (Union{Nothing, DeformationConfig}, Union{Nothing, NodeRecord})
+
+Assemble the latest `DeformationConfig` directly from live DAG node `stage_config`s
+without invoking `validate_config` or `build_session`, so saving an uncompiled or
+currently errored workflow always preserves every user edit (FFD boxes, BCs, DVs,
+constraints, and reference geometry).
+"""
+function _assemble_save_config(
+        st::GUIState
+)::Tuple{Union{Nothing, DeformationConfig}, Union{Nothing, NodeRecord}}
+    isempty(st.node_records) && return (st.config, nothing)
+    topo = _topo_order_all(st)
+    isempty(topo) && (topo = sort!(collect(keys(st.node_records))))
+    deform_rec = nothing
+    for nid in topo
+        rec = get(st.node_records, nid, nothing)
+        if rec !== nothing && rec.kind == "deform_mesh"
+            deform_rec = rec
+            break
+        end
+    end
+    if deform_rec !== nothing
+        m_ups = _upstream_ids(st, deform_rec.id; port_kind = "mesh")
+        f_ups = _upstream_ids(st, deform_rec.id; port_kind = "ffd")
+        dv_ups = _upstream_ids(st, deform_rec.id; port_kind = "design_vars")
+        c_ups = _upstream_ids(st, deform_rec.id; port_kind = "constraints")
+    else
+        m_ups = String[]
+        f_ups = String[]
+        dv_ups = String[]
+        c_ups = String[]
+        for nid in topo
+            rec = get(st.node_records, nid, nothing)
+            (rec === nothing || rec.stage_config === nothing) && continue
+            if rec.kind in ("import_mesh", "mesh_assembly", "patch_rename",
+                "coordinate_system", "boundary_conditions", "mesh_transform")
+                pushfirst!(m_ups, nid)
+            elseif rec.kind in ("define_2d_ffd", "define_3d_ffd", "surface_projection")
+                push!(f_ups, nid)
+            elseif rec.kind == "define_design_variables"
+                pushfirst!(dv_ups, nid)
+            elseif rec.kind == "define_constraints"
+                pushfirst!(c_ups, nid)
+            end
+        end
+    end
+    mrec = nothing
+    for mid in m_ups
+        r = get(st.node_records, mid, nothing)
+        if r !== nothing && r.stage_config !== nothing
+            mrec = r
+            break
+        end
+    end
+    mrec === nothing && return (st.config, nothing)
+    mcfg = mrec.stage_config
+    ffd_cfg = if isempty(f_ups)
+        mcfg.ffd
+    else
+        merged_blks = FFDBlockConfig[]
+        merged_cpls = NestedCouplingConfig[]
+        for fid in f_ups
+            frec = get(st.node_records, fid, nothing)
+            (frec === nothing || frec.stage_config === nothing ||
+             frec.stage_config.ffd === nothing) && continue
+            ff = frec.stage_config.ffd
+            for b in ff.blocks
+                idx = findfirst(x -> x.name == b.name, merged_blks)
+                idx === nothing ? push!(merged_blks, b) : (merged_blks[idx] = b)
+            end
+            for c in ff.couplings
+                idx = findfirst(x -> x.block_name == c.block_name, merged_cpls)
+                idx === nothing ? push!(merged_cpls, c) : (merged_cpls[idx] = c)
+            end
+        end
+        isempty(merged_blks) ? nothing : FFDConfig(merged_blks, merged_cpls)
+    end
+    scs = if isempty(f_ups)
+        mcfg.surface_constraints
+    else
+        merged_scs = SurfaceConstraintConfig[]
+        for fid in f_ups
+            frec = get(st.node_records, fid, nothing)
+            (frec === nothing || frec.stage_config === nothing) && continue
+            for sc in frec.stage_config.surface_constraints
+                idx = findfirst(x -> x.name == sc.name, merged_scs)
+                idx === nothing ? push!(merged_scs, sc) : (merged_scs[idx] = sc)
+            end
+        end
+        merged_scs
+    end
+    dvs = (!isempty(dv_ups) && haskey(st.node_records, dv_ups[1]) &&
+           st.node_records[dv_ups[1]].stage_config !== nothing) ?
+          st.node_records[dv_ups[1]].stage_config.design_variables : mcfg.design_variables
+    cs = (!isempty(c_ups) && haskey(st.node_records, c_ups[1]) &&
+          st.node_records[c_ups[1]].stage_config !== nothing) ?
+         st.node_records[c_ups[1]].stage_config.constraints : mcfg.constraints
+    refs = copy(mcfg.ref_geom)
+    for rid in vcat(f_ups, dv_ups, c_ups)
+        rrec = get(st.node_records, rid, nothing)
+        (rrec === nothing || rrec.stage_config === nothing) && continue
+        for rg in rrec.stage_config.ref_geom
+            any(x -> x.name == rg.name, refs) || push!(refs, rg)
+        end
+    end
+    meta_cfg = st.config !== nothing ? st.config.metadata : mcfg.metadata
+    out_cfg = st.config !== nothing ? st.config.output :
+              ((deform_rec !== nothing && deform_rec.stage_config !== nothing) ?
+               deform_rec.stage_config.output : mcfg.output)
+    iw_cfg = st.config !== nothing ? st.config.idwarp : mcfg.idwarp
+    assembled = DeformationConfig(
+        meta_cfg, mcfg.mesh, out_cfg, refs, ffd_cfg, dvs, scs, iw_cfg, cs
+    )
+    if deform_rec !== nothing
+        assembled = _apply_patch_bc_overrides_to_cfg(
+            assembled, get(deform_rec.spec, "patch_bcs", nothing)
+        )
+    end
+    return (assembled, mrec)
+end
+
 function _apply_patch_bc_overrides!(rec::NodeRecord)
     cfg = rec.stage_config
     cfg === nothing && return nothing
@@ -980,7 +1162,8 @@ function _apply_patch_bc_overrides!(rec::NodeRecord)
             partner = String(get(ov, "partner", p.partner))
             kind !== :periodic && (partner = "")
             patches[pi] = PatchConfig(
-                p.name, p.cgns_patch, kind, motion, partner, p.cgns_patches, copy(p.cgns_atoms)
+                p.name, p.cgns_patch, kind, motion, partner, p.cgns_patches,
+                copy(p.cgns_atoms)
             )
             z_changed = true
             if iz <= length(rec.stage_surfaces)
@@ -1073,8 +1256,9 @@ function _record_patch_bc_override!(
         else
             partner_in
         end
-        zov[pn] = Dict{String, Any}("kind" => string(kind), "motion" => string(motion), "partner" =>
-            part)
+        zov[pn] = Dict{String, Any}(
+            "kind" => string(kind), "motion" => string(motion), "partner" => part
+        )
     end
     if auto_pair
         zmap = get!(rec.spec, "zones", Dict{String, Any}())
@@ -1293,12 +1477,45 @@ function _seed_node_specs_from_config!(st::GUIState)
         end
     end
 
+    reconcile_ffd_2d = NodeRecord[]
+    reconcile_ffd_3d = NodeRecord[]
     for rec in values(st.node_records)
         k = rec.kind
         anc_imports = _collect_mesh_import_ancestors(st, rec.id)
         z_idxs = isempty(anc_imports) ? collect(1:length(cfg.mesh.zones)) :
                  Int[get(import_zone_map, aid, 1) for aid in anc_imports]
-        !isempty(rec.spec) && continue
+        if !isempty(rec.spec)
+            if k == "define_2d_ffd" && cfg.ffd !== nothing
+                push!(reconcile_ffd_2d, rec)
+            elseif k == "define_3d_ffd" && cfg.ffd !== nothing
+                push!(reconcile_ffd_3d, rec)
+            elseif k == "boundary_conditions"
+                pr_ov = get(rec.spec, "patch_bcs", nothing)
+                if pr_ov isa AbstractDict
+                    changed_bc = false
+                    for (local_iz, global_iz) in enumerate(z_idxs)
+                        zkey = string(local_iz)
+                        zov = get(pr_ov, zkey, nothing)
+                        zov isa AbstractDict || continue
+                        z = cfg.mesh.zones[global_iz]
+                        for p in z.patches
+                            haskey(zov, p.name) || continue
+                            new_entry = Dict{String, Any}(
+                                "kind" => string(p.kind),
+                                "motion" => string(p.motion),
+                                "partner" => p.partner
+                            )
+                            if zov[p.name] != new_entry
+                                zov[p.name] = new_entry
+                                changed_bc = true
+                            end
+                        end
+                    end
+                    changed_bc && _sync_node_spec_to_workflow!(st, rec)
+                end
+            end
+            continue
+        end
         if k == "import_mesh" && !isempty(cfg.mesh.zones)
             zi = get(import_zone_map, rec.id, 1)
             z = cfg.mesh.zones[zi]
@@ -1412,6 +1629,112 @@ function _seed_node_specs_from_config!(st::GUIState)
                                           for cc in cfg.constraints]
         end
         !isempty(rec.spec) && _sync_node_spec_to_workflow!(st, rec)
+    end
+    # Reconcile top-level YAML `ffd:` edits into pre-existing saved workflow FFD nodes.
+    if cfg.ffd !== nothing
+        for (dim, recs) in ((2, reconcile_ffd_2d), (3, reconcile_ffd_3d))
+            isempty(recs) && continue
+            sort!(recs; by = r -> r.id)
+            cfg_blks = Dict{String, FFDBlockConfig}(
+                b.name => b for b in cfg.ffd.blocks if b.dim == dim
+            )
+            cfg_cpls = Dict{String, NestedCouplingConfig}(
+                c.block_name => c
+            for c in cfg.ffd.couplings if haskey(cfg_blks, c.block_name)
+            )
+            claimed = Set{String}()
+            deleted_all = Set{String}()
+            for rec in recs
+                for dn in get(rec.spec, "deleted_blocks", String[])
+                    push!(deleted_all, String(dn))
+                end
+                raw_blks = get(rec.spec, "blocks", Any[])
+                if raw_blks isa AbstractVector
+                    new_blks = Any[]
+                    changed_r = false
+                    rec_claimed = Set{String}()
+                    for bd in raw_blks
+                        if bd isa AbstractDict
+                            bn = String(get(bd, "name", ""))
+                            if haskey(cfg_blks, bn)
+                                fresh = _serialize_ffd_block_spec(cfg_blks[bn])
+                                push!(new_blks, fresh)
+                                push!(claimed, bn)
+                                push!(rec_claimed, bn)
+                                bd != fresh && (changed_r = true)
+                            else
+                                push!(new_blks, bd)
+                            end
+                        end
+                    end
+                    raw_cpls = get(rec.spec, "couplings", Any[])
+                    new_cpls = Any[]
+                    seen_c = Set{String}()
+                    if raw_cpls isa AbstractVector
+                        for cd in raw_cpls
+                            if cd isa AbstractDict
+                                bn = String(get(cd, "block_name", ""))
+                                if haskey(cfg_cpls, bn)
+                                    c = cfg_cpls[bn]
+                                    fresh_c = Dict{String, Any}(
+                                        "block_name" => c.block_name,
+                                        "parent_name" => c.parent_name,
+                                        "mode" => string(c.mode)
+                                    )
+                                    push!(new_cpls, fresh_c)
+                                    push!(seen_c, bn)
+                                    cd != fresh_c && (changed_r = true)
+                                else
+                                    push!(new_cpls, cd)
+                                end
+                            end
+                        end
+                    end
+                    for bn in rec_claimed
+                        if haskey(cfg_cpls, bn) && !(bn in seen_c)
+                            c = cfg_cpls[bn]
+                            push!(
+                                new_cpls,
+                                Dict{String, Any}(
+                                    "block_name" => c.block_name,
+                                    "parent_name" => c.parent_name,
+                                    "mode" => string(c.mode)
+                                )
+                            )
+                            changed_r = true
+                        end
+                    end
+                    if changed_r
+                        rec.spec["blocks"] = new_blks
+                        rec.spec["couplings"] = new_cpls
+                        _sync_node_spec_to_workflow!(st, rec)
+                    end
+                end
+            end
+            # Attach brand-new top-level blocks not claimed by any saved FFD node.
+            target_rec = recs[end]
+            target_blks = get!(target_rec.spec, "blocks", Any[])
+            target_cpls = get!(target_rec.spec, "couplings", Any[])
+            attached = false
+            for b in cfg.ffd.blocks
+                (b.dim == dim && !(b.name in claimed) && !(b.name in deleted_all)) ||
+                    continue
+                push!(target_blks, _serialize_ffd_block_spec(b))
+                if haskey(cfg_cpls, b.name)
+                    c = cfg_cpls[b.name]
+                    push!(
+                        target_cpls,
+                        Dict{String, Any}(
+                            "block_name" => c.block_name,
+                            "parent_name" => c.parent_name,
+                            "mode" => string(c.mode)
+                        )
+                    )
+                end
+                attached = true
+            end
+            attached && _sync_node_spec_to_workflow!(st, target_rec)
+        end
     end
     # Evaluate all non-terminal DAG nodes without rebuilding global st.session.
     for uid in _topo_order_all(st)
@@ -1708,8 +2031,8 @@ function _evaluate_node!(st::GUIState, nid::String)
                 idx = findfirst(x -> x.block_name == c.block_name, cpls)
                 idx === nothing ? push!(cpls, c) : (cpls[idx] = c)
             end
-            ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls)
             cfg = rec.stage_config
+            ffd_next = isempty(blks) ? nothing : FFDConfig(blks, cpls)
             rec.stage_config = DeformationConfig(
                 cfg.metadata, cfg.mesh, cfg.output, cfg.ref_geom, ffd_next,
                 cfg.design_variables, cfg.surface_constraints, cfg.idwarp, cfg.constraints
@@ -2214,8 +2537,8 @@ descendants `"outdated"`, and return `node_state_dict(st, nid)`.
 """
 const _FFD_NODE_ACTIONS = Set{String}([
     "create_block", "create_default", "update", "update_box", "update_block",
-    "reinit_block", "set_baseline_cp", "set_baseline_cps", "delete_block", "delete",
-    "reset_cps", "insert_layer", "delete_layer"
+    "reinit_block", "set_baseline_cp", "set_baseline_cps",
+    "delete_block", "delete", "reset_cps", "insert_layer", "delete_layer"
 ])
 
 function _ensure_node_stage_ready!(st::GUIState, nid::AbstractString)
