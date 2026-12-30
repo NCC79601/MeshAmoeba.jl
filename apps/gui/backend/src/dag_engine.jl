@@ -26,6 +26,14 @@ function _sync_node_spec_to_workflow!(st::GUIState, rec::NodeRecord)
     return nothing
 end
 
+function _resync_all_node_specs_to_workflow!(st::GUIState)
+    st.workflow === nothing && return nothing
+    for rec in values(st.node_records)
+        _sync_node_spec_to_workflow!(st, rec)
+    end
+    return nothing
+end
+
 function _node_statuses_dict(st::GUIState)::Dict{String, Any}
     return Dict{String, Any}(
         nid => Dict{String, Any}("status" => r.status, "message" => r.status_message)
@@ -954,6 +962,171 @@ function _parse_loaded_patch_list(raw_list)::Vector{PatchConfig}
         end
     end
     return out
+end
+
+function _apply_patch_bc_overrides_to_cfg(
+        cfg::DeformationConfig, pr_map
+)::DeformationConfig
+    (pr_map isa AbstractDict && !isempty(pr_map)) || return cfg
+    zones = copy(cfg.mesh.zones)
+    changed = false
+    for (zkey, zov) in pr_map
+        iz = tryparse(Int, String(zkey))
+        (iz === nothing || iz < 1 || iz > length(zones)) && continue
+        zov isa AbstractDict || continue
+        z = zones[iz]
+        patches = copy(z.patches)
+        z_changed = false
+        for (pi, p) in enumerate(patches)
+            haskey(zov, p.name) || continue
+            ov = zov[p.name]
+            ov isa AbstractDict || continue
+            kind = Symbol(lowercase(strip(String(get(ov, "kind", string(p.kind))))))
+            motion = Symbol(lowercase(strip(String(get(ov, "motion",
+                string(get(MeshAmoeba._DEFAULT_MOTION_BY_KIND, kind, p.motion)))))))
+            partner = String(get(ov, "partner", p.partner))
+            kind !== :periodic && (partner = "")
+            patches[pi] = PatchConfig(
+                p.name, p.cgns_patch, kind, motion, partner, p.cgns_patches, copy(p.cgns_atoms)
+            )
+            z_changed = true
+        end
+        if z_changed
+            zones[iz] = MeshZoneConfig(
+                z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
+                patches, z.periodicity, z.symmetry_planes, z.clearances
+            )
+            changed = true
+        end
+    end
+    changed || return cfg
+    return DeformationConfig(
+        cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
+        cfg.ref_geom, cfg.ffd, cfg.design_variables, cfg.surface_constraints,
+        cfg.idwarp, cfg.constraints
+    )
+end
+
+"""
+    _assemble_save_config(st::GUIState) -> (Union{Nothing, DeformationConfig}, Union{Nothing, NodeRecord})
+
+Assemble the latest `DeformationConfig` directly from live DAG node `stage_config`s
+without invoking `validate_config` or `build_session`, so saving an uncompiled or
+currently errored workflow always preserves every user edit (FFD boxes, BCs, DVs,
+constraints, and reference geometry).
+"""
+function _assemble_save_config(
+        st::GUIState
+)::Tuple{Union{Nothing, DeformationConfig}, Union{Nothing, NodeRecord}}
+    isempty(st.node_records) && return (st.config, nothing)
+    topo = _topo_order_all(st)
+    isempty(topo) && (topo = sort!(collect(keys(st.node_records))))
+    deform_rec = nothing
+    for nid in topo
+        rec = get(st.node_records, nid, nothing)
+        if rec !== nothing && rec.kind == "deform_mesh"
+            deform_rec = rec
+            break
+        end
+    end
+    if deform_rec !== nothing
+        m_ups = _upstream_ids(st, deform_rec.id; port_kind = "mesh")
+        f_ups = _upstream_ids(st, deform_rec.id; port_kind = "ffd")
+        dv_ups = _upstream_ids(st, deform_rec.id; port_kind = "design_vars")
+        c_ups = _upstream_ids(st, deform_rec.id; port_kind = "constraints")
+    else
+        m_ups = String[]
+        f_ups = String[]
+        dv_ups = String[]
+        c_ups = String[]
+        for nid in topo
+            rec = get(st.node_records, nid, nothing)
+            (rec === nothing || rec.stage_config === nothing) && continue
+            if rec.kind in ("import_mesh", "mesh_assembly", "patch_rename",
+                "coordinate_system", "boundary_conditions", "mesh_transform")
+                pushfirst!(m_ups, nid)
+            elseif rec.kind in ("define_2d_ffd", "define_3d_ffd", "surface_projection")
+                push!(f_ups, nid)
+            elseif rec.kind == "define_design_variables"
+                pushfirst!(dv_ups, nid)
+            elseif rec.kind == "define_constraints"
+                pushfirst!(c_ups, nid)
+            end
+        end
+    end
+    mrec = nothing
+    for mid in m_ups
+        r = get(st.node_records, mid, nothing)
+        if r !== nothing && r.stage_config !== nothing
+            mrec = r
+            break
+        end
+    end
+    mrec === nothing && return (st.config, nothing)
+    mcfg = mrec.stage_config
+    ffd_cfg = if isempty(f_ups)
+        mcfg.ffd
+    else
+        merged_blks = FFDBlockConfig[]
+        merged_cpls = NestedCouplingConfig[]
+        for fid in f_ups
+            frec = get(st.node_records, fid, nothing)
+            (frec === nothing || frec.stage_config === nothing ||
+             frec.stage_config.ffd === nothing) && continue
+            ff = frec.stage_config.ffd
+            for b in ff.blocks
+                idx = findfirst(x -> x.name == b.name, merged_blks)
+                idx === nothing ? push!(merged_blks, b) : (merged_blks[idx] = b)
+            end
+            for c in ff.couplings
+                idx = findfirst(x -> x.block_name == c.block_name, merged_cpls)
+                idx === nothing ? push!(merged_cpls, c) : (merged_cpls[idx] = c)
+            end
+        end
+        isempty(merged_blks) ? nothing : FFDConfig(merged_blks, merged_cpls)
+    end
+    scs = if isempty(f_ups)
+        mcfg.surface_constraints
+    else
+        merged_scs = SurfaceConstraintConfig[]
+        for fid in f_ups
+            frec = get(st.node_records, fid, nothing)
+            (frec === nothing || frec.stage_config === nothing) && continue
+            for sc in frec.stage_config.surface_constraints
+                idx = findfirst(x -> x.name == sc.name, merged_scs)
+                idx === nothing ? push!(merged_scs, sc) : (merged_scs[idx] = sc)
+            end
+        end
+        merged_scs
+    end
+    dvs = (!isempty(dv_ups) && haskey(st.node_records, dv_ups[1]) &&
+           st.node_records[dv_ups[1]].stage_config !== nothing) ?
+          st.node_records[dv_ups[1]].stage_config.design_variables : mcfg.design_variables
+    cs = (!isempty(c_ups) && haskey(st.node_records, c_ups[1]) &&
+          st.node_records[c_ups[1]].stage_config !== nothing) ?
+         st.node_records[c_ups[1]].stage_config.constraints : mcfg.constraints
+    refs = copy(mcfg.ref_geom)
+    for rid in vcat(f_ups, dv_ups, c_ups)
+        rrec = get(st.node_records, rid, nothing)
+        (rrec === nothing || rrec.stage_config === nothing) && continue
+        for rg in rrec.stage_config.ref_geom
+            any(x -> x.name == rg.name, refs) || push!(refs, rg)
+        end
+    end
+    meta_cfg = st.config !== nothing ? st.config.metadata : mcfg.metadata
+    out_cfg = st.config !== nothing ? st.config.output :
+              ((deform_rec !== nothing && deform_rec.stage_config !== nothing) ?
+               deform_rec.stage_config.output : mcfg.output)
+    iw_cfg = st.config !== nothing ? st.config.idwarp : mcfg.idwarp
+    assembled = DeformationConfig(
+        meta_cfg, mcfg.mesh, out_cfg, refs, ffd_cfg, dvs, scs, iw_cfg, cs
+    )
+    if deform_rec !== nothing
+        assembled = _apply_patch_bc_overrides_to_cfg(
+            assembled, get(deform_rec.spec, "patch_bcs", nothing)
+        )
+    end
+    return (assembled, mrec)
 end
 
 function _apply_patch_bc_overrides!(rec::NodeRecord)

@@ -283,13 +283,18 @@ function _route_api(
         has_wf = haskey(body, "workflow")
         transformed_files = String[]
         lock(st.lock) do
-            st.config === nothing && throw(ArgumentError("No active config loaded."))
             if has_wf
                 st.workflow = normalize_workflow(body["workflow"])
+                sync_node_records!(st)
+                _resync_all_node_specs_to_workflow!(st)
+            else
+                _resync_all_node_specs_to_workflow!(st)
             end
+            save_cfg, mesh_rec = _assemble_save_config(st)
+            save_cfg === nothing && throw(ArgumentError("No active config loaded."))
             abs_dst = abspath(dst)
             save_cfg, written = _write_transformed_cgns_and_repoint(
-                st, dirname(abs_dst)
+                st, dirname(abs_dst); cfg = save_cfg, mesh_rec = mesh_rec
             )
             append!(transformed_files, written)
             mkpath(dirname(abs_dst))
@@ -310,6 +315,7 @@ function _route_api(
         wf, statuses = lock(st.lock) do
             st.workflow = normalize_workflow(get(body, "workflow", nothing))
             sync_node_records!(st)
+            _resync_all_node_specs_to_workflow!(st)
             (
                 st.workflow === nothing ? nothing : deepcopy(st.workflow),
                 _node_statuses_dict(st)

@@ -908,15 +908,27 @@ function handle_config_sections!(st::GUIState, body)::Dict{String, Any}
 end
 
 function _write_transformed_cgns_and_repoint(
-        st::GUIState, out_dir::AbstractString
+        st::GUIState, out_dir::AbstractString;
+        cfg::Union{Nothing, DeformationConfig} = st.config,
+        mesh_rec::Union{Nothing, NodeRecord} = nothing
 )::Tuple{DeformationConfig, Vector{String}}
-    cfg = st.config
+    cfg === nothing && throw(ArgumentError("No active config to save."))
     written = String[]
-    any(st.zone_transformed) || return cfg, written
+    use_mrec = mesh_rec !== nothing && any(mesh_rec.stage_zone_transformed) &&
+               !isempty(mesh_rec.stage_baseline_coords)
+    tx_flags = use_mrec ? mesh_rec.stage_zone_transformed : st.zone_transformed
+    any(tx_flags) || return cfg, written
+    st.session === nothing && return cfg, written
+    length(tx_flags) == length(st.session.mesh.zones) || return cfg, written
     mkpath(out_dir)
     # Build temporary mesh holding strictly UNDEFORMED baseline X_vol0 coordinates.
     base_zones = UnstructuredZone{Float64}[UnstructuredZone{Float64}(
-                                               z.name, copy(st.session.pipeline.zones[iz].X_vol0),
+                                               z.name,
+                                               copy(
+                                                   use_mrec ?
+                                                   mesh_rec.stage_baseline_coords[iz] :
+                                                   st.session.pipeline.zones[iz].X_vol0
+                                               ),
                                                z.cell_types, z.cell_nodes, z.cell_offsets, z.patches
                                            )
                                            for (iz, z) in enumerate(st.session.mesh.zones)]
@@ -924,7 +936,7 @@ function _write_transformed_cgns_and_repoint(
     src_has_tx = Set{String}(
         abspath(zc.mesh_file)
     for (iz, zc) in enumerate(cfg.mesh.zones) if
-    st.zone_transformed[iz]
+    tx_flags[iz]
     )
     src_map = Dict{String, Vector{Tuple{String, String, Float64}}}()
     for zc in cfg.mesh.zones

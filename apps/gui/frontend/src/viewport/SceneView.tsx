@@ -321,6 +321,12 @@ function extractZoneFeatureEdgePairs(zone: Mag2ZoneForEdges): number[] {
   return sharedPairs;
 }
 
+import {
+  buildCreaseSplitGeometry,
+  DEFAULT_CREASE_ANGLE_DEG,
+  syncCreaseSplitPositions
+} from "./creaseNormals";
+
 interface PatchEntry {
   zoneIndex: number;
   patchName: string;
@@ -333,6 +339,7 @@ interface PatchEntry {
   edgeObject: THREE.LineSegments | THREE.Mesh;
   edgeGeometry: THREE.BufferGeometry | null; // null when shared directly with mesh geometry
   geometry: THREE.BufferGeometry;
+  srcVertMap: Uint32Array;
 }
 
 export function classifyWheelGesture(
@@ -560,6 +567,7 @@ export function SceneView(props: SceneViewProps) {
   const axesRef = useRef<THREE.Group | null>(null);
   const pickMarkerRef = useRef<THREE.Mesh | null>(null);
   const patchEntriesRef = useRef<PatchEntry[]>([]);
+  const zonePosAttrsRef = useRef<Map<number, THREE.BufferAttribute>>(new Map());
   const baseBoxRef = useRef<THREE.Box3>(new THREE.Box3());
   const hasMovingRef = useRef<boolean>(false);
   const lastFitKeyRef = useRef<number>(-1);
@@ -1734,30 +1742,28 @@ export function SceneView(props: SceneViewProps) {
       hasMovingRef.current = hasMoving;
       const edgeColor = theme === "light" ? 0x1e293b : 0xcbd5e1;
       const nextEntries: PatchEntry[] = [];
+      const nextZonePosAttrs = new Map<number, THREE.BufferAttribute>();
       let globalPatchIdx = 0;
       for (const zone of surface.zones) {
         const hasTrueEdges = zone.edgeIndices && zone.edgeIndices.length > 0;
+        // One unsplit position buffer per zone keeps Wireframe / Surface+Edges aligned with edgeIndices.
+        const zonePosAttr = new THREE.BufferAttribute(zone.positions.slice(), 3);
+        nextZonePosAttrs.set(zone.meta.zone_index, zonePosAttr);
         for (const patch of zone.meta.patches) {
           const patchIdx = globalPatchIdx;
           globalPatchIdx += 1;
-          const posAttr = new THREE.BufferAttribute(zone.positions.slice(), 3);
           const subIdx = zone.indices.slice(patch.tri_start * 3, (patch.tri_start + patch.tri_count) * 3);
+          const split = buildCreaseSplitGeometry(zone.positions, subIdx, DEFAULT_CREASE_ANGLE_DEG);
+          const posAttr = new THREE.BufferAttribute(split.positions, 3);
           const geo = new THREE.BufferGeometry();
           geo.setAttribute("position", posAttr);
-          geo.setIndex(new THREE.BufferAttribute(subIdx, 1));
+          geo.setIndex(new THREE.BufferAttribute(split.indices, 1));
           geo.computeVertexNormals();
-          // UI-2: Compute bbox strictly over referenced patch vertices (not the shared full-zone posAttr).
-          const patchBox = new THREE.Box3();
-          const tmpV = new THREE.Vector3();
-          for (let ii = 0; ii < subIdx.length; ii += 1) {
-            const vi = subIdx[ii] * 3;
-            tmpV.set(posAttr.array[vi], posAttr.array[vi + 1], posAttr.array[vi + 2]);
-            patchBox.expandByPoint(tmpV);
-          }
-          geo.boundingBox = patchBox.isEmpty() ? null : patchBox;
+          // UI-2: Compute bbox strictly over this patch's compact vertex buffer.
+          geo.computeBoundingBox();
           geo.computeBoundingSphere();
           geo.computeBoundsTree?.();
-          if (geo.boundingBox) baseBoxRef.current.union(geo.boundingBox);
+          if (geo.boundingBox && !geo.boundingBox.isEmpty()) baseBoxRef.current.union(geo.boundingBox);
 
           const roleColor = patchKindColorHex(patch.kind, patch.motion, theme);
           const mat = new THREE.MeshStandardMaterial({
@@ -1780,9 +1786,9 @@ export function SceneView(props: SceneViewProps) {
             patch.edge_count > 0 &&
             (patch.edge_start + patch.edge_count) * 2 <= zone.edgeIndices.length
           ) {
-            // Share the exact position BufferAttribute so MAG1 updates deform edges automatically.
+            // Share the unsplit per-zone BufferAttribute so edgeIndices stay valid across MAG1 updates.
             edgeGeometry = new THREE.BufferGeometry();
-            edgeGeometry.setAttribute("position", posAttr);
+            edgeGeometry.setAttribute("position", zonePosAttr);
             const subEdges = zone.edgeIndices.slice(
               patch.edge_start * 2,
               (patch.edge_start + patch.edge_count) * 2
@@ -1823,10 +1829,12 @@ export function SceneView(props: SceneViewProps) {
             mesh,
             edgeObject,
             edgeGeometry,
-            geometry: geo
+            geometry: geo,
+            srcVertMap: split.srcVertMap
           });
         }
       }
+      zonePosAttrsRef.current = nextZonePosAttrs;
       patchEntriesRef.current = nextEntries;
     }
 
@@ -1841,6 +1849,7 @@ export function SceneView(props: SceneViewProps) {
         group.remove(entry.edgeObject);
       }
       patchEntriesRef.current = [];
+      zonePosAttrsRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [surface, threeCtx]);
@@ -2217,17 +2226,26 @@ export function SceneView(props: SceneViewProps) {
 
   // Apply live MAG1 vertex coordinate updates in-place, or restore baseline when liveCoords is cleared.
   useEffect(() => {
+    for (const [zi, zonePosAttr] of zonePosAttrsRef.current.entries()) {
+      const coords =
+        liveCoords[zi] ?? surface?.zones.find((z) => z.meta.zone_index === zi)?.positions;
+      if (!coords || zonePosAttr.array.length !== coords.length) continue;
+      (zonePosAttr.array as Float32Array).set(coords);
+      zonePosAttr.needsUpdate = true;
+    }
     for (const entry of patchEntriesRef.current) {
       const coords =
         liveCoords[entry.zoneIndex] ??
         surface?.zones.find((z) => z.meta.zone_index === entry.zoneIndex)?.positions;
-      if (!coords) continue;
+      const zpa = zonePosAttrsRef.current.get(entry.zoneIndex);
+      if (!coords || !zpa || zpa.array.length !== coords.length) continue;
       const attr = entry.geometry.getAttribute("position") as THREE.BufferAttribute;
-      if (attr.array.length === coords.length) {
-        (attr.array as Float32Array).set(coords);
-        attr.needsUpdate = true;
-        entry.geometry.computeVertexNormals();
-        entry.geometry.computeBoundingSphere();
+      syncCreaseSplitPositions(attr.array as Float32Array, coords, entry.srcVertMap);
+      attr.needsUpdate = true;
+      entry.geometry.computeVertexNormals();
+      entry.geometry.computeBoundingSphere();
+      if (entry.edgeGeometry) {
+        entry.edgeGeometry.computeBoundingSphere();
       }
     }
   }, [liveCoords, surface, threeCtx]);

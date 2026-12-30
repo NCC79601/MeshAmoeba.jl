@@ -4542,5 +4542,141 @@ end
                 @test deformed[cid][:, 1] ≈ child_base[:, 1] + dp_chk[:, 1] atol = 1.0e-11
             end
         end
+
+        @testset "Save config preserves uncompiled/errored DAG edits & backend specs" begin
+            tmp_dir = mktempdir()
+            try
+                port_sv = 56721
+                st_sv = MeshAmoebaGUI.GUIState()
+                srv_sv = MeshAmoebaGUI.start_server(
+                    st_sv; host = "127.0.0.1", port = port_sv, dist_dir = tmp_dir
+                )
+                try
+                    base_url = "http://127.0.0.1:$port_sv"
+                    # Build a temp SimpleEllipsoid config with an initial FFD block so
+                    # /api/workflow/from-yaml synthesizes define_3d_ffd_1 -> deform_mesh_1.
+                    raw_cfg = MeshAmoeba.YAML.load_file(
+                        abspath("examples/SimpleEllipsoid/config.yml")
+                    )
+                    raw_cfg["mesh"]["reader"]["path"] = abspath(
+                        "examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns"
+                    )
+                    raw_cfg["ffd"] = Dict(
+                        "blocks" => Any[
+                        Dict(
+                        "name" => "box0",
+                        "type" => "box",
+                        "dim" => 3,
+                        "min" => [-2.0, -2.0, -2.0],
+                        "max" => [2.0, 2.0, 2.0],
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "clamped_faces" => [[0, 0], [0, 0], [0, 0]],
+                        "bind" => Dict("patches" => ["ellipsoid"])
+                    )
+                    ]
+                    )
+                    cfg_src = joinpath(tmp_dir, "init_ellipsoid.yml")
+                    MeshAmoeba.YAML.write_file(cfg_src, raw_cfg)
+                    r_ld = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => cfg_src))
+                    )
+                    @test r_ld.status == 200
+                    wf_init = JSON3.read(
+                        String(HTTP.get("$base_url/api/state").body), Dict{String, Any}
+                    )["workflow"]
+                    if wf_init === nothing
+                        r_wf = HTTP.post(
+                            "$base_url/api/workflow/from-yaml",
+                            ["Content-Type" => "application/json"],
+                            JSON3.write(Dict("persist" => true))
+                        )
+                        @test r_wf.status == 200
+                        wf_init = JSON3.read(String(r_wf.body), Dict{String, Any})["workflow"]
+                    end
+                    ffd_nid = ""
+                    def_nid = ""
+                    for n in wf_init["nodes"]
+                        if n["type"] == "define_3d_ffd"
+                            ffd_nid = String(n["id"])
+                        elseif n["type"] == "deform_mesh"
+                            def_nid = String(n["id"])
+                        end
+                    end
+                    @test !isempty(ffd_nid)
+                    @test !isempty(def_nid)
+                    # Add an out-of-bounds patch-bound block to trigger ConfigError on deform_mesh update.
+                    r_act = HTTP.post(
+                        "$base_url/api/node/$ffd_nid/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "create_block",
+                            "name" => "unsaved_edit_box",
+                            "dim" => 3,
+                            "min" => [50.0, 50.0, 50.0],
+                            "max" => [55.0, 55.0, 55.0],
+                            "n_cp" => [2, 2, 2],
+                            "degrees" => [1, 1, 1],
+                            "bind" => Dict("patches" => ["ellipsoid"])
+                        ))
+                    )
+                    @test r_act.status == 200
+                    # Move the block strictly outside the ellipsoid to trigger ConfigError.
+                    r_mv = HTTP.post(
+                        "$base_url/api/node/$ffd_nid/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_box",
+                            "block_index" => 2,
+                            "bmin" => [50.0, 50.0, 50.0],
+                            "bmax" => [55.0, 55.0, 55.0]
+                        ))
+                    )
+                    @test r_mv.status == 200
+                    # Trigger deform_mesh compile error (reproducing the exact Bug A1 state).
+                    r_upd = HTTP.post(
+                        "$base_url/api/node/$def_nid/update",
+                        ["Content-Type" => "application/json"],
+                        "{}";
+                        status_exception = false
+                    )
+                    @test r_upd.status == 200
+                    j_upd = JSON3.read(String(r_upd.body))
+                    @test j_upd["node_statuses"][def_nid]["status"] == "error"
+                    # Simulate frontend ReactFlow workflow JSON that omits data.spec!
+                    stripped_wf = deepcopy(wf_init)
+                    for n in stripped_wf["nodes"]
+                        haskey(n["data"], "spec") && delete!(n["data"], "spec")
+                    end
+                    dst_yml = joinpath(tmp_dir, "saved_uncompiled.yml")
+                    r_sv = HTTP.post(
+                        "$base_url/api/config/save",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "path" => dst_yml,
+                            "relativize" => false,
+                            "workflow" => stripped_wf
+                        ))
+                    )
+                    @test r_sv.status == 200
+                    saved = MeshAmoeba.YAML.load_file(dst_yml)
+                    blk_names = [String(b["name"]) for b in saved["ffd"]["blocks"]]
+                    @test "unsaved_edit_box" in blk_names
+                    ffd_wn = first(
+                        n for n in saved["workflow"]["nodes"] if String(n["id"]) == ffd_nid
+                    )
+                    @test haskey(ffd_wn["data"], "spec")
+                    spec_blks = [String(b["name"])
+                                 for b in ffd_wn["data"]["spec"]["blocks"]]
+                    @test "unsaved_edit_box" in spec_blks
+                finally
+                    close(srv_sv)
+                end
+            finally
+                rm(tmp_dir; recursive = true, force = true)
+            end
+        end
     end
 end
