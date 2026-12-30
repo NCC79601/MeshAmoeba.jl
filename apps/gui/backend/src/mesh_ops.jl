@@ -332,7 +332,8 @@ function _propagate_patch_renames(
         new_blocks = FFDBlockConfig[let nbind = if b.bind.kind === :patches
                                             FFDBlockBind(
                                                 :patches,
-                                                _remap_bind_targets(b.bind.targets, z.name, rename_map)
+                                                _remap_bind_targets(b.bind.targets, z.name, rename_map),
+                                                _remap_bind_targets(b.bind.free_exterior, z.name, rename_map)
                                             )
                                         else
                                             b.bind
@@ -699,9 +700,53 @@ function handle_mesh_patches!(st::GUIState, body)::Dict{String, Any}
                 z.name, z.cgns_zone, z.reader, z.mesh_file, z.unit_scale,
                 kept_remapped, z.periodicity, z.symmetry_planes, z.clearances
             )
+            merged_ffd = if cfg.ffd !== nothing
+                replaced_names = Set{String}(p.name for p in replaced)
+                match_spec = (spec, pn) -> (spec == pn) || (spec == "$(z.name):$(pn)")
+                new_blks = FFDBlockConfig[]
+                for b in cfg.ffd.blocks
+                    if b.bind.kind === :patches && !isempty(b.bind.free_exterior)
+                        tgt_set = b.bind.targets
+                        fe_set = b.bind.free_exterior
+                        rep_in_tgt = String[p.name
+                                            for p in replaced
+                                            if any(s -> match_spec(s, p.name), tgt_set)]
+                        all_in_fe = !isempty(rep_in_tgt) &&
+                                    all(pn -> any(s -> match_spec(s, pn), fe_set), rep_in_tgt)
+                        fe_next = String[spec
+                                         for spec in fe_set
+                                         if !(spec in replaced_names) &&
+                            !(startswith(spec, "$(z.name):") &&
+                              spec[(length(z.name) + 2):end] in
+                              replaced_names)]
+                        if merged.motion === :deform && all_in_fe
+                            qual = any(
+                                s -> startswith(s, "$(z.name):") &&
+                                     s[(length(z.name) + 2):end] in replaced_names,
+                                tgt_set
+                            )
+                            new_spec = qual ? "$(z.name):$(new_n)" : new_n
+                            !(new_spec in fe_next) && push!(fe_next, new_spec)
+                        end
+                        nbind = FFDBlockBind(:patches, copy(tgt_set), fe_next)
+                        push!(
+                            new_blks,
+                            FFDBlockConfig(
+                                b.name, b.kind, b.dim, b.bmin, b.bmax, b.n_cp,
+                                b.degrees, b.clamped_faces, b.control_points, nbind
+                            )
+                        )
+                    else
+                        push!(new_blks, b)
+                    end
+                end
+                FFDConfig(new_blks, copy(cfg.ffd.couplings))
+            else
+                nothing
+            end
             base_cfg = DeformationConfig(
                 cfg.metadata, MeshConfig(cfg.mesh.coordinate_system, zones), cfg.output,
-                cfg.ref_geom, cfg.ffd, cfg.design_variables, cfg.surface_constraints,
+                cfg.ref_geom, merged_ffd, cfg.design_variables, cfg.surface_constraints,
                 cfg.idwarp, cfg.constraints
             )
             new_cfg = _propagate_patch_renames(

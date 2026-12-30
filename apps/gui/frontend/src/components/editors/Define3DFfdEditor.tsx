@@ -237,6 +237,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newParent, setNewParent] = useState("");
   const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
   const [newBindPatches, setNewBindPatches] = useState<string[]>([]);
+  const [newBindFreeExt, setNewBindFreeExt] = useState<string[]>([]);
   const [newBindContainer, setNewBindContainer] = useState(false);
 
   // Active block editor state
@@ -250,6 +251,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [editParent, setEditParent] = useState("");
   const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
   const [editBindPatches, setEditBindPatches] = useState<string[]>([]);
+  const [editBindFreeExt, setEditBindFreeExt] = useState<string[]>([]);
   const [editBindContainer, setEditBindContainer] = useState(false);
   const [hoveredClampFace, setHoveredClampFace] = useState<{
     axis: 0 | 1 | 2;
@@ -319,6 +321,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
     );
     setEditBindPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
+    setEditBindFreeExt(
+      activeBlock.bind.kind === "patches" ? [...(activeBlock.bind.free_exterior ?? [])] : []
+    );
     setEditBindContainer(activeBlock.bind.kind === "container");
   }, [activeBlock]);
 
@@ -359,10 +364,15 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     const degs = newDeg.map((d, i) => Math.min(d, Math.min(newNcp[i] - 1, 3)));
     const deformDefaults = targetPatchOptions.filter((o) => o.isDeform).map((o) => o.value);
     const resolvedPatches = newBindPatches.length > 0 ? newBindPatches : deformDefaults;
+    const resolvedFreeExt = newBindFreeExt.filter((p) => resolvedPatches.includes(p));
     const bindPayload =
       newBindContainer || resolvedPatches.length === 0
         ? { kind: "container", targets: [] as string[] }
-        : { kind: "patches", targets: [...resolvedPatches] };
+        : {
+            kind: "patches",
+            targets: [...resolvedPatches],
+            free_exterior: [...resolvedFreeExt]
+          };
     const payload = {
       action: "create_block",
       name: newName.trim(),
@@ -379,6 +389,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       setNewName("");
       setNewBindContainer(false);
       setNewBindPatches([]);
+      setNewBindFreeExt([]);
       setCreateOpen(false);
     });
   };
@@ -396,7 +407,11 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     });
     const bindPayload = editBindContainer
       ? { kind: "container", targets: [] as string[] }
-      : { kind: "patches", targets: [...editBindPatches] };
+      : {
+          kind: "patches",
+          targets: [...editBindPatches],
+          free_exterior: editBindFreeExt.filter((p) => editBindPatches.includes(p))
+        };
     const payload = {
       action: "update_block",
       block_index: activeBlock.index,
@@ -457,27 +472,38 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     let outsideClamped = 0;
     let outsideInvalid = 0;
     const ovf = new Set<string>();
+    const feSet = new Set(editBindFreeExt);
     for (const z of surface.zones) {
       const nVerts = z.meta.n_verts || Math.floor(z.positions.length / 3);
       const mask = new Uint8Array(nVerts);
+      const strictMask = new Uint8Array(nVerts);
       let anyBound = false;
       for (const p of z.meta.patches) {
         if (p.kind === "internal") continue;
         if (!targetSet.has(p.name) && !targetSet.has(`${z.meta.name}:${p.name}`)) continue;
         anyBound = true;
+        const isFreeExt = feSet.has(p.name) || feSet.has(`${z.meta.name}:${p.name}`);
+        const isStrict = !isFreeExt;
         const start = p.tri_start * 3;
         const end = (p.tri_start + p.tri_count) * 3;
         for (let i = start; i < end && i < z.indices.length; i += 1) {
-          mask[z.indices[i]] = 1;
+          const vi = z.indices[i];
+          mask[vi] = 1;
+          if (isStrict) strictMask[vi] = 1;
         }
       }
       if (!anyBound) continue;
+      const freeExtMask = new Uint8Array(nVerts);
+      for (let v = 0; v < nVerts; v += 1) {
+        if (mask[v] && !strictMask[v]) freeExtMask[v] = 1;
+      }
       const res = classifyAffineBoxVertices(
         activeBlock.cp_coords0 as Vec3[],
         activeBlock.n_cp as [number, number, number],
         parsedEditClamp,
         z.positions,
-        mask
+        mask,
+        freeExtMask
       );
       if (!res) return null;
       zonesMap[z.meta.zone_index] = res.status;
@@ -492,7 +518,7 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
       overflowFaces: Array.from(ovf).sort(),
       zones: zonesMap
     };
-  }, [showCoverage, activeBlock, surface, parsedEditClamp]);
+  }, [showCoverage, activeBlock, surface, parsedEditClamp, editBindFreeExt]);
 
   useEffect(() => {
     if (!showCoverage || !activeBlock || activeBlock.dim !== 3 || activeBlock.bind.kind !== "patches") {
@@ -515,7 +541,15 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
         if (coverageReqIdRef.current !== reqId) return;
         setCoverageStale(true);
       });
-  }, [showCoverage, activeBlock?.index, activeBlock?.cp_coords0, activeBlock?.bind.kind, activeBlock?.bind.targets, clientCoveragePreview]);
+  }, [
+    showCoverage,
+    activeBlock?.index,
+    activeBlock?.cp_coords0,
+    activeBlock?.bind.kind,
+    activeBlock?.bind.targets,
+    activeBlock?.bind.free_exterior,
+    clientCoveragePreview
+  ]);
 
   const activeCoverageOverlay = useMemo(() => {
     if (!showCoverage || !activeBlock || activeBlock.bind.kind !== "patches") return null;
@@ -867,29 +901,66 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                       <div className="field-stack">
                         <span className="field-label">Deforming Patches</span>
                         <div className="bounds-check-list" style={{ maxHeight: 112 }}>
-                          {targetPatchOptions.map((opt) => (
-                            <Tooltip
-                              key={`ntp-${opt.value}`}
-                              content={
-                                opt.isDeform
-                                  ? `${opt.kind} / ${opt.motion}`
-                                  : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
-                              }
-                              relationship="label"
-                            >
-                              <Checkbox
-                                size="medium"
-                                label={opt.label}
-                                disabled={!opt.isDeform}
-                                checked={newBindPatches.includes(opt.value)}
-                                onChange={(_, d) =>
-                                  setNewBindPatches((prev) =>
-                                    toggleItem(prev, opt.value, Boolean(d.checked))
-                                  )
-                                }
-                              />
-                            </Tooltip>
-                          ))}
+                          {targetPatchOptions.map((opt) => {
+                            const isBound = newBindPatches.includes(opt.value);
+                            const isFreeExt = newBindFreeExt.includes(opt.value);
+                            return (
+                              <div
+                                key={`ntp-${opt.value}`}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 4
+                                }}
+                              >
+                                <Tooltip
+                                  content={
+                                    opt.isDeform
+                                      ? `${opt.kind} / ${opt.motion}`
+                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                                  }
+                                  relationship="label"
+                                >
+                                  <Checkbox
+                                    size="medium"
+                                    label={opt.label}
+                                    disabled={!opt.isDeform}
+                                    checked={isBound}
+                                    onChange={(_, d) => {
+                                      const on = Boolean(d.checked);
+                                      setNewBindPatches((prev) => toggleItem(prev, opt.value, on));
+                                      if (!on) {
+                                        setNewBindFreeExt((prev) =>
+                                          prev.filter((x) => x !== opt.value)
+                                        );
+                                      }
+                                    }}
+                                  />
+                                </Tooltip>
+                                {isBound && (
+                                  <Tooltip
+                                    content="Allow vertices of this patch outside this FFD cage to follow volume IDWarp smoothly"
+                                    relationship="label"
+                                  >
+                                    <ToggleButton
+                                      size="small"
+                                      appearance={isFreeExt ? "primary" : "subtle"}
+                                      style={{ fontSize: 10.5, minHeight: 22, padding: "0 6px" }}
+                                      checked={isFreeExt}
+                                      onClick={() =>
+                                        setNewBindFreeExt((prev) =>
+                                          toggleItem(prev, opt.value, !isFreeExt)
+                                        )
+                                      }
+                                    >
+                                      Free ext
+                                    </ToggleButton>
+                                  </Tooltip>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -1226,30 +1297,69 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                         {!editBindContainer && targetPatchOptions.length > 0 && (
                           <div className="field-stack">
                             <span className="field-label">Deforming Patches</span>
-                            <div className="bounds-check-list" style={{ maxHeight: 112 }}>
-                              {targetPatchOptions.map((opt) => (
-                                <Tooltip
-                                  key={`etp-${opt.value}`}
-                                  content={
-                                    opt.isDeform
-                                      ? `${opt.kind} / ${opt.motion}`
-                                      : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
-                                  }
-                                  relationship="label"
-                                >
-                                  <Checkbox
-                                    size="medium"
-                                    label={opt.label}
-                                    disabled={!opt.isDeform}
-                                    checked={editBindPatches.includes(opt.value)}
-                                    onChange={(_, d) =>
-                                      setEditBindPatches((prev) =>
-                                        toggleItem(prev, opt.value, Boolean(d.checked))
-                                      )
-                                    }
-                                  />
-                                </Tooltip>
-                              ))}
+                            <div className="bounds-check-list" style={{ maxHeight: 128 }}>
+                              {targetPatchOptions.map((opt) => {
+                                const isBound = editBindPatches.includes(opt.value);
+                                const isFreeExt = editBindFreeExt.includes(opt.value);
+                                return (
+                                  <div
+                                    key={`etp-${opt.value}`}
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 4
+                                    }}
+                                  >
+                                    <Tooltip
+                                      content={
+                                        opt.isDeform
+                                          ? `${opt.kind} / ${opt.motion}`
+                                          : `Set motion to Deform in Boundary Conditions (${opt.kind} / ${opt.motion})`
+                                      }
+                                      relationship="label"
+                                    >
+                                      <Checkbox
+                                        size="medium"
+                                        label={opt.label}
+                                        disabled={!opt.isDeform}
+                                        checked={isBound}
+                                        onChange={(_, d) => {
+                                          const on = Boolean(d.checked);
+                                          setEditBindPatches((prev) =>
+                                            toggleItem(prev, opt.value, on)
+                                          );
+                                          if (!on) {
+                                            setEditBindFreeExt((prev) =>
+                                              prev.filter((x) => x !== opt.value)
+                                            );
+                                          }
+                                        }}
+                                      />
+                                    </Tooltip>
+                                    {isBound && (
+                                      <Tooltip
+                                        content="Allow vertices of this patch outside this FFD cage to follow volume IDWarp smoothly"
+                                        relationship="label"
+                                      >
+                                        <ToggleButton
+                                          size="small"
+                                          appearance={isFreeExt ? "primary" : "subtle"}
+                                          style={{ fontSize: 10.5, minHeight: 22, padding: "0 6px" }}
+                                          checked={isFreeExt}
+                                          onClick={() =>
+                                            setEditBindFreeExt((prev) =>
+                                              toggleItem(prev, opt.value, !isFreeExt)
+                                            )
+                                          }
+                                        >
+                                          Free ext
+                                        </ToggleButton>
+                                      </Tooltip>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         )}
@@ -1337,7 +1447,13 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                   nesting_mode: editParent ? editNesting : "root",
                                   bind: editBindContainer
                                     ? { kind: "container", targets: [] as string[] }
-                                    : { kind: "patches", targets: [...editBindPatches] }
+                                    : {
+                                        kind: "patches",
+                                        targets: [...editBindPatches],
+                                        free_exterior: editBindFreeExt.filter((p) =>
+                                          editBindPatches.includes(p)
+                                        )
+                                      }
                                 };
                                 confirmIfHighRes(editNcp, () => props.onFfdAction(payload));
                               }}

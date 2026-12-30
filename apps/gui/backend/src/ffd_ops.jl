@@ -580,39 +580,74 @@ function compute_ffd_coverage(
             vstatus = zeros(Int, nv)
             if bcfg.bind.kind === :patches
                 tp_set = Set{String}(bcfg.bind.targets)
+                fe_specs = bcfg.bind.free_exterior
+                free_ext_pnames = Set{String}(
+                    p.name
+                for p in zc.patches
+                if p.motion === :deform &&
+                    ((p.name in fe_specs) || ("$(zc.name):$(p.name)" in fe_specs))
+                )
                 bound_mask = falses(nv)
+                strict_mask = falses(nv)
                 for pm in sc.patches
                     pname = String(get(pm, "name", ""))
                     pkind = String(get(pm, "kind", ""))
                     pkind == "internal" && continue
                     ((pname in tp_set) || ("$(zc.name):$(pname)" in tp_set)) || continue
+                    is_strict = !(pname in free_ext_pnames)
                     t0 = Int(get(pm, "tri_start", 0))
                     tc = Int(get(pm, "tri_count", 0))
                     @inbounds for ti in (t0 + 1):(t0 + tc)
                         ti <= size(sc.tris, 2) || break
                         for corner in 1:3
                             vi = sc.tris[corner, ti]
-                            (1 <= vi <= nv) && (bound_mask[vi] = true)
+                            if 1 <= vi <= nv
+                                bound_mask[vi] = true
+                                is_strict && (strict_mask[vi] = true)
+                            end
                         end
                     end
                 end
                 idxs = findall(bound_mask)
                 if !isempty(idxs)
                     pts = sc.verts0[:, idxs]
-                    sts, _, _, ovf, is_aff = classify_ffd_points(blk, pts)
+                    has_strict_vert = any(vi -> strict_mask[vi], idxs)
+                    c_tol = has_strict_vert ? 0.01 : 0.0
+                    sts, _, res_vec, ovf, is_aff = classify_ffd_points(
+                        blk, pts; curved_boundary_tol = c_tol
+                    )
+                    res_tol = max(1.0e-6 * MeshAmoeba._ffd_cp_bbox_diag(blk), 1.0e-9)
                     is_affine_all &= is_aff
-                    union!(ovf_set, ovf)
+                    strict_invalid_vis = Int[]
+                    has_free_ext_vert = false
                     for (k, vi) in enumerate(idxs)
                         s = sts[k]
-                        if s === :inside
+                        is_st = strict_mask[vi]
+                        !is_st && (has_free_ext_vert = true)
+                        if s === :inside && (is_st || res_vec[k] <= res_tol)
                             vstatus[vi] = 1
                             n_inside += 1
                         elseif s === :outside_clamped_cut
                             vstatus[vi] = 2
                             n_clamped += 1
+                        elseif !is_st
+                            # Free-exterior patch vertices outside the strict block interior follow IDWarp.
+                            vstatus[vi] = 2
+                            n_clamped += 1
                         else
                             vstatus[vi] = 3
                             n_invalid += 1
+                            push!(strict_invalid_vis, vi)
+                        end
+                    end
+                    if !isempty(strict_invalid_vis)
+                        if !has_free_ext_vert
+                            union!(ovf_set, ovf)
+                        else
+                            _, _, _, strict_ovf, _ = classify_ffd_points(
+                                blk, sc.verts0[:, strict_invalid_vis]
+                            )
+                            union!(ovf_set, strict_ovf)
                         end
                     end
                 end
@@ -673,7 +708,26 @@ function _parse_ffd_bind_payload(
                 throw(ArgumentError("`bind.zones` is only valid for 2D FFD blocks."))
             bk === :patches && dim != 3 &&
                 throw(ArgumentError("`bind.patches` is only valid for 3D FFD blocks."))
-            return FFDBlockBind(bk, unique(ts))
+            ts_u = unique(ts)
+            raw_fe = get(bd, "free_exterior", Any[])
+            fe_u = if bk === :patches && raw_fe !== nothing
+                raw_fe isa AbstractVector ||
+                    throw(ArgumentError("`bind.free_exterior` must be a list of patch names."))
+                fe_tmp = unique(String[strip(String(x))
+                                       for x in raw_fe if !isempty(strip(String(x)))])
+                ts_set = Set{String}(ts_u)
+                for s in fe_tmp
+                    s in ts_set || throw(
+                        ArgumentError(
+                        "`bind.free_exterior` entry `$s` must also appear in `bind.patches`."
+                    )
+                    )
+                end
+                fe_tmp
+            else
+                String[]
+            end
+            return FFDBlockBind(bk, ts_u, fe_u)
         end
         raw_d = Dict{String, Any}(String(k) => v for (k, v) in pairs(bd))
         return MeshAmoeba._parse_ffd_bind(raw_d, dim, String(get(body, "name", "ffd")), "body")

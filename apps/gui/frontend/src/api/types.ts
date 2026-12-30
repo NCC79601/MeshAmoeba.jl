@@ -85,6 +85,7 @@ export interface PatchBcSchema {
 export type FfdBlockBind = {
   kind: "zones" | "patches" | "container";
   targets: string[];
+  free_exterior?: string[];
 };
 
 export interface ZoneClearanceInfo {

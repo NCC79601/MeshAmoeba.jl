@@ -4678,5 +4678,195 @@ end
                 rm(tmp_dir; recursive = true, force = true)
             end
         end
+
+        @testset "bind.free_exterior /api/ffd, DAG reconciliation, Patch Ops & /api/ffd/coverage" begin
+            tmp_dir = mktempdir()
+            try
+                port_fe = 56723
+                st_fe = MeshAmoebaGUI.GUIState()
+                srv_fe = MeshAmoebaGUI.start_server(
+                    st_fe; host = "127.0.0.1", port = port_fe, dist_dir = tmp_dir
+                )
+                try
+                    base_url = "http://127.0.0.1:$port_fe"
+                    raw_cfg = MeshAmoeba.YAML.load_file(
+                        abspath("examples/SimpleEllipsoid/config.yml")
+                    )
+                    raw_cfg["mesh"]["reader"]["path"] = abspath(
+                        "examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns"
+                    )
+                    raw_cfg["ffd"] = Dict(
+                        "blocks" => Any[
+                        Dict(
+                        "name" => "half_box",
+                        "type" => "box",
+                        "dim" => 3,
+                        "min" => [-2.0, -2.0, -2.0],
+                        "max" => [2.0, 2.0, 0.0],
+                        "n_cp" => [2, 2, 2],
+                        "degrees" => [1, 1, 1],
+                        "clamped_faces" => [[0, 0], [0, 0], [0, 0]],
+                        "bind" => Dict(
+                            "patches" => ["ellipsoid"],
+                            "free_exterior" => ["ellipsoid"]
+                        )
+                    )
+                    ]
+                    )
+                    cfg_src = joinpath(tmp_dir, "fe_init.yml")
+                    MeshAmoeba.YAML.write_file(cfg_src, raw_cfg)
+                    r_ld = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => cfg_src))
+                    )
+                    @test r_ld.status == 200
+                    s_j = JSON3.read(String(HTTP.get("$base_url/api/state").body))
+                    @test collect(
+                        String, s_j["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+                    @test !haskey(s_j, :free_exterior_patches)
+                    ell_p = first(
+                        p for p in s_j["zones"][1]["patches"] if p["name"] == "ellipsoid"
+                    )
+                    @test !haskey(ell_p, "free_exterior")
+
+                    # Coverage reports exterior vertices of free_exterior patch as status 2 (valid), 0 invalid.
+                    r_cov = HTTP.get("$base_url/api/ffd/coverage?block_index=1")
+                    @test r_cov.status == 200
+                    j_cov = JSON3.read(String(r_cov.body))
+                    @test j_cov["counts"]["inside"] > 0
+                    @test j_cov["counts"]["outside_clamped"] > 0
+                    @test j_cov["counts"]["outside_invalid"] == 0
+                    @test isempty(j_cov["overflow_faces"])
+
+                    # Synthesize workflow, then DAG save -> reload round-trip preserves bind.free_exterior.
+                    r_wf_init = HTTP.post(
+                        "$base_url/api/workflow/from-yaml",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("persist" => true))
+                    )
+                    @test r_wf_init.status == 200
+                    dst_yml = joinpath(tmp_dir, "fe_saved.yml")
+                    r_sv = HTTP.post(
+                        "$base_url/api/config/save",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => dst_yml, "relativize" => false))
+                    )
+                    @test r_sv.status == 200
+                    saved_fe = MeshAmoeba.YAML.load_file(dst_yml)
+                    @test saved_fe["ffd"]["blocks"][1]["bind"]["free_exterior"] ==
+                          ["ellipsoid"]
+                    @test !haskey(saved_fe["ffd"], "free_exterior_patches")
+                    @test !haskey(saved_fe["mesh"]["patches"]["ellipsoid"], "free_exterior")
+
+                    # Reconciliation regression: edit top-level YAML `bind.free_exterior`
+                    # while saved `workflow:` still has stale block spec without `free_exterior`.
+                    stale_yml = joinpath(tmp_dir, "fe_stale_wf.yml")
+                    stale_raw = deepcopy(saved_fe)
+                    @test haskey(stale_raw, "workflow")
+                    # Strip free_exterior from saved workflow node spec only.
+                    for n in stale_raw["workflow"]["nodes"]
+                        if n["type"] == "define_3d_ffd"
+                            for bd in n["data"]["spec"]["blocks"]
+                                haskey(bd["bind"], "free_exterior") &&
+                                    delete!(bd["bind"], "free_exterior")
+                            end
+                        end
+                    end
+                    MeshAmoeba.YAML.write_file(stale_yml, stale_raw)
+                    r_re = HTTP.post(
+                        "$base_url/api/config/load",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict("path" => stale_yml))
+                    )
+                    @test r_re.status == 200
+                    wf_re = JSON3.read(
+                        String(HTTP.get("$base_url/api/state").body), Dict{String, Any}
+                    )["workflow"]
+                    ffd3_id = String(first(
+                        n["id"]
+                    for n in wf_re["nodes"] if n["type"] == "define_3d_ffd"
+                    ))
+                    nd_re = JSON3.read(
+                        String(HTTP.get("$base_url/api/node/$ffd3_id/state").body)
+                    )
+                    @test collect(
+                        String, nd_re["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+
+                    # /api/ffd update_block removing free_exterior -> rejected under half-box (strict enclosure).
+                    r_off = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => String[])
+                        ));
+                        status_exception = false
+                    )
+                    @test r_off.status == 400
+
+                    # Node-scoped update_block toggling free_exterior off/on on define_3d_ffd.
+                    r_node_off = HTTP.post(
+                        "$base_url/api/node/$ffd3_id/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => String[])
+                        ))
+                    )
+                    @test r_node_off.status == 200
+                    j_noff = JSON3.read(String(r_node_off.body))
+                    @test isempty(j_noff["ffd_blocks"][1]["bind"]["free_exterior"])
+                    r_node_on = HTTP.post(
+                        "$base_url/api/node/$ffd3_id/action",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "bind" =>
+                                Dict("kind" => "patches", "targets" => ["ellipsoid"],
+                                    "free_exterior" => ["ellipsoid"])
+                        ))
+                    )
+                    @test r_node_on.status == 200
+                    j_non = JSON3.read(String(r_node_on.body))
+                    @test collect(
+                        String, j_non["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ellipsoid"]
+
+                    # Rename patch via /api/mesh/patches remaps both bind.targets and bind.free_exterior.
+                    r_ren = HTTP.post(
+                        "$base_url/api/mesh/patches",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "zone_index" => 1,
+                            "action" => "rename_alias",
+                            "patch_names" => ["ellipsoid"],
+                            "new_name" => "ell_renamed"
+                        ))
+                    )
+                    @test r_ren.status == 200
+                    j_ren = JSON3.read(String(r_ren.body))
+                    @test collect(
+                        String, j_ren["ffd_blocks"][1]["bind"]["targets"]
+                    ) == ["ell_renamed"]
+                    @test collect(
+                        String, j_ren["ffd_blocks"][1]["bind"]["free_exterior"]
+                    ) == ["ell_renamed"]
+                finally
+                    close(srv_fe)
+                end
+            finally
+                rm(tmp_dir; recursive = true, force = true)
+            end
+        end
     end
 end

@@ -116,7 +116,8 @@ export function classifyAffineBoxVertices(
   nCp: [number, number, number],
   clampedFaces: Array<[number, number]>,
   positions: Float32Array,
-  boundVertexMask: Uint8Array
+  boundVertexMask: Uint8Array,
+  freeExteriorMask?: Uint8Array
 ): ClientCoverageResult | null {
   const box = detectSeparableBox(cpCoords, nCp);
   if (!box) return null;
@@ -139,31 +140,35 @@ export function classifyAffineBoxVertices(
     const s2 = Ainv[6] * dx + Ainv[7] * dy + Ainv[8] * dz;
     const sv = [s0, s1, s2];
     let outAny = false;
-    let allClamped = true;
+    let anyClamped = false;
+    const unclampedFaces: string[] = [];
     for (let d = 0; d < 3; d += 1) {
       if (sv[d] < -tolS) {
         outAny = true;
-        if ((clampedFaces[d]?.[0] ?? 0) < 1) {
-          allClamped = false;
-          ovfSet.add(FACE_NAMES[d][0]);
+        if ((clampedFaces[d]?.[0] ?? 0) >= 1) {
+          anyClamped = true;
+        } else {
+          unclampedFaces.push(FACE_NAMES[d][0]);
         }
       } else if (sv[d] > 1 + tolS) {
         outAny = true;
-        if ((clampedFaces[d]?.[1] ?? 0) < 1) {
-          allClamped = false;
-          ovfSet.add(FACE_NAMES[d][1]);
+        if ((clampedFaces[d]?.[1] ?? 0) >= 1) {
+          anyClamped = true;
+        } else {
+          unclampedFaces.push(FACE_NAMES[d][1]);
         }
       }
     }
     if (!outAny) {
       status[v] = 1;
       inside += 1;
-    } else if (allClamped) {
+    } else if (anyClamped || freeExteriorMask?.[v] === 1) {
       status[v] = 2;
       outsideClamped += 1;
     } else {
       status[v] = 3;
       outsideInvalid += 1;
+      for (const fn of unclampedFaces) ovfSet.add(fn);
     }
   }
   return {
