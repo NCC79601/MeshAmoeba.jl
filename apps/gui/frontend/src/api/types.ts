@@ -233,7 +233,7 @@ export interface FFDBlockInfo {
   degrees: number[];
   clamped_faces: [number, number][];
   parent: string;
-  nesting_mode: "root" | "param_space" | "physical_additive";
+  nesting_mode: "root" | "param_space" | "physical_additive" | "rigid_translate";
   cp_coords0: number[][];
   cp_coords: number[][];
   edges: [number, number][];
@@ -812,7 +812,7 @@ export interface SceneViewProps {
     zones: Record<number, Uint8Array | number[]>;
   } | null;
   gridPlane?: "xy" | "xz" | "yz" | "off";
-  navInputMode?: "auto" | "mouse" | "trackpad";
+  navInputMode?: "mouse" | "trackpad";
   onFitVisibleTrigger?: number;
   onHomeViewTrigger?: number;
 }

@@ -342,31 +342,6 @@ interface PatchEntry {
   srcVertMap: Uint32Array;
 }
 
-export function classifyWheelGesture(
-  ev: {
-    ctrlKey: boolean;
-    shiftKey: boolean;
-    deltaMode: number;
-    deltaX: number;
-    deltaY: number;
-  },
-  inTrackpadInertia = false
-): "zoom" | "orbit" | "pan" {
-  if (ev.ctrlKey || ev.deltaMode !== 0) {
-    return "zoom";
-  }
-  const isMouseWheelTick =
-    !inTrackpadInertia &&
-    ev.deltaX === 0 &&
-    Number.isInteger(ev.deltaY) &&
-    Math.abs(ev.deltaY) >= 100 &&
-    Math.abs(ev.deltaY) % 120 === 0;
-  if (isMouseWheelTick) {
-    return "zoom";
-  }
-  return ev.shiftKey ? "pan" : "orbit";
-}
-
 function buildPitchMatrices(
   preview: PeriodicGhostPreview
 ): [THREE.Matrix4, THREE.Matrix4] | null {
@@ -551,14 +526,14 @@ export function SceneView(props: SceneViewProps) {
     }
     return "xz";
   });
-  const [navInputPref, setNavInputPref] = useState<"auto" | "mouse" | "trackpad">(() => {
+  const [navInputPref, setNavInputPref] = useState<"mouse" | "trackpad">(() => {
     try {
       const saved = window.localStorage.getItem("mesh_amoeba_nav_input");
-      if (saved === "auto" || saved === "mouse" || saved === "trackpad") return saved;
+      if (saved === "mouse" || saved === "trackpad") return saved;
     } catch {
       // ignore storage errors
     }
-    return "auto";
+    return "mouse";
   });
   const effectiveGridPlane = gridPlane ?? gridPlanePref;
   const effectiveNavInput = navInputMode ?? navInputPref;
@@ -1970,7 +1945,7 @@ export function SceneView(props: SceneViewProps) {
         clientX?: number;
         clientY?: number;
         plane?: "xy" | "xz" | "yz" | "off";
-        mode?: "auto" | "mouse" | "trackpad";
+        mode?: "mouse" | "trackpad";
       }>).detail;
       if (!detail) return;
       if (detail.type === "fit_visible") fitVisibleCamera();
@@ -2003,7 +1978,10 @@ export function SceneView(props: SceneViewProps) {
         } catch {
           // ignore
         }
-      } else if (detail.type === "set_nav_input" && detail.mode) {
+      } else if (
+        detail.type === "set_nav_input" &&
+        (detail.mode === "mouse" || detail.mode === "trackpad")
+      ) {
         setNavInputPref(detail.mode);
         try {
           window.localStorage.setItem("mesh_amoeba_nav_input", detail.mode);
@@ -3240,6 +3218,11 @@ export function SceneView(props: SceneViewProps) {
                   } catch {
                     // ignore
                   }
+                  window.dispatchEvent(
+                    new CustomEvent("mesh-amoeba-viewport-cmd", {
+                      detail: { type: "set_grid_plane", plane: gp }
+                    })
+                  );
                   setNavMenu(null);
                 }}
               >
@@ -3249,7 +3232,7 @@ export function SceneView(props: SceneViewProps) {
           </div>
           <div style={{ display: "flex", gap: 2, padding: "2px 4px", fontSize: 10.5 }}>
             <span style={{ opacity: 0.7, marginRight: 4 }}>Input:</span>
-            {(["auto", "mouse", "trackpad"] as const).map((nm) => (
+            {(["mouse", "trackpad"] as const).map((nm) => (
               <button
                 key={nm}
                 className="cad-menu-item"
@@ -3261,6 +3244,11 @@ export function SceneView(props: SceneViewProps) {
                   } catch {
                     // ignore
                   }
+                  window.dispatchEvent(
+                    new CustomEvent("mesh-amoeba-viewport-cmd", {
+                      detail: { type: "set_nav_input", mode: nm }
+                    })
+                  );
                   setNavMenu(null);
                 }}
               >

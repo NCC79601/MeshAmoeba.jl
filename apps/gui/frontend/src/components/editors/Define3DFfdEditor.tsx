@@ -106,7 +106,8 @@ export interface Define3DFfdEditorProps {
 
 const COORD_DEF_OPTIONS = [
   { value: "param_space", label: "Parent Parametric (Curvilinear)" },
-  { value: "physical_additive", label: "World Cartesian (Additive)" }
+  { value: "physical_additive", label: "World Cartesian (Additive)" },
+  { value: "rigid_translate", label: "Rigid Center Follow (Translate)" }
 ];
 
 const BIND_MODE_OPTIONS = [
@@ -235,7 +236,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
   const [newNcp, setNewNcp] = useState<[number, number, number]>([3, 3, 3]);
   const [newDeg, setNewDeg] = useState<[number, number, number]>([2, 2, 2]);
   const [newParent, setNewParent] = useState("");
-  const [newNesting, setNewNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [newNesting, setNewNesting] = useState<
+    "param_space" | "physical_additive" | "rigid_translate"
+  >("param_space");
   const [newBindPatches, setNewBindPatches] = useState<string[]>([]);
   const [newBindFreeExt, setNewBindFreeExt] = useState<string[]>([]);
   const [newBindContainer, setNewBindContainer] = useState(false);
@@ -249,7 +252,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ["0", "0"]
   ]);
   const [editParent, setEditParent] = useState("");
-  const [editNesting, setEditNesting] = useState<"param_space" | "physical_additive">("param_space");
+  const [editNesting, setEditNesting] = useState<
+    "param_space" | "physical_additive" | "rigid_translate"
+  >("param_space");
   const [editBindPatches, setEditBindPatches] = useState<string[]>([]);
   const [editBindFreeExt, setEditBindFreeExt] = useState<string[]>([]);
   const [editBindContainer, setEditBindContainer] = useState(false);
@@ -318,7 +323,10 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
     ]);
     setEditParent(activeBlock.parent ?? "");
     setEditNesting(
-      activeBlock.nesting_mode === "physical_additive" ? "physical_additive" : "param_space"
+      activeBlock.nesting_mode === "physical_additive" ||
+        activeBlock.nesting_mode === "rigid_translate"
+        ? activeBlock.nesting_mode
+        : "param_space"
     );
     setEditBindPatches(activeBlock.bind.kind === "patches" ? [...activeBlock.bind.targets] : []);
     setEditBindFreeExt(
@@ -396,10 +404,17 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const handleUpdateBlock = () => {
     if (!activeBlock) return;
-    const parsedClamp = editClamp.map(([lo, hi], ax) => {
-      const cap = clampMaxLayersForAxis(editNcp[ax]);
-      return [clampInt(parseInt(lo, 10), 0, cap), clampInt(parseInt(hi, 10), 0, cap)];
-    });
+    const isEditRigid = Boolean(editParent) && editNesting === "rigid_translate";
+    const parsedClamp = isEditRigid
+      ? [
+          [0, 0],
+          [0, 0],
+          [0, 0]
+        ]
+      : editClamp.map(([lo, hi], ax) => {
+          const cap = clampMaxLayersForAxis(editNcp[ax]);
+          return [clampInt(parseInt(lo, 10), 0, cap), clampInt(parseInt(hi, 10), 0, cap)];
+        });
     const degs = editDeg.map((d, i) => {
       const maxDeg = Math.min(editNcp[i] - 1, 3);
       const minDegForClamp = Math.min(maxDeg, Math.max(parsedClamp[i][0], parsedClamp[i][1]));
@@ -431,14 +446,20 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
 
   const parsedEditClamp: Array<[number, number]> = useMemo(
     () =>
-      editClamp.map(([lo, hi], ax) => {
-        const cap = clampMaxLayersForAxis(editNcp[ax]);
-        return [
-          clampInt(parseInt(lo, 10), 0, cap),
-          clampInt(parseInt(hi, 10), 0, cap)
-        ] as [number, number];
-      }),
-    [editClamp, editNcp]
+      Boolean(editParent) && editNesting === "rigid_translate"
+        ? [
+            [0, 0],
+            [0, 0],
+            [0, 0]
+          ]
+        : editClamp.map(([lo, hi], ax) => {
+            const cap = clampMaxLayersForAxis(editNcp[ax]);
+            return [
+              clampInt(parseInt(lo, 10), 0, cap),
+              clampInt(parseInt(hi, 10), 0, cap)
+            ] as [number, number];
+          }),
+    [editClamp, editNcp, editParent, editNesting]
   );
 
   const clampCpStatusMap = useMemo(() => {
@@ -867,17 +888,27 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                           />
                         </div>
                         {newParent && (
-                          <div className="field-row">
-                            <span className="field-label">Coordinate Definition</span>
-                            <FluentDropdown
-                              ariaLabel="Coordinate Definition"
-                              style={{ width: 156 }}
-                              value={newNesting}
-                              options={COORD_DEF_OPTIONS}
-                              onChange={(v) =>
-                                setNewNesting(v as "param_space" | "physical_additive")
-                              }
-                            />
+                          <div className="field-stack" style={{ marginBottom: 2 }}>
+                            <div className="field-row" style={{ marginBottom: 2 }}>
+                              <span className="field-label">Coordinate Definition</span>
+                              <FluentDropdown
+                                ariaLabel="Coordinate Definition"
+                                style={{ width: 156 }}
+                                value={newNesting}
+                                options={COORD_DEF_OPTIONS}
+                                onChange={(v) =>
+                                  setNewNesting(
+                                    v as "param_space" | "physical_additive" | "rigid_translate"
+                                  )
+                                }
+                              />
+                            </div>
+                            {newNesting === "rigid_translate" && (
+                              <span className="hint-text">
+                                Rigid translate blocks cannot clamp faces (use Free ext for
+                                transition patches).
+                              </span>
+                            )}
                           </div>
                         )}
                       </>
@@ -1001,7 +1032,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             ? "Parametric"
                             : b.nesting_mode === "physical_additive"
                               ? "Additive"
-                              : "Root";
+                              : b.nesting_mode === "rigid_translate"
+                                ? "Rigid"
+                                : "Root";
                         return (
                           <div
                             key={b.index}
@@ -1151,7 +1184,14 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                         style={{ width: "100%", minWidth: 0 }}
                                         min={0}
                                         max={maxL}
-                                        value={clampInt(parseInt(editClamp[ax][side], 10), 0, maxL)}
+                                        disabled={
+                                          Boolean(editParent) && editNesting === "rigid_translate"
+                                        }
+                                        value={
+                                          Boolean(editParent) && editNesting === "rigid_translate"
+                                            ? 0
+                                            : clampInt(parseInt(editClamp[ax][side], 10), 0, maxL)
+                                        }
                                         aria-label={`${label}${side === 0 ? "-" : "+"} clamped layers`}
                                         onChange={(_, d) => {
                                           const rawVal =
@@ -1181,7 +1221,9 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                             })}
                           </div>
                           <div className="hint-text" style={{ fontSize: 10.5, marginTop: 2 }}>
-                            0 Free · 1 Zero displacement · 2 Zero displacement &amp; slope
+                            {Boolean(editParent) && editNesting === "rigid_translate"
+                              ? "Rigid translate blocks cannot clamp faces (use Free ext for transition patches)."
+                              : "0 Free · 1 Zero displacement · 2 Zero displacement & slope"}
                           </div>
                           {clampAllLayersWarning && (
                             <div className="hint-text" style={{ fontSize: 10.5, color: "#dc2626" }}>
@@ -1265,9 +1307,20 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 style={{ width: 156 }}
                                 value={editNesting}
                                 options={COORD_DEF_OPTIONS}
-                                onChange={(v) =>
-                                  setEditNesting(v as "param_space" | "physical_additive")
-                                }
+                                onChange={(v) => {
+                                  const next = v as
+                                    | "param_space"
+                                    | "physical_additive"
+                                    | "rigid_translate";
+                                  setEditNesting(next);
+                                  if (next === "rigid_translate") {
+                                    setEditClamp([
+                                      ["0", "0"],
+                                      ["0", "0"],
+                                      ["0", "0"]
+                                    ]);
+                                  }
+                                }}
                               />
                             </div>
                             {activeBlock.nesting_mode !== editNesting && (
@@ -1433,10 +1486,17 @@ export function Define3DFfdEditor(props: Define3DFfdEditorProps) {
                                 const degs = editDeg.map((d, i) =>
                                   Math.min(d, Math.min(editNcp[i] - 1, 3))
                                 );
-                                const parsedClamp = editClamp.map(([lo, hi]) => [
-                                  clampInt(parseInt(lo, 10), 0, 5),
-                                  clampInt(parseInt(hi, 10), 0, 5)
-                                ]);
+                                const parsedClamp =
+                                  Boolean(editParent) && editNesting === "rigid_translate"
+                                    ? [
+                                        [0, 0],
+                                        [0, 0],
+                                        [0, 0]
+                                      ]
+                                    : editClamp.map(([lo, hi]) => [
+                                        clampInt(parseInt(lo, 10), 0, 5),
+                                        clampInt(parseInt(hi, 10), 0, 5)
+                                      ]);
                                 const payload = {
                                   action: "reinit_block",
                                   block_index: activeBlock.index,

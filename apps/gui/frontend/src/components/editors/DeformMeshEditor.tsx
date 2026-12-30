@@ -483,6 +483,37 @@ export function DeformMeshEditor(props: DeformMeshEditorProps) {
               <span className="thread-warn-badge">1 thread</span>
             </Tooltip>
           )}
+          {activeBlock && activeBlock.dim === 3 && (() => {
+            const totalActiveCps = activeBlock.cp_coords0.length;
+            const allCpsSelected =
+              totalActiveCps > 0 && props.selectedCpIndices.length === totalActiveCps;
+            return (
+              <Tooltip
+                content="Select all control points of the active 3D FFD block for rigid translation/rotation"
+                relationship="label"
+                positioning="below"
+              >
+                <ToggleButton
+                  size="small"
+                  appearance="subtle"
+                  checked={allCpsSelected}
+                  disabled={busy || totalActiveCps === 0}
+                  onClick={() => {
+                    if (allCpsSelected) {
+                      props.onSelectCpIndices([]);
+                    } else {
+                      props.onSelectCpIndices(
+                        Array.from({ length: totalActiveCps }, (_, i) => i + 1)
+                      );
+                      props.onToolMode("gizmo");
+                    }
+                  }}
+                >
+                  All CPs
+                </ToggleButton>
+              </Tooltip>
+            );
+          })()}
           {ffdBlocks.length > 1 && (
             <Tooltip
               content={soloActiveFfd ? "Show all FFD blocks" : "Solo active FFD block"}

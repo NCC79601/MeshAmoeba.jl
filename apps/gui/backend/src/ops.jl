@@ -199,6 +199,19 @@ function _propagate_3d_child_cps(
                 else
                     out[nid] = p_ref
                 end
+            elseif node.nesting_mode === :rigid_translate
+                p_mat = copy(p_ref)
+                d_par = dP_cl[pid]
+                c_emb = node.child_in_parent
+                if c_emb !== nothing && any(!iszero, d_par)
+                    tp = zeros(Float64, 3, 1)
+                    eval_ffd_displacement!(tp, d_par, c_emb)
+                    @inbounds for j in axes(p_mat, 2), d in 1:3
+
+                        p_mat[d, j] += tp[d, 1]
+                    end
+                end
+                out[nid] = p_mat
             else
                 # :physical_additive child cage follows clamped ancestor displacements.
                 p_mat = copy(p_ref)
@@ -744,6 +757,15 @@ function _build_3d_parent_inv_ctx(
             seed_pts = seed_pts,
             seed_xis = seed_xis
         )
+    elseif node.nesting_mode === :rigid_translate
+        pid = node.parent_idx
+        d_par = dP_cl[pid]
+        c_emb = node.child_in_parent
+        (c_emb !== nothing && any(!iszero, d_par)) || return nothing
+        tp = zeros(Float64, 3, 1)
+        eval_ffd_displacement!(tp, d_par, c_emb)
+        anc_disp = repeat(tp, 1, size(node.base_cp_flat, 2))
+        return (mode = :physical_additive, anc_disp = anc_disp)
     else
         # :physical_additive: precompute cumulative clamped ancestor offsets at child CPs
         # so multi-CP batch drags subtract them in O(1) without rebuilding seed trees.

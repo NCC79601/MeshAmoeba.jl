@@ -495,7 +495,7 @@ function _build_new_ffd_block_from_payload(
     end
     mode = Symbol(lowercase(strip(String(get(body, "nesting_mode",
         isempty(parent_name) ? "root" : "param_space")))))
-    mode in (:root, :param_space, :physical_additive) ||
+    mode in (:root, :param_space, :physical_additive, :rigid_translate) ||
         throw(ArgumentError("Invalid `nesting_mode` `:$mode`."))
     cp_arr = if kind === :control_points
         tmp_blk = FFDBlockConfig(
@@ -760,13 +760,13 @@ function _build_reinit_block(
     mode_in = haskey(body, "nesting_mode") ?
               Symbol(lowercase(strip(String(body["nesting_mode"])))) :
               (isempty(parent_in) ? :root : old_cpl.mode)
-    mode_in in (:root, :param_space, :physical_additive) ||
+    mode_in in (:root, :param_space, :physical_additive, :rigid_translate) ||
         throw(ArgumentError("Invalid `nesting_mode` `:$mode_in`."))
     has_2d_parent = !isempty(parent_in) && cfg.ffd !== nothing &&
                     any(b -> b.name == parent_in && b.dim == 2, cfg.ffd.blocks)
     if dim == 3
         bmin, bmax = _compute_ffd_target_bounds_from_surfaces(cfg, surfaces, tz, tp)
-        if mode_in !== :physical_additive &&
+        if !(mode_in in (:physical_additive, :rigid_translate)) &&
            (has_2d_parent || cfg.mesh.coordinate_system isa CylindricalCoordSystem)
             cyl_cp = _init_cylindrical_sector_cp(
                 cfg, surfaces, ncp_raw, tz, tp; bmin_fb = bmin, bmax_fb = bmax

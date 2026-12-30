@@ -4541,6 +4541,30 @@ end
                 eval_ffd_displacement!(dp_chk, dP[:, 1:n_cp_total(p_blk)], emb_chk)
                 @test deformed[cid][:, 1] ≈ child_base[:, 1] + dp_chk[:, 1] atol = 1.0e-11
             end
+
+            # :rigid_translate child cage translates uniformly by parent displacement at center c0.
+            c_rt = MeshAmoeba.create_box_ffd(
+                "child_rt", SVector(0.0, 0.0, 0.0), SVector(1.5, 1.5, 1.5), (2, 2, 2)
+            )
+            tree_rt = build_nested_ffd_tree(
+                [p_blk, c_rt], [0, 1], [:root, :rigid_translate]
+            )
+            n_tot_rt = n_cp_total(p_blk) + n_cp_total(c_rt)
+            P0_rt = reduce(hcat, (n.base_cp_flat for n in tree_rt.nodes))
+            offs_rt = [0, n_cp_total(p_blk)]
+            dP_rt = zeros(3, n_tot_rt)
+            for j in 1:n_cp_total(p_blk)
+                x = P0_rt[1, j]
+                dP_rt[2, j] = 0.25 + 0.05 * x
+                dP_rt[3, j] = 0.15
+            end
+            def_rt = MeshAmoebaGUI._propagate_3d_child_cps(tree_rt, offs_rt, P0_rt, dP_rt)
+            shifts_rt = def_rt[2] .- tree_rt.nodes[2].base_cp_flat
+            t_exp = zeros(3, 1)
+            eval_ffd_displacement!(
+                t_exp, dP_rt[:, 1:n_cp_total(p_blk)], tree_rt.nodes[2].child_in_parent
+            )
+            @test maximum(abs.(shifts_rt .- t_exp)) < 1.0e-12
         end
 
         @testset "Save config preserves uncompiled/errored DAG edits & backend specs" begin
@@ -4555,11 +4579,13 @@ end
                     base_url = "http://127.0.0.1:$port_sv"
                     # Build a temp SimpleEllipsoid config with an initial FFD block so
                     # /api/workflow/from-yaml synthesizes define_3d_ffd_1 -> deform_mesh_1.
+                    repo_root = normpath(joinpath(@__DIR__, "..", "..", "..", ".."))
                     raw_cfg = MeshAmoeba.YAML.load_file(
-                        abspath("examples/SimpleEllipsoid/config.yml")
+                        joinpath(repo_root, "examples", "SimpleEllipsoid", "config.yml")
                     )
-                    raw_cfg["mesh"]["reader"]["path"] = abspath(
-                        "examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns"
+                    raw_cfg["mesh"]["reader"]["path"] = joinpath(
+                        repo_root, "examples", "SimpleEllipsoid", "meshes",
+                        "SimpleEllipsoid_mesh.cgns"
                     )
                     raw_cfg["ffd"] = Dict(
                         "blocks" => Any[
@@ -4689,11 +4715,13 @@ end
                 )
                 try
                     base_url = "http://127.0.0.1:$port_fe"
+                    repo_root = normpath(joinpath(@__DIR__, "..", "..", "..", ".."))
                     raw_cfg = MeshAmoeba.YAML.load_file(
-                        abspath("examples/SimpleEllipsoid/config.yml")
+                        joinpath(repo_root, "examples", "SimpleEllipsoid", "config.yml")
                     )
-                    raw_cfg["mesh"]["reader"]["path"] = abspath(
-                        "examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns"
+                    raw_cfg["mesh"]["reader"]["path"] = joinpath(
+                        repo_root, "examples", "SimpleEllipsoid", "meshes",
+                        "SimpleEllipsoid_mesh.cgns"
                     )
                     raw_cfg["ffd"] = Dict(
                         "blocks" => Any[
@@ -4861,6 +4889,79 @@ end
                     @test collect(
                         String, j_ren["ffd_blocks"][1]["bind"]["free_exterior"]
                     ) == ["ell_renamed"]
+
+                    # HTTP create_block / update_block round-trip for nesting_mode: "rigid_translate"
+                    r_pc = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "create_block",
+                            "name" => "rt_parent",
+                            "kind" => "box",
+                            "dim" => 3,
+                            "bmin" => [-3.0, -3.0, -3.0],
+                            "bmax" => [3.0, 3.0, 3.0],
+                            "n_cp" => [2, 2, 2],
+                            "degrees" => [1, 1, 1],
+                            "bind" => Dict("kind" => "container", "targets" => String[])
+                        ))
+                    )
+                    @test r_pc.status == 200
+                    # Reject switching clamped block to rigid_translate
+                    r_bad_rt = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "parent" => "rt_parent",
+                            "nesting_mode" => "rigid_translate",
+                            "clamped_faces" => [[1, 0], [0, 0], [0, 0]]
+                        ));
+                        status_exception = false
+                    )
+                    @test r_bad_rt.status == 400
+                    # Valid switch to rigid_translate with zero clamped_faces
+                    r_ok_rt = HTTP.post(
+                        "$base_url/api/ffd",
+                        ["Content-Type" => "application/json"],
+                        JSON3.write(Dict(
+                            "action" => "update_block",
+                            "block_index" => 1,
+                            "parent" => "rt_parent",
+                            "nesting_mode" => "rigid_translate",
+                            "clamped_faces" => [[0, 0], [0, 0], [0, 0]]
+                        ))
+                    )
+                    @test r_ok_rt.status == 200
+                    j_rt = JSON3.read(String(r_ok_rt.body))
+                    @test j_rt["ffd_blocks"][1]["parent"] == "rt_parent"
+                    @test j_rt["ffd_blocks"][1]["nesting_mode"] == "rigid_translate"
+                    # Verify _build_3d_parent_inv_ctx returns uniform parent shift at child c0.
+                    nid_p = findfirst(
+                        n -> n.block.name == "rt_parent", st_fe.session.ffd_tree.nodes
+                    )
+                    nid_c = findfirst(
+                        n -> n.block.name == "half_box", st_fe.session.ffd_tree.nodes
+                    )
+                    off_p = st_fe.session.pipeline.surf_map!.cp_offsets[nid_p]
+                    saved_cp = copy(st_fe.cp_deltas)
+                    st_fe.cp_deltas .= 0.0
+                    for j in 1:8
+                        st_fe.cp_deltas[1, off_p + j] = 0.25 + 0.05 * j
+                        st_fe.cp_deltas[3, off_p + j] = -0.1
+                    end
+                    inv_ctx_rt = MeshAmoebaGUI._build_3d_parent_inv_ctx(st_fe, 1)
+                    @test inv_ctx_rt !== nothing
+                    @test inv_ctx_rt.mode === :physical_additive
+                    t_exp_rt = zeros(3, 1)
+                    eval_ffd_displacement!(
+                        t_exp_rt,
+                        st_fe.cp_deltas[:, (off_p + 1):(off_p + 8)],
+                        st_fe.session.ffd_tree.nodes[nid_c].child_in_parent
+                    )
+                    @test maximum(abs.(inv_ctx_rt.anc_disp .- t_exp_rt)) < 1.0e-12
+                    st_fe.cp_deltas .= saved_cp
                 finally
                     close(srv_fe)
                 end

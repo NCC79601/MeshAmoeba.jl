@@ -30,8 +30,8 @@ import {
   pruneReverseTranslateHandles,
   upgradeRotateRingsToFullCircles
 } from "../viewport/FFDGizmo";
+import { WheelGestureTracker } from "../viewport/CadTrackballControls";
 import {
-  classifyWheelGesture,
   computeAdaptiveClipPlanes,
   getPatchColorCss,
   getPatchColorHex,
@@ -669,17 +669,32 @@ describe("Wave 1 tab reorder, workflow undo/redo, periodic ghost, and wheel gest
     expect(st.periodicGhostPreview).toBeNull();
   });
 
-  it("classifies wheel gestures for pinch zoom, mouse wheel, trackpad orbit/inertia, and shift pan", () => {
-    expect(classifyWheelGesture({ ctrlKey: true, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: -4 })).toBe("zoom");
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 1, deltaX: 0, deltaY: 3 })).toBe("zoom");
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 })).toBe("zoom");
-    // Fast vertical trackpad swipe (non-multiple of 120) stays orbit.
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 90 })).toBe("orbit");
-    // Trackpad inertia latch keeps stray 120-px events as orbit.
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 }, true)).toBe("orbit");
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 5, deltaY: -8 })).toBe("orbit");
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 12 })).toBe("orbit");
-    expect(classifyWheelGesture({ ctrlKey: false, shiftKey: true, deltaMode: 0, deltaX: -6, deltaY: 10 })).toBe("pan");
+  it("routes wheel events deterministically for mouse and trackpad modes with pinch jitter deadzone", () => {
+    const tracker = new WheelGestureTracker();
+
+    // Mouse mode: every wheel event zooms immediately regardless of magnitude or ctrlKey.
+    expect(tracker.classify({ ctrlKey: false, deltaY: 2, timeStamp: 0 }, "mouse")).toBe("zoom");
+    expect(tracker.classify({ ctrlKey: false, deltaY: 4.000244140625, timeStamp: 16 }, "mouse")).toBe("zoom");
+    expect(tracker.classify({ ctrlKey: false, deltaY: -120, timeStamp: 32 }, "mouse")).toBe("zoom");
+    expect(tracker.classify({ ctrlKey: true, deltaY: -4, timeStamp: 48 }, "mouse")).toBe("zoom");
+
+    // Trackpad mode: all non-pinch scrolling always pans (vertical, small, large, inertia).
+    tracker.reset();
+    expect(tracker.classify({ ctrlKey: false, deltaY: 2, timeStamp: 0 }, "trackpad")).toBe("pan");
+    expect(tracker.classify({ ctrlKey: false, deltaY: 40, timeStamp: 16 }, "trackpad")).toBe("pan");
+    expect(tracker.classify({ ctrlKey: false, deltaY: 120, timeStamp: 32 }, "trackpad")).toBe("pan");
+    expect(tracker.classify({ ctrlKey: false, deltaY: -3, timeStamp: 48 }, "trackpad")).toBe("pan");
+
+    // Post-pan stray ctrlKey micro-jitter (< 4 px cumulative) is ignored without breaking pan lock.
+    expect(tracker.classify({ ctrlKey: true, deltaY: -1.5, timeStamp: 64 }, "trackpad")).toBe("ignore");
+    expect(tracker.classify({ ctrlKey: true, deltaY: 1.5, timeStamp: 80 }, "trackpad")).toBe("ignore");
+    expect(tracker.classify({ ctrlKey: false, deltaY: 5, timeStamp: 96 }, "trackpad")).toBe("pan");
+    // Deliberate pinch (>= 4 px cumulative) transitions to zoom and stays zoomed while held.
+    expect(tracker.classify({ ctrlKey: true, deltaY: 4.5, timeStamp: 112 }, "trackpad")).toBe("zoom");
+    expect(tracker.classify({ ctrlKey: true, deltaY: 0.5, timeStamp: 128 }, "trackpad")).toBe("zoom");
+
+    // Fresh pinch after gesture gap immediately zooms.
+    expect(tracker.classify({ ctrlKey: true, deltaY: -2, timeStamp: 500 }, "trackpad")).toBe("zoom");
   });
 
   it("evaluates clamped uniform B-spline curves and 2D/3D block boundaries accurately", () => {

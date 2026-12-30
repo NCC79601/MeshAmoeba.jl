@@ -1,8 +1,75 @@
 import * as THREE from "three";
 
 export type TrackballEventType = "start" | "change" | "end";
-export type NavInputMode = "auto" | "mouse" | "trackpad";
+export type NavInputMode = "mouse" | "trackpad";
 type TrackballListener = () => void;
+
+export interface WheelGestureSample {
+  ctrlKey: boolean;
+  deltaY: number;
+  timeStamp: number;
+}
+
+const GESTURE_GAP_MS = 180;
+const PINCH_AFTER_PAN_COOLDOWN_MS = 180;
+const PINCH_DEADZONE_AFTER_PAN = 4.0;
+
+/**
+ * Deterministic wheel/trackpad gesture router:
+ * - "mouse": every wheel event zooms (zero latency, no device heuristics).
+ * - "trackpad": two-finger scrolling always pans; pinch (ctrlKey) zooms, with a
+ *   small post-pan micro-jitter deadzone to avoid accidental zoom on finger lift.
+ */
+export class WheelGestureTracker {
+  private gestureLock: "none" | "pan" | "zoom" = "none";
+  private lastEventTime = -Infinity;
+  private lastPanTime = -Infinity;
+  private pinchAccum = 0;
+
+  reset(): void {
+    this.gestureLock = "none";
+    this.lastEventTime = -Infinity;
+    this.lastPanTime = -Infinity;
+    this.pinchAccum = 0;
+  }
+
+  classify(sample: WheelGestureSample, mode: NavInputMode): "pan" | "zoom" | "ignore" {
+    if (mode === "mouse") {
+      this.gestureLock = "zoom";
+      this.pinchAccum = 0;
+      this.lastEventTime = sample.timeStamp;
+      return "zoom";
+    }
+
+    if (sample.timeStamp - this.lastEventTime > GESTURE_GAP_MS) {
+      this.gestureLock = "none";
+      this.pinchAccum = 0;
+    }
+    this.lastEventTime = sample.timeStamp;
+
+    if (sample.ctrlKey) {
+      if (this.gestureLock === "zoom") {
+        return "zoom";
+      }
+      if (
+        this.gestureLock === "pan" ||
+        sample.timeStamp - this.lastPanTime <= PINCH_AFTER_PAN_COOLDOWN_MS
+      ) {
+        this.pinchAccum += Math.abs(sample.deltaY);
+        if (this.pinchAccum < PINCH_DEADZONE_AFTER_PAN) {
+          return "ignore";
+        }
+      }
+      this.gestureLock = "zoom";
+      return "zoom";
+    }
+
+    this.gestureLock = "pan";
+    this.lastPanTime = sample.timeStamp;
+    this.pinchAccum = 0;
+    return "pan";
+  }
+}
 
 /**
  * Quaternion free-orbit CAD controller with separate camera `target`, `orbitPivot`, and
@@ -21,7 +88,7 @@ export class CadTrackballControls {
   pinnedPivot: THREE.Vector3 | null = null;
   /** Optional callback returning a world-space surface hit under (clientX, clientY). */
   pickPivot: ((clientX: number, clientY: number) => THREE.Vector3 | null) | null = null;
-  navInputMode: NavInputMode = "auto";
+  navInputMode: NavInputMode = "mouse";
 
   enabled = true;
   enableRotate = true;
@@ -55,6 +122,7 @@ export class CadTrackballControls {
   private activePointerId: number | null = null;
   private activePivot = new THREE.Vector3();
   private wheelEndTimer: number | null = null;
+  private readonly wheelTracker = new WheelGestureTracker();
 
   private zoomAnchor: THREE.Vector3 | null = null;
   private zoomAnchorClientX = 0;
@@ -122,6 +190,7 @@ export class CadTrackballControls {
       window.clearTimeout(this.wheelEndTimer);
       this.wheelEndTimer = null;
     }
+    this.wheelTracker.reset();
     this.domElement.removeEventListener("pointerdown", this.boundPointerDown);
     this.domElement.removeEventListener("wheel", this.boundWheel);
     window.removeEventListener("pointermove", this.boundPointerMove);
@@ -329,6 +398,34 @@ export class CadTrackballControls {
     this.emit("end");
   }
 
+  private applyWheelZoom(
+    dy: number,
+    clientX: number,
+    clientY: number,
+    isPinch: boolean
+  ): void {
+    if (!this.enableZoom) return;
+    const now = performance.now();
+    const moved = Math.hypot(clientX - this.zoomAnchorClientX, clientY - this.zoomAnchorClientY);
+    if (!this.zoomAnchor || moved > 4 || now - this.zoomAnchorTime > 350) {
+      const picked = this.pickPivot?.(clientX, clientY);
+      this.zoomAnchor = picked ? picked.clone() : this.target.clone();
+      this.zoomAnchorClientX = clientX;
+      this.zoomAnchorClientY = clientY;
+    }
+    this.zoomAnchorTime = now;
+    const factor = Math.exp(dy * (isPinch ? 0.008 : 0.0018) * this.zoomSpeed);
+    this.applyZoomAroundAnchor(factor, this.zoomAnchor);
+  }
+
+  private scheduleWheelEnd(): void {
+    if (this.wheelEndTimer !== null) window.clearTimeout(this.wheelEndTimer);
+    this.wheelEndTimer = window.setTimeout(() => {
+      this.wheelEndTimer = null;
+      this.emit("end");
+    }, 150);
+  }
+
   private onWheel(ev: WheelEvent): void {
     if (!this.enabled) return;
     ev.preventDefault();
@@ -340,34 +437,23 @@ export class CadTrackballControls {
     if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
 
     const isPinch = ev.ctrlKey;
-    const shouldPan =
-      this.enablePan &&
-      !isPinch &&
-      (this.navInputMode === "trackpad" ||
-        (this.navInputMode === "auto" && ev.deltaMode === 0 && Math.abs(dx) > 0.5));
+    const action = this.wheelTracker.classify(
+      {
+        ctrlKey: isPinch,
+        deltaY: ev.deltaY,
+        timeStamp: performance.now()
+      },
+      this.navInputMode
+    );
+    if (action === "ignore") return;
 
     this.emit("start");
-    if (shouldPan) {
+    if (action === "pan" && this.enablePan) {
       this.applyPan(-dx * 0.9, -dy * 0.9);
-    } else if (this.enableZoom) {
-      const now = performance.now();
-      const moved = Math.hypot(ev.clientX - this.zoomAnchorClientX, ev.clientY - this.zoomAnchorClientY);
-      if (!this.zoomAnchor || moved > 4 || now - this.zoomAnchorTime > 350) {
-        const picked = this.pickPivot?.(ev.clientX, ev.clientY);
-        this.zoomAnchor = picked ? picked.clone() : this.target.clone();
-        this.zoomAnchorClientX = ev.clientX;
-        this.zoomAnchorClientY = ev.clientY;
-      }
-      this.zoomAnchorTime = now;
-      const factor = Math.exp(dy * (isPinch ? 0.008 : 0.0018) * this.zoomSpeed);
-      this.applyZoomAroundAnchor(factor, this.zoomAnchor);
+    } else if (action === "zoom" && this.enableZoom) {
+      this.applyWheelZoom(dy, ev.clientX, ev.clientY, isPinch);
     }
     this.emit("change");
-
-    if (this.wheelEndTimer !== null) window.clearTimeout(this.wheelEndTimer);
-    this.wheelEndTimer = window.setTimeout(() => {
-      this.wheelEndTimer = null;
-      this.emit("end");
-    }, 150);
+    this.scheduleWheelEnd();
   }
 }
