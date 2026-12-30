@@ -354,14 +354,54 @@ using MeshAmoeba
             blk_swept.control_points[2, i, j, k] = v
             blk_swept.control_points[3, i, j, k] = 0.05 + 0.25 * w
         end
-        # Point 1: interior; Point 2: past clamped J+ root (y > 1); Point 3: past unclamped -i LE; Point 4: past unclamped +k.
-        pts_sw = [0.55 0.45 -0.35 0.55;
-                  0.50 1.18 0.50 0.50;
-                  0.175 0.175 0.175 0.60]
+        # Point 1: interior; Point 2: past clamped J+ root (y > 1); Point 3: past unclamped -i LE;
+        # Point 4: past unclamped +k; Point 5: fillet corner past BOTH clamped J+ (y > 1) and unclamped -k (z < 0.05).
+        pts_sw = [0.55 0.45 -0.35 0.55 0.45;
+                  0.50 1.18 0.50 0.50 1.18;
+                  0.175 0.175 0.175 0.60 -0.02]
         st_sw, _, _, ovf_sw, is_aff_sw = classify_ffd_points(blk_swept, pts_sw)
         @test !is_aff_sw
-        @test st_sw == [:inside, :outside_clamped_cut, :outside_invalid, :outside_invalid]
+        @test st_sw ==
+              [:inside, :outside_clamped_cut, :outside_invalid, :outside_invalid,
+            :outside_clamped_cut]
         @test ovf_sw == [(1, 1), (3, 2)]
+
+        # Affine any_clamped: corner past BOTH clamped +j and unclamped -k is valid cut.
+        blk_aff_any = create_box_ffd(
+            "aff_any", SVector(0.0, 0.0, 0.0), SVector(1.0, 1.0, 1.0), (2, 2, 2);
+            degrees = (1, 1, 1), clamped_faces = ((0, 0), (0, 1), (0, 0))
+        )
+        st_aa, _, _, ovf_aa, is_aff_aa = classify_ffd_points(
+            blk_aff_any, [0.5 0.5; 1.2 0.5; -0.1 -0.1]
+        )
+        @test is_aff_aa
+        @test st_aa == [:outside_clamped_cut, :outside_invalid]
+        @test ovf_aa == [(3, 1)]
+
+        # Acute 45-degree swept parallelogram counterexample:
+        # P = (2.2, 0.9, 0.5) is strictly inside the active span (y = 0.9 < 1.0)
+        # sticking out of unclamped +i; contravariant normal guard MUST reject it.
+        blk_acute = create_box_ffd(
+            "acute_sweep", SVector(0.0, 0.0, 0.0), SVector(1.0, 1.0, 1.0), (2, 3, 2);
+            degrees = (1, 1, 1), clamped_faces = ((0, 0), (1, 1), (0, 0))
+        )
+        for k in 1:2, j in 1:3, i in 1:2
+            u = Float64(i - 1)
+            v = Float64(j - 1) / 2.0
+            w = Float64(k - 1)
+            blk_acute.control_points[1, i, j, k] = u + v
+            blk_acute.control_points[2, i, j, k] = v
+            blk_acute.control_points[3, i, j, k] = w
+        end
+        # Perturb one interior-corner CP slightly so it exercises the KKT !is_affine path.
+        blk_acute.control_points[1, 2, 3, 2] += 0.01
+        st_ac, _, _, ovf_ac, is_aff_ac = classify_ffd_points(
+            blk_acute, [2.2 1.8 -0.5; 0.9 1.15 0.0; 0.5 0.5 0.5]
+        )
+        @test !is_aff_ac
+        @test st_ac == [:outside_invalid, :outside_clamped_cut, :outside_invalid]
+        @test (1, 2) in ovf_ac
+        @test (1, 1) in ovf_ac
 
         # 2-level cap on :param_space.
         b_a = create_box_ffd("A", SVector(-1.0, -1.0, -1.0), SVector(3.0, 3.0, 3.0), (
@@ -590,5 +630,44 @@ using MeshAmoeba
             x_bnd, u_bnd_seed, 1.0e-6, "p_mm", 1
         )
         @test norm(u_bnd_got - u_bnd_true) < 1.0e-10
+
+        # 4) Anisotropic active-axis scaling for curved-cage bowing tolerance:
+        # Thin 3.0 x 1.0 x 0.15 quadratic curved wing cage has raw_diag ~ 3.16,
+        # so 1% isotropic raw_diag would be 0.0316 (>20% of thickness).
+        # With L_act scaling along -k (thickness = 0.15), 1% is 0.0015:
+        # -0.010 (0.32% of diag, 6.7% of thickness) MUST be rejected as :outside_invalid,
+        # while -0.00075 (0.5% of thickness) is accepted as :inside (and rejected if tol=0.0).
+        cp_thin = Array{Float64, 4}(undef, 3, 3, 3, 3)
+        for k in 1:3, j in 1:3, i in 1:3
+            x = 1.5 * (i - 1)
+            y = 0.5 * (j - 1)
+            z = 0.075 * (k - 1) + (j == 2 ? 0.01 : 0.0)
+            cp_thin[1, i, j, k] = x
+            cp_thin[2, i, j, k] = y
+            cp_thin[3, i, j, k] = z
+        end
+        knots3 = (
+            clamped_uniform_knots(3, 2),
+            clamped_uniform_knots(3, 2),
+            clamped_uniform_knots(3, 2)
+        )
+        thin_blk = BSplineFFD{3, Float64}(
+            "thin_curved", (2, 2, 2), knots3, cp_thin, ((0, 0), (0, 0), (0, 0))
+        )
+        p_bot = MeshAmoeba._eval_ffd_val(thin_blk, SVector(0.5, 0.5, 0.0))
+        pts_test = hcat(
+            p_bot + SVector(0.0, 0.0, -0.010),
+            p_bot + SVector(0.0, 0.0, -0.00075)
+        )
+        sts_aniso, _, _, ovf_aniso, is_aff_aniso = classify_ffd_points(thin_blk, pts_test)
+        @test !is_aff_aniso
+        @test sts_aniso[1] === :outside_invalid
+        @test sts_aniso[2] === :inside
+        @test (3, 1) in ovf_aniso
+        sts_strict, _, _, _, _ = classify_ffd_points(
+            thin_blk, pts_test; curved_boundary_tol = 0.0
+        )
+        @test sts_strict[1] === :outside_invalid
+        @test sts_strict[2] === :outside_invalid
     end
 end

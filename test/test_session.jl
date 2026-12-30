@@ -2556,4 +2556,199 @@ end
         # Body and touching fixed patch vertex areas remain exact bit-for-bit.
         @test areas[.!is_far] == areas_orig[.!is_far]
     end
+
+    @testset "Per-patch free_exterior bridging, multi-block seam, AD & guards" begin
+        ell_path = abspath("examples/SimpleEllipsoid/meshes/SimpleEllipsoid_mesh.cgns")
+        tmp_dir = mktempdir()
+        try
+            # Read baseline coords to pick clean half-box cut coordinates.
+            m0 = read_mesh(CGNSReader(), ell_path)
+            e_verts = unique(m0.zones[1].patches["ELLIPSOID_2D"].face_nodes)
+            z_vals = m0.zones[1].coords[3, e_verts]
+            z_lo, z_hi = minimum(z_vals), maximum(z_vals)
+            z_mid1 = z_lo + 0.35 * (z_hi - z_lo)
+            z_mid2 = z_lo + 0.65 * (z_hi - z_lo)
+
+            function write_ell_cfg(fname; free_ext::Bool, two_blocks::Bool = false,
+                    add_proj::Bool = false)
+                yml = """
+                metadata:
+                  schema_version: 2
+                  name: "ell_free_ext"
+                mesh:
+                  name: "SimpleEllipsoid_mesh"
+                  cgns_zone: "SimpleEllipsoid_mesh"
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "$(ell_path)", unit: m }
+                  patches:
+                    ellipsoid:
+                      cgns_patch: "ELLIPSOID_2D"
+                      kind: wall
+                      motion: deform
+                    farfield:
+                      cgns_patch: "FARFIELD_2D"
+                      kind: boundary
+                      motion: fixed
+                ffd:
+                  blocks:
+                    - name: "blk_low"
+                      type: "box"
+                      dim: 3
+                      min: [-2.0, -2.0, $(z_lo - 0.5)]
+                      max: [2.0, 2.0, $(z_mid1)]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                      bind:
+                        patches: ["ellipsoid"]
+                        $(free_ext ? "free_exterior: [\"ellipsoid\"]" : "")
+                """
+                if two_blocks
+                    yml *= """
+                        - name: "blk_high"
+                          type: "box"
+                          dim: 3
+                          min: [-2.0, -2.0, $(z_mid2)]
+                          max: [2.0, 2.0, $(z_hi + 0.5)]
+                          n_cp: [2, 2, 2]
+                          degrees: [1, 1, 1]
+                          clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                          bind:
+                            patches: ["ellipsoid"]
+                            $(free_ext ? "free_exterior: [\"ellipsoid\"]" : "")
+                    """
+                end
+                yml *= """
+                design_variables:
+                  - name: "shift_low"
+                    type: "local_shift"
+                    target_indices: [1, 2, 3, 4, 5, 6, 7, 8]
+                    axis: [1.0, 0.0, 0.0]
+                    scale: 1.0
+                """
+                if add_proj
+                    yml *= """
+                    surface_constraints:
+                      - name: "proj_ell"
+                        type: "plane_projection"
+                        patch_names: ["ellipsoid"]
+                        origin: [0.0, 0.0, 0.0]
+                        normal: [0.0, 1.0, 0.0]
+                    """
+                end
+                p = joinpath(tmp_dir, fname)
+                write(p, yml)
+                return p
+            end
+
+            # 1) Strict default rejects unclamped half-box.
+            @test_throws ConfigError build_session(write_ell_cfg("strict.yml"; free_ext = false))
+
+            # 2) free_exterior = true excludes uncovered upper verts with zero orphan verts.
+            sess1 = build_session(write_ell_cfg("fe1.yml"; free_ext = true))
+            s2v1 = sess1.zone_s2v[1]
+            far_v = unique(m0.zones[1].patches["FARFIELD_2D"].face_nodes)
+            @test length(s2v1) < length(e_verts) + length(far_v)
+            @test all(>(0.0), sess1.pipeline.zones[1].topo.area0)
+
+            # 3) Two unclamped blocks leaving a middle free strip (no false ConfigError on either block).
+            sess2 = build_session(write_ell_cfg("fe2.yml"; free_ext = true, two_blocks = true))
+            s2v2 = sess2.zone_s2v[1]
+            @test length(s2v1) < length(s2v2) < length(e_verts) + length(far_v)
+            @test all(>(0.0), sess2.pipeline.zones[1].topo.area0)
+
+            # Uncovered middle vertex follows volume deformation smoothly (non-zero displacement!).
+            s2v2_set = Set(s2v2)
+            free_mid = [v for v in e_verts if !(v in s2v2_set)]
+            @test !isempty(free_mid)
+            alpha0 = [0.04]
+            deform!(sess2, alpha0)
+            mid_dx = sess2.mesh.zones[1].coords[1, free_mid] .-
+                     sess2.pipeline.zones[1].X_vol0[1, free_mid]
+            @test maximum(abs, mid_dx) > 1.0e-3
+            @test all(q -> q.n_inverted == 0, compute_mesh_quality(sess2.mesh))
+
+            # 4) Exact Enzyme Forward (session_jvp!) & Reverse (session_vjp!) AD vs central FD.
+            dalpha = [1.0]
+            dX_fwd = [zeros(size(sess2.mesh.zones[1].coords))]
+            dg_fwd = zeros(sess2.n_constraints)
+            session_jvp!(dX_fwd, dg_fwd, sess2, alpha0, dalpha)
+            h = 1.0e-6
+            deform!(sess2, alpha0 .+ h .* dalpha)
+            Xp = copy(sess2.mesh.zones[1].coords)
+            deform!(sess2, alpha0 .- h .* dalpha)
+            Xm = copy(sess2.mesh.zones[1].coords)
+            fd_col = (Xp .- Xm) ./ (2h)
+            @test norm(dX_fwd[1] .- fd_col) / max(norm(fd_col), 1.0e-12) < 1.0e-6
+
+            X_bar = [sin.(0.13 .* (1:3) .+ 0.07 .* transpose(1:size(Xp, 2)))]
+            abar = zeros(sess2.n_dv)
+            session_vjp!(abar, sess2, alpha0, X_bar, zeros(sess2.n_constraints))
+            @test isapprox(dot(X_bar[1], dX_fwd[1]), dot(abar, dalpha); rtol = 1.0e-9)
+
+            # 5) Surface constraint targeting excluded free_exterior patch throws ConfigError.
+            @test_throws ConfigError build_session(
+                write_ell_cfg("fe_bad_sc.yml"; free_ext = true, add_proj = true)
+            )
+
+            # 6) Curved quadratic block binding a free_exterior patch emits ZERO bowing
+            # warnings and never captures exterior halo vertices (res > res_tol).
+            cp_rows = String[]
+            for k in 1:3, j in 1:3, i in 1:3
+                x = -2.0 + 2.0 * (i - 1)
+                y = -2.0 + 2.0 * (j - 1)
+                z = (z_lo - 0.3) + 0.5 * ((z_mid1) - (z_lo - 0.3)) * (k - 1) +
+                    (j == 2 ? 0.04 : 0.0)
+                push!(cp_rows, "        - [$x, $y, $z]")
+            end
+            curved_yml = """
+            metadata:
+              schema_version: 2
+              name: "ell_curved_fe"
+            mesh:
+              name: "SimpleEllipsoid_mesh"
+              cgns_zone: "SimpleEllipsoid_mesh"
+              coordinate_system: { type: cartesian }
+              reader: { type: cgns, path: "$(ell_path)", unit: m }
+              patches:
+                ellipsoid:
+                  cgns_patch: "ELLIPSOID_2D"
+                  kind: wall
+                  motion: deform
+                farfield:
+                  cgns_patch: "FARFIELD_2D"
+                  kind: boundary
+                  motion: fixed
+            ffd:
+              blocks:
+                - name: "blk_curved"
+                  type: "control_points"
+                  dim: 3
+                  min: [-2.0, -2.0, $(z_lo - 0.3)]
+                  max: [2.0, 2.0, $(z_mid1 + 0.04)]
+                  n_cp: [3, 3, 3]
+                  degrees: [2, 2, 2]
+                  clamped_faces: [[0, 0], [0, 0], [0, 0]]
+                  bind: { patches: ["ellipsoid"], free_exterior: ["ellipsoid"] }
+                  control_points:
+            $(join(cp_rows, "\n"))
+            """
+            p_curved = joinpath(tmp_dir, "fe_curved.yml")
+            write(p_curved, curved_yml)
+            sess_c = @test_logs min_level = Base.CoreLogging.Warn build_session(p_curved)
+            blk_c = sess_c.ffd_tree.nodes[1].block
+            s2v_c = sess_c.zone_s2v[1]
+            e_set = Set(e_verts)
+            e_surf = [si for si in eachindex(s2v_c) if s2v_c[si] in e_set]
+            _, _, res_c, _, is_aff_c = MeshAmoeba.classify_ffd_points(
+                blk_c, sess_c.pipeline.zones[1].X_surf0[:, e_surf];
+                curved_boundary_tol = 0.0
+            )
+            res_tol_c = max(1.0e-6 * MeshAmoeba._ffd_cp_bbox_diag(blk_c), 1.0e-9)
+            @test !is_aff_c
+            @test maximum(res_c) <= res_tol_c
+        finally
+            rm(tmp_dir; recursive = true, force = true)
+        end
+    end
 end

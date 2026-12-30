@@ -294,6 +294,44 @@ end
            xi[3] <= eps_b || xi[3] >= one(T) - eps_b
 end
 
+"""
+    _is_on_clamped_exterior_halfspace(ffd, pt, xi, active_codes) -> Bool
+
+Return `true` when `pt` lies strictly in the exterior half-space of at least one active
+clamped boundary face `(d, side)` with respect to its contravariant outward unit normal
+`n_out = ±normalize(J[:, a] × J[:, b])`. Prevents false zero-extension on acute
+swept/tapered corners where covariant tangents tilt across the active span.
+"""
+@inline function _is_on_clamped_exterior_halfspace(
+        ffd::BSplineFFD{3, T},
+        pt::SVector{3, T},
+        xi::SVector{3, T},
+        active_codes::SVector{3, Int},
+        res_tol::T
+)::Bool where {T <: AbstractFloat}
+    p, J = _eval_ffd_val_and_jac(ffd, xi)
+    v_out = pt - p
+    tol_n = max(T(1.0e-6) * norm(v_out), res_tol)
+    @inbounds for d in 1:3
+        ac = active_codes[d]
+        ac == 0 && continue
+        side = ac < 0 ? 1 : 2
+        ffd.clamped_faces[d][side] >= 1 || continue
+        a = d == 1 ? 2 : 1
+        b = d == 3 ? 2 : 3
+        n = cross(_col_vec3(J, a), _col_vec3(J, b))
+        nn = norm(n)
+        nn <= floatmin(T) && continue
+        sign_d = ac > 0 ? one(T) : -one(T)
+        n_unit = n / nn
+        n_out = dot(n_unit, sign_d * _col_vec3(J, d)) >= zero(T) ? n_unit : -n_unit
+        if dot(v_out, n_out) > tol_n
+            return true
+        end
+    end
+    return false
+end
+
 @inline function _col_vec3(J::SMatrix{3, 3, T, 9}, d::Int)::SVector{3, T} where {T}
     return SVector{3, T}(J[1, d], J[2, d], J[3, d])
 end
@@ -456,12 +494,14 @@ Classify each column of `pts` (`3 x n_pts`) relative to `ffd` as `:inside`,
 For separable monotone parallelepipeds (including every `create_box_ffd` lattice),
 exterior points are certified analytically against the six faces `(axis, side)` where
 `side == 1` is the lower face (`-`) and `side == 2` is the upper face (`+`); a point is
-`:outside_clamped_cut` iff every violated face has at least one clamped control-point layer.
+`:outside_clamped_cut` iff at least one violated face has a clamped control-point layer.
 For curved B-spline cages, quadratic/cubic boundary faces can bow slightly inward relative
 to the control-point convex hull; points whose inverse iterate converges cleanly onto a
-parameter boundary face (`xi[d] ∈ {0, 1}`) with residual `<= curved_boundary_tol * L_diag`
-are accepted as `:inside`, while interior stalls and larger exterior excursions remain
-`:outside_invalid`. Pass `curved_boundary_tol = 0.0` to enforce strict interior enclosure.
+parameter boundary face (`xi[d] ∈ {0, 1}`) with residual
+`<= curved_boundary_tol * L_act` (where `L_act` is the minimum Jacobian column norm among
+active/boundary axes, capped by the cage diagonal `L_diag`) are accepted as `:inside`, while
+interior stalls and larger exterior excursions remain `:outside_invalid`. Pass
+`curved_boundary_tol = 0.0` to enforce strict interior enclosure.
 
 Returns `(statuses, params, residuals, overflow_faces, is_affine)`.
 """
@@ -524,8 +564,8 @@ function classify_ffd_points(
                     clamp(s[3], zero(T), one(T))
                 )
                 residuals[p] = norm(A * (s - s_cl))
-                all_clamped = all(vs -> ffd.clamped_faces[vs[1]][vs[2]] >= 1, violated)
-                if all_clamped
+                any_clamped = any(vs -> ffd.clamped_faces[vs[1]][vs[2]] >= 1, violated)
+                if any_clamped
                     statuses[p] = :outside_clamped_cut
                 else
                     statuses[p] = :outside_invalid
@@ -560,22 +600,32 @@ function classify_ffd_points(
                 statuses[p] = :inside
                 continue
             end
-            has_viol = false
-            all_clamped = true
-            @inbounds for d in 1:3
-                ac = active_codes[d]
-                ac == 0 && continue
-                has_viol = true
-                side = ac < 0 ? 1 : 2
-                if ffd.clamped_faces[d][side] < 1
-                    all_clamped = false
-                end
-            end
-            if kkt_ok && has_viol && all_clamped
+            has_viol = any(!=(0), active_codes)
+            if kkt_ok && has_viol &&
+               _is_on_clamped_exterior_halfspace(ffd, pt, xi, active_codes, res_tol)
                 statuses[p] = :outside_clamped_cut
             elseif curved_boundary_tol > 0 && res <= curved_tol &&
                    _is_on_param_boundary(xi)
-                statuses[p] = :inside
+                _, J = _eval_ffd_val_and_jac(ffd, xi)
+                L_act = raw_diag
+                eps_b = T(1.0e-6)
+                @inbounds for d in 1:3
+                    if active_codes[d] != 0 || xi[d] <= eps_b || xi[d] >= one(T) - eps_b
+                        L_act = min(L_act, norm(J[:, d]))
+                    end
+                end
+                local_curved_tol = max(T(curved_boundary_tol) * L_act, res_tol)
+                if res <= local_curved_tol
+                    statuses[p] = :inside
+                else
+                    statuses[p] = :outside_invalid
+                    @inbounds for d in 1:3
+                        ac = active_codes[d]
+                        ac == 0 && continue
+                        side = ac < 0 ? 1 : 2
+                        ffd.clamped_faces[d][side] >= 1 || push!(overflow_set, (d, side))
+                    end
+                end
             else
                 statuses[p] = :outside_invalid
                 @inbounds for d in 1:3

@@ -14,22 +14,30 @@ struct RefGeomEntryConfig
 end
 
 """
-    FFDBlockBind(kind::Symbol, targets::Vector{String})
+    FFDBlockBind(kind::Symbol, targets::Vector{String}, free_exterior::Vector{String} = String[])
 
 Explicit non-empty target binding for an FFD block (`:zones` for 2D meridional blocks,
 `:patches` for active 3D blocks, or `:container` for container-only 3D parent blocks).
+For `:patches` bindings, `free_exterior` is an optional subset of `targets` whose
+vertices outside this block remain free to follow volume deformation.
 """
 struct FFDBlockBind
     kind::Symbol
     targets::Vector{String}
+    free_exterior::Vector{String}
+end
+
+function FFDBlockBind(kind::Symbol, targets::Vector{String})
+    return FFDBlockBind(kind, targets, String[])
 end
 
 function Base.:(==)(a::FFDBlockBind, b::FFDBlockBind)
-    return a.kind === b.kind && a.targets == b.targets
+    return a.kind === b.kind && a.targets == b.targets &&
+           a.free_exterior == b.free_exterior
 end
 
 function Base.hash(a::FFDBlockBind, h::UInt)
-    return hash(a.targets, hash(a.kind, hash(:FFDBlockBind, h)))
+    return hash(a.free_exterior, hash(a.targets, hash(a.kind, hash(:FFDBlockBind, h))))
 end
 
 """
@@ -114,7 +122,7 @@ const _VALID_FFD_BLOCK_KEYS = Set([
     "name", "type", "dim", "min", "max", "n_cp", "degrees", "clamped_faces",
     "control_points", "parent", "nesting_mode", "bind"
 ])
-const _VALID_BIND_KEYS = Set(["zones", "patches", "container"])
+const _VALID_BIND_KEYS = Set(["zones", "patches", "container", "free_exterior"])
 const _VALID_COUPLING_MODES = Set([:root, :param_space, :physical_additive])
 
 function _reject_unknown_keys(d::AbstractDict, allowed::Set{String}, ctx::AbstractString)
@@ -222,11 +230,20 @@ function _parse_ffd_bind(raw, dim::Int, name::String, ctx::AbstractString)::FFDB
         ConfigError("Expected mapping for `$ctx.bind` on FFD block `$name`.")
     )
     _reject_unknown_keys(raw, _VALID_BIND_KEYS, "$ctx.bind")
-    length(raw) == 1 || throw(
+    primary_keys = String[k for k in ("zones", "patches", "container") if haskey(raw, k)]
+    length(primary_keys) == 1 || throw(
         ConfigError(
         "`$ctx.bind` on FFD block `$name` must specify exactly one of `zones`, `patches`, or `container`."
     )
     )
+    has_fe = haskey(raw, "free_exterior") && raw["free_exterior"] !== nothing
+    if has_fe && !haskey(raw, "patches")
+        throw(
+            ConfigError(
+            "Block `$name`: `bind.free_exterior` is only valid with `bind.patches`."
+        )
+        )
+    end
     if haskey(raw, "zones")
         dim == 2 || throw(
             ConfigError("Block `$name`: `bind.zones` is only valid for 2D meridional FFD blocks.")
@@ -256,7 +273,25 @@ function _parse_ffd_bind(raw, dim::Int, name::String, ctx::AbstractString)::FFDB
         length(unique(ps)) == length(ps) || throw(
             ConfigError("Block `$name`: `bind.patches` contains duplicate entries.")
         )
-        return FFDBlockBind(:patches, ps)
+        fe = String[]
+        if has_fe
+            fe = _parse_string_vec(raw["free_exterior"], "$ctx.bind.free_exterior")
+            all(s -> !isempty(strip(s)), fe) || throw(
+                ConfigError("Block `$name`: `bind.free_exterior` contains an empty entry.")
+            )
+            length(unique(fe)) == length(fe) || throw(
+                ConfigError("Block `$name`: `bind.free_exterior` contains duplicate entries.")
+            )
+            p_set = Set{String}(ps)
+            for s in fe
+                s in p_set || throw(
+                    ConfigError(
+                    "Block `$name`: `bind.free_exterior` entry `$s` must also appear in `bind.patches`."
+                )
+                )
+            end
+        end
+        return FFDBlockBind(:patches, ps, fe)
     else
         dim == 3 || throw(
             ConfigError("Block `$name`: `bind.container` is only valid for 3D FFD blocks.")

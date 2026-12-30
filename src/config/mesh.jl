@@ -127,7 +127,7 @@ const _VALID_PATCH_KINDS = (
 )
 const _VALID_PATCH_MOTIONS = (:deform, :fixed, :slide, :free)
 const _ALLOWED_MOTIONS_BY_KIND = Dict{Symbol, Tuple{Vararg{Symbol}}}(
-    :wall => (:deform, :fixed),
+    :wall => (:deform, :fixed, :free),
     :boundary => (:fixed, :slide, :free, :deform),
     :symmetry => (:slide, :fixed),
     :periodic => (:free,),
@@ -151,7 +151,7 @@ const _PATCH_KIND_SCHEMA_INFO = (
         value = :wall,
         label = "Wall",
         cylindrical_only = false,
-        description = "Physical solid surface such as a blade, wing, or body. Use `deform` for surfaces driven by a 3D FFD block, or `fixed` for stationary walls."
+        description = "Physical solid surface such as a blade, wing, or body. Use `deform` for surfaces driven by a 3D FFD block, `fixed` for stationary walls, or `free` for passive volume-following walls."
     ),
     (
         value = :boundary,
@@ -345,7 +345,8 @@ function PatchConfig(
         cgns_patches::Vector{String}
 )
     return PatchConfig(
-        name, cgns_patch, kind, motion, partner, cgns_patches, PatchAtomSpec[])
+        name, cgns_patch, kind, motion, partner, cgns_patches, PatchAtomSpec[]
+    )
 end
 
 function PatchConfig(

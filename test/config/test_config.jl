@@ -891,6 +891,177 @@ using StaticArrays: SVector
                 """
             )
             @test_throws ConfigError load_config(p_incompat)
+
+            # Per-block bind.free_exterior: valid subset of bind.patches, omitted when empty.
+            p_fe = joinpath(dir, "free_ext_ok.yml")
+            write(
+                p_fe,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    nacelle: { kind: wall, motion: deform }
+                    wing: { kind: wall, motion: deform }
+                    pylon_free: { kind: wall, motion: free }
+                    far: { kind: boundary, motion: fixed }
+                ffd:
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind:
+                        patches: ["wing", "nacelle"]
+                        free_exterior: ["nacelle"]
+                """
+            )
+            cfg_fe = load_config(p_fe)
+            @test cfg_fe.ffd.blocks[1].bind.free_exterior == ["nacelle"]
+            ps_fe = Dict(p.name => p for p in cfg_fe.mesh.zones[1].patches)
+            @test ps_fe["pylon_free"].kind === :wall && ps_fe["pylon_free"].motion === :free
+            ser_fe = config_to_dict(cfg_fe)
+            @test ser_fe["ffd"]["blocks"][1]["bind"]["free_exterior"] == ["nacelle"]
+            @test !haskey(ser_fe["ffd"], "free_exterior_patches")
+            @test !haskey(ser_fe["mesh"]["patches"]["nacelle"], "free_exterior")
+
+            # Empty bind.free_exterior omitted from serialized YAML.
+            p_fe_empty = joinpath(dir, "free_ext_empty.yml")
+            write(
+                p_fe_empty,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["wing"] }
+                """
+            )
+            cfg_fe0 = load_config(p_fe_empty)
+            @test isempty(cfg_fe0.ffd.blocks[1].bind.free_exterior)
+            @test !haskey(config_to_dict(cfg_fe0)["ffd"]["blocks"][1]["bind"], "free_exterior")
+
+            # Legacy patch-level free_exterior and top-level ffd.free_exterior_patches are rejected.
+            p_fe_legacy = joinpath(dir, "free_ext_legacy.yml")
+            write(
+                p_fe_legacy,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    nacelle: { kind: wall, motion: deform, free_exterior: true }
+                """
+            )
+            @test_throws ConfigError load_config(p_fe_legacy)
+
+            p_fe_top_legacy = joinpath(dir, "free_ext_top_legacy.yml")
+            write(
+                p_fe_top_legacy,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                ffd:
+                  free_exterior_patches: ["wing"]
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["wing"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_fe_top_legacy)
+
+            # bind.free_exterior not a subset of bind.patches, duplicate, or with container rejected.
+            p_fe_bad = joinpath(dir, "free_ext_bad.yml")
+            write(
+                p_fe_bad,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                    nacelle: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["wing"], free_exterior: ["nacelle"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_fe_bad)
+
+            p_fe_dup = joinpath(dir, "free_ext_dup.yml")
+            write(
+                p_fe_dup,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { patches: ["wing"], free_exterior: ["wing", "wing"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_fe_dup)
+
+            p_fe_cnt = joinpath(dir, "free_ext_cnt.yml")
+            write(
+                p_fe_cnt,
+                """
+                mesh:
+                  coordinate_system: { type: cartesian }
+                  reader: { type: cgns, path: "box.cgns" }
+                  patches:
+                    wing: { kind: wall, motion: deform }
+                ffd:
+                  blocks:
+                    - name: "b3"
+                      type: "box"
+                      dim: 3
+                      min: [0.0, 0.0, 0.0]
+                      max: [1.0, 1.0, 1.0]
+                      n_cp: [2, 2, 2]
+                      degrees: [1, 1, 1]
+                      bind: { container: true, free_exterior: ["wing"] }
+                """
+            )
+            @test_throws ConfigError load_config(p_fe_cnt)
         end
     end
 end

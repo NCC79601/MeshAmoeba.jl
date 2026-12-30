@@ -221,31 +221,131 @@ function _is_ffd_ancestor(nodes, anc::Int, nid::Int)::Bool
     return false
 end
 
+function _partition_zone_3d_free_exterior(
+        ffd_cfg::Union{Nothing, FFDConfig},
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig
+)::Tuple{Set{String}, Set{String}}
+    ffd_cfg === nothing && return (Set{String}(), Set{String}())
+    deform_names = Set{String}(p.name for p in zc.patches if p.motion === :deform)
+    strict_bound = Set{String}()
+    any_fe = Set{String}()
+    for b in ffd_cfg.blocks
+        (b.dim == 3 && b.bind.kind === :patches) || continue
+        res_all = Set{String}(_resolve_zone_patch_names(zone, b.bind.targets))
+        res_fe = Set{String}(_resolve_zone_patch_names(zone, b.bind.free_exterior))
+        for pn in res_all
+            pn in deform_names || continue
+            if pn in res_fe
+                push!(any_fe, pn)
+            else
+                push!(strict_bound, pn)
+            end
+        end
+    end
+    return (setdiff(any_fe, strict_bound), any_fe)
+end
+
+function _compute_free_exterior_vol_set(
+        ffd_tree,
+        ffd_cfg::Union{Nothing, FFDConfig},
+        zone::UnstructuredZone{Float64},
+        zc::MeshZoneConfig
+)::Set{Int}
+    (ffd_tree === nothing || ffd_cfg === nothing) && return Set{Int}()
+    free_ext_only_pnames, _ = _partition_zone_3d_free_exterior(ffd_cfg, zone, zc)
+    isempty(free_ext_only_pnames) && return Set{Int}()
+
+    protected_vset = Set{Int}()
+    cand_vset = Set{Int}()
+    for p in zc.patches
+        haskey(zone.patches, p.name) || continue
+        if p.motion === :fixed ||
+           (!(p.name in free_ext_only_pnames) && p.motion === :deform) ||
+           (p.motion === :slide && p.kind !== :symmetry)
+            union!(protected_vset, zone.patches[p.name].face_nodes)
+        elseif p.name in free_ext_only_pnames
+            union!(cand_vset, zone.patches[p.name].face_nodes)
+        end
+    end
+    setdiff!(cand_vset, protected_vset)
+    isempty(cand_vset) && return Set{Int}()
+
+    covered_vset = Set{Int}()
+    b3_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
+    for (nid, b) in enumerate(b3_cfgs)
+        b.bind.kind === :patches || continue
+        resolved = _resolve_zone_patch_names(zone, b.bind.targets)
+        matched = String[pn for pn in resolved if pn in free_ext_only_pnames]
+        isempty(matched) && continue
+        blk_cands = Set{Int}()
+        for pn in matched
+            for v in zone.patches[pn].face_nodes
+                v in cand_vset && push!(blk_cands, v)
+            end
+        end
+        isempty(blk_cands) && continue
+        cvec = sort!(collect(blk_cands))
+        # Strict interior only: never capture exterior free_exterior vertices via bowing tolerance.
+        sts, _, _, _, _ = classify_ffd_points(
+            ffd_tree.nodes[nid].block, zone.coords[:, cvec]; curved_boundary_tol = 0.0
+        )
+        for (k, vi) in enumerate(cvec)
+            sts[k] === :inside && push!(covered_vset, vi)
+        end
+    end
+    return setdiff!(cand_vset, covered_vset)
+end
+
 function _build_zone_3d_embeddings(
         ffd_tree::NestedFFDTree{3, Float64},
         X_surf0::Matrix{Float64},
         mov_local::Vector{Int},
         ffd_cfg::FFDConfig,
         zone::UnstructuredZone{Float64},
-        s2v::Vector{Int}
+        s2v::Vector{Int},
+        zc::MeshZoneConfig
 )
     nodes = ffd_tree.nodes
     nb = length(nodes)
     pt_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     par_embs = Vector{Union{Nothing, FFDBlockEmbedding{3, Float64}}}(nothing, nb)
     anc_embs = [Tuple{Int, FFDBlockEmbedding{3, Float64}}[] for _ in 1:nb]
-    isempty(mov_local) && return (pt_embs, par_embs, anc_embs)
-
+    deform_names = Set{String}(p.name for p in zc.patches if p.motion === :deform)
     b3_cfgs = FFDBlockConfig[b for b in ffd_cfg.blocks if b.dim == 3]
+    if isempty(mov_local)
+        for nid in 1:nb
+            b = b3_cfgs[nid]
+            (b.bind.kind === :patches && !isempty(b.bind.free_exterior)) || continue
+            resolved_fe = _resolve_zone_patch_names(zone, b.bind.free_exterior)
+            if any(pn -> pn in deform_names, resolved_fe)
+                @warn("FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` contains 0 active (`:inside`) vertices of its bound patches; verify cage placement.")
+            end
+        end
+        return (pt_embs, par_embs, anc_embs)
+    end
     depths = _nested_3d_depths(ffd_tree)
     boxes = [_node_aabb_3d(n) for n in nodes]
     block_patch_sets = Vector{Union{Nothing, Set{Int}}}(nothing, nb)
+    strict_patch_vsets = [Set{Int}() for _ in 1:nb]
+    block_has_free_ext = falses(nb)
     for nid in 1:nb
         b = b3_cfgs[nid]
         b.bind.kind === :patches || continue
+        blk_fe = Set{String}(
+            pn
+        for pn in _resolve_zone_patch_names(zone, b.bind.free_exterior)
+        if pn in deform_names
+        )
         vset = Set{Int}()
         for pn in _resolve_zone_patch_names(zone, b.bind.targets)
-            union!(vset, zone.patches[pn].face_nodes)
+            pnodes = zone.patches[pn].face_nodes
+            union!(vset, pnodes)
+            if pn in blk_fe
+                block_has_free_ext[nid] = true
+            else
+                union!(strict_patch_vsets[nid], pnodes)
+            end
         end
         !isempty(vset) && (block_patch_sets[nid] = vset)
     end
@@ -258,32 +358,61 @@ function _build_zone_3d_embeddings(
         pset = block_patch_sets[nid]
         pset === nothing && continue
         cands = Int[si for si in mov_local if s2v[si] in pset]
-        isempty(cands) && continue
+        if isempty(cands)
+            if block_has_free_ext[nid]
+                @warn("FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` contains 0 active (`:inside`) vertices of its bound patches; verify cage placement.")
+            end
+            continue
+        end
+        strict_set = strict_patch_vsets[nid]
+        c_tol = isempty(strict_set) ? 0.0 : 0.01
         sts, prms, res_vec, ovf, is_aff = classify_ffd_points(
-            nodes[nid].block, X_surf0[:, cands]
+            nodes[nid].block, X_surf0[:, cands]; curved_boundary_tol = c_tol
         )
-        if !is_aff
-            raw_diag = _ffd_cp_bbox_diag(nodes[nid].block)
-            res_tol = max(1.0e-6 * raw_diag, 1.0e-9)
-            n_bow = 0
-            max_bow_res = 0.0
-            for k in eachindex(sts)
-                if sts[k] === :inside && res_vec[k] > res_tol
+        raw_diag = _ffd_cp_bbox_diag(nodes[nid].block)
+        res_tol = max(1.0e-6 * raw_diag, 1.0e-9)
+        n_inside_blk = 0
+        n_bow = 0
+        max_bow_res = 0.0
+        strict_invalid_sis = Int[]
+        for (k, si) in enumerate(cands)
+            st_k = sts[k]
+            is_strict = s2v[si] in strict_set
+            # Vertices attached only via a free_exterior patch must lie strictly inside
+            # the cage; exterior vertices (including bowing-halo ones) follow IDWarp.
+            if !is_strict && (st_k !== :inside || res_vec[k] > res_tol)
+                continue
+            end
+            if st_k === :inside
+                n_inside_blk += 1
+                if !is_aff && is_strict && res_vec[k] > res_tol
                     n_bow += 1
                     res_vec[k] > max_bow_res && (max_bow_res = res_vec[k])
                 end
+            elseif is_strict && st_k === :outside_invalid
+                push!(strict_invalid_sis, si)
             end
-            if n_bow > 0
-                pct = round(100.0 * max_bow_res / max(raw_diag, eps()); sigdigits = 3)
-                @warn("Curved FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` accepted $n_bow bound surface vertex/vertices via boundary-face projection within curved-cage bowing tolerance (max residual = $(round(max_bow_res; sigdigits=4)), $pct% of cage diagonal). Consider padding baseline control points slightly if full interior enclosure is desired.")
-            end
-        end
-        cand_overflow[nid] = ovf
-        cand_affine[nid] = is_aff
-        for (k, si) in enumerate(cands)
-            cand_status[nid][si] = sts[k]
+            cand_status[nid][si] = st_k
             cand_params[nid][si] = SVector{3, Float64}(prms[1, k], prms[2, k], prms[3, k])
         end
+        if n_inside_blk == 0
+            @warn("FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` contains 0 active (`:inside`) vertices of its bound patches; verify cage placement.")
+        end
+        if !is_aff && n_bow > 0
+            pct = round(100.0 * max_bow_res / max(raw_diag, eps()); sigdigits = 3)
+            @warn("Curved FFD block `$(nodes[nid].block.name)` in zone `$(zone.name)` accepted $n_bow bound surface vertex/vertices via boundary-face projection within curved-cage bowing tolerance (max residual = $(round(max_bow_res; sigdigits=4)), $pct% of cage diagonal). Consider padding baseline control points slightly if full interior enclosure is desired.")
+        end
+        if isempty(strict_invalid_sis)
+            cand_overflow[nid] = Tuple{Int, Int}[]
+        elseif !block_has_free_ext[nid]
+            cand_overflow[nid] = ovf
+        else
+            _, _, _, strict_ovf, _ = classify_ffd_points(
+                nodes[nid].block, X_surf0[:, strict_invalid_sis]
+            )
+            cand_overflow[nid] = strict_ovf
+        end
+        cand_affine[nid] = is_aff
     end
 
     # Warn when incomparable sibling blocks both actively cover shared interface vertices.
@@ -633,7 +762,8 @@ end
 
 function _extract_zone_idwarp_surface(
         zone::UnstructuredZone{Float64},
-        zc::MeshZoneConfig
+        zc::MeshZoneConfig;
+        free_ext_vol_set::Set{Int} = Set{Int}()
 )
     surf_patches = String[p.name
                           for p in zc.patches
@@ -653,10 +783,14 @@ function _extract_zone_idwarp_surface(
     node_set = Set{Int}()
     tris_list = NTuple{3, Int}[]
     quads_list = NTuple{4, Int}[]
+    has_free_ext = !isempty(free_ext_vol_set)
     for pname in surf_patches
         patch = zone.patches[pname]
         for f in 1:n_faces(patch)
             v = patch_face_vertices(patch, f)
+            if has_free_ext && any(idx -> idx in free_ext_vol_set, v)
+                continue
+            end
             for idx in v
                 push!(node_set, idx)
             end
@@ -765,10 +899,14 @@ end
 
 function _build_zone_stage(
         mc::MeshConfig, zc::MeshZoneConfig, zone::UnstructuredZone{Float64},
-        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor
+        iw_opts::IDWarpOptions{Float64}, extractor::AbstractRotationExtractor;
+        free_ext_vol_set::Set{Int} = Set{Int}()
 )
     sym_planes = _resolve_zone_symmetry_planes(zone, zc)
-    s2v, v2s, x_surf0, tris, quads, mov_local = _extract_zone_idwarp_surface(zone, zc)
+    s2v, v2s, x_surf0, tris, quads,
+    mov_local = _extract_zone_idwarp_surface(
+        zone, zc; free_ext_vol_set = free_ext_vol_set
+    )
     n_s = size(x_surf0, 2)
     areas = zeros(Float64, n_s)
     normals = fill(SVector{3, Float64}(0.0, 0.0, 0.0), n_s)
@@ -901,8 +1039,10 @@ function build_session(
     for iz in 1:n_z
         zc = cfg.mesh.zones[iz]
         zone = mesh.zones[iz]
-        stage, s2v, v2s, mov_local, sym_surf_projs = _build_zone_stage(
-            cfg.mesh, zc, zone, iw_opts, extractor
+        free_ext_vset = _compute_free_exterior_vol_set(ffd_tree, cfg.ffd, zone, zc)
+        stage, s2v, v2s, mov_local,
+        sym_surf_projs = _build_zone_stage(
+            cfg.mesh, zc, zone, iw_opts, extractor; free_ext_vol_set = free_ext_vset
         )
         stages[iz] = stage
         zone_s2v[iz] = s2v
@@ -911,7 +1051,7 @@ function build_session(
         zone_sym_surf_projs[iz] = sym_surf_projs
         if ffd_tree !== nothing
             pt_e, par_e, anc_e = _build_zone_3d_embeddings(
-                ffd_tree, stage.X_surf0, mov_local, cfg.ffd::FFDConfig, zone, s2v
+                ffd_tree, stage.X_surf0, mov_local, cfg.ffd::FFDConfig, zone, s2v, zc
             )
             zone_pt_embs[iz] = pt_e
             zone_par_embs[iz] = par_e
@@ -960,6 +1100,16 @@ function build_session(
             )
             flowpath_plans[iz] = plan
             flowpath_states[iz] = FlowpathState(plan)
+            blade_pset = Set{String}(blade_pnames)
+            _, any_fe_pnames = _partition_zone_3d_free_exterior(cfg.ffd, zone, zc)
+            if !isempty(intersect(blade_pset, any_fe_pnames)) ||
+               any(v -> !haskey(v2s, v), blade_v)
+                throw(
+                    ConfigError(
+                    "`bind.free_exterior` is not supported on turbomachinery flowpath blade patches."
+                )
+                )
+            end
             zone_blade_surf_locals[iz] = Int[v2s[v] for v in blade_v]
         end
     end

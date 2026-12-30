@@ -190,7 +190,10 @@ function _ffd_to_dict(ffd::FFDConfig)::Dict{String, Any}
         if b.bind.kind === :zones
             d["bind"] = Dict{String, Any}("zones" => copy(b.bind.targets))
         elseif b.bind.kind === :patches
-            d["bind"] = Dict{String, Any}("patches" => copy(b.bind.targets))
+            bd = Dict{String, Any}("patches" => copy(b.bind.targets))
+            !isempty(b.bind.free_exterior) &&
+                (bd["free_exterior"] = copy(b.bind.free_exterior))
+            d["bind"] = bd
         elseif b.bind.kind === :container
             d["bind"] = Dict{String, Any}("container" => true)
         end

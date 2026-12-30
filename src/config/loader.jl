@@ -194,6 +194,11 @@ function validate_config(cfg::DeformationConfig)
                 b.dim == 2 || throw(
                     ConfigError("FFD block `$(b.name)`: `bind.zones` requires `dim: 2`.")
                 )
+                isempty(b.bind.free_exterior) || throw(
+                    ConfigError(
+                    "FFD block `$(b.name)`: `bind.free_exterior` is only valid with `bind.patches`."
+                )
+                )
                 isempty(b.bind.targets) && throw(
                     ConfigError("FFD block `$(b.name)`: `bind.zones` must not be empty.")
                 )
@@ -247,9 +252,35 @@ function validate_config(cfg::DeformationConfig)
                     )
                     )
                 end
+                if !isempty(b.bind.free_exterior)
+                    all(s -> !isempty(strip(s)), b.bind.free_exterior) || throw(
+                        ConfigError(
+                        "FFD block `$(b.name)`: `bind.free_exterior` contains an empty entry."
+                    )
+                    )
+                    length(unique(b.bind.free_exterior)) == length(b.bind.free_exterior) ||
+                        throw(
+                            ConfigError(
+                            "FFD block `$(b.name)`: `bind.free_exterior` contains duplicate entries."
+                        )
+                        )
+                    t_set = Set{String}(b.bind.targets)
+                    for spec in b.bind.free_exterior
+                        spec in t_set || throw(
+                            ConfigError(
+                            "FFD block `$(b.name)`: `bind.free_exterior` entry `$spec` must also appear in `bind.patches`."
+                        )
+                        )
+                    end
+                end
             elseif b.bind.kind === :container
                 b.dim == 3 || throw(
                     ConfigError("FFD block `$(b.name)`: `bind.container` requires `dim: 3`.")
+                )
+                isempty(b.bind.free_exterior) || throw(
+                    ConfigError(
+                    "FFD block `$(b.name)`: `bind.free_exterior` is only valid with `bind.patches`."
+                )
                 )
             else
                 throw(ConfigError("FFD block `$(b.name)`: invalid bind kind `:$(b.bind.kind)`."))
